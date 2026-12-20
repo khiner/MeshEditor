@@ -4944,7 +4944,7 @@ void RegisterGraphHandlers(state::Registry &r) {
     }>();
     r.Resources.emplace<CookPass>();
     r.Resources.emplace<CookTime>();
-    changes.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy);
+    changes.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Udim>(On::Create | On::Update | On::Destroy);
     r.Resources.emplace<OccurrenceImages>();
     r.Resources.emplace<TimeCooks>();
     r.Resources.emplace<PendingSources>().Changed.bind(r, state::Clearing::Explicit).on<SourceState>(On::Create | On::Update);

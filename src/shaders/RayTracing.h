@@ -240,7 +240,7 @@ inline float RayLayerAlpha(const thread Scene &scene, const thread RayTriangle &
         }
     }
     if (!word) return RayOpacity(scene, m, vertex_alpha, stored);
-    return vertex_alpha * TiledAlpha(tiled, stored, [&](TextureInfo texture, float2 uv) { return scene.SampleImageLod(texture, uv, 0.f); });
+    return vertex_alpha * TiledAlpha(tiled, stored, [&](texture2d<float> image, float2 uv, uint slot) { return image.sample(scene.B.Samplers[slot], uv, level(0.f)); });
 }
 inline float RayCoverage(OpPrograms programs, const thread Scene &scene, const thread RayTriangle &hit, float2 bary, uint index, device const PBRMaterial &m) {
     if (!ProceduralCoverage(m)) return RayLayerAlpha(scene, hit, bary, index, m);

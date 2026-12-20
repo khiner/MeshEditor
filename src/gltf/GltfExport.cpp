@@ -930,7 +930,8 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
     asset.samplers.reserve(sa.Samplers.size());
     for (const auto &sampler : sa.Samplers) write_sampler(sampler);
 
-    auto image_entities = std::ranges::to<std::vector<state::Entity>>(r.view<const Image>());
+    std::vector<state::Entity> image_entities;
+    AppendDocumentImages(r, image_entities, false);
     std::ranges::sort(image_entities, {}, [&](state::Entity e) { return r.get<const Image>(e).Slot; });
     std::unordered_map<state::Entity, uint32_t> image_index_of;
     std::unordered_map<uint32_t, state::Entity> image_at_slot;

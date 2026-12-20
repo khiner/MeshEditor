@@ -101,7 +101,6 @@ std::string WriteCode(mx::Type type, const std::string &value, uint32_t first) {
 // Keep the source expression, string or image slot with the operations needed to reproduce it.
 struct Arg {
     std::string Code, Text;
-    std::optional<uint32_t> Image{};
     Source Recipe;
 };
 
@@ -204,7 +203,7 @@ std::vector<std::string> NeighborCodes(Emitter &e, uint32_t n, uint32_t axis) {
                                     [&](const Literal &literal) { return LiteralArg(literal.Type, literal.Value); },
                                     [](Word) -> Arg { std::unreachable(); }, // Access words through point-independent dot nodes
                                     [&](Link link) { return Arg{.Code = NeighborCodes(e, link.Node, axis)[link.Output], .Recipe = link}; },
-                                    [](ops::Image image) { return Arg{.Image = image.Slot, .Recipe = image}; },
+                                    [](ops::Image image) { return Arg{.Recipe = image}; },
                                 },
                                 input.Source));
     }
@@ -228,16 +227,23 @@ std::array<std::string, 2> NeighborArgs(Emitter &e, const Arg &arg) {
 }
 
 // Clamp constant addressing and return the sampler name even for missing images.
-std::string ImageSampler(Emitter &e, const Arg &file, std::string_view u, std::string_view v, std::string_view filter) {
+std::string ImageSampler(Emitter &e, const Arg &file, const Arg *fallback, mx::Type type, std::string_view u, std::string_view v, std::string_view filter) {
     e.Needs |= OpNeedsImages;
     const auto t = e.Temporaries++;
     const auto address = [](std::string_view mode) { return mode == "periodic" ? "repeat" : mode == "mirror" ? "mirrored_repeat" :
                                                                                                                "clamp_to_edge"; };
     const auto sampling = filter == "closest" ? "nearest" : "linear";
     e.Body += std::format("    constexpr sampler smp{}(s_address::{}, t_address::{}, filter::{}, mip_filter::{});\n", t, address(u), address(v), sampling, sampling);
-    const auto image = file.Image ? std::format("&{}.Images[{}u]", e.Point, *file.Image) : std::string{"nullptr"};
-    const auto present = file.Image ? std::format("OpImagePresent({}.Images, {}u)", e.Point, *file.Image) : std::string{"false"};
-    e.Body += std::format("    const OpImageSampler img{}{{{}, smp{}, {}}};\n", t, image, t, present);
+    const auto *slot = std::get_if<Image>(&file.Recipe);
+    const auto image = slot ? std::format("&{}.Images[{}u]", e.Point, slot->Slot) : std::string{"nullptr"};
+    const auto present = slot ? std::format("OpImagePresent({}.Images, {}u)", e.Point, slot->Slot) : std::string{"false"};
+    std::string tiled;
+    if (slot && slot->Tiled) {
+        tiled = ", true, float4(" + fallback->Code;
+        for (auto n = mx::Words(type); n < 4; ++n) tiled += ", 0.f";
+        tiled += ")";
+    }
+    e.Body += std::format("    const OpImageSampler img{}{{{}, smp{}, {}{}}};\n", t, image, t, present, tiled);
     return std::format("img{}", t);
 }
 void AddFunction(Emitter &e, uint32_t declaration) { e.Definitions.append_range(std::get<mx::Native>(e.Lib.Implementations[declaration]).Definitions); }
@@ -259,7 +265,7 @@ void EmitImage(Emitter &e, uint32_t declaration, auto &&input, const std::string
     AddFunction(e, declaration);
     const auto &d = e.Lib.Declarations[declaration];
     const auto text = [&](std::string_view name) { return std::string_view{input(name)->Text}; };
-    const auto image = ImageSampler(e, *input("file"), text("uaddressmode"), text("vaddressmode"), text("filtertype"));
+    const auto image = ImageSampler(e, *input("file"), input("default"), d.Outputs[0].Type, text("uaddressmode"), text("vaddressmode"), text("filtertype"));
     const auto &texcoord = *input("texcoord");
     const auto transform = [](const std::string &uv) { return std::format("mx_transform_uv({}, float2(1.0), float2(0.0))", uv); };
     const auto uv = std::format("uv{}", e.Temporaries++);
@@ -274,8 +280,9 @@ void EmitImage(Emitter &e, uint32_t declaration, auto &&input, const std::string
         lookup = std::format("textureGrad({0}, {1}, {1}x - {1}, {1}y - {1})", image, uv);
     }
     auto present = std::format("{}.Present", image);
-    if (text("uaddressmode") == "constant") present += std::format(" && {0}.x >= 0.0f && {0}.x <= 1.0f", uv);
-    if (text("vaddressmode") == "constant") present += std::format(" && {0}.y >= 0.0f && {0}.y <= 1.0f", uv);
+    const auto *slot = std::get_if<Image>(&input("file")->Recipe);
+    if (!(slot && slot->Tiled) && text("uaddressmode") == "constant") present += std::format(" && {0}.x >= 0.0f && {0}.x <= 1.0f", uv);
+    if (!(slot && slot->Tiled) && text("vaddressmode") == "constant") present += std::format(" && {0}.y >= 0.0f && {0}.y <= 1.0f", uv);
     e.Body += std::format("    {} = {} ? {}{} : {};\n", result, present, lookup, Channels(d.Outputs[0].Type), input("default")->Code);
 }
 // Pass each input with its neighbor values and each image with its sampler.
@@ -287,7 +294,7 @@ void EmitFunction(Emitter &e, uint32_t declaration, std::span<const Arg> in, aut
     std::string present;
     for (size_t i = 0; i < d.Inputs.size(); ++i) {
         if (d.Inputs[i].Type == mx::Type::Filename) {
-            const auto image = ImageSampler(e, in[i], "periodic", "periodic", "linear");
+            const auto image = ImageSampler(e, in[i], input("default"), d.Outputs[0].Type, "periodic", "periodic", "linear");
             call += image + ", ";
             present = image + ".Present";
         } else if (mx::Words(d.Inputs[i].Type)) {
@@ -542,7 +549,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
                         [](const Literal &literal) { return LiteralArg(literal.Type, literal.Value); },
                         read_word,
                         [&](Link link) { return (*node_outputs[link.Node])[link.Output]; },
-                        [](Image image) { return Arg{.Image = image.Slot, .Recipe = image}; },
+                        [](Image image) { return Arg{.Recipe = image}; },
                     },
                     node.Inputs[*given[i]].Source
                 );

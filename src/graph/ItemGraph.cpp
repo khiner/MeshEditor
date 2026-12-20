@@ -1,6 +1,7 @@
 #include "graph/ItemGraph.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
+#include "action/Object.h"
 #include "action/Scene.h"
 #include "action/Selection.h"
 #include "armature/ArmatureComponents.h"
@@ -11,6 +12,7 @@
 #include "physics/PhysicsTypes.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
+#include "render/MaterialTextureSchema.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "viewport/InteractionComponents.h"
@@ -22,10 +24,14 @@ state::Entity GraphRoot(const state::Registry &r, state::Entity graph) {
 }
 namespace {
 // Include scenes, shared items, referenced subgraphs and the objects of retained scene subgraphs on the document page.
-using DocumentKinds = TypeList<Scene, Material, Image, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>;
+using DocumentKinds = TypeList<Scene, Material, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>;
 bool IsLeaf(const state::Registry &r, state::Entity root, state::Entity e) {
-    if (root == state::Document && (e == state::Document || (r.valid(e) && ([]<typename... Ks>(const state::Registry &r, state::Entity e, TypeList<Ks...>) { return r.any_of<Ks...>(e); }(r, e, DocumentKinds{}) || r.all_of<Subgraph, GraphNodes>(e))))) return true;
-    if (!r.valid(e) || state::IsDerived(e) || !r.all_of<ObjectKind>(e) || r.any_of<SubElementOf, BoneSubPartOf, BoneJoint>(e)) return false;
+    if (!r.valid(e) || state::IsDerived(e)) return false;
+    if (root == state::Document) {
+        const auto shared = [&]<typename... Ks>(TypeList<Ks...>) { return r.any_of<Ks...>(e); };
+        if (e == state::Document || shared(DocumentKinds{}) || IsDocumentImage(r, e, true) || r.all_of<Subgraph, GraphNodes>(e)) return true;
+    }
+    if (!r.all_of<ObjectKind>(e) || r.any_of<SubElementOf, BoneSubPartOf, BoneJoint>(e)) return false;
     // Objects outside scenes belong to retained subgraphs.
     if (root == state::Document) return !RootMembership(r, e) && SubgraphHolding(r, e) != state::Null;
     return InScene(r, e, root);
@@ -34,8 +40,8 @@ std::vector<state::Entity> CanonicalItems(const state::Registry &r, state::Entit
     std::vector<state::Entity> items;
     if (graph == state::Document) {
         items.push_back(state::Document);
-        const auto append = [&]<typename T>() { for (const auto e : r.view<const T>()) items.push_back(e); };
-        [&]<typename... Ks>(TypeList<Ks...>) { (append.template operator()<Ks>(), ...); }(DocumentKinds{});
+        AppendDocumentImages(r, items, true);
+        [&]<typename... Ks>(TypeList<Ks...>) { (items.append_range(r.view<const Ks>()), ...); }(DocumentKinds{});
         for (const auto e : r.view<const Subgraph, const GraphNodes>()) items.push_back(e);
         for (const auto [subgraph, held] : r.view<const SubgraphItems>().each())
             if (held.ParentEntity == state::Document) items.append_range(SubgraphObjects(r, subgraph));
@@ -160,16 +166,38 @@ void InsertItems(state::Registry &r, state::Entity graph, std::span<const state:
         if (r.all_of<SubgraphItems>(item)) r.patch<SubgraphItems>(item, [&](auto &subgraph) { subgraph.ParentEntity = graph; });
     }
 }
-// Reset mesh slots to the default material because they reference records directly.
-// Other references resolve deleted entities as absent.
-void ReleaseMaterial(state::Registry &r, uint32_t index) {
-    auto &meshes = r.Resources.get<MeshStore>();
-    for (const auto mesh : SortedEntities(r.view<const GeometryGraph>())) {
-        const auto id = DrawnStoreId(r, mesh);
-        if (!id || !std::ranges::contains(meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(*id).PrimitiveMaterials), index)) continue;
-        std::ranges::replace(meshes.EditPrimitiveMaterials(*id), index, 0u);
-        r.Resources.get<MeshChanges>().Material.emplace(mesh);
+// Clear all deleted images in one pass over readers. Only graph inputs can reference tiled sets.
+void ReleaseImages(state::Registry &r, const std::unordered_set<state::Entity> &images) {
+    const auto reads = [&](const auto &image) { return images.contains(image.second.ImageEntity); };
+    for (const auto [e, op] : r.view<const Op>().each())
+        if (std::ranges::any_of(op.Images, reads)) r.patch<Op>(e, [&](Op &edited) { std::erase_if(edited.Images, reads); });
+
+    std::unordered_set<uint32_t> slots;
+    for (const auto e : images)
+        if (const auto *image = r.try_get<const Image>(e)) slots.insert(image->Slot);
+    if (slots.empty()) return;
+    for (const auto [e, material] : r.view<const Material>().each())
+        ForEachTextureSlot(GetMaterials(r)[material.Index], [&](uint32_t slot, uint16_t offset) {
+            if (slots.contains(slot)) object::Apply(r, object::UpdateMaterial<uint32_t>{e, offset, InvalidSlot});
+        });
+    // Preserve animation indices when the referenced image is removed.
+    const auto removed = [&](const LightTexture &image) { return images.contains(image.ImageEntity); };
+    for (const auto [owner, assets] : r.view<const LightAssets>(state::Stored).each())
+        if (std::ranges::any_of(assets.Images, removed))
+            r.patch<LightAssets>(owner, [&](auto &refs) {
+                for (auto &image : refs.Images)
+                    if (removed(image)) image.ImageEntity = state::Null;
+            });
+    for (const auto [scene, light] : r.view<const ImageLight>().each()) {
+        if (const auto *map = std::get_if<PrefilteredImageLight>(&light.Source)) {
+            const auto deleted = [&](auto e) { return images.contains(e); };
+            if (std::ranges::any_of(map->SpecularImagesByMip | std::views::join, deleted))
+                r.patch<ImageLight>(scene, [&](ImageLight &l) { std::ranges::replace_if(std::get<PrefilteredImageLight>(l.Source).SpecularImagesByMip | std::views::join, deleted, state::Null); });
+        } else if (const auto *texture = std::get_if<LightTexture>(&light.Source); texture && removed(*texture))
+            r.patch<ImageLight>(scene, [](auto &l) { l.Source = std::monostate{}; });
     }
+    for (const auto [node, surface] : r.view<const ContactSurface>(state::Stored).each())
+        if (surface.NormalTexture && images.contains(surface.NormalTexture->ImageEntity)) r.patch<ContactSurface>(node, [](auto &edited) { edited.NormalTexture->ImageEntity = state::Null; });
 }
 } // namespace
 void Apply(state::Registry &r, const DeleteItems &a) {
@@ -186,6 +214,8 @@ void Apply(state::Registry &r, const DeleteItems &a) {
     // Preserve Pose mode as in viewport deletion.
     const bool pose = r.get<const Interaction>(state::Document).Mode == InteractionMode::Pose;
     std::vector<state::Entity> objects, destroyed;
+    std::unordered_set<state::Entity> images;
+    std::unordered_set<uint32_t> materials;
     for (const auto e : items) {
         if (e == state::Document || !r.valid(e) || r.all_of<BoneIndex>(e) || (pose && r.all_of<ObjectKind>(e))) continue;
         if (r.all_of<Subgraph, GraphNodes>(e)) {
@@ -195,39 +225,25 @@ void Apply(state::Registry &r, const DeleteItems &a) {
         } else if (r.all_of<ObjectKind>(e)) {
             if (!r.all_of<SubElementOf>(e)) objects.push_back(e);
         } else {
-            if (const auto *material = r.try_get<const Material>(e)) ReleaseMaterial(r, material->Index);
+            if (const auto *material = r.try_get<const Material>(e)) materials.insert(material->Index);
             if (r.all_of<MaterialGraph>(e)) destroyed.append_range(NodesOf(r, e));
-            if (r.all_of<Image>(e)) {
-                for (const auto &user : ReferencesTo(r, e)) Apply(r, AssignReference{user, state::Null});
-                for (const auto op : SortedEntities(r.view<const Op>())) {
-                    const auto reads = [&](const auto &image) { return image.second.ImageEntity == e; };
-                    if (std::ranges::any_of(r.get<const Op>(op).Images, reads)) r.patch<Op>(op, [&](Op &edited) { std::erase_if(edited.Images, reads); });
-                }
-                // Preserve animation indices when the referenced image is removed.
-                for (const auto &[owner, assets] : r.view<const LightAssets>(state::Stored).each())
-                    if (std::ranges::contains(assets.Images, e, &LightTexture::ImageEntity))
-                        r.patch<LightAssets>(owner, [&](auto &refs) {
-                            for (auto &image : refs.Images)
-                                if (image.ImageEntity == e) image.ImageEntity = state::Null;
-                        });
-                for (const auto scene : SortedEntities(r.view<const ImageLight>())) {
-                    auto light = r.get<const ImageLight>(scene);
-                    if (auto *prefiltered = std::get_if<PrefilteredImageLight>(&light.Source)) {
-                        for (auto &faces : prefiltered->SpecularImagesByMip) std::ranges::replace(faces, e, state::Null);
-                    } else if (auto *texture = std::get_if<LightTexture>(&light.Source); texture && texture->ImageEntity == e) {
-                        light.Source = std::monostate{};
-                    }
-                    if (light != r.get<const ImageLight>(scene)) r.replace<ImageLight>(scene, std::move(light));
-                }
-                for (const auto node : SortedEntities(r.view<const ContactSurface>(state::Stored))) {
-                    const auto &normal = r.get<const ContactSurface>(node).NormalTexture;
-                    if (normal && normal->ImageEntity == e) r.patch<ContactSurface>(node, [](ContactSurface &edited) { edited.NormalTexture->ImageEntity = state::Null; });
-                }
-            }
+            if (r.any_of<Image, Udim>(e)) images.insert(e);
+            if (const auto *set = r.try_get<const Udim>(e)) destroyed.append_range(set->Tiles | std::views::values);
             destroyed.push_back(e);
         }
     }
-    SortUnique(objects);
+    if (!images.empty()) ReleaseImages(r, images);
+    if (!materials.empty()) {
+        // Reset mesh slots referring to deleted material records to the default.
+        auto &meshes = r.Resources.get<MeshStore>();
+        const auto removed = [&](uint32_t index) { return materials.contains(index); };
+        for (const auto mesh : SortedEntities(r.view<const GeometryGraph>())) {
+            const auto id = DrawnStoreId(r, mesh);
+            if (!id || !std::ranges::any_of(meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(*id).PrimitiveMaterials), removed)) continue;
+            std::ranges::replace_if(meshes.EditPrimitiveMaterials(*id), removed, 0u);
+            r.Resources.get<MeshChanges>().Material.emplace(mesh);
+        }
+    }
     Destroy(r, objects);
     r.destroy(destroyed);
 }
@@ -304,7 +320,7 @@ void Apply(state::Registry &r, const RenameItem &a) {
         r.patch<T>(e, [&](auto &value) { value.Name = a.Name; });
         return true;
     };
-    if ([&]<typename... Ts>(TypeList<Ts...>) { return (renamed.template operator()<Ts>() || ...); }(TypeList<Material, Image, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>{})) return;
+    if ([&]<typename... Ts>(TypeList<Ts...>) { return (renamed.template operator()<Ts>() || ...); }(TypeList<Material, Image, Udim, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>{})) return;
     // Use the source subgraph name for its nodes and unique names for other items.
     if (const auto *subgraph = r.all_of<GraphNode>(e) ? r.try_get<const SubgraphNode>(e) : nullptr) {
         if (UserSubgraph(subgraph->SubgraphId) == state::Null) return Fail(r, "A built-in subgraph's name does not change");

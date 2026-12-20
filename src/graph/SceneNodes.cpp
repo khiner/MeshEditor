@@ -10,11 +10,13 @@
 #include "graph/NodeView.h"
 #include "physics/PhysicsUi.h"
 #include "render/MaterialComponents.h"
+#include "render/Textures.h"
 #include "scene/Instance.h"
 #include "scene/SceneControlsUi.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
 #include "ui/FieldEdit.h"
+#include "ui/InterfaceUi.h"
 
 #include <imgui_stdlib.h>
 #include <numeric>
@@ -80,9 +82,41 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
     }
 }
 
+void DrawUdim(const state::Registry &r, state::Entity entity, bool interactive) {
+    const auto *set = r.try_get<const Udim>(entity);
+    if (!set) return;
+    const auto &store = r.Resources.get<const TextureStore>();
+    const bool open = TreeNode("tiles", "Tiles (%zu)", set->Tiles.size());
+    ui::Describe("Tiles", "Each whole UV square reads one image. Empty squares use the node's default value.");
+    if (!open) return;
+    const auto choose = [entity](uint32_t number) {
+        FileDialog::ShowOpen(ImageFileExtensions, [entity, number](const auto &path) { action::Emit(action::object::SetUdim{path, entity, number}); });
+    };
+    BeginDisabled(!interactive);
+    if (Button("Relink set...")) choose(0);
+    ui::Describe("Relink set", "Choose one numbered tile to replace this set with the matching files in its folder. This affects all users.");
+    if (set->Tiles.empty()) TextDisabled("No tiles found");
+    for (const auto &[number, e] : set->Tiles) {
+        PushID(int(number));
+        if (ui::BeginEditPopup(r, "Edit tile", "Change this tile for all users of the set.")) {
+            TextWrapped("%s", ImageFile(r, e).c_str());
+            if (MenuItem("Replace...")) choose(number);
+            EndPopup();
+        }
+        SameLine();
+        const auto it = store.Index.find(e);
+        const bool failed = it != store.Index.end() && !store.Textures[it->second].Texture;
+        Text("%u  %s%s", number, failed ? "Unavailable  " : "", r.get<const ::Image>(e).Name.c_str());
+        PopID();
+    }
+    EndDisabled();
+    TreePop();
+}
+
 const char *ItemLabel(const state::Registry &r, state::Entity entity) {
     if (entity == state::Document) return "Document";
     if (r.all_of<Material>(entity)) return "Material";
+    if (r.all_of<Udim>(entity)) return "Tiled image";
     if (r.all_of<::Image>(entity)) return "Image";
     if (r.all_of<Subgraph>(entity)) return "Subgraph";
     if (r.all_of<Scene>(entity)) return "Scene";
@@ -309,6 +343,9 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         DrawMaterialPreview(r, entity, {});
         DrawSurfaceInputs(r, panel, entity);
         DrawUsers(r, panel, entity);
+    } else if (r.all_of<Udim>(entity)) {
+        TextWrapped("%s", ImageFile(r, entity).c_str());
+        DrawUdim(r, entity, true);
     } else if (const auto *image = r.try_get<const ::Image>(entity)) {
         if (const auto *path = std::get_if<std::string>(&image->Source)) TextWrapped("Source: %s", path->c_str());
         else TextUnformatted("Embedded image");
@@ -481,6 +518,7 @@ void DrawSceneAddMenu(const state::Registry &r, state::Entity graph) {
         if (MenuItem("Scene")) action::Emit(action::scene::Add{"Scene"});
         if (MenuItem("Material")) action::Emit(action::object::AddMaterial{});
         if (MenuItem("Image")) FileDialog::ShowOpen(ImageFileExtensions, [](const std::filesystem::path &path) { action::Emit(action::object::AddImage{path}); });
+        if (MenuItem("Tiled image...")) FileDialog::ShowOpen(ImageFileExtensions, [](const auto &path) { action::Emit(action::object::SetUdim{path}); });
         if (MenuItem("Physics material")) action::Emit(action::physics::AddPhysicsMaterial{});
         if (MenuItem("Collision system")) action::Emit(action::physics::AddCollisionSystem{});
         if (MenuItem("Collision filter")) action::Emit(action::physics::AddCollisionFilter{});

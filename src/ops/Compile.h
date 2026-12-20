@@ -43,6 +43,7 @@ struct Link {
 };
 struct Image {
     uint32_t Slot;
+    bool Tiled{};
     bool operator==(const Image &) const = default;
 };
 using Source = std::variant<Literal, Word, Link, Image>;

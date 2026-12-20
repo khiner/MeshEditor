@@ -61,7 +61,7 @@ inline uint CoveredMeshletSlot(
         if (tiled) {
             const TiledAlphaRead read = TiledAlphaOf(scene, material_index, tiled);
             const VisibilityTextureCoordinates coordinates = DecodeVisibilityTextureCoordinates(scene, resolved, coverage, TiledAlphaSet(read));
-            alpha = coverage.VertexColor.a * TiledAlpha(read, coordinates.Value, [&](TextureInfo texture, float2 uv) { return scene.SampleImageGrad(texture, uv, coordinates.Dx, coordinates.Dy); });
+            alpha = coverage.VertexColor.a * TiledAlpha(read, coordinates.Value, [&](texture2d<float> image, float2 uv, uint slot) { return image.sample(scene.B.Samplers[slot], uv, gradient2d(coordinates.Dx, coordinates.Dy)); });
         } else if (material.OpacityTexture.Texture.Slot != InvalidSlot) {
             alpha *= VisibilitySampleTexture(scene, resolved, coverage, material.OpacityTexture.Texture)[uint(material.OpacityTexture.Channel)];
         }

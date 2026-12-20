@@ -954,6 +954,44 @@ void TestMaterialGraphs() {
     ValuePreviews(f);
     ExportRoundTrips(f, g, h);
     MaterialXDocuments(f, h);
+    boost::ut::test("material UDIM") = [&] {
+        const Scratch scratch{f, "tiles"};
+        const auto usd = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
+        expect(LoadReporting(f, usd / "ray_features.usda").empty());
+        const auto sets = SortedEntities(f.R.view<const Udim>());
+        expect(sets.size() == 1u);
+        if (sets.empty()) return;
+        const auto id = sets.front();
+        expect(f.R.get<const Udim>(id).Tiles.size() == 2u);
+        MaterialView(f);
+        const auto original = f.Image();
+        f.Do(action::object::SetUdim{usd / "computed_opacity/opacity.1002.png", id, 1001});
+        const auto changed = f.Image();
+        expect(changed != original);
+        f.Undo();
+        expect(f.Image() == original);
+        f.Redo();
+        expect(f.Image() == changed);
+        for (const auto *name : {"tiles.usda", "tiles.usdz"}) {
+            const Scratch reload{g, name};
+            const auto path = scratch.Dir.Path / name;
+            f.Do(action::io::SaveUsd{.Path = path});
+            expect(LoadReporting(g, path).empty());
+            const auto imported = SortedEntities(g.R.view<const Udim>());
+            expect(imported.size() == 1u && g.R.get<const Udim>(imported.front()).Tiles.size() == 2u);
+            MaterialView(g);
+            expect(g.Image() == changed);
+        }
+        const auto mtlx = scratch.Dir.Path / "tile.mtlx";
+        for (const auto [material, m] : g.R.view<const Material>().each())
+            if (m.Name == "Masked") g.Do(action::io::SaveMaterialX{material, mtlx});
+        const Scratch document{h, "tiles-materialx"};
+        expect(LoadReporting(h, mtlx).empty());
+        const auto imported = SortedEntities(h.R.view<const Udim>());
+        expect(imported.size() == 1u && h.R.get<const Udim>(imported.front()).Tiles.size() == 2u);
+        f.Do(action::object::SetUdim{usd / "computed_opacity/opacity.1001.png", id});
+        expect(f.Image() == original);
+    };
     boost::ut::test("material USD preview opacity") = [&] {
         const Scratch scratch{f, "preview-opacity"}, reload{g, "preview-opacity-reload"};
         const auto m = MaterialCube(f);

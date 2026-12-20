@@ -118,9 +118,10 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const SaveMaterialX &a) {
                 if (!r.valid(a.Material) || !r.all_of<Material>(a.Material)) return Fail(r, "The entity is not a material");
-                const auto text = graph::WriteMaterialX(r, a.Material);
-                if (!text) return Fail(r, std::format("Error saving MaterialX file '{}': {}", a.Path.string(), text.error()));
-                if (auto written = File::WriteAtomic(a.Path, std::as_bytes(std::span{*text})); !written) Fail(r, std::format("Error saving MaterialX file '{}': {}", a.Path.string(), written.error()));
+                graph::ImageExport images{a.Path.parent_path()};
+                const auto saved = graph::WriteMaterialX(r, a.Material, &images).and_then([&](const std::string &text) { return File::WriteAtomic(a.Path, std::as_bytes(std::span{text})); });
+                if (!saved) return Fail(r, std::format("Error saving MaterialX file '{}': {}", a.Path.string(), saved.error()));
+                images.Created.clear();
             },
             [&](const LoadGltf &a) { LoadGltfFile(r, a.Path); },
             [&](const LoadRealImpact &a) {
@@ -133,6 +134,7 @@ void Apply(state::Registry &r, const Action &action) {
                 ClearMeshes(r);
                 // Replace document materials and textures along with objects.
                 r.destroy(SortedEntities(r.view<const Material>()));
+                r.destroy(SortedEntities(r.view<const Udim>()));
                 r.destroy(SortedEntities(r.view<const Image>()));
                 const auto imported = ImportMesh(
                     r,

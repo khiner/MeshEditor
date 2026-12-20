@@ -1,16 +1,18 @@
 #include "graph/MaterialGraphs.h"
+#include "File.h"
 #include "Variant.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "animation/Keying.h"
 #include "gltf/GltfScene.h"
+#include "graph/MaterialImport.h"
 #include "graph/OpNodes.h"
+#include "image/ImageEncode.h"
 #include "materialx/Flatten.h"
 #include "materialx/Surface.h"
 #include "mesh/ScratchPasses.h"
 #include "ops/Evaluate.h"
 #include "ops/TextureGraph.h"
-#include "project/Assets.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialPatterns.h"
@@ -19,6 +21,7 @@
 #include "render/RenderChanges.h"
 #include "render/RenderStores.h"
 #include "render/SurfaceFields.h"
+#include "render/Textures.h"
 #include "scene/Instance.h"
 #include "timeline/Timeline.h"
 #include "usd/Kept.h"
@@ -312,7 +315,7 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
             const auto *decl = std::get_if<uint32_t>(&node.Op);
             if (decl && lib.Declarations[*decl].Node == "constant") input = SourceOf(node, "value");
         }
-        if (const auto *word = input ? std::get_if<ops::Word>(input) : nullptr; word && word->Type == type) return word->Offset;
+        if (const auto *word = std::get_if<ops::Word>(input); word && word->Type == type) return word->Offset;
         auto &s = signal(*value, type);
         if (s.Offset != InvalidOffset) return s.Offset;
         if (const auto *literal = std::get_if<Literal>(&*value)) {
@@ -625,8 +628,7 @@ std::vector<bool> ReadsImageAlpha(const ops::Graph &graph, size_t slots) {
                 components = 0u;
                 for (uint32_t o = 0; o < outputs.size(); ++o) components |= outputs[o] ? 1u << o : 0u;
             } else if (kind == "extract" && input.Name == "in") {
-                const auto index = std::ranges::find(node.Inputs, std::string_view{"index"}, &ops::Input::Name);
-                const auto *literal = index != node.Inputs.end() ? std::get_if<ops::Literal>(&index->Source) : nullptr;
+                const auto *literal = std::get_if<ops::Literal>(SourceOf(node, "index"));
                 const auto *words = literal ? std::get_if<std::vector<uint32_t>>(&literal->Value) : nullptr;
                 if (words && !words->empty()) components = 1u << std::min((*words)[0], 31u);
             } else if (same_type && (selects ? input.Name == "in1" || input.Name == "in2" : std::ranges::contains(ComponentwiseNodes, kind))) {
@@ -638,107 +640,54 @@ std::vector<bool> ReadsImageAlpha(const ops::Graph &graph, size_t slots) {
     return alpha;
 }
 
-// Read uniform opacity directly, or recognize a UDIM channel with optional scale and bias.
-// Index tiles by image table slot.
-std::optional<std::pair<PatternAlpha, std::vector<PatternAlphaTile>>> TiledAlphaOf(const ops::Graph &graph, std::span<const OpImage> images, ops::Link output) {
-    const auto &lib = mx::Libraries();
-    const auto node = [&](const ops::Link &link, std::string_view name) -> const ops::Node * {
-        const auto &n = graph.Nodes[link.Node];
-        const auto *declaration = std::get_if<uint32_t>(&n.Op);
-        return declaration && lib.Declarations[*declaration].Name == name && link.Output == 0u ? &n : nullptr;
+// Share direct tiled reads between opacity and USD preview export.
+std::optional<PatternAlpha> DirectRead(const ops::Graph &graph, std::span<const OpImage> images, ops::Link output) {
+    const auto declaration = [](const ops::Node *node) -> std::string_view {
+        const auto *id = node ? std::get_if<uint32_t>(&node->Op) : nullptr;
+        return id ? mx::Libraries().Declarations[*id].Name : std::string_view{};
     };
-    const auto link = [&](const ops::Node &n, std::string_view name) {
-        const auto *source = SourceOf(n, name);
-        return source ? std::get_if<ops::Link>(source) : nullptr;
+    const auto linked = [&](const ops::Node &node, std::string_view port) -> const ops::Node * {
+        const auto *from = std::get_if<ops::Link>(SourceOf(node, port));
+        return from && !from->Output ? &graph.Nodes[from->Node] : nullptr;
     };
-    const auto word = [&](const ops::Node &n, std::string_view name) -> std::optional<uint32_t> {
-        const auto *source = SourceOf(n, name);
-        const auto *w = source ? std::get_if<ops::Word>(source) : nullptr;
-        return w ? std::optional{w->Offset} : std::nullopt;
-    };
-    const auto text = [&](const ops::Node &n, std::string_view name) {
-        const auto *source = SourceOf(n, name);
-        const auto *literal = source ? std::get_if<ops::Literal>(source) : nullptr;
-        const auto *value = literal ? std::get_if<std::string>(&literal->Value) : nullptr;
-        return value ? std::string_view{*value} : std::string_view{};
-    };
-    if (const auto *constant = node(output, "ND_constant_float")) {
-        if (const auto value = word(*constant, "value"))
-            return std::pair{PatternAlpha{.Fallback = *value}, std::vector<PatternAlphaTile>{}};
+    const auto *image = &graph.Nodes[output.Node];
+    const auto name = declaration(image);
+    if (name == "ND_constant_float") {
+        if (const auto *value = std::get_if<ops::Word>(SourceOf(*image, "value"))) return PatternAlpha{.Fallback = value->Offset};
+        return {};
     }
-    const auto &separate = graph.Nodes[output.Node];
-    const auto *separate_declaration = std::get_if<uint32_t>(&separate.Op);
-    if (!separate_declaration || lib.Declarations[*separate_declaration].Name != "ND_separate4_color4") return {};
-    const auto channel = output.Output;
-    const auto *at = link(separate, "in");
-    PatternAlpha alpha{.Scale = InvalidOffset, .Bias = InvalidOffset, .Channel = channel};
-    if (const auto *add = at ? node(*at, "ND_add_color4") : nullptr; add && word(*add, "in2")) {
-        alpha.Bias = *word(*add, "in2") + channel;
-        at = link(*add, "in1");
-    }
-    if (const auto *multiply = at ? node(*at, "ND_multiply_color4") : nullptr; multiply && word(*multiply, "in2")) {
-        alpha.Scale = *word(*multiply, "in2") + channel;
-        at = link(*multiply, "in1");
-    }
-    // Require matching tile numbers and coordinates through the final fallback.
-    std::vector<PatternAlphaTile> tiles;
-    const ops::Link *number = nullptr, *local = nullptr;
-    while (at) {
-        const auto *test = node(*at, "ND_ifequal_color4");
-        if (!test) return {};
-        const auto *value = link(*test, "value1"), *read = link(*test, "in1");
-        const auto *image = read ? node(*read, "ND_image_color4") : nullptr;
-        const auto *file = image ? SourceOf(*image, "file") : nullptr;
-        const auto *slot = file ? std::get_if<ops::Image>(file) : nullptr;
-        const auto *texcoord = image ? link(*image, "texcoord") : nullptr;
-        if (!value || !slot || !texcoord || !word(*test, "value2") || !word(*image, "default") || (number && *number != *value) || (local && *local != *texcoord)) return {};
-        number = value;
-        local = texcoord;
-        const auto wrap = [](std::string_view mode) { return mode == "periodic" ? TextureWrap::Repeat : mode == "mirror" ? TextureWrap::MirroredRepeat :
-                                                                                                                           TextureWrap::ClampToEdge; };
-        const auto filter = text(*image, "filtertype") == "closest" ? TextureFilter::Nearest : TextureFilter::Linear;
-        const TextureSampling sampling{wrap(text(*image, "uaddressmode")), wrap(text(*image, "vaddressmode")), filter, filter, MipFilter::None, images[slot->Slot].Read.Srgb};
-        tiles.push_back({*word(*test, "value2"), slot->Slot, PackSampling(sampling), *word(*image, "default") + channel});
-        if (const auto fallback = word(*test, "in2")) {
-            alpha.Fallback = *fallback + channel;
-            at = nullptr;
-        } else {
-            at = link(*test, "in2");
-            if (!at) return {};
+    PatternAlpha read{.Scale = InvalidOffset, .Bias = InvalidOffset, .Channel = output.Output};
+    if (name == "ND_separate4_color4" || name == "ND_convert_color4_color3") {
+        image = linked(*image, "in");
+        for (auto [op, offset] : {std::pair{"ND_add_color4", &read.Bias}, {"ND_multiply_color4", &read.Scale}}) {
+            if (declaration(image) != op) continue;
+            const auto *value = std::get_if<ops::Word>(SourceOf(*image, "in2"));
+            if (!value) return {};
+            *offset = value->Offset;
+            image = linked(*image, "in1");
         }
-    }
-    if (tiles.empty()) return {};
-    // Tile number = first tile + floor(u) + columns × floor(v).
-    const auto *first = node(*number, "ND_add_float");
-    const auto *sum = first ? link(*first, "in1") : nullptr;
-    const auto *row = sum ? node(*sum, "ND_add_float") : nullptr;
-    const auto *u_part = row ? link(*row, "in1") : nullptr, *v_scaled = row ? link(*row, "in2") : nullptr;
-    const auto *columns = v_scaled ? node(*v_scaled, "ND_multiply_float") : nullptr;
-    const auto *v_part = columns ? link(*columns, "in1") : nullptr;
-    if (!first || !word(*first, "in2") || !u_part || !columns || !word(*columns, "in2") || !v_part) return {};
-    const auto *difference = node(*local, "ND_subtract_vector2");
-    const auto *whole = difference ? link(*difference, "in2") : nullptr;
-    const auto *combine = whole ? node(*whole, "ND_combine2_vector2") : nullptr;
-    const auto *coordinates = difference ? link(*difference, "in1") : nullptr;
-    if (!combine || !coordinates || !link(*combine, "in1") || *link(*combine, "in1") != *u_part || !link(*combine, "in2") || *link(*combine, "in2") != *v_part) return {};
-    // Require both components to use the same UV set.
-    const auto component = [&](const ops::Link &part) -> std::optional<uint32_t> {
-        const auto *floor = node(part, "ND_floor_float");
-        const auto *in = floor ? link(*floor, "in") : nullptr;
-        const auto *extract = in ? node(*in, "ND_extract_vector2") : nullptr;
-        const auto *from = extract ? link(*extract, "in") : nullptr;
-        return from && *from == *coordinates ? word(*extract, "index") : std::nullopt;
+        if (declaration(image) != "ND_image_color4") return {};
+    } else if (name != "ND_image_float" && name != "ND_image_color3" && name != "ND_image_vector3") return {};
+    const auto *slot = std::get_if<ops::Image>(SourceOf(*image, "file"));
+    const auto *uv = linked(*image, "texcoord");
+    if (!slot || !slot->Tiled || declaration(uv) != "ND_texcoord_vector2") return {};
+    const auto *set = std::get_if<ops::Word>(SourceOf(*uv, "index"));
+    const auto *fallback = std::get_if<ops::Word>(SourceOf(*image, "default"));
+    if (!set || !fallback) return {};
+    const auto text = [&](std::string_view port) -> std::string_view {
+        const auto *literal = std::get_if<ops::Literal>(SourceOf(*image, port));
+        return literal ? std::get<std::string>(literal->Value) : std::string_view{};
     };
-    const auto *set = node(*coordinates, "ND_texcoord_vector2");
-    const auto u = component(*u_part), v = component(*v_part);
-    if (!set || !word(*set, "index") || !u || !v) return {};
-    alpha.Set = *word(*set, "index");
-    alpha.U = *u;
-    alpha.V = *v;
-    alpha.Columns = *word(*columns, "in2");
-    alpha.First = *word(*first, "in2");
-    alpha.Tiles = uint32_t(tiles.size());
-    return std::pair{alpha, std::move(tiles)};
+    const auto wrap = [](std::string_view mode) {
+        if (mode.empty() || mode == "periodic") return TextureWrap::Repeat;
+        return mode == "mirror" ? TextureWrap::MirroredRepeat : TextureWrap::ClampToEdge;
+    };
+    const auto [mag, min, mip] = ops::FiltertypeFilters(text("filtertype"));
+    read.Set = set->Offset;
+    read.Fallback = fallback->Offset;
+    read.Image = slot->Slot;
+    read.Sampling = PackSampling({wrap(text("uaddressmode")), wrap(text("vaddressmode")), mag, min, mip, images[slot->Slot].Read.Srgb});
+    return read;
 }
 
 // Update derived layouts, faults and programs outside Apply.
@@ -813,7 +762,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     };
     constexpr auto opacity = PbrInputBit(PbrInput::Alpha);
     if (kept.Inputs & opacity) {
-        kept.Alpha = TiledAlphaOf(graph, source.Images, outputs[std::popcount(kept.Inputs & (opacity - 1))]);
+        kept.Alpha = DirectRead(graph, source.Images, outputs[std::popcount(kept.Inputs & (opacity - 1))]);
         if (!kept.Alpha) kept.Coverage = slice(opacity);
     }
     if (kept.Flags & GraphTransmission) {
@@ -883,21 +832,14 @@ bool WritePatterns(state::Registry &r) {
         for (const auto &image : program.Images) append(DocumentImage(m, image).Texture);
         named |= !program.Attributes.empty();
         if (index < count) {
-            // Use texture slots for ray alpha tiles and omit slots for missing textures.
             pattern.Optics = surface.Optics;
             if (surface.Coverage.Index != InvalidOffset) {
                 pattern.Alpha = ProceduralAlpha | surface.Coverage.Index;
                 pattern.AlphaNeeds = surface.Coverage.Needs;
             }
             if (surface.Alpha) {
-                const auto &[alpha, tiles] = *surface.Alpha;
                 pattern.Alpha = records.Count<uint32_t>();
-                append(alpha);
-                for (auto tile : tiles) {
-                    const auto &read = surface.Images[tile.Slot];
-                    tile.Slot = DocumentImage(m, read).Texture.Texture ? m.get<const Image>(read.ImageEntity).Slot : InvalidSlot;
-                    append(tile);
-                }
+                append(*surface.Alpha);
             }
         }
         records.Update(BytesOf(pattern), index * sizeof(MaterialPattern));
@@ -905,16 +847,14 @@ bool WritePatterns(state::Registry &r) {
     });
     patterns.AttributeStart = named ? records.Count<uint32_t>() : InvalidOffset;
     if (named) changes.Meshes.emplace(state::Document);
-    const auto hash = store::HashBytes(records.GetSpan<std::byte>());
+    auto hash = store::HashBytes(records.GetSpan<std::byte>());
+    // Replacing a tile can change displacement and shading without changing the table address.
+    if (const auto tiles = m.Resources.get<const TextureStore>().Tiles.GetSpan<std::byte>(); !tiles.empty()) {
+        const auto content = store::HashBytes(tiles);
+        hash.A ^= content.A;
+        hash.B ^= content.B;
+    }
     return std::exchange(patterns.Hash, hash) != hash;
-}
-
-// Use the source path or the image name for an image without a file.
-std::string ImageFile(const state::Registry &r, state::Entity entity) {
-    const auto *image = r.valid(entity) ? r.try_get<const Image>(entity) : nullptr;
-    if (!image) return {};
-    const auto *path = std::get_if<std::string>(&image->Source);
-    return path ? project::ResolveAsset(r, *path).string() : image->Name;
 }
 
 // Prefer port constants to node literals and return none for omitted inputs.
@@ -955,9 +895,9 @@ bool ReadsFirstTexcoords(const state::Registry &r, const CookPlan &plan, const O
         const auto &node = graph.Graph.Nodes[i];
         const auto *declaration = std::get_if<uint32_t>(&node.Op);
         if ((declaration ? std::string_view{lib.Declarations[*declaration].Node} : std::string_view{std::get<std::string>(node.Op)}) != "texcoord") continue;
-        const auto index = std::ranges::find(node.Inputs, "index", &ops::Input::Name);
-        if (index == node.Inputs.end()) continue;
-        const auto *word = std::get_if<ops::Word>(&index->Source);
+        const auto *index = SourceOf(node, "index");
+        if (!index) continue;
+        const auto *word = std::get_if<ops::Word>(index);
         if (!word) return false;
         // Omitted indices use UV set zero.
         const auto value = WordValue(r, plan, graph.Nodes[i], "index", word->Type);
@@ -1014,7 +954,10 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
                 const mx::NodeOutput from{index[link->Node], link->Output};
                 sources.emplace_back(input.Name, from, output_type(from));
             } else if (const auto *image = std::get_if<ops::Image>(&input.Source)) {
-                sources.emplace_back(input.Name, mx::Value{ImageFile(r, graph.Images[image->Slot].Read.ImageEntity)}, mx::Type::Filename);
+                const auto e = graph.Images[image->Slot].Read.ImageEntity;
+                const std::expected<std::string, std::string> file = image->Tiled && authoring && authoring->Images ? authoring->Images->WriteTiles(r, e) : ImageFile(r, e);
+                if (!file) return std::unexpected{file.error()};
+                sources.emplace_back(input.Name, mx::Value{*file}, mx::Type::Filename);
             } else if (const auto *word = std::get_if<ops::Word>(&input.Source)) {
                 // Use declaration defaults for field fallbacks and omitted inputs.
                 const auto value = std::ranges::contains(graph.Reads, i, &OpRead::Node) ? std::nullopt : WordValue(r, plan, n, input.Name, word->Type);
@@ -1282,8 +1225,80 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     return document;
 }
 
-std::expected<std::string, std::string> WriteMaterialX(const state::Registry &r, state::Entity material) {
-    const auto document = MaterialXOf(r, material, r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[r.get<const Material>(material).Index]);
+ImageExport::~ImageExport() {
+    std::error_code error;
+    for (const auto &file : Created) std::filesystem::remove(file, error);
+}
+
+static bool PackageExtension(const std::filesystem::path &path) {
+    static constexpr std::array extensions{".usda", ".usdc", ".usd", ".usdz", ".png", ".jpg", ".jpeg", ".exr", ".avif", ".wav", ".mp3", ".m4a"};
+    return std::ranges::contains(extensions, path.extension().string());
+}
+
+std::expected<std::string, std::string> ImageExport::WriteAsset(std::string_view name, std::span<const std::byte> bytes, bool png) {
+    auto target = Directory / std::filesystem::path{name}.filename();
+    std::vector<std::byte> storage;
+    if (png || (Package && !PackageExtension(target))) {
+        auto encoded = DecodeImageRgba8(bytes, name).and_then([&](const DecodedImage &in) { return EncodeImagePngRgba8(in.Pixels, in.Width, in.Height, name); });
+        if (!encoded) return std::unexpected{encoded.error()};
+        storage = std::move(*encoded);
+        bytes = storage;
+        target.replace_extension(".png");
+    }
+    // Reuse identical external files and number conflicts. Only newly written files belong to this export.
+    const auto stem = target.stem().string(), ext = target.extension().string();
+    for (uint32_t n = 1; Created.contains(target) || (!Package && std::filesystem::exists(target)); ++n) {
+        if (!Created.contains(target)) {
+            const auto existing = File::Read(target);
+            if (existing && std::ranges::equal(*existing, bytes)) return "./" + target.filename().string();
+        }
+        target = Directory / std::format("{}_{}{}", stem, n, ext);
+    }
+    if (auto written = File::WriteAtomic(target, bytes); !written) return std::unexpected{written.error()};
+    Created.insert(target);
+    return "./" + target.filename().string();
+}
+
+std::expected<std::string, std::string> ImageExport::WriteTiles(const state::Registry &r, state::Entity entity) {
+    if (const auto found = Patterns.find(entity); found != Patterns.end()) return found->second;
+    const auto keep = [&](const std::string &pattern) {
+        ByFile.emplace(pattern, entity);
+        return Patterns.emplace(entity, pattern).first->second;
+    };
+    const auto &set = r.get<const Udim>(entity);
+    const auto file = ImageFile(r, entity);
+    const auto numbered = [](std::string pattern, uint32_t tile) { return pattern.replace(pattern.find(UdimToken), UdimToken.size(), std::to_string(tile)); };
+    if (set.Tiles.empty() || (!Package && !set.Pattern.empty() && std::ranges::all_of(set.Tiles, [&](const auto &pair) {
+            return ImageFile(r, pair.second) == numbered(file, pair.first);
+        }))) return keep(file);
+
+    auto name = std::filesystem::path{file}.filename();
+    const auto ext = name.extension().string();
+    const bool png = (Package && !PackageExtension(name)) ||
+        std::ranges::any_of(set.Tiles, [&](const auto &pair) { return std::filesystem::path{r.get<const Image>(pair.second).Name}.extension() != ext; });
+    if (png) name.replace_extension(".png");
+    if (!name.string().contains(UdimToken)) name = "image.<UDIM>" + (png ? ".png" : ext);
+    // Reserve the whole pattern, including gaps. Never overwrite the source tiles.
+    const auto dir = Directory.empty() ? std::filesystem::current_path() : std::filesystem::absolute(Directory);
+    std::string pattern = name.string();
+    for (uint32_t n = 1; !UdimTiles((dir / pattern).string()).empty(); ++n) pattern = std::format("{}_{}", n, name.string());
+    std::vector<std::byte> storage;
+    for (const auto &[number, e] : set.Tiles) {
+        const auto &image = r.get<const Image>(e);
+        auto bytes = EncodedImageBytes(r, image, storage);
+        if (!bytes) {
+            if (std::holds_alternative<std::string>(image.Source) && !std::filesystem::exists(ImageFile(r, e))) continue;
+            return std::unexpected{bytes.error()};
+        }
+        const auto written = WriteAsset(numbered(pattern, number), *bytes, png && image.MimeType != MimeType::PNG);
+        if (!written) return std::unexpected{written.error()};
+    }
+    return keep("./" + pattern);
+}
+
+std::expected<std::string, std::string> WriteMaterialX(const state::Registry &r, state::Entity material, ImageExport *images) {
+    MaterialXAuthoring authoring{.Images = images};
+    const auto document = MaterialXOf(r, material, r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[r.get<const Material>(material).Index], images ? &authoring : nullptr);
     if (!document) return std::unexpected{document.error()};
     const auto &lib = mx::Libraries();
     const auto declarations = document->Graph.Nodes | std::views::transform(&mx::GraphNode::Declaration) | std::ranges::to<std::vector>();
@@ -1337,6 +1352,19 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, SurfaceModel 
             }
             auto graph = SurfaceGraph(r, links, nullptr, o);
             if (graph.Graph.Outputs.empty()) continue;
+            const auto read = preview && block && !graph.Images.empty() ? DirectRead(graph.Graph, graph.Images, graph.Graph.Outputs.front()) : std::nullopt;
+            if (read && read->Image != InvalidSlot) {
+                const auto values = buffers.OpValues.Get(block->Block).subspan(graph.Base);
+                const auto copy = [&](uint32_t offset, std::array<float, 4> fallback, uint32_t count = 4u) {
+                    if (offset != InvalidOffset) std::memcpy(fallback.data(), values.data() + offset, count * sizeof(float));
+                    return fallback;
+                };
+                const auto &out = graph.Graph.Nodes[graph.Graph.Outputs.front().Node];
+                const auto &d = mx::Libraries().Declarations[std::get<uint32_t>(out.Op)];
+                const auto width = mx::Words(d.Outputs.front().Type);
+                bake.Tiles.emplace(std::pair{material, input}, MaterialBake::TiledRead{graph.Images[read->Image].Read.ImageEntity, values[read->Set], read->Sampling, width == 3 ? "rgb" : std::string(1, "rgba"[read->Channel]), copy(read->Fallback, {0, 0, 0, 1}, d.Node == "image" ? width : 4u), copy(read->Scale, {1, 1, 1, 1}), copy(read->Bias, {})});
+                continue;
+            }
             const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Texel);
             if (!compiled.Program) {
                 const auto name = detail::SurfaceSockets[source].Name;
@@ -1446,7 +1474,8 @@ void RegisterMaterialGraphHandlers(state::Registry &r) {
         .on<Op>(On::Update)
         .on<OpValueBlock>(On::Create | On::Update)
         .on<Material>(On::Create | On::Update | On::Destroy)
-        .on<Image>(On::Create | On::Update | On::Destroy);
+        .on<Image>(On::Create | On::Update | On::Destroy)
+        .on<Udim>(On::Create | On::Update | On::Destroy);
     changes.Meshes.bind(r).on<MeshGeometryDirty>(On::Create | On::Update).on<EvaluatedMesh>(On::Create | On::Update).on<MeshHandle>(On::Create | On::Update).on<MeshMaterialAssignment>(On::Create | On::Update);
 }
 

@@ -82,17 +82,9 @@ struct MaterialPattern {
     uint32_t BindingOffset DEFAULT(); // Shared PatternBinding array in the attributes buffer, in words
 };
 
-// Rays can read a scaled and biased UDIM channel directly.
-// Tile number = First + floor(U) + Columns × floor(V).
-// Sample at fractional UV or use Fallback for a missing tile.
-// Fields except Channel and Tiles index value words, with default scale 1 and bias 0 for InvalidOffset.
-// Tiles follow this record.
+// Read a scalar value or one channel of a tiled image from the material program.
 struct PatternAlpha {
-    uint32_t Set, U, V, Columns, First, Fallback, Scale, Bias, Channel, Tiles;
-};
-// Each tile stores its number and default as value indices, plus a texture slot and sampling state.
-struct PatternAlphaTile {
-    uint32_t Number, Slot, Sampling, Default;
+    uint32_t Set, Fallback, Scale, Bias, Channel, Image DEFAULT(InvalidSlot), Sampling;
 };
 
 // Narrow outputs use direct addressing. For wide outputs each entry indexes a packed block.

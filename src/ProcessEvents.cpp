@@ -493,18 +493,19 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     // Upload textures after compilation identifies the sampled channels and before geometry evaluation samples them.
     const auto sync_textures = [&] {
         if (!owns_shading || (pass != EventPass::Restore && render_changes.Textures.empty() && !AnyChanged(render_changes.Materials))) return;
-        std::vector<ImageRead> op_reads;
-        // Outside material graphs, assume every image read uses alpha.
-        std::vector<state::Entity> alpha_images;
+        std::unordered_map<state::Entity, ImageUse> reads;
         for (const auto [e, op] : r.view<const graph::Op>().each()) {
-            op_reads.append_range(op.Images | std::views::values);
+            if (op.Images.empty()) continue;
             const auto *node = r.try_get<const graph::GraphNode>(e);
-            if (!node || !r.all_of<graph::MaterialGraph>(node->Graph)) alpha_images.append_range(op.Images | std::views::values | std::views::transform(&ImageRead::ImageEntity));
+            const bool alpha = !node || !r.all_of<graph::MaterialGraph>(node->Graph);
+            for (const auto &[_, read] : op.Images) reads[read.ImageEntity].Add(true, read.Srgb, alpha);
         }
-        for (const auto [_, program] : r.view<const graph::MaterialProgram>().each()) alpha_images.append_range(program.AlphaImages);
-        auto sync = SyncTextures(r, op_reads, alpha_images);
+        for (const auto [_, program] : r.view<const graph::MaterialProgram>().each())
+            for (const auto e : program.AlphaImages)
+                if (const auto it = reads.find(e); it != reads.end()) it->second.Alpha = true;
+        auto sync = SyncTextures(r, reads);
         for (auto &failure : sync.Failures) action::Fail(r, std::move(failure));
-        if (sync.Reduction) action::Warn(r, std::move(*sync.Reduction));
+        for (auto &warning : sync.Warnings) action::Warn(r, std::move(warning));
         if (!sync.Changed.empty()) {
             NoteImageTextures(r, sync.Changed);
             graph::NotePatternImages(r, sync.Changed);
@@ -1370,7 +1371,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.Materials.bind(r).on<Material>(On::Create);
     render.ObjectMaterials.bind(r).on<ObjectMaterialVariants>(On::Create | On::Update | On::Destroy);
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
-    render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);
+    render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Udim>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);
     render.SceneLight.bind(r).on<SceneLight>(On::Update).on<LightAssets>(On::Create | On::Update | On::Destroy);
     render.LightLayout.bind(r).on<SceneLight>(On::Create | On::Destroy).on<LightLinks>(On::Create | On::Update | On::Destroy).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);
     render.MorphWeights.bind(r);
@@ -1435,7 +1436,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     graph::ForEachKind([&]<typename K> {
         if constexpr (requires { &K::Operation; }) graph.Nodes.on<K>(On::Update);
     });
-    bind(graph.Pages, TypeList<SceneMembership, ArmatureObject, Material, Image, graph::SubgraphItems, graph::GraphPlacements, graph::GraphNode, graph::Subgraph>{});
+    bind(graph.Pages, TypeList<SceneMembership, ArmatureObject, Material, Image, Udim, graph::SubgraphItems, graph::GraphPlacements, graph::GraphNode, graph::Subgraph>{});
     bind(graph.Cells, TypeList<graph::GraphLayout>{});
     action::TrackFieldRemovals(graph.Fields.bind(r, state::Clearing::Explicit));
 }

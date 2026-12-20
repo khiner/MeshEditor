@@ -511,10 +511,10 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
             const auto &link = plan.Inputs[plan.InputFirst[n] + s];
             const std::string name{filter ? "in" : definition->Sockets[s].Name};
             if (definition->Sockets[s].Types == TypeBit(DataType::Image)) {
-                node.Inputs.push_back({name, ops::Image{uint32_t(graph.Images.size())}});
-                const auto read = op.Images.find(name);
-                if (link.FromNode != NoNode) graph.Images.push_back({.From = link.FromNode, .Socket = link.FromSocket});
-                else graph.Images.push_back({.Read = read != op.Images.end() ? read->second : ImageRead{}});
+                auto &source = graph.Images.emplace_back();
+                if (link.FromNode != NoNode) source = {.From = link.FromNode, .Socket = link.FromSocket};
+                else if (const auto read = op.Images.find(name); read != op.Images.end()) source.Read = read->second;
+                node.Inputs.push_back({name, ops::Image{uint32_t(graph.Images.size() - 1), r.all_of<Udim>(source.Read.ImageEntity)}});
                 continue;
             }
             if (link.FromNode != NoNode) {
@@ -562,7 +562,9 @@ void KeepFaults(state::Registry &r, const CookPlan &plan, const OpGraph &graph, 
 
 OpImageTexture ImageTextureOf(MTL::Texture *texture) { return {texture->gpuResourceID()._impl}; }
 ImageValue DocumentImage(const state::Registry &r, const ImageRead &read) {
-    auto *texture = TextureOf(r.Resources.get<const TextureStore>(), read);
+    const auto &store = r.Resources.get<const TextureStore>();
+    if (const auto it = store.TileAddresses.find({read.ImageEntity, read.Srgb}); it != store.TileAddresses.end()) return {{it->second}, 0u, 0u, 4u};
+    auto *texture = TextureOf(store, read);
     return texture ? ImageValue{ImageTextureOf(texture), uint32_t(texture->width()), uint32_t(texture->height()), 4u} : NoImage;
 }
 ops::Node ImageLookup(mx::Type type, uint32_t image) {
@@ -716,7 +718,7 @@ void Apply(state::Registry &r, const SetOpInput &a) {
             },
             [&](const ImageRead &read) {
                 if (!socket || !(definition.Sockets[*socket].Types & TypeBit(DataType::Image))) return Fail(r, "The op has no image input of this name");
-                if (read.ImageEntity != state::Null && !(r.valid(read.ImageEntity) && r.all_of<Image>(read.ImageEntity))) return Fail(r, "Choose an image of the document");
+                if (read.ImageEntity != state::Null && (!r.valid(read.ImageEntity) || !IsDocumentImage(r, read.ImageEntity, !definition.Filter))) return Fail(r, "Choose an image of the document");
                 r.patch<Op>(a.Node, [&](Op &edited) {
                     if (read.ImageEntity == state::Null) edited.Images.erase(a.Input);
                     else edited.Images.insert_or_assign(a.Input, read);
@@ -752,7 +754,7 @@ void Apply(state::Registry &r, const ChangeOp &a) {
         if (TextType(*definition, name)) changed.Texts.emplace(name, text);
     for (const auto &[name, read] : op->Images) {
         const auto socket = InputSocket(*definition, name);
-        if (socket && definition->Sockets[*socket].Types & TypeBit(DataType::Image)) changed.Images.emplace(name, read);
+        if (socket && (definition->Sockets[*socket].Types & TypeBit(DataType::Image)) && IsDocumentImage(r, read.ImageEntity, !definition->Filter)) changed.Images.emplace(name, read);
     }
     const auto prior_links = r.get<const NodeInputs>(a.Node).Links;
     std::vector<SocketLink> links(definition->Inputs);

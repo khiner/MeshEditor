@@ -38,7 +38,7 @@ struct OpProgramRef {
     SlotOffset Values DEFAULT(), Attributes DEFAULT(), Images DEFAULT();
 };
 #ifndef __METAL_VERSION__
-// Write the eight-byte GPU resource ID or zero for a missing texture.
+// A Metal texture ID, the address of a UDIM table, or zero for a missing image.
 struct OpImageTexture {
     uint64_t Texture{};
 };

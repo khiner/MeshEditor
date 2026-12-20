@@ -215,7 +215,6 @@ struct Writer {
     std::string UnreadMaterial{}; // Shared surface-free Material prim
     std::set<state::Entity> ColoredMaterials{};
     std::map<std::string, std::string> Files{};
-    std::set<std::filesystem::path> Packaged{};
     std::map<std::string, bool> IdentifierOnly{}; // Exclude assets used only as assetInfo source identifiers from packages, as in OpenUSD.
     std::map<state::Entity, std::string> PrototypePaths{};
     std::map<state::Entity, std::string> DormantPaths{};
@@ -309,47 +308,13 @@ struct Writer {
     }
     static constexpr std::array<std::string_view, 3> TransformFields{"translations", "rotations", "scales"};
 
-    // Only remove new files from an abandoned export. Reused files belong to the user.
-    std::vector<std::filesystem::path> Created{};
-    ~Writer() {
-        std::error_code error;
-        for (const auto &file : Created) std::filesystem::remove(file, error);
-    }
+    graph::ImageExport Images{Dir, Package};
 
     std::string WriteAsset(std::string_view name, std::span<const std::byte> bytes) {
-        auto target = Dir / std::filesystem::path{std::string{name}}.filename();
-        // USDZ permits PNG, JPEG, OpenEXR, AVIF, WAV, MP3 and M4A assets.
-        // Convert other images to PNG.
-        static constexpr std::array PackageExtensions{".usda", ".usdc", ".usd", ".usdz", ".png", ".jpg", ".jpeg", ".exr", ".avif", ".wav", ".mp3", ".m4a"};
-        std::vector<std::byte> png;
-        if (Package && !std::ranges::contains(PackageExtensions, target.extension().string())) {
-            auto encoded = DecodeImageRgba8(bytes, name).and_then([&](const DecodedImage &image) { return EncodeImagePngRgba8(image.Pixels, image.Width, image.Height, name); });
-            if (!encoded) {
-                Problem(std::format("The image {} is not written: {}", name, encoded.error()));
-                return std::string{};
-            }
-            png = std::move(*encoded);
-            bytes = png;
-            target.replace_extension(".png");
-        }
-        // Reuse identical files and number conflicting names.
-        const auto same = [&](const std::filesystem::path &path) {
-            const auto existing = File::Read(path);
-            return existing && std::ranges::equal(*existing, bytes);
-        };
-        const auto stem = target.stem().string(), extension = target.extension().string();
-        for (uint32_t n = 1; Packaged.contains(target) || (!Package && std::filesystem::exists(target) && !same(target)); ++n) target = Dir / std::format("{}_{}{}", stem, n, extension);
-        if (!Package && std::filesystem::exists(target)) {
-            Packaged.insert(target);
-            return std::format("./{}", target.filename().string());
-        }
-        if (const auto written = File::WriteAtomic(target, bytes); !written) {
-            Problem(std::format("The image {} is not written: {}", name, written.error()));
-            return std::string{};
-        }
-        if (!Package) Created.push_back(target);
-        Packaged.insert(target);
-        return std::format("./{}", target.filename().string());
+        const auto asset = Images.WriteAsset(name, bytes);
+        if (asset) return *asset;
+        Problem(std::format("The image {} is not written: {}", name, asset.error()));
+        return {};
     }
 
     // Return an asset path and copy packaged or embedded files alongside the stage.
@@ -362,11 +327,9 @@ struct Writer {
         };
         if (const auto found = Files.find(file); found != Files.end()) return held(found->second);
         std::string asset = file;
-        const Image *embedded = nullptr;
-        for (const auto [_, image] : R.view<const Image>().each()) {
-            if (std::holds_alternative<std::vector<std::byte>>(image.Source) && image.Name == file) embedded = &image;
-        }
-        if (embedded) {
+        const auto e = ImageOf(file);
+        const auto *embedded = e == state::Null ? nullptr : R.try_get<const Image>(e);
+        if (embedded && std::holds_alternative<std::vector<std::byte>>(embedded->Source)) {
             auto name = std::filesystem::path{std::string{InnermostPath(embedded->Name)}}.filename().string();
             if (std::filesystem::path{name}.extension().empty()) name += ExtensionOf(embedded->MimeType);
             asset = WriteAsset(name, std::get<std::vector<std::byte>>(embedded->Source));
@@ -374,7 +337,8 @@ struct Writer {
             asset = WriteAsset(InnermostPath(file), member->Bytes);
         } else if (Package && std::filesystem::exists(file)) {
             if (const auto bytes = File::Read(file)) asset = WriteAsset(std::filesystem::path{file}.filename().string(), std::as_bytes(std::span{*bytes}));
-        } else if (const std::filesystem::path path{file}; !Package && path.is_absolute() && std::filesystem::exists(path)) {
+        }
+        if (const std::filesystem::path path{asset}; !Package && path.is_absolute() && (asset.contains(UdimToken) || std::filesystem::exists(path))) {
             // Write external paths relative to the stage when both share a directory below the filesystem root.
             const auto from = path.lexically_normal(), dir = std::filesystem::absolute(Dir).lexically_normal();
             const auto top = [](const std::filesystem::path &p) { return std::next(p.begin()) == p.end() ? std::filesystem::path{} : *std::next(p.begin()); };
@@ -651,7 +615,7 @@ struct Writer {
             };
             write.template operator()<&L::Profile>("inputs:shaping:ies:file", "asset", profile, !light.Profile);
             if (!assets->Images.empty() && light.UsesImage()) {
-                const auto file = [&](uint32_t i) { return i ? ImageFileOf(assets->Images.at(i - 1).ImageEntity) : std::string{}; };
+                const auto file = [&](uint32_t i) { return i ? ImageFile(R, assets->Images.at(i - 1).ImageEntity) : std::string{}; };
                 if (auto map = write.template operator()<&L::Map>("inputs:texture:file", "asset", [&](uint32_t i) { return asset(file(i)); }, !light.Map)) {
                     const auto &space = assets->Images.at(light.Map ? light.Map - 1 : 0).ColorSpace;
                     if (!space.empty()) SetMetadata(*map, "colorSpace", ScalarValue(Token{std::string{mx::ColorInteropName(space)}}));
@@ -691,7 +655,7 @@ struct Writer {
         SetMetadata(color, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
         const auto *image = std::get_if<LightTexture>(&light->Source);
         if (image) {
-            const auto file = ImageFileOf(image->ImageEntity);
+            const auto file = ImageFile(R, image->ImageEntity);
             const auto texture = Attr(prim, "inputs:texture:file", "asset");
             Set(texture, AssetPath{AssetOf(file), ""});
             if (!image->ColorSpace.empty()) SetMetadata(texture, "colorSpace", ScalarValue(Token{std::string{mx::ColorInteropName(image->ColorSpace)}}));
@@ -701,25 +665,20 @@ struct Writer {
         Set(color, ToFloat3(light->Tint));
     }
 
-    std::string ImageFileOf(state::Entity entity) const {
-        const auto *image = R.valid(entity) ? R.try_get<const Image>(entity) : nullptr;
-        if (!image) return {};
-        const auto *path = std::get_if<std::string>(&image->Source);
-        return path ? project::ResolveAsset(R, *path).string() : image->Name;
+    state::Entity ImageOf(const std::string &file) const {
+        const auto it = Images.ByFile.find(file);
+        return it == Images.ByFile.end() ? state::Null : it->second;
     }
     // Preserve distinct image names and embedding outside packages in custom attributes.
     void PutHeldImage(PrimSpec prim, const std::string &file, std::string_view prefix = {}) {
         const auto asset = AssetOf(file);
-        if (ImagesByFile.empty()) {
-            for (const auto [e, image] : R.view<const Image>().each()) ImagesByFile.try_emplace(ImageFileOf(e), e);
-        }
-        const auto found = ImagesByFile.find(file);
-        if (found == ImagesByFile.end()) return;
-        const auto &image = R.get<const Image>(found->second);
-        if (image.Name != std::filesystem::path{std::string{InnermostPath(asset)}}.filename().string()) PutCustom(prim, std::format("{}imageName", prefix), "string", image.Name);
-        if (!Package && std::holds_alternative<std::vector<std::byte>>(image.Source)) PutCustom(prim, std::format("{}imageEmbedded", prefix), "bool", true);
+        const auto e = ImageOf(file);
+        if (e == state::Null) return;
+        const auto *image = R.try_get<const Image>(e);
+        const auto &name = image ? image->Name : R.get<const Udim>(e).Name;
+        if (name != std::filesystem::path{std::string{InnermostPath(asset)}}.filename().string()) PutCustom(prim, std::format("{}imageName", prefix), "string", name);
+        if (!Package && (image ? std::holds_alternative<std::vector<std::byte>>(image->Source) : R.get<const Udim>(e).Pattern.empty())) PutCustom(prim, std::format("{}imageEmbedded", prefix), "bool", true);
     }
-    std::map<std::string, state::Entity> ImagesByFile{};
 
     std::optional<vec4> DisplayColorOf(state::Entity material) const {
         if (R.all_of<graph::MaterialGraph>(material) || NameStem(R.get<const Material>(material).Name) != "displayColor") return {};
@@ -799,7 +758,7 @@ struct Writer {
         bool literal_displacement = false;
         if (!exact_preview || HasDisplacementValue(rest) || rest.DisplacementScale != 1.f || !channels.empty() || R.any_of<graph::MaterialGraph, MaterialSource>(material) ||
             ColoredMaterials.contains(material) || (metadata && metadata->Prims.size() > metadata->Prims.count(""))) {
-            graph::MaterialXAuthoring authoring;
+            graph::MaterialXAuthoring authoring{.Images = &Images};
             if (auto document = graph::MaterialXOf(R, material, rest, &authoring)) {
                 std::vector<std::pair<double, mx::MaterialDocument>> keyed;
                 if (std::ranges::any_of(channels, [&](const AnimationChannel *channel) {
@@ -1065,7 +1024,7 @@ struct Writer {
             SetConnections(Attr(prim, "inputs:st", "float2"), std::array{st});
             return texture_path;
         };
-        const auto image_of = [&](const TextureInfo &t) { return t.Slot == InvalidSlot ? std::string{} : ImageFileOf(ImageAt(R, t.Slot)); };
+        const auto image_of = [&](const TextureInfo &t) { return t.Slot == InvalidSlot ? std::string{} : ImageFile(R, ImageAt(R, t.Slot)); };
         const auto connect = [&](std::string_view input, std::string_view type, const std::string &texture_path, std::string_view output) {
             Attr(*PrimAt(S, texture_path), std::format("outputs:{}", output), output == "rgb" ? "float3" : "float");
             SetConnections(Attr(surface, std::format("inputs:{}", input), type), std::array{std::format("{}.outputs:{}", texture_path, output)});
@@ -1085,12 +1044,31 @@ struct Writer {
                 SetConnections(Attr(surface, std::format("inputs:{}", name), type), std::array{result});
                 return true;
             }
+            const auto factor = [&](const auto &record) { return input == PbrInput::Displacement ? record.DisplacementScale : 1.f; };
+            const auto scaled = [&](Float4 value) {
+                return [&, value](const auto &record) {
+                    auto result = value;
+                    for (auto &v : result) v *= factor(record);
+                    return result;
+                };
+            };
+            if (const auto read = Bake.Tiles.find({material_entity, input}); read != Bake.Tiles.end()) {
+                const auto &tile = read->second;
+                const auto file = Images.WriteTiles(R, tile.Image);
+                if (!file) {
+                    Problem(file.error());
+                    return false;
+                }
+                const auto source = texture(*file, reader(tile.Set), UnpackSampling(tile.Sampling), scaled(tile.Scale), scaled(tile.Bias));
+                Put(*PrimAt(S, source), "inputs:fallback", "float4", tile.Fallback);
+                connect(name, type, source, tile.Channel);
+                return true;
+            }
             const auto found = Baked.find({material_entity, mesh, input});
             if (found == Baked.end()) return false;
             const auto &held = *found->second;
             const auto &values = held.Texels;
             const bool scalar = held.Components == 1;
-            const auto factor = [&](const auto &record) { return input == PbrInput::Displacement ? record.DisplacementScale : 1.f; };
             if (held.Width == 1) {
                 if (scalar) literal(name, type, [&](const auto &record) { return values[0] * factor(record); });
                 else put(name, type, Float3{values[0], values[1], values[2]});
@@ -1113,13 +1091,7 @@ struct Writer {
             if (asset.empty()) return false;
             const auto file = (Dir / asset).lexically_normal().string();
             Files.emplace(file, asset);
-            const auto scaled = [&](float value, float alpha) {
-                return [&, value, alpha](const auto &record) {
-                    const float s = value * factor(record);
-                    return Float4{s, s, s, alpha};
-                };
-            };
-            connect(name, type, texture(file, reader(0), {}, scaled(scale, 1), scaled(bias, 0)), scalar ? "r" : "rgb");
+            connect(name, type, texture(file, reader(0), {}, scaled({scale, scale, scale, 1}), scaled({bias, bias, bias, 0})), scalar ? "r" : "rgb");
             return true;
         };
         const auto mapped = [&](std::string_view name, const char *type, const TextureInfo &image, std::string_view channel, auto scale, auto bias) {
@@ -2838,8 +2810,8 @@ struct Writer {
                 }
                 if (!surface->Profile.empty()) put_array("contactSurface:profile", "float[]", std::span<const float>{surface->Profile});
                 if (const auto &texture = surface->NormalTexture; texture && R.valid(texture->ImageEntity)) {
-                    put("contactSurface:normalTexture", "asset", AssetPath{AssetOf(ImageFileOf(texture->ImageEntity)), ""});
-                    PutHeldImage(prim, ImageFileOf(texture->ImageEntity), "contactSurface:normalTexture:");
+                    put("contactSurface:normalTexture", "asset", AssetPath{AssetOf(ImageFile(R, texture->ImageEntity)), ""});
+                    PutHeldImage(prim, ImageFile(R, texture->ImageEntity), "contactSurface:normalTexture:");
                     put("contactSurface:normalTexture:texCoord", "int", int32_t(texture->TexCoord));
                     put("contactSurface:normalTexture:scale", "float", texture->Scale);
                 }
@@ -4294,6 +4266,8 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     const auto dir = package ? staging->Path : path.parent_path();
     Layer stage;
     Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Package = package, .Bake = bake, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Problems = bake.Unbaked, .Unmapped = unmapped};
+    for (const auto [e, image] : r.view<const Image>().each())
+        if (!image.Tile) w.Images.ByFile.try_emplace(ImageFile(r, e), e);
     for (const auto &material : bake.Materials)
         for (const auto &input : material.Inputs) w.Baked.emplace(std::tuple{material.Material, material.Mesh, input->Input}, input.get());
     for (const auto part : unmapped) w.Problem(std::format("Baked placements for {} because its point edits removed source row keys", GetName(r, part)));
@@ -4390,10 +4364,10 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
         return std::vector<std::string>{};
     if (!package) {
         if (!Export(stage, path)) return std::unexpected{std::format("The stage is not written to {}", path.string())};
-        w.Created.clear();
+        w.Images.Created.clear();
         return std::move(w.Problems);
     }
-    const auto files = w.Packaged | std::views::filter([&](const auto &file) {
+    const auto files = w.Images.Created | std::views::filter([&](const auto &file) {
                            const auto found = w.IdentifierOnly.find(std::format("./{}", file.filename().string()));
                            return found == w.IdentifierOnly.end() || !found->second;
                        }) |

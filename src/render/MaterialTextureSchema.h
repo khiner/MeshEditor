@@ -46,6 +46,10 @@ inline void ForEachTexture(const PBRMaterial &m, auto &&f) {
     };
     walk(m);
 }
+// Material image references identify each texture slot by its byte offset in the record.
+inline void ForEachTextureSlot(const PBRMaterial &m, auto &&f) {
+    ForEachTexture(m, [&](const TextureInfo &t) { f(t.Slot, uint16_t(reinterpret_cast<const std::byte *>(&t.Slot) - reinterpret_cast<const std::byte *>(&m))); });
+}
 // Call f(texture, packed) per scalar texture with the channel from the default glTF record.
 inline void ForEachTextureChannel(const PBRMaterial &m, auto &&f) {
     const auto walk = [&](this const auto &self, const auto &ours, const auto &gltf) -> void {

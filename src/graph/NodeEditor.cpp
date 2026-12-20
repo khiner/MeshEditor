@@ -2510,6 +2510,12 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
     const auto &definition = *DefinitionOf(op.Node);
     const auto &entry = *FindOp(op.Node);
     const auto declaration = view.Declarations[node];
+    const auto images = [&](bool none = true) {
+        std::vector<state::Entity> choices(none, state::Null);
+        AppendDocumentImages(r, choices, !definition.Filter);
+        std::ranges::sort(choices.begin() + none, choices.end());
+        return choices;
+    };
     const auto set_input = [&](std::string_view input, OpInputValue value) { return SetOpInput{entity, std::string{input}, std::make_unique<OpInputValue>(std::move(value))}; };
     if (BeginCombo("Node", entry.Title.c_str(), ImGuiComboFlags_HeightLarge)) {
         std::vector<AddEntry> none;
@@ -2546,11 +2552,6 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
         } else if (image) {
             const auto held = op.Images.find(name);
             const auto read = held == op.Images.end() ? ImageRead{} : held->second;
-            const auto images = [&] {
-                std::vector<state::Entity> choices{state::Null};
-                choices.append_range(SortedEntities(r.view<const ::Image>()));
-                return choices;
-            };
             ui::ChoiceCombo(label, read.ImageEntity, images, [&](state::Entity e) { return e == state::Null ? std::string{"None"} : ItemName(r, e); }, [&](state::Entity e) {
                 if (interactive) action::Emit(set_input(name, ImageRead{e, read.Srgb})); });
             if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = "Image", .Help = "Document image the input reads while unlinked. Without one, the node gives its default."};
@@ -2558,6 +2559,7 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
                 bool srgb = read.Srgb;
                 if (Checkbox("sRGB", &srgb) && interactive) action::Emit(set_input(name, ImageRead{read.ImageEntity, srgb}));
                 if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "sRGB", .Path = label, .Help = "Decode the image's values from sRGB to linear."};
+                DrawUdim(r, read.ImageEntity, interactive);
             }
         } else if (mx::Distribution(type)) {
             TextDisabled("%s (%s)", label, TypeTitle(type));
@@ -2577,19 +2579,19 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
             if (typed) {
                 const float width = GetFontSize() * 6.f;
                 SetNextItemWidth(width);
-                const bool images = socket.Types & TypeBit(DataType::Image);
+                const bool allows_images = socket.Types & TypeBit(DataType::Image);
                 if (BeginCombo("##type", TypeTitle(type))) {
                     for (auto bits = uint32_t(types); bits != 0u; bits &= bits - 1u) {
                         const auto choice = ValueTypeOf(DataType(std::countr_zero(bits)));
                         if (Selectable(TypeTitle(choice), choice == type) && choice != type && interactive) action::Emit(set_input(name, OpLiteral{choice, ConvertLiteral(type, words, choice)}));
                     }
-                    if (images) {
-                        const auto document_images = SortedEntities(r.view<const ::Image>());
+                    if (allows_images) {
+                        const auto document_images = images(false);
                         if (Selectable("Image", false, document_images.empty() ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None) && interactive) action::Emit(set_input(name, ImageRead{document_images.front()}));
                     }
                     EndCombo();
                 }
-                if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "Type", .Path = label, .Help = images ? "Value type of the input's literal, or Image to read an image of the document. Choosing another value type converts the value." : "Value type of the input's literal. Choosing another type converts the value."};
+                if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "Type", .Path = label, .Help = allows_images ? "Value type of the input's literal, or Image to read an image of the document. Choosing another value type converts the value." : "Value type of the input's literal. Choosing another type converts the value."};
                 SameLine();
                 PushItemWidth(std::max(1.f, CalcItemWidth() - width - GetStyle().ItemSpacing.x));
             }

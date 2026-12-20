@@ -52,7 +52,8 @@ inline bool TextureChoice(const state::Registry &r, uint32_t &slot, std::vector<
     const auto choices = [&]() -> const auto & {
         if (images.empty()) {
             images.push_back(nullptr);
-            for (const auto [_, image] : r.view<const ::Image>().each()) images.push_back(&image);
+            for (const auto [_, image] : r.view<const ::Image>().each())
+                if (!image.Tile) images.push_back(&image);
             std::ranges::sort(images.begin() + 1, images.end(), {}, &::Image::Slot);
         }
         return images;

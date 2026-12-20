@@ -29,9 +29,9 @@ void InitRenderStoreContext(state::Registry &r, const mtl::Context &ctx, state::
         return;
     }
     auto &slots = r.Resources.emplace<mtl::BindlessSet>(ctx);
-    r.Resources.emplace<mtl::BufferContext>(ctx, slots);
+    auto &buffers = r.Resources.emplace<mtl::BufferContext>(ctx, slots);
     const auto anisotropy = r.Resources.emplace<ActiveSamplerAnisotropy>(ClampMaxAnisotropy(ToMaxAnisotropy(AnisotropicFilter{}.Value))).Value;
-    BuildSamplers(ctx, slots, r.Resources.emplace<TextureStore>(), anisotropy);
+    BuildSamplers(ctx, slots, r.Resources.emplace<TextureStore>(buffers), anisotropy);
     r.Resources.emplace<EnvironmentStore>();
 }
 

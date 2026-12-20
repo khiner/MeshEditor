@@ -8,6 +8,7 @@
 #include "object/PendingSync.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
+#include "render/MaterialTextureSchema.h"
 #include "render/ObjectGeometry.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
@@ -46,13 +47,7 @@ void ForEachReference(const state::Registry &r, state::Entity e, auto &&visit) {
     };
     if (!r.valid(e)) return;
     if (const auto *record = r.try_get<const ::Material>(e)) {
-        const auto &material = GetMaterials(r)[record->Index];
-        const auto fields = [&](this const auto &self, const auto &value) -> void {
-            using T = std::remove_cvref_t<decltype(value)>;
-            if constexpr (std::same_as<T, TextureInfo>) add(ReferenceKind::Image, uint32_t(reinterpret_cast<const std::byte *>(&value.Slot) - reinterpret_cast<const std::byte *>(&material)));
-            else if constexpr (field::Walkable<T>) field::ForEach(value, [&](const auto &member, auto) { self(member); });
-        };
-        fields(material);
+        ForEachTextureSlot(GetMaterials(r)[record->Index], [&](uint32_t, uint16_t offset) { add(ReferenceKind::Image, offset); });
         return;
     }
     if (r.all_of<ObjectKind>(e) && !r.any_of<BoneIndex, SubElementOf>(e)) add(ReferenceKind::Parent);
@@ -117,6 +112,7 @@ bool Accepts(const state::Registry &r, SceneReference reference, state::Entity e
     if (e == state::Null) return true;
     // Document references exclude placed entities.
     if (!r.valid(e) || state::IsDerived(e) || !ReferenceTarget(reference.Kind, [&]<typename T> { return r.all_of<T>(e); })) return false;
+    if (reference.Kind == Image) return IsDocumentImage(r, e, false);
     if (reference.Kind == InstanceSubgraph) {
         // Exclude the instance object and its descendants from the subgraph.
         if (!IsSceneSubgraph(r, e) || UseRecurses(r, e, SubgraphHolding(r, reference.Owner))) return false;
@@ -234,6 +230,7 @@ state::Entity ReferenceValue(const state::Registry &r, SceneReference reference)
 std::string ItemName(const state::Registry &r, state::Entity entity) {
     if (entity == state::Document) return "Document";
     if (const auto *material = r.try_get<const ::Material>(entity)) return material->Name.empty() ? "Material" : material->Name;
+    if (const auto *set = r.try_get<const Udim>(entity)) return set->Name;
     if (const auto *image = r.try_get<const Image>(entity)) return image->Name.empty() ? "Image" : image->Name;
     // Use a geometry name only for collider references without drawing objects.
     if (r.all_of<GeometryGraph>(entity)) return "Separate mesh";

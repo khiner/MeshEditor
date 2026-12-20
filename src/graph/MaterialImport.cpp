@@ -128,11 +128,12 @@ bool Exists(const std::string &path) {
     return (std::filesystem::path{path}.is_absolute() && std::filesystem::exists(path)) || usd::MapPackageMember(path);
 }
 
-constexpr std::string_view UdimToken{"<UDIM>"};
-// Index UDIM tiles 1001–1100 by 1001 + floor(u) + 10 × floor(v).
-std::vector<std::pair<uint32_t, std::string>> UdimTiles(std::string_view file) {
-    std::vector<std::pair<uint32_t, std::string>> tiles;
+} // namespace
+
+std::vector<TileFile> UdimTiles(std::string_view file) {
+    std::vector<TileFile> tiles;
     const auto at = file.find(UdimToken);
+    if (at == std::string_view::npos) return {};
     const auto tile_path = [&](uint32_t tile) { return std::format("{}{}{}", file.substr(0, at), tile, file.substr(at + UdimToken.size())); };
     // Enumerate unpackaged tiles with one directory read.
     const std::filesystem::path path{file};
@@ -145,18 +146,19 @@ std::vector<std::pair<uint32_t, std::string>> UdimTiles(std::string_view file) {
             if (entry_name.size() != prefix.size() + 4u + suffix.size() || !entry_name.starts_with(prefix) || !entry_name.ends_with(suffix)) continue;
             uint32_t tile{0};
             const auto digits = std::string_view{entry_name}.substr(prefix.size(), 4u);
-            if (std::from_chars(digits.data(), digits.data() + digits.size(), tile).ptr != digits.data() + digits.size() || tile < 1001 || tile > 1100) continue;
-            tiles.emplace_back(tile, tile_path(tile));
+            if (std::from_chars(digits.data(), digits.data() + digits.size(), tile).ptr != digits.data() + digits.size() || tile < UdimFirst || tile >= UdimFirst + UdimCount) continue;
+            tiles.emplace_back(tile, entry.path().string());
         }
-        std::ranges::sort(tiles);
+        std::ranges::sort(tiles, {}, &TileFile::Number);
         return tiles;
     }
-    for (uint32_t tile = 1001; tile <= 1100; ++tile) {
+    for (uint32_t tile = UdimFirst; tile < UdimFirst + UdimCount; ++tile) {
         if (auto tile_file = tile_path(tile); Exists(tile_file)) tiles.emplace_back(tile, std::move(tile_file));
     }
     return tiles;
 }
 
+namespace {
 // Anchor relative UDIM names to the authoring layer when asset resolution fails.
 std::string FileOf(usd::Attribute attribute, const usd::Value &value) {
     if (!value.Resolved.empty() && !value.Resolved.front().empty()) return value.Resolved.front();
@@ -164,11 +166,6 @@ std::string FileOf(usd::Attribute attribute, const usd::Value &value) {
         if (auto anchored = usd::AnchoredAssetPath(attribute)) return std::move(*anchored);
     }
     return value.Texts.front();
-}
-
-bool Resolves(const std::string &file) {
-    if (file.contains(UdimToken)) return !UdimTiles(file).empty();
-    return !file.empty() && Exists(file);
 }
 
 // Shaders and node graphs lack an object display name field.
@@ -290,7 +287,7 @@ struct NetworkReader {
             const auto file = std::ranges::find(inputs, mx::PortOf(d, "file"), &mx::GraphInput::Input);
             const auto *value = file == inputs.end() ? nullptr : std::get_if<mx::Value>(&file->Source);
             const auto *path = value ? std::get_if<std::string>(value) : nullptr;
-            if (path && Resolves(*path)) {
+            if (path && !path->contains(UdimToken) && Exists(*path)) {
                 std::erase_if(inputs, [&](const mx::GraphInput &input) { return input.Input == mx::PortOf(d, "fallback"); });
                 inputs.push_back({mx::PortOf(d, "fallback"), mx::Value{Words(4u, 0u)}, ""});
             }
@@ -530,14 +527,9 @@ struct Analysis {
             const auto *text = std::get_if<Text>(&file);
             const auto *value = std::get_if<Number>(&fallback);
             if (!text || !value) return Unknown{};
-            // Use the image default when no UDIM tiles exist.
-            if (text->V.contains(UdimToken)) {
-                if (!UdimTiles(text->V).empty()) return Unknown{};
-                MissingFiles.insert(text->V);
-                return *value;
-            }
+            if (text->V.contains(UdimToken)) return Unknown{};
             if (text->V.empty()) return *value;
-            if (!Resolves(text->V)) {
+            if (!Exists(text->V)) {
                 MissingFiles.insert(text->V);
                 return *value;
             }
@@ -902,47 +894,89 @@ bool Linear(std::string_view space) { return space.empty() || space == "lin_rec7
 // Floating-point texture formats lack sRGB decoding.
 bool Floating(const ImageHead &head) { return head.Type == MimeType::EXR || head.Type == MimeType::HDR; }
 
-} // namespace
+void ReadHeads(ImportedImage &image, const std::string &file) {
+    if (!file.contains(UdimToken)) {
+        image.Head = HeadOf(file);
+        return;
+    }
+    image.Tiles = UdimTiles(file);
+    for (auto &tile : image.Tiles) {
+        const auto head = HeadOf(tile.Path);
+        tile.Type = head.Type;
+        if (image.Head.Type == MimeType::None) image.Head = head;
+    }
+}
 
-const ImportedImage &ImportImage(state::Registry &r, MaterialImport &context, const std::string &file, const usd::HeldImage &held) {
-    if (const auto found = context.Images.find(file); found != context.Images.end()) return found->second;
-    const auto read = context.Heads.find(file);
-    const auto head = read != context.Heads.end() ? read->second : HeadOf(file);
+std::string Filename(const std::string &file) { return std::filesystem::path{usd::InnermostPath(file)}.filename().string(); }
+
+state::Entity ReadImage(state::Registry &r, const std::string &file, MimeType type, const std::string &name, bool embedded, bool tile) {
     auto source = [&]() -> std::variant<std::string, std::vector<std::byte>> {
         if (const auto member = usd::MapPackageMember(file)) return std::vector<std::byte>{member->Bytes.begin(), member->Bytes.end()};
-        if (held.Embedded) {
+        if (embedded) {
             if (auto bytes = File::Read(file)) return std::move(*bytes);
         }
         return project::AssetReference(r, file).string();
     }();
-    const auto image = AddImage(r, std::move(source), head.Type, held.Name.value_or(std::filesystem::path{std::string{usd::InnermostPath(file)}}.filename().string()));
-    return context.Images.emplace(file, ImportedImage{image, head}).first->second;
+    return AddImage(r, std::move(source), type, name, tile);
+}
+
+state::Entity ReadTiles(state::Registry &r, const std::string &file, const std::string &name, std::span<const TileFile> files, bool embedded, state::Entity entity = state::Null) {
+    if (entity == state::Null) entity = r.create();
+    else
+        for (const auto &[_, image] : r.get<const Udim>(entity).Tiles) r.destroy(image);
+    Udim set{name, embedded || file.ends_with(']') ? "" : project::AssetReference(r, file).string()};
+    for (const auto &[number, path, type] : files) set.Tiles.emplace(number, ReadImage(r, path, type, Filename(path), embedded, true));
+    r.emplace_or_replace<Udim>(entity, std::move(set));
+    return entity;
+}
+} // namespace
+
+std::expected<state::Entity, std::string> LinkUdim(state::Registry &r, const std::filesystem::path &path, state::Entity set) {
+    auto name = path.filename().string();
+    for (auto end = name.size(); end;) {
+        const auto pos = name.find_last_of("0123456789", end - 1);
+        if (pos == std::string::npos) break;
+        end = name.find_last_not_of("0123456789", pos) + 1;
+        if (pos + 1 - end != 4) continue;
+        const auto number = std::stoul(name.substr(end, 4));
+        if (number < UdimFirst || number >= UdimFirst + UdimCount) continue;
+        name.replace(end, 4, UdimToken);
+        const auto file = project::ResolveAsset(r, path.parent_path() / name).string();
+        ImportedImage image;
+        ReadHeads(image, file);
+        if (image.Tiles.empty()) return std::unexpected{"No matching tiles found"};
+        return ReadTiles(r, file, name, image.Tiles, false, set);
+    }
+    return std::unexpected{"Choose a tile with a number from 1001 to 1100 in its filename"};
+}
+
+const ImportedImage &ImportImage(state::Registry &r, MaterialImport &context, const std::string &file, const usd::HeldImage &held) {
+    const auto [it, fresh] = context.Images.try_emplace(file);
+    auto &image = it->second;
+    if (image.Image != state::Null) return image;
+    if (fresh) ReadHeads(image, file);
+    const auto name = held.Name.value_or(Filename(file));
+    if (file.contains(UdimToken)) image.Image = ReadTiles(r, file, name, std::exchange(image.Tiles, {}), held.Embedded);
+    else image.Image = ReadImage(r, file, image.Head.Type, name, held.Embedded, false);
+    return image;
 }
 
 void ReadNetworks(MaterialImport &context, std::span<const usd::Prim> materials) {
     const auto &lib = mx::Libraries();
-    std::vector<std::string> files;
+    std::vector<decltype(context.Images)::iterator> pending;
     for (const auto material : materials) {
         auto network = ReadNetwork(material, [](const std::string &) { return usd::Time{}; }, context.DocumentColorSpace);
         if (!network) continue;
         for (const auto &node : network->Nodes) {
             for (const auto &input : node.Inputs) {
                 const auto *value = lib.Declarations[node.Declaration].Inputs[input.Input].Type == mx::Type::Filename ? std::get_if<mx::Value>(&input.Source) : nullptr;
-                if (const auto *file = value ? std::get_if<std::string>(value) : nullptr) files.push_back(*file);
+                if (const auto *file = value ? std::get_if<std::string>(value) : nullptr)
+                    if (const auto [it, fresh] = context.Images.try_emplace(*file); fresh) pending.push_back(it);
             }
         }
         context.Networks.emplace(usd::Path(material), std::make_shared<const ShadeNetwork>(std::move(*network)));
     }
-    SortUnique(files);
-    std::vector<std::vector<std::pair<std::string, ImageHead>>> heads(files.size());
-    ParallelFor(uint32_t(files.size()), [&](uint32_t i) {
-        auto tiles = files[i].contains(UdimToken) ? UdimTiles(files[i]) | std::views::values | std::ranges::to<std::vector>() : std::vector{files[i]};
-        for (auto &tile : tiles) {
-            if (context.Images.contains(tile)) continue;
-            heads[i].emplace_back(std::move(tile), HeadOf(tile));
-        }
-    });
-    for (auto &file_heads : heads) context.Heads.insert(std::make_move_iterator(file_heads.begin()), std::make_move_iterator(file_heads.end()));
+    ParallelFor(uint32_t(pending.size()), [&](uint32_t i) { ReadHeads(pending[i]->second, pending[i]->first); });
 }
 
 // Color only names that occur together. Numbered sets keep their authored indices.
@@ -1248,16 +1282,6 @@ struct Builder {
         for (const auto v : n.V) words.push_back(type == mx::Type::Integer || type == mx::Type::Boolean ? uint32_t(int32_t(v)) : std::bit_cast<uint32_t>(v));
         return words;
     }
-    bool ReadsUdim(uint32_t scope, uint32_t node) {
-        if (!A.InlinesGraph(scope, node)) return false;
-        const auto &n = A.NodesOf(scope)[node];
-        const auto &ports = Lib.Declarations[n.Declaration].Inputs;
-        return std::ranges::any_of(std::views::iota(0u, uint32_t(ports.size())), [&](uint32_t p) {
-            if (ports[p].Type != mx::Type::Filename) return false;
-            const auto file = Get<Text>(A.Input(scope, n, p));
-            return file && file->V.contains(UdimToken);
-        });
-    }
     // Require a unique declaration for the input types and first output type.
     std::map<uint32_t, bool> Expressible;
     bool OpSelects(uint32_t declaration) {
@@ -1304,7 +1328,7 @@ struct Builder {
                     const auto vector_color = [](mx::Type a, mx::Type b) { return (a == mx::Type::Vector3 && b == mx::Type::Color3) || (a == mx::Type::Vector4 && b == mx::Type::Color4); };
                     if (d.Node == "convert" && node.Inputs.size() == 1u && (vector_color(d.Inputs[0].Type, d.Outputs[0].Type) || vector_color(d.Outputs[0].Type, d.Inputs[0].Type))) return Emit(scope, node.Inputs[0].Source, d.Inputs[0].Type);
                     const bool inline_graph = A.InlinesGraph(scope, output.Node) && !OpSelects(node.Declaration) && !(scope == Network && Net.ShaderMetadata.contains(output.Node));
-                    if ((scope == Network && Net.Inlined[output.Node]) || ReadsUdim(scope, output.Node) || inline_graph) {
+                    if ((scope == Network && Net.Inlined[output.Node]) || inline_graph) {
                         const auto inner = A.InnerScope(scope, output.Node);
                         return Emit(inner, A.Scopes[inner].Graph->Outputs[output.Output], type);
                     }
@@ -1363,12 +1387,13 @@ struct Builder {
                         return;
                     }
                     if (text.V.empty()) return;
-                    if (!Resolves(text.V)) {
+                    if (!text.V.contains(UdimToken) && !Exists(text.V)) {
                         A.MissingFiles.insert(text.V);
                         return;
                     }
                     ImageSample sample{.File = text.V, .ColorSpace = text.ColorSpace};
                     const ImageRead read{ImageOf(text.V).Image, Srgb(sample)};
+                    if (const auto *set = R.try_get<const Udim>(read.ImageEntity); set && set->Tiles.empty()) A.MissingFiles.insert(text.V);
                     R.patch<Op>(op, [&](Op &edited) { edited.Images.insert_or_assign(port.Name, read); });
                 },
                 [&](const Link &link) {
@@ -1430,41 +1455,6 @@ struct Builder {
         }
         return Make(conversion, {{"in", image}}, image.Type);
     }
-    // Select tiles by integer coordinates and sample with fractional coordinates, using the default for absent tiles.
-    // Emit the last tile first to match export and reload order.
-    Link Udim(uint32_t declaration, std::vector<std::pair<uint32_t, Emitted>> inputs, const Text &file) {
-        const auto &d = Lib.Declarations[declaration];
-        const auto type = d.Outputs[0].Type;
-        const auto input = [&](uint32_t p) { return std::ranges::find(inputs, p, &std::pair<uint32_t, Emitted>::first); };
-        const auto texcoord = mx::PortOf(d, "texcoord"), fallback = mx::PortOf(d, "default"), filename = mx::PortOf(d, "file");
-        Emitted result = input(fallback) != inputs.end() ? input(fallback)->second : Emit(Network, mx::Source{d.Inputs[fallback].Default}, type);
-        const auto tiles = UdimTiles(file.V);
-        if (tiles.empty()) {
-            A.MissingFiles.insert(file.V);
-            return AsLink(result);
-        }
-        const auto uv = input(texcoord) != inputs.end() ? input(texcoord)->second : GeomPropOutput(d.Inputs[texcoord]);
-        const auto scalar = [](float v) { return Literal{mx::Type::Float, {std::bit_cast<uint32_t>(v)}}; };
-        const auto floor = [&](uint32_t component) {
-            const auto *literal = std::get_if<Literal>(&uv);
-            return Make("floor", {{"in", literal ? Emitted{Literal{mx::Type::Float, {literal->Value[component]}}} : Make("extract", {{"in", uv}, {"index", Literal{mx::Type::Integer, {component}}}}, mx::Type::Float)}}, mx::Type::Float);
-        };
-        const auto fu = floor(0u), fv = floor(1u);
-        const auto tile = Make("add", {{"in1", Make("add", {{"in1", fu}, {"in2", Make("multiply", {{"in1", fv}, {"in2", scalar(10.f)}}, mx::Type::Float)}}, mx::Type::Float)}, {"in2", scalar(1001.f)}}, mx::Type::Float);
-        const auto local = Make("subtract", {{"in1", uv}, {"in2", Make("combine2", {{"in1", fu}, {"in2", fv}}, mx::Type::Vector2)}}, mx::Type::Vector2);
-        std::vector<Link> reads;
-        for (const auto &path : std::views::reverse(tiles) | std::views::values) {
-            auto tile_inputs = inputs;
-            std::erase_if(tile_inputs, [&](const auto &i) { return i.first == texcoord || i.first == filename; });
-            tile_inputs.emplace_back(texcoord, local);
-            tile_inputs.emplace_back(filename, Text{path, file.ColorSpace});
-            reads.emplace_back(ToWorkingSpace({{DeclaredOp(declaration, tile_inputs), OutputSocket(d, 0u)}, type}, Text{path, file.ColorSpace}));
-        }
-        for (uint32_t i = 0; i < tiles.size(); ++i) {
-            result = Make("ifequal", {{"value1", tile}, {"value2", scalar(float(tiles[i].first))}, {"in1", reads[tiles.size() - 1u - i]}, {"in2", result}}, type);
-        }
-        return AsLink(result);
-    }
     Link Transform2d(const mx::Declaration &d, std::span<const std::pair<uint32_t, Emitted>> inputs) {
         const auto value = [&](std::string_view name) -> Emitted {
             const auto port = mx::PortOf(d, name);
@@ -1499,8 +1489,6 @@ struct Builder {
             const bool image = d.Node == "image" && file;
             if (SpecTransform(d)) {
                 found = Ops.emplace(std::pair{scope, node_index}, NodeOps{state::Null, Transform2d(d, inputs)}).first;
-            } else if (image && file->V.contains(UdimToken)) {
-                found = Ops.emplace(std::pair{scope, node_index}, NodeOps{state::Null, Udim(node.Declaration, std::move(inputs), *file)}).first;
             } else {
                 const auto op = DeclaredOp(node.Declaration, inputs);
                 found = Ops.emplace(std::pair{scope, node_index}, NodeOps{op, image ? std::optional{ToWorkingSpace({{op, OutputSocket(d, 0u)}, d.Outputs[0].Type}, *file)} : std::nullopt}).first;

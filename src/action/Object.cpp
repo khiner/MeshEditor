@@ -7,6 +7,7 @@
 #include "animation/MorphWeights.h"
 #include "armature/Armature.h"
 #include "graph/Graph.h"
+#include "graph/MaterialImport.h"
 #include "mesh/MeshClone.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
@@ -346,6 +347,19 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto image = AddImageFile(r, a.Path);
                 if (!image) return Fail(r, image.error());
                 ::Select(r, *image);
+            },
+            [&](const SetUdim &a) {
+                const auto *set = r.try_get<const Udim>(a.Set);
+                if (a.Set != state::Null && (!set || !r.valid(a.Set))) return;
+                if (a.Tile && (!set || !set->Tiles.contains(a.Tile))) return;
+                const auto image = a.Tile ? AddImageFile(r, a.Path, true) : graph::LinkUdim(r, a.Path, a.Set);
+                if (!image) return Fail(r, image.error());
+                if (a.Tile) {
+                    const auto old = set->Tiles.at(a.Tile);
+                    r.patch<Udim>(a.Set, [&](Udim &edited) { edited.Tiles.at(a.Tile) = *image; });
+                    return r.destroy(old);
+                }
+                if (a.Set == state::Null) ::Select(r, *image);
             },
             [&](const SetMaterialSlotSelection &a) {
                 for_each_mesh_target(a.Target, [&](state::Entity e) { r.emplace_or_replace<MeshMaterialSlotSelection>(e, a.PrimitiveIndex); });

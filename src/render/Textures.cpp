@@ -558,7 +558,8 @@ TextureBudget BudgetTextures(std::span<const TextureEntry> held, std::span<const
 // Generate missing mip chains on demand before binding texture views.
 // Average sRGB in linear light and other data as stored.
 // Use separate textures for generated mip chains in different encodings and shared views otherwise.
-TextureEntry MaterializeTextureEntry(const mtl::Context &ctx, TextureUploadBatch &batch, mtl::BindlessSet &slots, state::Entity entity, uint32_t slot, ImageUse use, const DecodedTexture &decoded) {
+void UploadTexture(const mtl::Context &ctx, TextureUploadBatch &batch, mtl::BindlessSet &slots, TextureEntry &entry, const DecodedTexture &decoded) {
+    const auto use = entry.Use;
     const mtl::AutoreleaseScope native_scope;
     const auto data = std::visit([](const auto &pixels) { return std::as_bytes(std::span{pixels}); }, decoded.Data);
     const auto other = use.Srgb && use.Linear ? OtherEncoding(decoded.Format) : std::nullopt;
@@ -576,15 +577,14 @@ TextureEntry MaterializeTextureEntry(const mtl::Context &ctx, TextureUploadBatch
         if (mip_levels > 1) batch.Pending.push_back({.Chain = mtl::CreateMipChain(texture)});
         return texture;
     };
-    auto texture = upload(decoded.Format, other && !generated ? MTL::TextureUsagePixelFormatView : MTL::TextureUsage(0));
-    mtl::Texture view;
+    auto &texture = entry.Texture, &view = entry.View;
+    texture = upload(decoded.Format, other && !generated ? MTL::TextureUsagePixelFormatView : MTL::TextureUsage(0));
     if (other && generated) view = upload(*other, MTL::TextureUsage(0));
     else if (other) view = {ctx, NS::TransferPtr((*texture)->newTextureView(*other)), texture.Extent, texture.MipLevels};
     // Use the existing texture when the requested encoding has no separate texture.
     auto *const encoded = view ? *view : *texture;
     const bool srgb_storage = decoded.Format == MTL::PixelFormatRGBA8Unorm_sRGB || decoded.Format == MTL::PixelFormatBC7_RGBAUnorm_sRGB;
-    slots.SetTextureViews(slot, srgb_storage ? encoded : *texture, srgb_storage ? *texture : encoded);
-    return {.ImageEntity = entity, .Slot = slot, .Use = use, .Texture = std::move(texture), .View = std::move(view)};
+    slots.SetTextureViews(entry.Slot, srgb_storage ? encoded : *texture, srgb_storage ? *texture : encoded);
 }
 
 // Share the temporary HDR cube and submit all newly referenced maps together.
@@ -707,41 +707,22 @@ std::expected<EnvironmentPrefiltered, std::string> MaterializePrefiltered(const 
 }
 } // namespace
 
-MTL::Texture *TextureOf(const TextureStore &textures, const ImageRead &read) {
-    const auto entry = std::ranges::find(textures.Textures, read.ImageEntity, &TextureEntry::ImageEntity);
-    if (entry == textures.Textures.end() || !entry->Texture) return nullptr;
-    return entry->View && read.Srgb != entry->Use.Srgb ? *entry->View : *entry->Texture;
+static void IndexTextures(TextureStore &textures) {
+    textures.Index.clear();
+    for (uint32_t i = 0; i < textures.Textures.size(); ++i) textures.Index.emplace(textures.Textures[i].ImageEntity, i);
 }
 
-TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads, std::span<const state::Entity> alpha_images) {
-    std::map<uint32_t, ImageUse> uses;
-    const auto add = [&](uint32_t slot, bool mips, bool srgb, bool alpha) {
-        if (slot == InvalidSlot) return;
-        auto &use = uses[slot];
-        use.Mips |= mips;
-        (srgb ? use.Srgb : use.Linear) = true;
-        use.Alpha |= alpha;
-    };
-    const auto records = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
-    const auto add_record = [&](const PBRMaterial &material) {
-        ForEachTexture(material, [&](const ::TextureInfo &texture) {
-            const auto sampling = UnpackSampling(texture.Sampling);
-            add(texture.Slot, sampling.Mip != MipFilter::None, sampling.Srgb, true);
-        });
-    };
-    add_record(records.front());
-    for (const auto [_, material] : r.view<const Material>().each()) add_record(records[material.Index]);
-    // An op's read filters across mip levels.
-    for (const auto &read : op_reads) {
-        if (const auto *image = r.valid(read.ImageEntity) ? r.try_get<const Image>(read.ImageEntity) : nullptr) add(image->Slot, true, read.Srgb, false);
-    }
-    for (const auto entity : alpha_images) {
-        const auto *image = r.valid(entity) ? r.try_get<const Image>(entity) : nullptr;
-        if (const auto use = image ? uses.find(image->Slot) : uses.end(); use != uses.end()) use->second.Alpha = true;
-    }
+MTL::Texture *TextureOf(const TextureStore &textures, const ImageRead &read) {
+    const auto it = textures.Index.find(read.ImageEntity);
+    if (it == textures.Index.end()) return nullptr;
+    const auto &entry = textures.Textures[it->second];
+    return entry.View && read.Srgb != entry.Use.Srgb ? *entry.View : *entry.Texture;
+}
 
+static TextureSync UploadTextures(state::Registry &r, std::unordered_map<uint32_t, ImageUse> &uses) {
     auto &textures = r.Resources.get<TextureStore>();
     TextureSync sync;
+    uses.erase(InvalidSlot);
     // Revalidate textures after image, slot or read changes.
     std::erase_if(textures.Textures, [&](const TextureEntry &entry) {
         const auto *image = r.valid(entry.ImageEntity) ? r.try_get<const Image>(entry.ImageEntity) : nullptr;
@@ -754,11 +735,13 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
     for (const auto &entry : textures.Textures) uses.erase(entry.Slot);
     const auto &ctx = r.Resources.get<const mtl::Context>();
     std::vector<TextureEntry> uploads;
+    uploads.reserve(uses.size());
     for (const auto [e, image] : r.view<const Image>().each()) {
+        if (uploads.size() == uses.size()) break;
         if (const auto use = uses.find(image.Slot); use != uses.end()) uploads.push_back({.ImageEntity = e, .Slot = image.Slot, .Use = use->second, .TexelBits = TexelBits(ctx, image.MimeType)});
     }
-    std::ranges::sort(uploads, {}, &TextureEntry::Slot);
     if (uploads.empty() && sync.Changed.empty()) return sync;
+    std::ranges::sort(uploads, {}, &TextureEntry::Slot);
     ParallelFor(uint32_t(uploads.size()), [&](uint32_t i) {
         const auto &image = r.get<const Image>(uploads[i].ImageEntity);
         const auto header = std::visit(
@@ -793,25 +776,25 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
         const bool reduced = std::ranges::any_of(all, [&](const TextureEntry &t) { return DropFor(t.Extent, budget.Limit) > 0u; });
         const auto gib = [](uint64_t bytes) { return double(bytes) / double(1u << 30); };
         const auto load = reduced ? std::format("load no wider than {} pixels{}", budget.Limit, compressed > 0 ? std::format(", with {} BC6H compressed", compressed) : "") : std::format("{} load BC6H compressed", compressed);
-        sync.Reduction = std::format("The {} textures take {:.1f} GiB whole, over the {:.1f} GiB texture budget, and {}", textures.Textures.size() + uploads.size(), gib(budget.WholeBytes), gib(budget_bytes), load);
+        sync.Warnings.emplace_back(std::format("The {} textures take {:.1f} GiB whole, over the {:.1f} GiB texture budget, and {}", textures.Textures.size() + uploads.size(), gib(budget.WholeBytes), gib(budget_bytes), load));
     }
 
     auto &slots = r.Resources.get<mtl::BindlessSet>();
-    std::vector<std::expected<TextureEntry, std::string>> results(uploads.size());
+    std::vector<std::string> errors(uploads.size());
     {
         const auto &pipelines = GetPipelines(r);
         TextureUploadBatch batch{.Ctx = ctx, .Downsample = pipelines.MipDownsample, .Encode = pipelines.Bc6hEncode};
         std::mutex upload_mutex;
         ParallelFor(uint32_t(uploads.size()), [&](uint32_t i) {
-            const auto &upload = uploads[i];
+            auto &upload = uploads[i];
             const auto decoded = DecodeTextureSource(r, r.get<const Image>(upload.ImageEntity), upload.Use, upload.Drop);
             if (!decoded) {
-                results[i] = std::unexpected{decoded.error()};
+                errors[i] = decoded.error();
                 return;
             }
             if (!upload.Compressed) {
                 const std::lock_guard lock{upload_mutex};
-                results[i] = MaterializeTextureEntry(ctx, batch, slots, upload.ImageEntity, upload.Slot, upload.Use, *decoded);
+                UploadTexture(ctx, batch, slots, upload, *decoded);
                 return;
             }
             // Use signed blocks for negative colors and unsigned blocks otherwise for twice the precision.
@@ -821,7 +804,7 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
             const mtl::Extent2D extent{decoded->Width, decoded->Height};
             const uint32_t mip_levels = upload.Use.Mips ? mtl::MipLevelCount(extent.Width, extent.Height) : 1u;
             PendingTexture pending;
-            mtl::Texture texture;
+            auto &texture = upload.Texture;
             { // Transfer pixels to the source outside the lock before batching.
                 const std::lock_guard lock{upload_mutex};
                 const mtl::AutoreleaseScope native_scope;
@@ -837,28 +820,66 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
             batch.StagedBytes += uint64_t((*pending.Source)->allocatedSize()) + pending.Blocks.Length();
             batch.Pending.push_back(std::move(pending));
             slots.SetTextureViews(upload.Slot, *texture, *texture);
-            results[i] = TextureEntry{.ImageEntity = upload.ImageEntity, .Slot = upload.Slot, .Use = upload.Use, .Texture = std::move(texture)};
             // Release compression sources and blocks after GPU completion.
             if (batch.StagedBytes >= StagedBytesPerSubmit) SubmitTextureUploadBatch(batch);
         });
         FinishTextureUploadBatch(batch);
     }
-    for (uint32_t i = 0; i < results.size(); ++i) {
-        sync.Changed.push_back(uploads[i].ImageEntity);
-        if (results[i]) {
-            auto &entry = textures.Textures.emplace_back(std::move(*results[i]));
-            entry.Extent = uploads[i].Extent;
-            entry.Alpha = uploads[i].Alpha;
-            entry.TexelBits = uploads[i].TexelBits;
-            entry.Drop = uploads[i].Drop;
-            entry.Compressed = uploads[i].Compressed;
-        } else {
-            // Keep a null slot after load failure and retry when reads change.
-            textures.Textures.push_back({.ImageEntity = uploads[i].ImageEntity, .Slot = uploads[i].Slot, .Use = uploads[i].Use});
-            slots.SetTextureViews(uploads[i].Slot, nullptr, nullptr);
-            sync.Failures.emplace_back(std::format("Cannot load image '{}': {}", r.get<const Image>(uploads[i].ImageEntity).Name, results[i].error()));
-        }
+    for (uint32_t i = 0; i < uploads.size(); ++i) {
+        auto &entry = uploads[i];
+        sync.Changed.push_back(entry.ImageEntity);
+        if (entry.Texture) continue;
+        // Keep a null slot after load failure and exclude it from the texture budget.
+        entry.Extent = {};
+        slots.SetTextureViews(entry.Slot, nullptr, nullptr);
+        const auto &image = r.get<const Image>(entry.ImageEntity);
+        (image.Tile ? sync.Warnings : sync.Failures).emplace_back(std::format("Cannot load image '{}': {}", image.Name, errors[i]));
     }
+    textures.Textures.append_range(uploads | std::views::as_rvalue);
+    return sync;
+}
+
+TextureSync SyncTextures(state::Registry &r, const std::unordered_map<state::Entity, ImageUse> &op_reads) {
+    std::unordered_map<uint32_t, ImageUse> uses;
+    auto &textures = r.Resources.get<TextureStore>();
+    decltype(textures.TileAddresses) sets;
+    for (const auto &[e, read] : op_reads) {
+        if (!r.valid(e)) continue;
+        if (const auto *set = r.try_get<const Udim>(e)) {
+            for (const auto &[_, tile] : set->Tiles) uses.emplace(r.get<const Image>(tile).Slot, read);
+            if (read.Linear) sets.try_emplace({e, false});
+            if (read.Srgb) sets.try_emplace({e, true});
+        } else if (const auto *image = r.try_get<const Image>(e)) uses.emplace(image->Slot, read);
+    }
+    const auto records = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
+    const auto add_record = [&](const PBRMaterial &material) {
+        ForEachTexture(material, [&](const ::TextureInfo &texture) {
+            if (texture.Slot == InvalidSlot) return;
+            const auto sampling = UnpackSampling(texture.Sampling);
+            uses[texture.Slot].Add(sampling.Mip != MipFilter::None, sampling.Srgb, true);
+        });
+    };
+    add_record(records.front());
+    for (const auto [_, material] : r.view<const Material>().each()) add_record(records[material.Index]);
+    auto sync = UploadTextures(r, uses);
+    if (!sync.Changed.empty()) IndexTextures(textures);
+    using Table = std::array<uint64_t, UdimCount>;
+    auto tables = textures.Tiles.SetCount<Table>(uint32_t(sets.size()));
+    uint32_t index = 0;
+    for (auto &[key, address] : sets) {
+        const auto [e, srgb] = key;
+        Table handles{};
+        for (const auto &[number, image] : r.get<const Udim>(e).Tiles)
+            if (auto *texture = TextureOf(textures, {image, srgb})) handles[number - UdimFirst] = texture->gpuResourceID()._impl;
+        address = (*textures.Tiles)->gpuAddress() + index * sizeof(Table);
+        const auto previous = textures.TileAddresses.find(key);
+        if (previous == textures.TileAddresses.end() || previous->second != address || tables[index] != handles) {
+            tables[index] = handles;
+            sync.Changed.push_back(e);
+        }
+        ++index;
+    }
+    textures.TileAddresses = std::move(sets);
     return sync;
 }
 
@@ -866,10 +887,12 @@ void ReserveImageSlots(state::Registry &r) {
     auto &slots = r.Resources.get<mtl::BindlessSet>();
     slots.Clear(SlotType::Texture);
     for (const auto [_, image] : r.view<const Image>().each()) slots.Reserve({SlotType::Texture, image.Slot});
-    std::erase_if(r.Resources.get<TextureStore>().Textures, [&](const TextureEntry &entry) {
+    auto &textures = r.Resources.get<TextureStore>();
+    std::erase_if(textures.Textures, [&](const TextureEntry &entry) {
         const auto *image = r.valid(entry.ImageEntity) ? r.try_get<const Image>(entry.ImageEntity) : nullptr;
         return !image || image->Slot != entry.Slot;
     });
+    IndexTextures(textures);
 }
 
 void FinishEnvironments(state::Registry &r) {
@@ -1038,5 +1061,8 @@ HdriRefs GetHdriRefs(state::Registry &r, std::string_view selected) {
 
 void Reset(TextureStore &textures, state::Registry &r) {
     textures.Textures.clear();
+    textures.Index.clear();
+    textures.TileAddresses.clear();
+    textures.Tiles.SetUsedSize(0);
     r.Resources.get<mtl::BindlessSet>().Clear(SlotType::Texture);
 }

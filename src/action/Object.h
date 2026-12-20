@@ -125,6 +125,11 @@ struct AddMaterial {
 struct AddImage {
     std::filesystem::path Path;
 };
+struct SetUdim {
+    std::filesystem::path Path;
+    state::Entity Set{state::Null};
+    uint32_t Tile{}; // Zero discovers the set from one tile.
+};
 
 using Action = std::variant<
     Delete, Duplicate, DuplicateLinked, Instantiate, ToggleHidden, SetVisible, ShadeSelected,
@@ -132,7 +137,7 @@ using Action = std::variant<
     ParentToActive, ClearParent, SetParent,
     AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, ImportMesh,
     SetMaterialSlotSelection, SetMaterialAssignment,
-    AddMaterial, AddImage,
+    AddMaterial, AddImage, SetUdim,
     UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<SurfaceModel>, UpdateMaterial<ColorChannel>,
     SetLightType, SetProjection, EditPlanes, AddOutput, EditOutput, SetActiveOutput>;
 

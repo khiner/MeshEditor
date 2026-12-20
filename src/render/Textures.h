@@ -20,6 +20,11 @@ struct ActiveSamplerAnisotropy {
 
 struct ImageUse {
     bool Mips, Srgb, Linear, Alpha;
+    void Add(bool mips, bool srgb, bool alpha) {
+        Mips |= mips;
+        (srgb ? Srgb : Linear) = true;
+        Alpha |= alpha;
+    }
     bool operator==(const ImageUse &) const = default;
 };
 // Missing textures indicate load failure.
@@ -38,13 +43,13 @@ struct TextureEntry {
 
 struct TextureStore {
     std::vector<TextureEntry> Textures;
+    std::unordered_map<state::Entity, uint32_t> Index;
+    // One table of Metal texture IDs per sampled set and encoding.
+    mtl::Buffer Tiles;
+    std::map<std::pair<state::Entity, bool>, uint64_t> TileAddresses;
     std::vector<NS::SharedPtr<MTL::SamplerState>> Samplers;
 
-    TextureStore() = default;
-    TextureStore(const TextureStore &) = delete;
-    TextureStore &operator=(const TextureStore &) = delete;
-    TextureStore(TextureStore &&) = default;
-    TextureStore &operator=(TextureStore &&) = default;
+    explicit TextureStore(mtl::BufferContext &ctx) : Tiles(ctx, 0, mtl::NoSlot{}) {}
 };
 
 struct SampledImage {
@@ -104,14 +109,12 @@ std::vector<std::byte> ReadbackImageRgba8(const mtl::Context &, const mtl::Textu
 MTL::Texture *TextureOf(const TextureStore &, const ImageRead &);
 struct TextureSync {
     std::vector<state::Entity> Changed;
-    std::vector<std::string> Failures;
-    std::optional<std::string> Reduction;
+    std::vector<std::string> Failures, Warnings;
 };
 // Upload each sampled image once in the encodings and mip levels required by materials and op_reads.
-// Preserve alpha for material reads and op reads listed in alpha_images.
 // Release textures for images without readers.
 // Prefer BC6H on eligible half-float images before dropping mip levels to fit half the GPU working set.
-TextureSync SyncTextures(state::Registry &, std::span<const ImageRead> op_reads, std::span<const state::Entity> alpha_images);
+TextureSync SyncTextures(state::Registry &, const std::unordered_map<state::Entity, ImageUse> &op_reads);
 // Release unused texture slots and textures whose image lost its slot.
 void ReserveImageSlots(state::Registry &);
 // Cache each world or dome once, including failures.

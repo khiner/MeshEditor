@@ -1079,7 +1079,7 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Regis
         };
         const auto &ia = a.get<const Image>(ea), &ib = b.get<const Image>(eb);
         const bool held = std::holds_alternative<std::vector<std::byte>>(ia.Source) && std::holds_alternative<std::vector<std::byte>>(ib.Source);
-        return bytes(a, ia) == bytes(b, ib) && ia.MimeType == ib.MimeType && (!held || ia.Name == ib.Name);
+        return ia.Tile == ib.Tile && bytes(a, ia) == bytes(b, ib) && ia.MimeType == ib.MimeType && (!held || ia.Name == ib.Name);
     };
     // Require unique equal values for entities unreachable through matched references.
     const auto equal_values = [&](state::Entity ea, state::Entity eb) {
@@ -1126,6 +1126,13 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Regis
                 return;
             }
             const bool same = [&] {
+                if (name == "Udim") {
+                    auto set = a.get<const Udim>(ea);
+                    const auto &other = b.get<const Udim>(eb);
+                    // Packaged sets keep their tile numbers and images but have no external pattern.
+                    if (other.Pattern.empty()) set.Pattern.clear();
+                    return table[id].EqualThrough(&set, &other, agrees);
+                }
                 if (name == "VertexSamples") {
                     const auto frames = [](const state::Registry &r, const VertexSamples &samples) {
                         std::map<uint32_t, std::vector<float>> by_vertex;
