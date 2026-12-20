@@ -360,7 +360,7 @@ std::optional<Prim> BoundMaterial(std::span<const Prim> chain, MaterialPurpose p
     if (auto bound = BoundMaterialFor(chain, purpose, names); bound || purpose == MaterialPurpose::All) return bound;
     return BoundMaterialFor(chain, MaterialPurpose::All, names);
 }
-static std::vector<Prim> PrimChain(const Stage &stage, std::string_view path) {
+std::vector<Prim> PrimChain(const Stage &stage, std::string_view path) {
     std::vector<Prim> chain;
     for (size_t end = path.find('/', 1u);; end = path.find('/', end + 1u)) {
         if (const auto prim = PrimAt(stage, path.substr(0, end))) chain.push_back(*prim);
@@ -394,27 +394,40 @@ ShadingOpinions MaterialOpinions(const Stage &stage, std::string_view path) {
     return MaterialOpinions(chain, names);
 }
 
+std::optional<Primvar> PrimvarOf(Prim prim, std::string_view name, bool inherited) {
+    if (name.size() <= 9u) return {};
+    const auto attribute = AttributeOf(prim, name);
+    if (!attribute || !IsAuthored(*attribute)) return {};
+    const auto interpolation = MetadataToken(*attribute, "interpolation").value_or("constant");
+    if (inherited && interpolation != "constant") return {};
+    // A blocked primvar preserves its inherited value.
+    if (!GetValue(*attribute) && TimeSamples(*attribute).empty()) return {};
+    const auto primvar_name = name.substr(9);
+    const auto element_size = Metadata(*attribute, "elementSize");
+    int32_t size{1};
+    if (element_size && element_size->Bytes.size() >= sizeof(int32_t)) std::memcpy(&size, element_size->Bytes.data(), sizeof(int32_t));
+    const auto indices = AttributeOf(prim, std::format("{}:indices", name));
+    return Primvar{std::string{primvar_name}, interpolation, *attribute, indices && IsAuthored(*indices) ? indices : std::nullopt, uint32_t(std::max(size, 1)), prim};
+}
+
 std::vector<Primvar> PrimvarsOf(std::span<const Prim> chain, ChainNames names) {
     std::vector<Primvar> primvars;
     std::vector<std::string> read;
     for (size_t i = 0; i < chain.size(); ++i) {
         const auto prim = chain[i];
         const bool own = i + 1u == chain.size();
-        for (const auto &name : NamesAt(chain, names, i, read)) {
+        const auto &properties = NamesAt(chain, names, i, read);
+        // Point instancers carry inherited values on their placements. Keep their prototypes independent.
+        if (!own && std::ranges::contains(properties, "protoIndices") && TypeName(prim) == "PointInstancer") {
+            primvars.clear();
+            continue;
+        }
+        for (const auto &name : properties) {
             if (!name.starts_with("primvars:") || name.ends_with(":indices")) continue;
-            const auto attribute = AttributeOf(prim, name);
-            if (!attribute || !IsAuthored(*attribute)) continue;
-            const auto interpolation = MetadataToken(*attribute, "interpolation").value_or("constant");
-            if (!own && interpolation != "constant") continue;
-            // A blocked primvar preserves its inherited value.
-            if (!GetValue(*attribute) && TimeSamples(*attribute).empty()) continue;
-            const auto primvar_name = name.substr(9);
-            std::erase_if(primvars, [&](const Primvar &p) { return p.Name == primvar_name; });
-            const auto element_size = Metadata(*attribute, "elementSize");
-            int32_t size{1};
-            if (element_size && element_size->Bytes.size() >= sizeof(int32_t)) std::memcpy(&size, element_size->Bytes.data(), sizeof(int32_t));
-            const auto indices = AttributeOf(prim, name + ":indices");
-            primvars.push_back({primvar_name, interpolation, *attribute, indices && IsAuthored(*indices) ? indices : std::nullopt, uint32_t(std::max(size, 1)), prim});
+            auto pv = PrimvarOf(prim, name, !own);
+            if (!pv) continue;
+            std::erase_if(primvars, [&](const Primvar &p) { return p.Name == pv->Name; });
+            primvars.push_back(std::move(*pv));
         }
     }
     std::ranges::sort(primvars, {}, &Primvar::Name);

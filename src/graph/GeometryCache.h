@@ -84,7 +84,8 @@ bool CacheReadsTime(const state::Registry &, state::Entity node);
 state::Entity SurfaceCache(const CookPlan &, uint32_t node);
 bool ApplyCacheRules(const state::Registry &, const CookPlan &, uint32_t node, SubdivisionSurface &);
 double CodeAt(const state::Registry &, state::Entity node, const CacheLink &, double frame);
-std::vector<uint32_t> PlacementRows(const MeshStore &, uint32_t record);
+// One-based source ordinals. A zero value marks a new point.
+inline constexpr std::string_view CacheRow = ".cacheRow";
 uint64_t CacheDomainHash(const MeshStore &, uint32_t id, Element);
 struct CacheSample {
     MeshSource Source;

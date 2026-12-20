@@ -15,6 +15,7 @@ kernel void InstanceTransforms(JOB_TABLE_ARGS(InstanceTransformsJob)) {
     for (uint w = 0u; w < lane / 32u; ++w) rank += popcount(members.Live[w]);
     rank += popcount(members.Live[lane / 32u] & ((1u << (lane % 32u)) - 1u));
     const uint handle = members.Local * MeshElementBlockSize + lane;
+    if (pc.Handles.Slot != InvalidSlot) BindlessBufferMutable(uint, b, pc.Handles.Slot)[pc.Handles.Offset + rank] = handle;
     const float4 q = BindlessBuffer(packed_float4, b, pc.Rotations.ValuesSlot)[pc.Rotations.Offset + handle];
     const float length = precise::sqrt(fma(q.x, q.x, q.y * q.y) + fma(q.z, q.z, q.w * q.w));
     const float4 rotation = length <= 0.f ? float4(0.f, 0.f, 0.f, 1.f) : float4(precise::divide(q.x, length), precise::divide(q.y, length), precise::divide(q.z, length), precise::divide(q.w, length));
@@ -23,6 +24,19 @@ kernel void InstanceTransforms(JOB_TABLE_ARGS(InstanceTransformsJob)) {
         packed_float4(rotation),
         BindlessBuffer(packed_float3, b, pc.Scales.ValuesSlot)[pc.Scales.Offset + handle],
     };
+}
+
+// Broadcast each point's value across the vertices of its realized copy.
+kernel void InstanceAttribute(JOB_TABLE_ARGS(InstanceAttributeJob)) {
+    JOB_THREAD(pc, i);
+    if (i >= pc.Count) return;
+    const uint rank = i / pc.Bound;
+    const uint point = pc.Handles.Slot == InvalidSlot ? rank : BindlessBuffer(uint, b, pc.Handles.Slot)[pc.Handles.Offset + rank];
+    const uint4 value = ReadNamedAttribute(b, pc.Source, pc.Type, point);
+    if (pc.Type == AttributeType::Bool) {
+        const uint bits = uint((simd_vote::vote_t)simd_ballot(value.x != 0u));
+        if (i % 32u == 0u) BindlessBufferMutable(uint, b, pc.Destination.ValuesSlot)[(pc.Destination.Offset + i) / 32u] = bits;
+    } else WriteNamedAttribute(b, pc.Destination, pc.Type, i, value);
 }
 
 kernel void PlaceCopies(JOB_TABLE_ARGS(PlaceCopiesJob)) {

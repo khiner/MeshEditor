@@ -26,6 +26,11 @@ def PointInstancer "Crowd" {
     vector3f[] velocities.timeSamples = {1001: [(0,6,0), (0,6,0)], 1005: [(0,0,0), (0,0,0)]}
     quatf[] orientationsf.timeSamples = {1001: [(1,0,0,0), (1,0,0,0)], 1005: [(1,0,0,0), (1,0,0,0)]}
     vector3f[] angularVelocities.timeSamples = {1001: [(0,0,90), (0,0,90)], 1005: [(0,0,0), (0,0,0)]}
+    float[] primvars:wear (
+        interpolation = "varying"
+    )
+    float[] primvars:wear.timeSamples = {1001: [0, 1], 1005: [0.5, 0.25]}
+    int[] primvars:wear:indices.timeSamples = {1001: [1, 0], 1005: [0, 1]}
     int64[] ids = [1, 4294967297]
     int64[] invisibleIds.timeSamples = {1001: [], 1003: [1], 1005: []}
     def Cube "Box" {

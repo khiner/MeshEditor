@@ -30,7 +30,7 @@ struct PatternPasses {
 struct MaterialPatterns {
     std::unique_ptr<mtl::Buffer> Records;
     store::Hash128 Hash{};
-    uint32_t Count{};
+    uint32_t Count{}, AttributeStart{InvalidOffset};
     std::vector<Range> Values;
 };
 void Reset(MaterialPatterns &, state::Registry &);

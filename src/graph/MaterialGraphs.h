@@ -8,6 +8,7 @@
 #include "render/Image.h"
 #include "state/Entity.h"
 
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -83,6 +84,12 @@ struct BakedMaterial {
 };
 // Report each fallback to material values by material, input or mesh.
 struct MaterialBake {
+    struct PrimvarReader {
+        std::string Name;
+        mx::Type Type;
+        mx::Value Fallback;
+    };
+    std::map<std::pair<state::Entity, PbrInput>, PrimvarReader> Primvars;
     std::vector<BakedMaterial> Materials;
     std::vector<std::string> Unbaked;
 };
@@ -90,7 +97,8 @@ struct MaterialBake {
 // Extend the nearest layout value beyond mesh boundaries for mip filtering.
 // Report missing UVs, unsupported texel evaluations, texture conflicts and inputs the target cannot represent.
 MaterialBake BakeMaterialInputs(state::Registry &, uint32_t size, SurfaceModel target);
-// Recompile changed graphs, retain faults and update patterns for all materials when any input is computed.
+// Recompile changed graphs before cooking geometry and resolve named attributes after slot assignment.
 void SettleMaterialGraphs(state::Registry &);
+void SyncPatternAttributes(state::Registry &, bool slots_changed);
 void ResetPrograms(state::Registry &);
 } // namespace graph

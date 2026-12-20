@@ -35,6 +35,8 @@ template<typename T> inline T OpElementAttribute(const thread OpPoint &p, uint s
 }
 // Read the element, first corner, corresponding vertex or corner face, with InvalidOffset for wire faces.
 inline uint OpFirstElement(const thread OpPoint &p, OpElement element) {
+    if (element == OpElement::Placement) return uint(p.Index);
+    if (element == OpElement::Constant) return 0u;
     if (element == OpElement::Face) return p.Face;
     return element == OpElement::Vertex || element == OpElement::Vertices ? p.Vertex : p.Elements[0];
 }

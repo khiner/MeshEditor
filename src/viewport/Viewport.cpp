@@ -361,8 +361,7 @@ struct ShutterGeometry {
         }
         FrameReader{r, meshes}.Read(frame, [&](std::span<const uint32_t> samples) {
             auto captured = Records.GetMutableSpan<MeshRecord>();
-            std::vector<uint32_t> placed;
-            std::unordered_map<const graph::GraphPlacements *, size_t> indices;
+            std::unordered_map<const graph::GraphPlacements *, std::vector<Transform>> placed;
             std::vector<std::pair<uint32_t, Range>> fields;
             size_t shape_words = 0;
             auto vertices = Vertices.GetMutableSpan<Vertex>();
@@ -371,8 +370,7 @@ struct ShutterGeometry {
                 if (const auto *live = r.try_get<const graph::GraphPlacements>(meshes[i])) {
                     if (shutter.Ids[meshes[i]] != live->SourceIds) return;
                     if (arena.Count(store.Get(samples[i]).Vertices) != live->Transforms.size()) return;
-                    indices.emplace(live, placed.size());
-                    placed.push_back(samples[i]);
+                    placed.emplace(live, ReadPlacements(Mesh{store, samples[i]}));
                     continue;
                 }
                 const auto *live = r.try_get<const EvaluatedMesh>(meshes[i]);
@@ -400,10 +398,8 @@ struct ShutterGeometry {
                 }
             }
             if (!placed.empty()) {
-                const auto parts = ReadPlacements(r, placed);
                 for (const auto object : r.view<const PlacedEntities>()) {
-                    const auto index = indices.find(PlacementsOf(r, object));
-                    if (index != indices.end()) ComposePlacementPose(r, object, parts[index->second], output);
+                    if (auto it = placed.find(PlacementsOf(r, object)); it != placed.end()) ComposePlacementPose(r, object, it->second, output);
                 }
             }
             PointData.SetUsedSize(shape_words * sizeof(uint32_t));

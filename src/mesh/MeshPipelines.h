@@ -314,6 +314,7 @@ enum class MeshPass : uint16_t {
     CloneCopyByteRuns,
     CloneOffsetHandles,
     InstanceTransforms,
+    InstanceAttribute,
     PlaceCopies,
     PointClassify,
     PointIdSelection,

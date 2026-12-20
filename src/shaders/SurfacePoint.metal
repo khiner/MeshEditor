@@ -10,13 +10,14 @@ inline uint SurfaceMaterialIndex(const thread Scene &scene, const thread Resolve
     return MeshletFaceMaterialIndex(scene, resolved.Draw, scene.TriangleFace(resolved.Draw, resolved.Triangle));
 }
 
-// Return null for patterns without named reads and an empty table for records missing from the directory.
-inline device const OpAttributeRef *PatternAttributes(device const BindlessSet &b, MaterialPattern pattern, uint mesh) {
-    const SlotOffset attributes = pattern.Program.Attributes;
+inline device const OpAttributeRef *PatternAttributes(device const BindlessSet &b, MaterialPattern pattern, uint instance, thread OpPoint &p) {
+    const auto attributes = pattern.Program.Attributes;
     if (attributes.Slot == InvalidSlot) return nullptr;
-    device const uint *directory = OpWords(b, attributes);
-    const uint table = mesh < directory[0] && directory[2u + mesh] != InvalidOffset ? directory[2u + mesh] : directory[1];
-    return reinterpret_cast<device const OpAttributeRef *>(OpWords(b, SlotOffset{attributes.Slot, table}));
+    device const uint *words = BindlessBuffer(uint, b, attributes.Slot);
+    const auto table = words + attributes.Offset;
+    const auto binding = reinterpret_cast<device const PatternBinding *>(words + pattern.BindingOffset)[instance];
+    p.Index = int(binding.Point);
+    return reinterpret_cast<device const OpAttributeRef *>(table + 1) + binding.Row * table[0];
 }
 // Supply weighted corners, vertices and face for named attribute reads.
 inline void SurfaceElements(thread OpPoint &p, device const BindlessSet &b, device const OpAttributeRef *attributes, uint3 corners, uint3 vertices, uint face, float3 weights) {
@@ -132,10 +133,7 @@ inline void PrepareSurface(thread SurfaceSample &sample, const thread Scene &sce
     p.SurfaceTexcoords = sample.Texcoords;
     p.Neighbors = sample.Neighbors;
     const uint needs = pattern.Program.Needs;
-    uint mesh;
-    if constexpr (Ray) mesh = hit.Mesh;
-    else mesh = hit.Instance.Mesh;
-    const auto attributes = PatternAttributes(scene.B, pattern, mesh);
+    const auto attributes = PatternAttributes(scene.B, pattern, hit.Draw.FirstInstance, p);
     if (!(needs & (OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsTexcoords)) && !attributes) return;
     const thread auto &draw = hit.Draw;
     p.World = BindlessBuffer(Affine, scene.B, scene.View.ModelSlot) + draw.FirstInstance;

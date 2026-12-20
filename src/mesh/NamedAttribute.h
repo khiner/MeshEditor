@@ -59,6 +59,7 @@ struct NamedAttribute {
         out.Values = values;
         return out;
     }
+    bool PublicVertex() const { return Domain == AttributeDomain::Vertex && Name[0] != '.'; }
     std::string_view NameView() const { return {Name.data(), strnlen(Name.data(), Name.size())}; }
 };
 

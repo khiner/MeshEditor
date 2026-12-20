@@ -516,7 +516,11 @@ void BuildMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::span<const
     auto &meshes = r.Resources.get<MeshStore>();
     std::vector<MeshletBuildSource> sources;
     sources.reserve(mesh_entities.size() * 3u + bone_entities.size());
-    for (const auto entity : mesh_entities) AppendRecordSources(sources, meshes, *DrawnStoreId(r, entity));
+    for (const auto entity : mesh_entities) {
+        // Placement points supply shading attributes, but only their prototypes draw.
+        const auto *placed = r.try_get<const graph::GraphPlacements>(entity);
+        if (!placed || placed->SurfacePreview) AppendRecordSources(sources, meshes, *DrawnStoreId(r, entity));
+    }
     std::vector<state::Entity> bones;
     for (const auto entity : bone_entities) {
         auto &mb = EditRecordOf(r, entity);

@@ -547,6 +547,11 @@ struct MeshStore {
     template<AttributeScalar T> NamedAttributeView<T> AttributeView(uint32_t attribute) const {
         return {ValuesOf<T>(Buffers.Named).Get(TypedAttribute<T>(attribute).Values)};
     }
+    template<AttributeScalar T> NamedAttributeView<T> VertexAttribute(uint32_t id, std::string_view name) const {
+        const auto i = FindAttribute(id, name);
+        if (i == InvalidOffset || GetAttribute(i).Domain != AttributeDomain::Vertex || GetAttribute(i).Type != AttributeTypeOf<T>) return {};
+        return AttributeView<T>(i);
+    }
     template<AttributeScalar T> void SetAttribute(uint32_t attribute, uint32_t first, std::span<const T> values) {
         if (values.empty()) return;
         const auto range = TypedAttribute<T>(attribute).Values;

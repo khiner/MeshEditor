@@ -1011,6 +1011,11 @@ void AnimatedGeometry(Fixture &f, const std::filesystem::path &file) {
     expect(usd::GetArray<int32_t>(*crowd, "protoIndices", 3)->Elements[0] == 1);
     expect(usd::GetArray<int64_t>(*crowd, "ids", 2)->Elements[1] == 4294967297);
     expect(usd::GetArray<usd::Float3>(*crowd, "positions", 2)->Elements[1][0] == 3);
+    // The hidden placement switches prototype and index at frame three. Only the values interpolate.
+    const auto wear = [&](double t) { return usd::GetArray<float>(*crowd, "primvars:wear", t); };
+    expect(wear(2)->Elements[0] == .625f);
+    expect(std::abs(wear(2.5)->Elements[0] - .4375f) < 1.e-5f);
+    expect(wear(3)->Elements[0] == .5f && wear(3)->Elements[1] == .25f);
     apply(source, {Change::Operation::Freeze});
     f.Do(action::timeline::SetFrame{1});
     expect(corner() == 0);

@@ -62,6 +62,8 @@ struct Primvar {
     uint32_t ElementSize;
     Prim Owner;
 };
+std::optional<Primvar> PrimvarOf(Prim, std::string_view property, bool inherited = false);
+std::vector<Prim> PrimChain(const Stage &, std::string_view path);
 // Sort primvars by name.
 std::vector<Primvar> PrimvarsOf(std::span<const Prim> chain, ChainNames = {});
 

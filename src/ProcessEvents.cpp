@@ -645,6 +645,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
 
     DeriveRenderInstances(r);
     auto sync = SyncModelsBuffers(r);
+    graph::SyncPatternAttributes(r, sync.SlotsChanged);
     if (sync.SlotsChanged) {
         request();
         // Until edit primaries update, they can still reference meshes removed by a restore.

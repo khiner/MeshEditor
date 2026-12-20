@@ -1,6 +1,7 @@
 #include "usd/Kept.h"
 #include "usd/Geom.h"
 #include "usd/Physics.h"
+#include "usd/Scene.h"
 
 #include <algorithm>
 
@@ -67,9 +68,13 @@ struct Mapping {
         if (Group && name.starts_with("collection:colliders:")) return true;
         if (Light && name.starts_with("collection:shadowLink:")) return true;
         if (Light && name.starts_with("collection:lightLink:")) return true;
-        // Map numeric primvars to point-based gprims through inheritance and preserve string and token primvars separately.
+        // Parametric shapes accept static constants. Keep other shape properties in the layer.
         if (Primvars && name.starts_with("primvars:")) {
             const auto value_name = name.ends_with(":indices") ? name.substr(0, name.size() - 8u) : name;
+            if (std::ranges::contains(ShapeTypes, Type)) {
+                const auto pv = PrimvarOf(Owner, value_name);
+                return pv && ShapeAttribute(*pv).has_value();
+            }
             const auto attribute = AttributeOf(Owner, value_name);
             if (!attribute) return false;
             const auto storage = TypeOf(*attribute).Type;
@@ -88,7 +93,7 @@ Mapping MappingOf(Prim prim) {
     }
     m.Imageable = IsSchema(prim, "Imageable");
     const bool gprim = IsSchema(prim, "Gprim");
-    m.Primvars = m.Imageable && (!gprim || IsSchema(prim, "PointBased"));
+    m.Primvars = m.Imageable && (!gprim || IsSchema(prim, "PointBased") || std::ranges::contains(ShapeTypes, type));
     if (const auto ops = GetArray<Token>(prim, "xformOpOrder"))
         for (const auto &op : EffectiveOrder(*ops)) m.Ops.emplace_back(OpProperty(op));
     const auto add = [&](Names names) { m.Lists.push_back(names); };

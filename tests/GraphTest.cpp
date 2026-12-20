@@ -803,6 +803,10 @@ template<bool Borrowed, bool Realize> GraphCase Instances(GraphFixture &f) {
     f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
     f.Do(Link{mesh, instance, f.Out(instance), instancer, 1u});
     if constexpr (Realize) {
+        const auto position = f.Append(mesh, "position");
+        const auto store = f.Append(mesh, KindOf<StoreNamedAttribute>, {Named("center")});
+        f.Do(Link{mesh, position, f.Out(position), store, 1u});
+        f.Route(mesh, {to_points, store, instancer});
         const auto realizer = f.Append(mesh, KindOf<RealizeInstances>);
         f.Route(mesh, {instancer, realizer});
     }
@@ -819,6 +823,9 @@ template<bool Borrowed, bool Realize> GraphCase Instances(GraphFixture &f) {
                                 for (const auto &c : cube) realized.push_back({p[0] + .5f * c[0], p[1] + .5f * c[1], p[2] + .5f * c[2]});
                             std::ranges::sort(realized);
                             expect(Near(f.Shaped(mesh).Vertices, realized));
+                            const Mesh output{f.Store(), f.Output(mesh)};
+                            const auto centers = f.Store().AttributeView<vec3>(f.Store().FindAttribute(f.Output(mesh), "center"));
+                            for (auto v : output.vertices()) expect(Length(centers[*v] - test::Position(output, v)) == .375f);
                         } else {
                             const auto &placements = r.get<const GraphPlacements>(mesh);
                             const auto &block = r.BlockAt(r.get<const PlacedEntities>(object).First);

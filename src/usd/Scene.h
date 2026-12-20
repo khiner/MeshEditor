@@ -26,12 +26,16 @@ using numeric::vec2, numeric::vec3, numeric::vec4;
 
 inline constexpr uint32_t NoIndex{~0u};
 
+inline constexpr uint8_t ReadDisplayColor = 1, ReadDisplayOpacity = 2;
 struct MaterialSlot {
     ShadingOpinions Opinions;
     bool DoubleSided;
     // Use constant displayColor and displayOpacity or fallback values for generated materials.
     vec4 DisplayColor{DisplayColorFallback};
+    uint8_t InstanceReads{};
     bool Translucent{false}; // At least one vertex of an unbound gprim has opacity below one.
+
+    auto DisplayKey() const { return std::tuple{std::array{DisplayColor.x, DisplayColor.y, DisplayColor.z, DisplayColor.w}, DoubleSided, Translucent, InstanceReads}; }
 };
 
 inline const std::string &AllMaterialPath(const MaterialSlot &slot) {
@@ -83,6 +87,8 @@ struct SceneMesh {
     bool Faceted{false}; // Polygons without authored normals shade flat
 };
 
+inline constexpr std::array ShapeTypes{"Cube", "Sphere", "Cylinder", "Cone", "Capsule", "Plane", "Cylinder_1", "Capsule_1"};
+std::optional<CustomAttribute> ShapeAttribute(const Primvar &);
 enum class ShapeType : uint8_t {
     Cube,
     Sphere,
@@ -98,6 +104,7 @@ struct Shape {
     // Generator basis in prim space with Y along the shape axis.
     std::array<vec3, 3> Orientation{vec3{1, 0, 0}, vec3{0, 1, 0}, vec3{0, 0, 1}};
     MaterialSlot Slot;
+    std::vector<CustomAttribute> Attributes;
 };
 
 // Use the nearest node or ancestor rule for light links and IncludeRoot otherwise.
@@ -139,6 +146,7 @@ struct PointInstancer {
         int64_t Id{}; // Source row number when the instancer has no authored IDs
     };
     std::vector<Placement> Placements;
+    std::vector<CustomAttribute> Attributes; // Indexed in source order before masking and grouping
     bool HasIds{};
     std::vector<int64_t> Invisible, Inactive;
     std::vector<InstancerPoints> Points; // One group per prototype, including empty groups
@@ -188,9 +196,9 @@ struct Scene {
     std::vector<std::string> Problems; // One entry per omission or conversion
 };
 
-inline std::span<const MaterialSlot> MaterialSlotsOf(const Scene &scene, const SceneNode &node) {
+template<typename Slot = const MaterialSlot> std::span<Slot> MaterialSlotsOf(auto &scene, auto &node) {
     if (!node.SharedSlots.empty()) return node.SharedSlots;
-    if (const auto *shape = std::get_if<Shape>(&node.Content)) return {&shape->Slot, 1u};
+    if (auto *shape = std::get_if<Shape>(&node.Content)) return {&shape->Slot, 1u};
     if (const auto *mesh = std::get_if<uint32_t>(&node.Content)) return scene.Meshes[*mesh].Slots;
     return {};
 }

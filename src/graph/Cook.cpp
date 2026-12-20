@@ -858,12 +858,26 @@ template<typename Read> Outcome AfterReads(uint32_t id, const Masks &masks, auto
     });
     return id;
 }
-void DeleteVertices(state::Registry &r, std::span<const uint32_t> ids) {
+// Return whether any attributes remain.
+bool ReleaseAttributes(MeshStore &meshes, uint32_t id, auto discard) {
+    std::vector<uint32_t> held;
+    bool keep = false;
+    meshes.ForEachNamedAttribute(id, [&](uint32_t index, const NamedAttribute &a) {
+        if (discard(a)) held.push_back(index);
+        else keep = true;
+    });
+    for (const auto index : held) meshes.ReleaseAttribute(index);
+    return keep;
+}
+
+// Preserve point handles for material attributes. Transform-only placements need no point storage.
+void FinishPlacementPoints(state::Registry &r, std::span<const uint32_t> ids) {
     std::vector<MeshTopologyTask> tasks;
     auto &store = r.Resources.get<MeshStore>();
     for (const auto id : ids) {
         if (store.Get(id).PointData.Count) store.ReplacePointData(id, {});
-        if (Mesh{store, id}.VertexCount()) tasks.push_back(Task(id, MeshTopologyOp(uint32_t(DeleteMode::Vertices)), {}));
+        const bool keep = ReleaseAttributes(store, id, std::not_fn(&NamedAttribute::PublicVertex));
+        if (!keep && Mesh{store, id}.VertexCount()) tasks.push_back(Task(id, MeshTopologyOp(uint32_t(DeleteMode::Vertices)), {}));
     }
     if (!tasks.empty()) ExecuteGeometryTopology(r, tasks);
 }
@@ -1825,11 +1839,7 @@ std::optional<GeometryMasks> UploadSelection(state::Registry &r, std::optional<M
 constexpr std::string_view TemporaryPrefix = ".cook.";
 std::string TemporaryName(uint32_t node, uint32_t socket) { return std::format("{}{}.{}", TemporaryPrefix, node, socket); }
 void ReleasePrefixed(MeshStore &meshes, uint32_t id, std::string_view prefix) {
-    std::vector<uint32_t> held;
-    meshes.ForEachNamedAttribute(id, [&](uint32_t attribute, const auto &a) {
-        if (a.NameView().starts_with(prefix)) held.push_back(attribute);
-    });
-    for (const auto attribute : held) meshes.ReleaseAttribute(attribute);
+    ReleaseAttributes(meshes, id, [&](const NamedAttribute &a) { return a.NameView().starts_with(prefix); });
 }
 
 bool Takes(const CookPlan &plan, uint32_t node, uint16_t socket, DataType type) { return NodeSockets(plan, node)[socket].Types & TypeBit(type); }
@@ -3274,22 +3284,6 @@ mat4 ToFirst(const state::Registry &r, state::Entity space, state::Entity operan
     return Inverse(placed(spaces)) * placed(operands);
 }
 
-std::vector<std::vector<Transform>> InstanceTransforms(state::Registry &r, std::span<const uint32_t> points) {
-    const auto &meshes = r.Resources.get<const MeshStore>();
-    // The cook round has submitted. Read the three canonical channels together
-    // in live handle order, without a GPU gather and a staging vector of positions.
-    std::vector<std::vector<Transform>> transforms(points.size());
-    for (uint32_t p = 0u; p < points.size(); ++p) {
-        const auto rotations = meshes.AttributeView<vec4>(meshes.FindAttribute(points[p], InstanceRotation));
-        const auto scales = meshes.AttributeView<vec3>(meshes.FindAttribute(points[p], InstanceScale));
-        const Mesh mesh{meshes, points[p]};
-        const auto positions = mesh.VertexValues();
-        transforms[p].reserve(mesh.VertexCount());
-        for (auto v : mesh.vertices()) transforms[p].push_back({positions[*v].Position, quat{rotations[*v]}, scales[*v]});
-    }
-    return transforms;
-}
-
 struct Instancing {
     uint32_t Points, Instance;
 };
@@ -3306,7 +3300,7 @@ std::vector<std::optional<uint32_t>> Realize(state::Registry &r, std::span<const
         const auto count = vertices.Count(meshes.Get(points).Vertices);
         if (!count) continue;
         const auto blocks = meshes.GetBlockList(points, MeshStore::ElementDomain::Vertex);
-        const auto &job = jobs.emplace_back(InstanceTransformsJob{
+        auto &job = jobs.emplace_back(InstanceTransformsJob{
             .Blocks = blocks.Gpu,
             .Transforms = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(uint32_t(count * sizeof(Transform) / sizeof(uint32_t))).Offset},
             .BlockCount = uint32_t(blocks.Blocks.size()),
@@ -3315,16 +3309,32 @@ std::vector<std::optional<uint32_t>> Realize(state::Registry &r, std::span<const
             .Rotations = meshes.AttributeRef(meshes.FindAttribute(points, InstanceRotation)),
             .Scales = meshes.AttributeRef(meshes.FindAttribute(points, InstanceScale)),
         });
+        // Live ranks already address point attributes unless the input has holes.
+        if (count != vertices.LiveBound(meshes.Get(points).Vertices)) job.Handles = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(count).Offset};
         tiles.push_back(job.BlockCount);
         parts.push_back({{.StoreId = instance, .Copies = count, .Transforms = job.Transforms}});
     }
     mtl::GatherPass(chain, pipelines[MeshPass::InstanceTransforms], std::span{jobs}, tiles, MeshElementBlockSize);
     auto placed = meshes.Concatenate(r, chain, parts);
+    std::vector<InstanceAttributeJob> attributes;
     std::vector<std::optional<uint32_t>> realized(instancings.size());
     for (uint32_t i = 0u, k = 0u; i < instancings.size(); ++i) {
-        if (!vertices.Count(meshes.Get(instancings[i].Points).Vertices)) continue;
-        if (const auto id = placed[k++]; id != InvalidOffset) realized[i] = id;
+        const auto [points, instance] = instancings[i];
+        const auto count = vertices.Count(meshes.Get(points).Vertices);
+        if (!count) continue;
+        const auto handles = jobs[k].Handles;
+        const auto id = placed[k++];
+        if (id == InvalidOffset) continue;
+        realized[i] = id;
+        const auto bound = vertices.LiveBound(meshes.Get(instance).Vertices);
+        meshes.ForEachNamedAttribute(points, [&](uint32_t index, const NamedAttribute &a) {
+            if (!a.PublicVertex() || meshes.FindAttribute(instance, a.NameView()) != InvalidOffset) return;
+            const auto type = a.Type;
+            const auto destination = meshes.AddAttribute(id, a.Domain, type, a.NameView(), a.Default);
+            attributes.push_back({handles, meshes.AttributeRef(index), meshes.AttributeRef(*destination), bound, count * bound, type});
+        });
     }
+    if (!attributes.empty()) mtl::GatherPass(chain, pipelines[MeshPass::InstanceAttribute], std::span{attributes}, &InstanceAttributeJob::Count);
     std::erase_if(placed, [&](auto id) { return id == InvalidOffset || meshes.Get(id).PointData.Count; });
     if (!placed.empty()) {
         std::vector<MeshRetessellation> tessellations;
@@ -3338,14 +3348,14 @@ std::vector<std::optional<uint32_t>> Realize(state::Registry &r, std::span<const
 
 // Publish scene or geometry placements and trim selection indices to the new count.
 // Selection changes here occur outside Apply because cooking can remove placements.
-void PublishPlacements(state::Registry &r, state::Entity mesh_entity, state::Entity instanced, std::span<const Transform> transforms, state::Entity subgraph = state::Null, std::vector<int64_t> ids = {}) {
+void PublishPlacements(state::Registry &r, state::Entity mesh_entity, state::Entity instanced, std::vector<Transform> transforms, state::Entity subgraph = state::Null, std::vector<int64_t> ids = {}) {
     const auto *current = r.try_get<const GraphPlacements>(mesh_entity);
-    if (transforms.empty()) {
+    const auto count = uint32_t(transforms.size());
+    if (!count) {
         if (current) r.remove<GraphPlacements>(mesh_entity);
-    } else if (GraphPlacements placements{subgraph, subgraph == state::Null ? instanced : state::Null, {transforms.begin(), transforms.end()}, ids.size() == transforms.size() ? std::move(ids) : std::vector<int64_t>{}}; !current || *current != placements) {
+    } else if (GraphPlacements placements{subgraph, subgraph == state::Null ? instanced : state::Null, std::move(transforms), ids.size() == count ? std::move(ids) : std::vector<int64_t>{}}; !current || *current != placements) {
         r.emplace_or_replace<GraphPlacements>(mesh_entity, std::move(placements));
     }
-    const auto count = uint32_t(transforms.size());
     std::vector<state::Entity> pruned;
     for (const auto [object, selection] : r.view<const PlacementSelection>().each()) {
         const auto *geometry = r.try_get<const ObjectGeometry>(object);
@@ -4569,6 +4579,15 @@ std::vector<uint32_t> FinishGraphs(state::Registry &r, std::span<GraphCook> cook
         auto &[result, published] = results[i];
         // New record IDs depend on earlier allocations.
         if (cook.Mode == RunMode::Publish) r.Resources.get<CookPass>().DependsOnEarlierCooks = true;
+        // A frame read can request the generated prototype alongside its placement points.
+        if (cook.Mode == RunMode::Transient && published) {
+            const auto *owned = r.try_get<const GraphOwnedMesh>(cook.Mesh);
+            auto &records = cook.Ops.Pass.Records;
+            if (auto it = owned ? records.find(owned->MeshEntity) : records.end(); it != records.end()) {
+                it->second = published->Instance;
+                Disown(cook, published->Instance);
+            }
+        }
         if (publishes(cook)) {
             // Clone pending geometry for instances because the mesh draws the points.
             if (!transforms[i].empty() && published->MeshEntity == cook.Mesh) {
@@ -4604,7 +4623,7 @@ std::vector<uint32_t> FinishGraphs(state::Registry &r, std::span<GraphCook> cook
             const auto owned = OwnMesh(r, cook.Mesh, owns[i] ? published->Instance : InvalidOffset);
             PublishPlacements(r, cook.Mesh, owns[i] ? owned : published ? published->MeshEntity :
                                                                           state::Null,
-                              transforms[i], published ? published->Subgraph : state::Null, std::move(cook.SourceIds));
+                              std::move(transforms[i]), published ? published->Subgraph : state::Null, std::move(cook.SourceIds));
         }
         PublishCooked(r, cook.Mesh, result, {}, false, true);
     }
@@ -4649,26 +4668,36 @@ std::vector<uint32_t> CookGraphs(state::Registry &r, CookRound &round, std::span
     }
     auto results = cooks | std::views::transform([&](GraphCook &cook) { return ResultOf(r, cook, round); }) | std::ranges::to<std::vector>();
     SubmitRound(r, round);
-    // Read transforms before deleting all point vertices in one topology call.
-    std::vector<uint32_t> placing, points;
+    // Read placement transforms and source IDs in the same live order as their named attributes.
+    const auto &store = r.Resources.get<const MeshStore>();
+    std::vector<std::vector<Transform>> transforms(cooks.size());
+    std::vector<uint32_t> points;
     for (uint32_t i = 0u; i < cooks.size(); ++i) {
         auto &cook = cooks[i];
-        if (results[i].Record == InvalidOffset) continue;
-        if (auto *shutter = cook.Ops.Pass.Shutter; !cook.SourceIds.empty() && (shutter || results[i].Published)) {
-            const auto rows = PlacementRows(r.Resources.get<const MeshStore>(), results[i].Record);
+        const auto id = results[i].Record;
+        if (id == InvalidOffset) continue;
+        if (auto *shutter = cook.Ops.Pass.Shutter; !cook.SourceIds.empty() && (shutter || (cook.Mode == RunMode::Publish && results[i].Published))) {
+            const auto rows = store.VertexAttribute<int32_t>(id, CacheRow);
             auto source = std::exchange(cook.SourceIds, {});
             auto &ids = shutter ? shutter->Ids[cook.Mesh] : cook.SourceIds;
-            if (std::ranges::all_of(rows, [&](auto row) { return row < source.size(); }))
-                for (auto row : rows) ids.push_back(source[row]);
+            if (!rows.Values.empty()) {
+                const Mesh mesh{store, id};
+                ids.reserve(mesh.VertexCount());
+                for (auto v : mesh.vertices()) {
+                    const auto row = uint32_t(rows[*v]) - 1u;
+                    if (row >= source.size()) {
+                        ids.clear();
+                        break;
+                    }
+                    ids.push_back(source[row]);
+                }
+            }
         }
         if (cook.Mode != RunMode::Publish || !results[i].Published) continue;
-        placing.push_back(i);
-        points.push_back(results[i].Record);
+        points.push_back(id);
+        transforms[i] = ReadPlacements(Mesh{store, id});
     }
-    auto placed = InstanceTransforms(r, points);
-    DeleteVertices(r, points);
-    std::vector<std::vector<Transform>> transforms(cooks.size());
-    for (uint32_t k = 0u; k < placing.size(); ++k) transforms[placing[k]] = std::move(placed[k]);
+    FinishPlacementPoints(r, points);
     return FinishGraphs(r, cooks, std::move(results), std::move(transforms));
 }
 
@@ -5064,11 +5093,12 @@ struct TransientMeshes {
     }
 };
 
-void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Entity, const CookPlan *>> plans, double frame, RunMode mode, auto &&read, ShutterSample *shutter = nullptr) {
+void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Entity, const CookPlan *>> plans, double frame, RunMode mode, auto &&read, ShutterSample *shutter = nullptr, std::span<const state::Entity> prototypes = {}) {
     TransientMeshes guard{r};
     CacheReadBatch batch{r.Resources.get<CacheReaders>()};
     auto pass = PassAt(r, frame);
     pass.Shutter = shutter;
+    for (auto e : prototypes) pass.Records.emplace(e, InvalidOffset);
     for (const auto [mesh, plan] : plans) PrepareOpPrograms(r, pass, mesh, *plan);
     if (!pass.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
     for (const auto [mesh, plan] : plans) pass.Records.emplace(mesh, Evaluate(r, mesh, *plan, pass, {}, mode));
@@ -5636,8 +5666,16 @@ std::vector<state::Entity> TimeDependentMeshes(const state::Registry &r) {
     return meshes;
 }
 
-std::vector<std::vector<Transform>> ReadPlacements(state::Registry &r, std::span<const uint32_t> records) {
-    return graph::InstanceTransforms(r, records);
+PlacementTransforms::PlacementTransforms(const Mesh &mesh)
+    : Positions(mesh.VertexValues()),
+      Rotations(mesh.GetStore().VertexAttribute<vec4>(mesh.GetStoreId(), graph::InstanceRotation)),
+      Scales(mesh.GetStore().VertexAttribute<vec3>(mesh.GetStoreId(), graph::InstanceScale)) {}
+std::vector<Transform> ReadPlacements(const Mesh &mesh) {
+    const PlacementTransforms poses{mesh};
+    std::vector<Transform> result;
+    result.reserve(mesh.VertexCount());
+    for (auto v : mesh.vertices()) result.push_back(poses[*v]);
+    return result;
 }
 state::Entity graph::TerminalSurface(const state::Registry &r, state::Entity mesh) {
     const auto *plan = r.try_get<const CookPlan>(mesh);
@@ -5664,6 +5702,10 @@ FrameReader::FrameReader(state::Registry &r, std::span<const state::Entity> mesh
     Plans.reserve(evaluated.size());
     Targets.reserve(cages.size());
     for (const auto e : ReadOrder(evaluated, readers)) {
+        if (r.all_of<MeshHandle>(e)) {
+            Prototypes.push_back(e);
+            continue;
+        }
         const auto &plan = r.get<const CookPlan>(e);
         if (!std::ranges::binary_search(cages, e)) Plans.emplace_back(e, &plan);
         else {
@@ -5676,7 +5718,7 @@ FrameReader::FrameReader(state::Registry &r, std::span<const state::Entity> mesh
 }
 void FrameReader::Read(double frame, const std::function<void(std::span<const uint32_t>)> &read, ShutterSample *shutter) const {
     using namespace graph;
-    EvaluateAndRestore(R, Plans, frame, RunMode::Transient, [&](const auto &records) { read(Meshes | std::views::transform([&](state::Entity e) { return records.at(e); }) | std::ranges::to<std::vector>()); }, shutter);
+    EvaluateAndRestore(R, Plans, frame, RunMode::Transient, [&](const auto &records) { read(Meshes | std::views::transform([&](state::Entity e) { return records.at(e); }) | std::ranges::to<std::vector>()); }, shutter, Prototypes);
 }
 
 state::Entity SurfaceMesh(const state::Registry &r, state::Entity mesh) {

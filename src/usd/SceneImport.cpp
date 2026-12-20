@@ -19,6 +19,7 @@
 #include "graph/GeometryCache.h"
 #include "graph/Graph.h"
 #include "graph/MaterialImport.h"
+#include "graph/OpNodes.h"
 #include "materialx/Library.h"
 #include "mesh/Mesh.h"
 #include "mesh/MeshComponents.h"
@@ -104,7 +105,7 @@ MeshSource InstanceSource(const PointInstancer &data, const InstancerPoints &par
     MeshSource source;
     const auto count = part.Rows.size();
     source.Data.Positions.reserve(count);
-    CustomAttribute rotations{AttributeNameOf("orientations"), AttributeType::Vec4}, scales{AttributeNameOf("scales"), AttributeType::Vec3};
+    CustomAttribute rotations{AttributeNameOf(".orientations"), AttributeType::Vec4}, scales{AttributeNameOf(".scales"), AttributeType::Vec3};
     rotations.Words.reserve(count * 4);
     scales.Words.reserve(count * 3);
     for (auto row : part.Rows) {
@@ -115,6 +116,15 @@ MeshSource InstanceSource(const PointInstancer &data, const InstancerPoints &par
     }
     source.Attrs.Custom.push_back(std::move(rotations));
     source.Attrs.Custom.push_back(std::move(scales));
+    for (const auto &a : data.Attributes) {
+        const size_t width = AttributeComponents(a.Type);
+        auto &out = source.Attrs.Custom.emplace_back(a.Name, a.Type, std::vector<uint32_t>(count * width), a.Domain, a.Interpolation);
+        auto dest = out.Words.begin();
+        for (auto row : part.Rows) {
+            const auto i = a.Interpolation == SurfaceInterpolation::Constant ? 0u : row;
+            dest = std::copy_n(a.Words.begin() + i * width, width, dest);
+        }
+    }
     return source;
 }
 
@@ -163,7 +173,7 @@ struct Loader {
         std::array<std::optional<LoadedMaterial>, 2> Loaded;
     };
     std::map<std::string, MaterialPrim> Materials{};
-    std::map<std::tuple<std::array<float, 4>, bool, bool>, LoadedMaterial> DisplayMaterials{}; // By color, double-sidedness and translucency
+    std::map<decltype(MaterialSlot{}.DisplayKey()), LoadedMaterial> DisplayMaterials{};
     std::vector<std::pair<state::Entity, AnimationChannel>> Channels{};
 
     using PrimvarReads = std::vector<std::span<const std::string>>;
@@ -313,18 +323,24 @@ struct Loader {
             }
         }
         const auto &c = slot.DisplayColor;
-        const auto key = std::tuple{std::array{c.x, c.y, c.z, c.w}, slot.DoubleSided, slot.Translucent};
+        const auto key = slot.DisplayKey();
         if (const auto found = DisplayMaterials.find(key); found != DisplayMaterials.end()) return found->second;
         const auto records = GetMaterials(R);
-        const auto record = DisplayColorRecord(records[0], c, c.w < 1.f || slot.Translucent ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque, slot.DoubleSided ? 1u : 0u);
+        const auto record = DisplayColorRecord(records[0], c, c.w < 1.f || slot.Translucent || (slot.InstanceReads & ReadDisplayOpacity) ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque, slot.DoubleSided ? 1u : 0u);
         auto entity = state::Null;
-        if (Splice) {
-            for (const auto [e, material] : R.view<const Material>(state::Exclude<PrimPath>).each()) {
+        if (Splice && !slot.InstanceReads) {
+            for (const auto [e, material] : R.view<const Material>(state::Exclude<PrimPath, graph::MaterialGraph>).each()) {
                 if (entity == state::Null && material.Name == "displayColor" && std::memcmp(&records[material.Index], &record, sizeof record) == 0) entity = e;
             }
         }
         if (entity == state::Null) {
             entity = AddMaterial(R, record, "displayColor");
+            if (slot.InstanceReads) {
+                action::nodes::Apply(R, action::nodes::Action{action::nodes::AddMaterialGraph{entity}});
+                const auto surface = graph::SurfaceNodeOf(R, entity);
+                if (slot.InstanceReads & ReadDisplayColor) LinkAttribute(entity, surface, "base_color", "displayColor", mx::Type::Color3, {std::bit_cast<uint32_t>(c.x), std::bit_cast<uint32_t>(c.y), std::bit_cast<uint32_t>(c.z)});
+                if (slot.InstanceReads & ReadDisplayOpacity) LinkAttribute(entity, surface, "alpha", "displayOpacity", mx::Type::Float, {std::bit_cast<uint32_t>(c.w)});
+            }
             R.Resources.get<RenderChanges>().Materials.emplace(entity);
         }
         return DisplayMaterials.emplace(key, LoadedMaterial{entity}).first->second;
@@ -356,10 +372,14 @@ struct Loader {
         action::nodes::Apply(R, action::nodes::Action{action::nodes::SetDisplay{mesh_entity, node}});
         return node;
     }
+    state::Entity AddOp(state::Entity owner, std::string name, std::string input, mx::Type type, std::vector<uint32_t> words) {
+        action::nodes::Apply(R, action::nodes::Action{action::nodes::AddNode{owner, action::nodes::OpNode{std::move(name)}}});
+        const auto op = graph::NodesOf(R, owner).back();
+        action::nodes::Apply(R, action::nodes::Action{action::nodes::SetOpInput{op, std::move(input), std::make_unique<action::nodes::OpInputValue>(action::nodes::OpLiteral{type, std::move(words)})}});
+        return op;
+    }
     void LinkAttribute(state::Entity mesh_entity, state::Entity to, std::string_view input, std::string_view attribute, mx::Type type, std::vector<uint32_t> fallback) {
-        action::nodes::Apply(R, action::nodes::Action{action::nodes::AddNode{mesh_entity, action::nodes::OpNode{"geompropvalue"}}});
-        const auto op = graph::NodesOf(R, mesh_entity).back();
-        action::nodes::Apply(R, action::nodes::Action{action::nodes::SetOpInput{op, "default", std::make_unique<action::nodes::OpInputValue>(action::nodes::OpLiteral{type, std::move(fallback)})}});
+        const auto op = AddOp(mesh_entity, "geompropvalue", "default", type, std::move(fallback));
         action::nodes::Apply(R, action::nodes::Action{action::nodes::SetOpInput{op, "geomprop", std::make_unique<action::nodes::OpInputValue>(std::string{attribute})}});
         const auto sockets = graph::SocketsOf(R, to);
         const auto socket = uint16_t(std::ranges::find_if(sockets, [&](const graph::Socket &s) { return s.Name && std::string_view{s.Name} == input; }) - sockets.begin());
@@ -515,6 +535,62 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
     }
 
+    std::vector<state::Entity> subgraphs(scene.Prototypes.size(), state::Null);
+    std::vector<std::vector<uint32_t>> prototype_nodes(scene.Prototypes.size());
+    for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
+        if (const auto p = scene.Nodes[n].Prototype; p != NoIndex) prototype_nodes[p].push_back(n);
+    }
+    // Visit each dependency once. A splice only needs reachable prototypes that are not already placed.
+    const auto dependencies = [](const SceneNode &node, auto &&visit) {
+        if (const auto *instance = std::get_if<Instance>(&node.Content)) {
+            if (instance->Sets.empty()) visit(instance->Prototype);
+            for (const auto &set : instance->Sets)
+                for (const auto &[_, branch] : set.Variants) visit(branch);
+        } else if (const auto *instancer = std::get_if<PointInstancer>(&node.Content)) {
+            for (const auto &points : instancer->Points) visit(points.Prototype);
+        }
+    };
+    std::vector<uint32_t> prototype_order;
+    std::vector<bool> ordered(scene.Prototypes.size(), false);
+    const auto order = [&](this auto &&self, uint32_t p) -> void {
+        if (ordered[p]) return;
+        ordered[p] = true;
+        if (splice) {
+            if (const auto found = splice->Prototypes.find(scene.Prototypes[p].Path); found != splice->Prototypes.end()) {
+                subgraphs[p] = found->second;
+                return;
+            }
+        }
+        for (const auto n : prototype_nodes[p]) dependencies(scene.Nodes[n], self);
+        prototype_order.push_back(p);
+    };
+    if (splice) {
+        for (const auto &node : scene.Nodes)
+            if (node.Prototype == NoIndex && !node.Dropped) dependencies(node, order);
+    } else {
+        for (uint32_t p = 0; p < scene.Prototypes.size(); ++p) order(p);
+    }
+
+    // Union the display channels supplied by all placements, then propagate them through nested prototypes.
+    std::vector<uint8_t> display(scene.Prototypes.size());
+    for (const auto &node : scene.Nodes) {
+        const auto *instancer = std::get_if<PointInstancer>(&node.Content);
+        if (!instancer) continue;
+        uint8_t reads = 0;
+        for (const auto &a : instancer->Attributes) {
+            if (a.Type == AttributeType::Vec3 && a.Name == AttributeNameOf("displayColor")) reads |= ReadDisplayColor;
+            if (a.Type == AttributeType::Float && a.Name == AttributeNameOf("displayOpacity")) reads |= ReadDisplayOpacity;
+        }
+        for (const auto &part : instancer->Points) display[part.Prototype] |= reads;
+    }
+    for (auto p : prototype_order | std::views::reverse) {
+        for (auto n : prototype_nodes[p]) {
+            auto &node = scene.Nodes[n];
+            dependencies(node, [&](auto child) { display[child] |= display[p]; });
+            for (auto &slot : MaterialSlotsOf<MaterialSlot>(scene, node)) slot.InstanceReads &= display[p];
+        }
+    }
+
     Loader loader{.R = r, .S = stage, .In = scene, .File = path, .Splice = splice != nullptr};
     const auto placement_reads = loader.LoadMaterials();
 
@@ -542,6 +618,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     }
     struct InstancerPart {
         uint32_t Node, Points;
+        state::Entity Mesh;
     };
     std::vector<InstancerPart> instancer_parts;
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
@@ -553,7 +630,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
     }
     auto created = CreateMeshes(r, sources);
-    std::vector<state::Entity> mesh_entities(scene.Meshes.size(), state::Null), instancer_meshes;
+    std::vector<state::Entity> mesh_entities(scene.Meshes.size(), state::Null);
     if (splice)
         for (const auto &[index, mesh] : splice->Meshes) mesh_entities[index] = mesh;
     std::map<uint32_t, state::Entity> controllers;
@@ -563,7 +640,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         const auto part = instancing ? instancer_parts[i - mesh_of_source.size()] : InstancerPart{};
         const auto *instancer = instancing ? &std::get<PointInstancer>(scene.Nodes[part.Node].Content) : nullptr;
         const auto &samples = instancer ? instancer->Samples : scene.Meshes[mesh_of_source[i]].Samples;
-        if (samples.Times.empty()) return AddMeshData(r, created[i].StoreId);
+        if (samples.Prim.empty()) return AddMeshData(r, created[i].StoreId);
         const auto node = graph::CreateNode(r, graph::KindOf<graph::GeometryCache>);
         const auto e = r.create();
         graph::RootGraph(r, e, node, graph::KindOf<graph::GeometryCache>);
@@ -571,6 +648,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         if (revision.empty()) revision = graph::CacheRevision(r, stage, path);
         graph::CacheLink link{.File = project::AssetReference(r, path).string(), .Prim = samples.Prim, .Choices = {choices.begin(), choices.end()}, .Origin = scene.Animation.Time.Start, .Rate = scene.Animation.Time.TimeCodesPerSecond, .Times = samples.Times, .PointsOnly = samples.PointsOnly, .WidthsOnly = samples.WidthsOnly, .Revision = revision};
         if (instancer) {
+            if (samples.Times.empty()) r.patch<graph::GeometryCache>(node, [](auto &p) { p.Speed = 0; });
             link.Slot = instancer->Points[part.Points].Slot;
             link.PrototypePath = scene.Prototypes[instancer->Points[part.Points].Prototype].Path;
             const auto [it, first] = controllers.try_emplace(part.Node, node);
@@ -587,7 +665,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         const auto e = add_source(i);
         if (!created[i].AuthoredCornerNormals.empty() || sources[i].Attrs.Shading) r.emplace<AuthoredCornerNormals>(e, std::move(created[i].AuthoredCornerNormals), std::move(created[i].HeldCornerNormals));
         if (i >= mesh_of_source.size()) {
-            instancer_meshes.push_back(e);
+            instancer_parts[i - mesh_of_source.size()].Mesh = e;
             continue;
         }
         const auto m = mesh_of_source[i];
@@ -604,7 +682,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
 
     // Build nested prototype subgraphs before their instances.
     ReserveEntityNames(r, scene.Nodes.size());
-    std::vector<state::Entity> objects(scene.Nodes.size(), state::Null), subgraphs(scene.Prototypes.size(), state::Null);
+    std::vector<state::Entity> objects(scene.Nodes.size(), state::Null);
     state::Entity first_camera = state::Null;
     std::map<std::string, std::pair<state::Entity, uint32_t>> shape_sources;
     std::map<std::string_view, state::Entity> cameras;
@@ -625,7 +703,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         state::Entity e = state::Null;
         if (const auto *mesh = std::get_if<uint32_t>(&node.Content); mesh && mesh_entities[*mesh] != state::Null) {
             e = AddMeshObject(r, mesh_entities[*mesh], mesh_info);
-        } else if (const auto *shape = std::get_if<Shape>(&node.Content)) {
+        } else if (auto *shape = std::get_if<Shape>(&node.Content)) {
             if (splice && splice->Shapes.contains(n)) {
                 e = AddMeshObject(r, splice->Shapes.at(n), mesh_info);
                 if (!node.GeometrySource.empty()) shape_sources.try_emplace(node.GeometrySource, splice->Shapes.at(n), n);
@@ -643,6 +721,12 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
                 if (shape->Type != ShapeType::Cube && shape->Type != ShapeType::Plane) {
                     const auto shade = loader.AppendNode(mesh_entity, graph::KindOf<graph::Shade>);
                     r.patch<graph::Shade>(shade, [](auto &s) { s.Mode = graph::ShadeMode::ByAngle; });
+                }
+                for (auto &a : shape->Attributes) {
+                    const auto value = loader.AddOp(mesh_entity, "constant", "value", graph::ValueTypeOf(graph::DataTypeOf(a.Type)), std::move(a.Words));
+                    const auto store = loader.AppendNode(mesh_entity, graph::KindOf<graph::StoreNamedAttribute>);
+                    r.patch<graph::StoreNamedAttribute>(store, [&](auto &p) { p.Name = a.Name; });
+                    action::nodes::Apply(r, action::nodes::Action{action::nodes::Link{mesh_entity, value, graph::InputCountOf(r, value), store, 1u}});
                 }
                 const auto material = loader.MaterialOf(shape->Slot, AllMaterialPath(shape->Slot)).Entity;
                 r.emplace_or_replace<MeshMaterialAssignment>(mesh_entity, 0u, material);
@@ -692,45 +776,30 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
         r.emplace<KeptPrims>(e, std::move(kept));
     };
-    std::vector<std::vector<uint32_t>> prototype_nodes(scene.Prototypes.size());
-    for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
-        if (const auto p = scene.Nodes[n].Prototype; p != NoIndex) prototype_nodes[p].push_back(n);
-    }
-    // Visit each dependency once. A splice only needs reachable prototypes that are not already placed.
-    const auto dependencies = [](const SceneNode &node, auto &&visit) {
-        if (const auto *instance = std::get_if<Instance>(&node.Content)) {
-            if (instance->Sets.empty()) visit(instance->Prototype);
-            for (const auto &set : instance->Sets)
-                for (const auto &[_, branch] : set.Variants) visit(branch);
-        } else if (const auto *instancer = std::get_if<PointInstancer>(&node.Content)) {
-            for (const auto &points : instancer->Points) visit(points.Prototype);
+    // Place the points before closing their owning subgraph so nested instances participate in the same block.
+    const auto create_parts = [&](uint32_t n, std::vector<state::Entity> &items) {
+        const auto *instancer = std::get_if<PointInstancer>(&scene.Nodes[n].Content);
+        if (!instancer || objects[n] == state::Null) return;
+        for (const auto &part : std::ranges::equal_range(instancer_parts, n, {}, &InstancerPart::Node)) {
+            const auto &points = instancer->Points[part.Points];
+            const auto mesh_entity = part.Mesh;
+            const auto node = loader.AppendNode(mesh_entity, graph::KindOf<graph::InstanceOnPoints>);
+            r.patch<graph::InstanceOnPoints>(node, [&](auto &instances) { instances.Subgraph = subgraphs[points.Prototype]; });
+            loader.LinkAttribute(mesh_entity, node, "Rotation", ".orientations", mx::Type::Vector4, {0u, 0u, 0u, std::bit_cast<uint32_t>(1.f)});
+            loader.LinkAttribute(mesh_entity, node, "Scale", ".scales", mx::Type::Vector3, {std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f)});
+            // Preserve both instancer and prototype prim names.
+            const auto &path = scene.Nodes[n].Path;
+            const auto object = AddMeshObject(r, mesh_entity, {.Name = std::format("{} {}", path.substr(path.rfind('/') + 1u), scene.Prototypes[points.Prototype].Name), .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false});
+            SetParent(r, object, objects[n]);
+            items.push_back(object);
         }
     };
-    std::vector<uint32_t> prototype_order;
-    std::vector<bool> ordered(scene.Prototypes.size(), false);
-    const auto order = [&](this auto &&self, uint32_t p) -> void {
-        if (ordered[p]) return;
-        ordered[p] = true;
-        if (splice) {
-            if (const auto found = splice->Prototypes.find(scene.Prototypes[p].Path); found != splice->Prototypes.end()) {
-                subgraphs[p] = found->second;
-                return;
-            }
-        }
-        for (const auto n : prototype_nodes[p]) dependencies(scene.Nodes[n], self);
-        prototype_order.push_back(p);
-    };
-    if (splice) {
-        for (const auto &node : scene.Nodes)
-            if (node.Prototype == NoIndex && !node.Dropped) dependencies(node, order);
-    } else {
-        for (uint32_t p = 0; p < scene.Prototypes.size(); ++p) order(p);
-    }
     for (const auto p : prototype_order) {
         std::vector<state::Entity> items;
         for (const auto n : prototype_nodes[p]) {
             create(n);
             items.push_back(objects[n]);
+            create_parts(n, items);
         }
         std::ranges::sort(items);
         subgraphs[p] = graph::CreateSubgraphOfItems(r, FrameScene(r), std::move(items), {}, scene.Prototypes[p].Name);
@@ -752,20 +821,8 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         r.emplace<LightLinks>(objects[n], ToLinkCollection(light->LightLink, objects), ToLinkCollection(light->ShadowLink, objects));
     }
     std::vector<state::Entity> instancer_objects;
-    for (uint32_t i = 0; i < instancer_parts.size(); ++i) {
-        const auto [n, p] = instancer_parts[i];
-        const auto &points = std::get<PointInstancer>(scene.Nodes[n].Content).Points[p];
-        const auto mesh_entity = instancer_meshes[i];
-        const auto node = loader.AppendNode(mesh_entity, graph::KindOf<graph::InstanceOnPoints>);
-        r.patch<graph::InstanceOnPoints>(node, [&](auto &instances) { instances.Subgraph = subgraphs[points.Prototype]; });
-        loader.LinkAttribute(mesh_entity, node, "Rotation", "orientations", mx::Type::Vector4, {0u, 0u, 0u, std::bit_cast<uint32_t>(1.f)});
-        loader.LinkAttribute(mesh_entity, node, "Scale", "scales", mx::Type::Vector3, {std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f)});
-        // Preserve both instancer and prototype prim names.
-        const auto &path = scene.Nodes[n].Path;
-        const auto object = AddMeshObject(r, mesh_entity, {.Name = std::format("{} {}", path.substr(path.rfind('/') + 1u), scene.Prototypes[points.Prototype].Name), .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false});
-        SetParent(r, object, objects[n]);
-        instancer_objects.push_back(object);
-    }
+    for (uint32_t n = 0; n < scene.Nodes.size(); ++n)
+        if (scene.Nodes[n].Prototype == NoIndex) create_parts(n, instancer_objects);
     SkinMeshes(r, scene, objects);
     // Save paths that differ from parent path plus object name, processing parents first.
     const auto native = [&](const SceneNode &node) { return node.Prototype != NoIndex && !scene.Prototypes[node.Prototype].InstancePath.empty(); };
@@ -903,8 +960,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             };
             const auto &all = AllMaterialPath(slot);
             if ((s < retained.size() && retained[s] != MaterialIndexOf(r, loader.MaterialOf(slot, all).Entity)) ||
-                all != AllMaterialPath(base) || slot.DoubleSided != base.DoubleSided || slot.DisplayColor != base.DisplayColor ||
-                slot.Translucent != base.Translucent || (slot.Opinions[0] && all.empty())) add(MaterialPurpose::All, all);
+                all != AllMaterialPath(base) || slot.DisplayKey() != base.DisplayKey() || (slot.Opinions[0] && all.empty())) add(MaterialPurpose::All, all);
             for (size_t p = 1u; p < ShadingPurposes.size(); ++p) {
                 if (const auto &path = slot.Opinions[p]) add(ShadingPurposes[p], *path);
             }

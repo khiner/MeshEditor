@@ -176,17 +176,6 @@ std::expected<const usd::PointInstancer *, std::string> ReadInstances(state::Reg
     return &cached.emplace(link.Prim, t, base, mode, link.Edits, std::move(*sample)).Data;
 }
 
-std::vector<uint32_t> PlacementRows(const MeshStore &store, uint32_t record) {
-    std::vector<uint32_t> rows;
-    const auto attribute = store.FindAttribute(record, ".cacheRow");
-    if (attribute == InvalidOffset || store.GetAttribute(attribute).Domain != AttributeDomain::Vertex || store.GetAttribute(attribute).Type != AttributeType::Int) return rows;
-    const auto values = store.AttributeView<int32_t>(attribute);
-    const Mesh mesh{store, record};
-    rows.reserve(mesh.VertexCount());
-    for (const auto v : mesh.vertices()) rows.push_back(uint32_t(values[*v]) - 1u);
-    return rows;
-}
-
 uint64_t CacheDomainHash(const MeshStore &store, uint32_t id, Element domain) {
     const Mesh mesh{store, id};
     uint64_t hash = store::Mix64(uint64_t(mesh.VertexCount()) + 1);
@@ -219,7 +208,7 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
         for (auto row : part.Rows) sample.Ids.push_back((*data)->Placements[row].Id);
         sample.Source = usd::InstanceSource(**data, part);
         // A one-based ordinal survives point filtering. Zero denotes a new row.
-        auto &rows = sample.Source.Attrs.Custom.emplace_back(AttributeNameOf(".cacheRow"), AttributeType::Int);
+        auto &rows = sample.Source.Attrs.Custom.emplace_back(AttributeNameOf(CacheRow), AttributeType::Int);
         rows.Words.resize(part.Rows.size());
         std::iota(rows.Words.begin(), rows.Words.end(), 1u);
         return sample;

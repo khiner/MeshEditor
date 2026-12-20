@@ -52,8 +52,13 @@ struct SurfaceLobe {
     uint32_t Transmission, Radius, Anisotropy, Factor;
 };
 
+// Programs with named reads store the row width followed by rows of OpAttributeRef.
+// One binding per draw slot selects a row and the point to read for placement attributes.
+struct PatternBinding {
+    uint32_t Row, Point;
+};
+
 // Use InvalidOffset for materials without a program.
-// For programs with named attributes, store the mesh record count followed by each record's table offset in words.
 // Alpha is zero, a PatternAlpha offset or a tagged coverage program index.
 GPU_CONSTANT uint32_t ProceduralAlpha = 1u << 31;
 // Ordered like the inspector inputs, with only the connected boundary values stored.
@@ -74,6 +79,7 @@ struct MaterialPattern {
     uint32_t Words DEFAULT();
     uint32_t Alpha DEFAULT(), AlphaNeeds DEFAULT();
     BoundaryProgram Optics DEFAULT();
+    uint32_t BindingOffset DEFAULT(); // Shared PatternBinding array in the attributes buffer, in words
 };
 
 // Rays can read a scaled and biased UDIM channel directly.

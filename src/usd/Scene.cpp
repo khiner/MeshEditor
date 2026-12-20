@@ -35,7 +35,7 @@ double ReadNumber(Prim prim, std::string_view name, double fallback, Time time =
 using ArrayValues = std::variant<Array<float>, Array<Float2>, Array<Float3>, Array<Float4>, Array<double>, Array<Double2>, Array<Double3>, Array<Double4>, Array<Half>, Array<Half2>, Array<Half3>, Array<Half4>, Array<int32_t>, Array<bool>, Array<uint8_t>, Array<uint32_t>>;
 struct FetchedValues {
     std::optional<ArrayValues> Elements;
-    std::vector<float> Single;
+    std::vector<double> Single;
     uint32_t Components{1};
     AttributeType Type{AttributeType::Float};
 
@@ -70,9 +70,9 @@ std::optional<FetchedValues> Fetch(Attribute attribute, Time time = {}) {
         } else {
             const auto value = Get<T>(attribute, time);
             if (!value) return;
-            if constexpr (ComponentsOf<T> == 1) values.Single = {float(*value)};
+            if constexpr (ComponentsOf<T> == 1) values.Single = {double(*value)};
             else
-                for (const auto component : *value) values.Single.push_back(float(component));
+                for (const auto component : *value) values.Single.push_back(double(component));
         }
         fetched = std::move(values);
     };
@@ -102,6 +102,56 @@ struct FetchedPrimvar {
     std::optional<Array<int32_t>> Indices;
     bool Varying{};
 };
+
+std::optional<FetchedPrimvar> FetchPrimvar(const Primvar &primvar, Time time = {}) {
+    auto values = Fetch(primvar.Value, time);
+    if (!values) return {};
+    FetchedPrimvar fetched{.Name = primvar.Name, .TexcoordRole = TypeName(primvar.Value).starts_with("texCoord"), .Interpolation = InterpolationOf(primvar.Interpolation), .ElementSize = std::max(primvar.ElementSize, 1u), .Values = std::move(*values)};
+    fetched.Varying = primvar.Interpolation == "varying";
+    if (primvar.Indices) fetched.Indices = GetArray<int32_t>(*primvar.Indices, time);
+    return fetched;
+}
+
+double Exact(const FetchedPrimvar &p, size_t v, uint32_t f) { return p.Values.At(v + f / p.Values.Components, f % p.Values.Components); }
+float Component(const FetchedPrimvar &p, size_t v, uint32_t f) { return float(Exact(p, v, f)); }
+
+bool ValidElements(const FetchedPrimvar &p, size_t required) {
+    const auto count = p.Values.Count() / p.ElementSize;
+    if (!p.Indices) return count >= required && p.Values.Count() % p.ElementSize == 0;
+    const auto indices = p.Indices->Elements;
+    return indices.size() >= required && std::ranges::all_of(indices.first(required), [count](int32_t i) { return i >= 0 && size_t(i) < count; });
+}
+
+uint32_t NumericWord(AttributeType type, double value) {
+    if (type == AttributeType::Int) return uint32_t(int64_t(value));
+    if (type == AttributeType::Bool) return uint32_t(value != 0);
+    return std::bit_cast<uint32_t>(float(value));
+}
+
+CustomAttribute NumericAttribute(const FetchedPrimvar &p, uint32_t count, size_t width, AttributeDomain domain, auto expand) {
+    const auto n = p.Values.Components * p.ElementSize;
+    const auto type = p.Values.Type == AttributeType::Float ? AttributeTypes[width - 1] : p.Values.Type;
+    CustomAttribute attribute{.Name = AttributeNameOf(p.Name), .Type = type, .Words = std::vector<uint32_t>(size_t(count) * n), .Domain = domain};
+    expand([&](uint32_t e, size_t v) {
+        for (uint32_t c = 0; c < n; ++c) attribute.Words[size_t(e) * n + c] = NumericWord(type, Exact(p, v, c));
+    });
+    return attribute;
+}
+
+// A shared primvar contributes its entire value, even for indexed scalar arrays.
+// Other point-instancer primvars contribute one elementSize group per source row.
+std::optional<CustomAttribute> PointAttribute(const FetchedPrimvar &p, uint32_t rows) {
+    const bool shared = p.Interpolation == Interpolation::Uniform || p.Interpolation == Interpolation::Constant;
+    const auto groups = shared ? (p.Indices ? p.Indices->Elements.size() : p.Values.Count() / p.ElementSize) : rows;
+    const auto width = size_t(p.Values.Components) * p.ElementSize * (shared ? groups : 1u);
+    if (p.Name.empty() || p.Name.size() >= sizeof(AttributeName) || !width || width > 4 || (p.Values.Type != AttributeType::Float && width != 1) || !ValidElements(p, groups)) return {};
+    auto attribute = NumericAttribute(p, uint32_t(groups), width, AttributeDomain::Vertex, [&](auto write) {
+        for (uint32_t i = 0; i < groups; ++i) write(i, size_t(p.Indices ? p.Indices->Elements[i] : i) * p.ElementSize);
+    });
+    attribute.Interpolation = shared ? SurfaceInterpolation::Constant : p.Varying ? SurfaceInterpolation::Varying :
+                                                                                    SurfaceInterpolation::Vertex;
+    return attribute;
+}
 
 // Fetch geometry arrays on the stage thread for worker conversion.
 struct Bracket {
@@ -219,7 +269,6 @@ struct MeshJob {
 };
 
 // Append Cylinder_1 and Capsule_1 after ShapeType values.
-constexpr std::array ShapeTypes{"Cube", "Sphere", "Cylinder", "Cone", "Capsule", "Plane", "Cylinder_1", "Capsule_1"};
 
 struct Reader {
     const Stage &S;
@@ -449,15 +498,6 @@ struct Reader {
         return {MaterialOpinions(chain, NamesOf(chain)), double_sided};
     }
 
-    std::optional<FetchedPrimvar> FetchPrimvar(const Primvar &primvar, Time time = {}) {
-        auto values = Fetch(primvar.Value, time);
-        if (!values) return {};
-        FetchedPrimvar fetched{.Name = primvar.Name, .TexcoordRole = TypeName(primvar.Value).starts_with("texCoord"), .Interpolation = InterpolationOf(primvar.Interpolation), .ElementSize = std::max(primvar.ElementSize, 1u), .Values = std::move(*values)};
-        fetched.Varying = primvar.Interpolation == "varying";
-        if (primvar.Indices && IsAuthored(*primvar.Indices)) fetched.Indices = GetArray<int32_t>(*primvar.Indices, time);
-        return fetched;
-    }
-
     bool MultipliesDisplayColor(const std::string &material) {
         if (const auto found = ColorMultiplied.find(material); found != ColorMultiplied.end()) return found->second;
         const auto prim = PrimAt(S, material);
@@ -481,7 +521,9 @@ struct Reader {
         const auto color = find("displayColor"), opacity = find("displayOpacity");
         const bool unbound = std::ranges::all_of(slots, [](const MaterialSlot &slot) { return FullMaterialPath(slot).empty(); });
         std::optional<FetchedPrimvar> fetched_color = color != primvars.end() ? FetchPrimvar(*color, time) : std::nullopt, fetched_opacity = opacity != primvars.end() ? FetchPrimvar(*opacity, time) : std::nullopt;
-        const auto single = [](const std::optional<FetchedPrimvar> &p) { return p && p->Interpolation == Interpolation::Constant && p->Values.Count() >= 1u; };
+        const auto single = [](const std::optional<FetchedPrimvar> &p) { return p && p->Interpolation == Interpolation::Constant && ValidElements(*p, 1); };
+        if (unbound && CurrentPrototype != NoIndex)
+            for (auto &slot : slots) slot.InstanceReads = (fetched_color ? 0 : ReadDisplayColor) | (fetched_opacity ? 0 : ReadDisplayOpacity);
         // Use the mesh color set when all bound materials multiply by displayColor.
         const bool multiplied = !unbound && (fetched_color || fetched_opacity) && std::ranges::all_of(slots, [&](const MaterialSlot &slot) { return MultipliesDisplayColor(FullMaterialPath(slot)); });
         const auto animated = [&](const auto &it) { return it != primvars.end() && !TimeSamples(it->Value).empty(); };
@@ -489,9 +531,12 @@ struct Reader {
             job.DisplayVertexColors = true;
             for (auto &slot : slots) slot.DisplayColor = {1, 1, 1, 1};
         } else if (unbound) {
+            const auto component = [](const FetchedPrimvar &p, uint32_t c) { return Component(p, p.Indices ? size_t(p.Indices->Elements.front()) * p.ElementSize : 0, c); };
             for (auto &slot : slots) {
-                if (single(fetched_color) && fetched_color->Values.Components >= 3u) slot.DisplayColor = {float(fetched_color->Values.At(0, 0)), float(fetched_color->Values.At(0, 1)), float(fetched_color->Values.At(0, 2)), slot.DisplayColor.w};
-                if (single(fetched_opacity)) slot.DisplayColor.w = float(fetched_opacity->Values.At(0, 0));
+                if (single(fetched_color) && fetched_color->Values.Components >= 3u) {
+                    for (uint32_t c = 0; c < 3; ++c) slot.DisplayColor[c] = component(*fetched_color, c);
+                }
+                if (single(fetched_opacity)) slot.DisplayColor.w = component(*fetched_opacity, 0);
             }
             return;
         }
@@ -591,9 +636,8 @@ struct Reader {
                 const bool double_sided = Read<bool>(prim, "doubleSided", false);
                 const auto read_slot = [&](uint32_t index, MaterialSlot binding) {
                     auto &slot = node.SharedSlots[index];
-                    binding.DisplayColor = slot.DisplayColor;
-                    binding.Translucent = slot.Translucent;
-                    slot = std::move(binding);
+                    slot.Opinions = std::move(binding.Opinions);
+                    slot.DoubleSided = binding.DoubleSided;
                 };
                 read_slot(0u, SlotOf(Chain, double_sided));
                 ReadSubsets(prim, node, [&](Prim child) {
@@ -786,7 +830,12 @@ struct Reader {
         }
         shape.Slot = SlotOf(Chain, Read<bool>(prim, "doubleSided", shape.Type == ShapeType::Plane));
         MeshJob ignored{.Points = Array<Float3>{UsdArrayView{}}};
-        ReadGprimColors(ignored, PrimvarsOf(Chain, NamesOf(Chain)), {&shape.Slot, 1u});
+        const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
+        ReadGprimColors(ignored, primvars, {&shape.Slot, 1u});
+        for (const auto &pv : primvars) {
+            if ((pv.Name == "displayColor" || pv.Name == "displayOpacity") && FullMaterialPath(shape.Slot).empty()) continue;
+            if (auto a = ShapeAttribute(pv)) shape.Attributes.push_back(std::move(*a));
+        }
         if (ignored.DisplayVertexColors) Problem("Shapes take the first value of a displayColor that varies");
         return shape;
     }
@@ -997,13 +1046,16 @@ struct Reader {
     }
 
     void ReadPointInstancer(Prim prim, uint32_t node) {
-        auto samples = SamplesOf(prim);
+        auto samples = SamplesOf(prim, PrimvarsOf(Chain, NamesOf(Chain)));
         const auto path = PrototypeInstancePath(ProxyPath(Path(prim)));
         const double time = Timing.HasRange || samples.Times.empty() ? Timing.Start : samples.Times.front();
         auto data = SampleInstances(S, path, time, true);
         if (!data) return Problem(std::format("{} {}", path, data.error()));
         PartitionInstances(*data);
-        if (!samples.Times.empty()) samples.Prim = path;
+        // Row order supplies implicit IDs. Keep a frozen source when splitting by prototype
+        // would reorder those IDs or lose explicit IDs or masked rows.
+        if (!samples.Times.empty() || data->HasIds || !data->Invisible.empty() || !data->Inactive.empty() ||
+            !std::ranges::is_sorted(data->Placements, {}, &PointInstancer::Placement::Slot)) samples.Prim = path;
         data->Samples = std::move(samples);
         const auto relationship = RelationshipOf(prim, "prototypes");
         const auto targets = relationship ? Targets(*relationship) : std::vector<std::string>{};
@@ -1056,7 +1108,7 @@ struct Reader {
         const auto prototype_before = std::exchange(CurrentPrototype, index);
         const auto first = uint32_t(Out.Nodes.size());
         if (is_root) {
-            // Point prototypes inherit primvars and bindings from instancer ancestors.
+            // Point prototypes inherit material bindings. Placement primvars are resolved at the hit.
             Chain = chain;
             Visit(prototype, true);
         } else {
@@ -1292,9 +1344,6 @@ struct Reader {
     }
 };
 
-double Exact(const FetchedPrimvar &p, size_t v, uint32_t f) { return p.Values.At(v + f / p.Values.Components, f % p.Values.Components); }
-float Component(const FetchedPrimvar &p, size_t v, uint32_t f) { return float(Exact(p, v, f)); }
-
 std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Conversion &C) {
     if (job.Points.Elements.size() > UINT32_MAX) return std::unexpected{"has too many points"};
     const auto point_count = uint32_t(job.Points.Elements.size());
@@ -1419,12 +1468,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
     const auto valid_layout = [&](const FetchedPrimvar &p) -> std::optional<Layout> {
         const auto layout = layout_of(p.Interpolation);
         if (!layout) return {};
-        const auto required = p.Interpolation == Interpolation::Constant ? 1u : layout->Count;
-        const auto count = p.Values.Count() / p.ElementSize;
-        if (p.Indices) {
-            const auto indices = p.Indices->Elements;
-            if (indices.size() < required || std::ranges::any_of(indices.first(required), [count](int32_t i) { return i < 0 || size_t(i) >= count; })) return {};
-        } else if (count < required || p.Values.Count() % p.ElementSize) return {};
+        if (!ValidElements(p, p.Interpolation == Interpolation::Constant ? 1u : layout->Count)) return {};
         return layout;
     };
     // Expand indexed primvars directly into their destination, including mixed color and opacity domains.
@@ -1601,13 +1645,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             left_out.push_back(std::format("the primvar {} of {} components", p.Name, n));
             continue;
         }
-        const auto type = integral ? p.Values.Type : std::array{AttributeType::Float, AttributeType::Vec2, AttributeType::Vec3, AttributeType::Vec4}[n - 1u];
-        const auto word = [type](double value) { return type == AttributeType::Int ? uint32_t(int32_t(value)) : type == AttributeType::Bool ? uint32_t(value != 0) :
-                                                                                                                                              std::bit_cast<uint32_t>(float(value)); };
-        CustomAttribute attribute{.Name = AttributeNameOf(p.Name), .Type = type, .Words = std::vector<uint32_t>(size_t(layout->Count) * n), .Domain = layout->Domain};
-        expand(p, *layout, [&](uint32_t e, size_t v) {
-            for (uint32_t c = 0; c < n; ++c) attribute.Words[size_t(e) * n + c] = word(Component(p, v, c));
-        });
+        auto attribute = NumericAttribute(p, layout->Count, n, layout->Domain, [&](auto write) { expand(p, *layout, write); });
         if (attribute.Domain == AttributeDomain::Corner && std::ranges::contains(job.EdgePrimvars, p.Name, &Token::Text)) attribute.Domain = AttributeDomain::Edge;
         if (attribute.Domain != AttributeDomain::Edge) attribute.Interpolation = semantic(p);
         if (attribute.Interpolation == SurfaceInterpolation::FaceVarying) mesh.Attrs.Custom.emplace_back(AttributeNameOf(CornerIndexName(p.Name)), AttributeType::Int, sharing(p, *layout), AttributeDomain::Corner, SurfaceInterpolation::FaceVarying);
@@ -1616,7 +1654,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             const auto loose = std::ranges::find(job.LooseEdgeValues, p.Name, &std::pair<std::string, FetchedValues>::first);
             const bool held = loose != job.LooseEdgeValues.end() && loose->second.Count() == data.Edges.size() && loose->second.Components == n;
             for (size_t k = 0; k < data.Edges.size(); ++k) {
-                for (uint32_t c = 0; c < n; ++c) attribute.Words.push_back(word(held ? loose->second.At(k, c) : 0.0));
+                for (uint32_t c = 0; c < n; ++c) attribute.Words.push_back(NumericWord(attribute.Type, held ? loose->second.At(k, c) : 0.0));
             }
         }
         mesh.Attrs.Custom.push_back(std::move(attribute));
@@ -1657,6 +1695,12 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
     return {};
 }
 } // namespace
+
+std::optional<CustomAttribute> ShapeAttribute(const Primvar &pv) {
+    if (pv.Interpolation != "constant" || !TimeSamples(pv.Value).empty() || (pv.Indices && !TimeSamples(*pv.Indices).empty())) return {};
+    const auto fetched = FetchPrimvar(pv);
+    return fetched ? PointAttribute(*fetched, 1) : std::nullopt;
+}
 
 void PartitionInstances(PointInstancer &data) {
     for (auto &part : data.Points) part.Rows.clear();
@@ -1717,6 +1761,10 @@ std::expected<PointInstancer, std::string> SampleInstances(const Stage &stage, s
     const auto qf = full ? GetArray<Quatf>(prim, rotation, sample(rotation)) : std::nullopt;
     const auto qh = !full ? GetArray<Quath>(prim, rotation, sample(rotation)) : std::nullopt;
     const auto valid = [count](const auto &a) { return a && a->Elements.size() == count; };
+    for (const auto &pv : PrimvarsOf(PrimChain(stage, path))) {
+        if (const auto fetched = FetchPrimvar(pv, time))
+            if (auto a = PointAttribute(*fetched, uint32_t(count))) data.Attributes.push_back(std::move(*a));
+    }
     data.Placements.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         quat q{1, 0, 0, 0};
@@ -1751,14 +1799,7 @@ bool SamplePoints(const Stage &stage, std::string_view path, Time time, bool mot
 
 std::expected<SceneMesh, std::string> SampleMesh(const Stage &stage, std::string_view path, double time, bool motion, Time base) {
     Reader reader{.S = stage, .C = {.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"}, .Timing = {}, .Sample = time, .Base = base, .UseMotion = motion};
-    for (size_t end = 1; end < path.size();) {
-        end = path.find('/', end);
-        const auto p = PrimAt(stage, path.substr(0, end));
-        if (!p) return std::unexpected{"Missing prim"};
-        reader.Chain.push_back(*p);
-        if (end == path.npos) break;
-        ++end;
-    }
+    reader.Chain = PrimChain(stage, path);
     reader.Out.Nodes.emplace_back();
     if (reader.Chain.empty()) return std::unexpected{"Missing geometry prim"};
     const auto type = TypeName(reader.Chain.back());

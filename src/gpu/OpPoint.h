@@ -24,6 +24,8 @@ enum class OpElement : uint32_t {
     Face,
     Corners,
     Vertices,
+    Placement,
+    Constant,
 };
 struct OpAttributeRef {
     NamedAttributeRef Values DEFAULT();
@@ -50,7 +52,7 @@ struct OpPoint {
     float4 Tangent; // xyz and handedness
     float2 Texcoords[4]; // With V up
     float4 Color;
-    int Index; // The element's ordinal among its record's live elements of the domain
+    int Index; // Element ordinal for geometry programs or placement point handle at a surface hit
     float Frame, Time;
     uint Elements[3];
     float Weights[3];

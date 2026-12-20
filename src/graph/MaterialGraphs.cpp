@@ -22,11 +22,13 @@
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialPatterns.h"
+#include "render/ObjectGeometry.h"
 #include "render/Pipelines.h"
 #include "render/RenderChanges.h"
 #include "render/RenderStores.h"
 #include "render/SurfaceFields.h"
 #include "scene/Entity.h"
+#include "scene/Instance.h"
 #include "state/Registry.h"
 #include "timeline/Timeline.h"
 #include "usd/Kept.h"
@@ -58,12 +60,29 @@ struct MaterialGraphChanges {
 };
 
 namespace {
-// Match named attributes by name and storage type on the weighted domain.
-auto MaterialAttributes(const MeshStore &meshes, uint32_t id, ops::Domain domain, std::span<const ops::Attribute> attributes) {
-    return attributes | std::views::transform([&meshes, id, domain](const ops::Attribute &a) {
-               const auto found = meshes.FindAttribute(id, a.Name);
-               if (found == InvalidOffset || meshes.GetAttribute(found).Type != ops::StorageOf(a.Type)) return OpAttributeRef{};
-               return ops::AttributeRef(meshes, domain, found);
+struct AttributeSource {
+    uint32_t Mesh, Point;
+};
+
+// The surface wins, then the closest placement. Nested points are fixed within a drawing node.
+auto MaterialAttributes(const MeshStore &meshes, uint32_t id, ops::Domain domain, std::span<const ops::Attribute> attributes, std::span<const AttributeSource> sources = {}) {
+    return attributes | std::views::transform([&meshes, id, domain, sources](const ops::Attribute &a) {
+               const auto type = ops::StorageOf(a.Type);
+               const auto find = [&](uint32_t mesh) {
+                   const auto index = meshes.FindAttribute(mesh, a.Name);
+                   return index != InvalidOffset && meshes.GetAttribute(index).Type == type ? index : InvalidOffset;
+               };
+               auto ref = ops::AttributeRef(meshes, domain, find(id));
+               if (ref.Values.ValuesSlot != InvalidSlot) return ref;
+               for (const auto [mesh, point] : sources) {
+                   const auto index = find(mesh);
+                   if (index == InvalidOffset) continue;
+                   auto values = meshes.AttributeRef(index);
+                   if (point == InvalidOffset) return OpAttributeRef{values, OpElement::Placement};
+                   values.Offset += point;
+                   return OpAttributeRef{values, OpElement::Constant};
+               }
+               return ref;
            });
 }
 
@@ -812,52 +831,33 @@ void CompileMaterials(state::Registry &r, std::span<const state::Entity> materia
     for (auto material : materials) r.Resources.get<RenderChanges>().Materials.emplace(material);
 }
 
-// One table per drawn mesh plus the default table for missing meshes.
-SlotOffset AppendAttributes(mtl::Buffer &buffer, const MeshStore &meshes, std::span<const ops::Attribute> attributes, std::span<const uint32_t> drawn) {
-    if (attributes.empty()) return {};
-    const uint32_t first = buffer.Count<uint32_t>(), ids = drawn.empty() ? 0u : drawn.back() + 1u;
-    const uint32_t stride = uint32_t(attributes.size() * sizeof(OpAttributeRef) / sizeof(uint32_t));
-    const auto start = first + 2 + ids;
-    auto words = buffer.SetCount<uint32_t>(start + stride * (1u + uint32_t(drawn.size())));
-    words[first] = ids;
-    words[first + 1] = start;
-    auto offsets = words.subspan(first + 2, ids);
-    std::ranges::fill(offsets, InvalidOffset);
-    auto *table = reinterpret_cast<OpAttributeRef *>(words.data() + start);
-    std::fill_n(table, attributes.size(), OpAttributeRef{});
-    for (auto [i, id] : drawn | std::views::enumerate) {
-        offsets[id] = start + stride * uint32_t(i + 1);
-        std::ranges::copy(MaterialAttributes(meshes, id, ops::Domain::Surface, attributes), table + (i + 1) * attributes.size());
-    }
-    return {buffer.Slot, first};
+void ForEachPattern(const state::Registry &r, auto &&visit) {
+    const auto count = r.Resources.get<const MaterialPatterns>().Count;
+    const auto &value = r.Resources.get<const MaterialGraphChanges>().Value;
+    for (const auto [material, program, record] : ShadingRegistry(r).view<const MaterialProgram, const Material>().each())
+        if (program.Inputs && record.Index < count && (!value || record.Index)) visit(material, program, record.Index);
+    if (value) visit(value->Material, value->Program, 0u);
 }
 
-// Resolve named attributes on local meshes even with borrowed shading.
 bool WritePatterns(state::Registry &r) {
     auto &patterns = r.Resources.get<MaterialPatterns>();
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &m = ShadingRegistry(r);
     const auto value_slot = m.Resources.get<const GpuBuffers>().OpValues.Buffer.Slot;
     const auto programs = m.view<const MaterialProgram, const Material>();
-    const auto &value = r.Resources.get<const MaterialGraphChanges>().Value;
+    auto &changes = r.Resources.get<MaterialGraphChanges>();
+    const auto &value = changes.Value;
     // Preserve program-free records for frames using previous shading features.
     if (!patterns.Records && !value && std::ranges::none_of(programs, [&](state::Entity e) { return m.get<const MaterialProgram>(e).Inputs != 0; })) return false;
     const auto count = r.Resources.get<const MaterialRecords>().Count<PBRMaterial>();
     patterns.Count = count;
     patterns.Values.clear();
-    std::vector<uint32_t> drawn;
-    if ((value && !value->Program.Attributes.empty()) || std::ranges::any_of(programs, [&](state::Entity e) { return !m.get<const MaterialProgram>(e).Attributes.empty(); })) {
-        for (const auto e : r.view<const EvaluatedMesh>())
-            if (const auto id = DrawnStoreId(r, e)) drawn.push_back(*id);
-        for (const auto e : r.view<const MeshHandle>())
-            if (const auto id = DrawnStoreId(r, e)) drawn.push_back(*id);
-        SortUnique(drawn);
-    }
+    bool named = false;
     if (!patterns.Records) patterns.Records = std::make_unique<mtl::Buffer>(buffers.Ctx, 0);
     auto &records = *patterns.Records;
     std::ranges::fill(records.SetCount<MaterialPattern>(count), MaterialPattern{});
     const auto append = [&](const auto &v) { records.Update(BytesOf(v), records.UsedSize); };
-    const auto write = [&](state::Entity material, const MaterialProgram &program, uint32_t index) {
+    ForEachPattern(r, [&](state::Entity material, const MaterialProgram &program, uint32_t index) {
         const auto *block = m.try_get<const OpValueBlock>(material);
         MaterialPattern pattern{
             .Program = {.Index = program.Program.value_or(InvalidOffset), .Needs = program.Needs, .Values = {value_slot, (block ? block->Block.Offset : 0u) + program.Base}},
@@ -867,7 +867,7 @@ bool WritePatterns(state::Registry &r) {
         append(program.Surface);
         pattern.Program.Images = {records.Slot, records.Count<uint32_t>()};
         for (const auto &image : program.Images) append(DocumentImage(m, image).Texture);
-        pattern.Program.Attributes = AppendAttributes(records, r.Resources.get<const MeshStore>(), program.Attributes, drawn);
+        named |= !program.Attributes.empty();
         // Use texture slots for ray alpha tiles and omit slots for missing textures.
         pattern.Optics = program.Optics;
         if (program.Coverage.Index != InvalidOffset) {
@@ -886,11 +886,9 @@ bool WritePatterns(state::Registry &r) {
         }
         records.Update(BytesOf(pattern), index * sizeof(MaterialPattern));
         if (block) patterns.Values.push_back(block->Block);
-    };
-    for (const auto [material, program, record] : programs.each()) {
-        if (program.Inputs && record.Index < count) write(material, program, record.Index);
-    }
-    if (value) write(value->Material, value->Program, 0u);
+    });
+    patterns.AttributeStart = named ? records.Count<uint32_t>() : InvalidOffset;
+    if (named) changes.Meshes.emplace(state::Document);
     const auto hash = store::HashBytes(records.GetSpan<std::byte>());
     return std::exchange(patterns.Hash, hash) != hash;
 }
@@ -912,6 +910,26 @@ std::optional<std::vector<uint32_t>> WordValue(const state::Registry &r, const C
     if (constant && *constant) return std::vector<uint32_t>{(*constant)->Words.begin(), (*constant)->Words.begin() + mx::Words(type)};
     if (!op.Literals.contains(input)) return {};
     return std::vector<uint32_t>{std::from_range, LiteralWords(authored, plan.Nodes[n].Entity, input, type)};
+}
+
+// A direct read can vary between placements sharing one UV layout. A linked fallback still needs baking.
+std::optional<MaterialBake::PrimvarReader> PreviewPrimvar(const state::Registry &r, const SurfaceLinks &links, size_t output) {
+    const auto n = links.Outputs[output].first;
+    const auto decl = links.Layout.Nodes[n].Declaration;
+    if (!decl) return {};
+    const auto &d = mx::Libraries().Declarations[*decl];
+    if (d.Node != "geompropvalue") return {};
+    const auto type = d.Outputs.front().Type;
+    if (type != mx::Type::Float && type != mx::Type::Vector3 && type != mx::Type::Color3) return {};
+    if (mx::Words(type) != mx::Words(SurfaceInputType(links.Sockets[output]))) return {};
+    const auto &plan = links.Plan;
+    const auto &op = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity);
+    const auto socket = *InputSocket(*DefinitionOf(op.Node), "default");
+    if (plan.Inputs[plan.InputFirst[n] + socket].FromNode != NoNode) return {};
+    const auto name = TextOf(op, "geomprop", *decl);
+    if (name.empty()) return {};
+    auto words = WordValue(r, plan, n, "default", type);
+    return MaterialBake::PrimvarReader{std::string{name}, type, words ? mx::Value{std::move(*words)} : d.Inputs[mx::PortOf(d, "default")].Default};
 }
 
 // Only UV set zero is available on the unit square.
@@ -1271,7 +1289,13 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, SurfaceModel 
             // Flat exports can carry the diffuse and emission colors of a distribution graph.
             const auto input = source == detail::BsdfSocket ? PbrInput::BaseColor : source == detail::EdfSocket ? PbrInput::Emissive :
                                                                                                                   PbrInput(source);
-            if (preview && SurfaceInputName(input, target).empty()) continue;
+            if (preview) {
+                if (SurfaceInputName(input, target).empty()) continue;
+                if (auto read = PreviewPrimvar(r, links, o)) {
+                    bake.Primvars.emplace(std::pair{material, input}, std::move(*read));
+                    continue;
+                }
+            }
             auto graph = SurfaceGraph(r, links, nullptr, o);
             if (graph.Graph.Outputs.empty()) continue;
             const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Texel);
@@ -1305,7 +1329,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, SurfaceModel 
     SortUnique(mesh_entities);
     for (const auto mesh : mesh_entities) {
         const auto &record = meshes.Get(GetMesh(r, mesh).GetStoreId());
-        if (!record.TriangleCount) continue;
+        if (!record.TriangleCount && !(preview && record.PointData.Count)) continue;
         std::vector<uint32_t> indices{std::from_range, meshes.Arenas().PrimitiveMaterials.Get(record.PrimitiveMaterials)};
         SortUnique(indices);
         for (const auto index : indices) {
@@ -1314,7 +1338,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, SurfaceModel 
             if (!program || !program->Inputs) continue;
             auto [it, first] = bakings.try_emplace(material);
             if (first) compile(material, it->second);
-            if (!it->second.empty()) bake.Materials.push_back({material, mesh});
+            if (record.TriangleCount && !it->second.empty()) bake.Materials.push_back({material, mesh});
         }
     }
     ops::LinkCompiled(drivers);
@@ -1395,21 +1419,16 @@ void SettleMaterialGraphs(state::Registry &r) {
     // Reuse the owner's programs but resolve patterns against local meshes.
     if (!OwnsShading(r)) {
         const auto revision = ShadingRegistry(r).Resources.get<const MaterialGraphChanges>().Revision;
-        const bool meshes = !all_changes.Meshes.empty();
-        all_changes.Meshes.clear();
         changes.clear();
-        if (std::exchange(all_changes.Borrowed, revision) == revision && !meshes) return;
-        WritePatterns(r);
-        r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
+        if (std::exchange(all_changes.Borrowed, revision) != revision) {
+            WritePatterns(r);
+            r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
+        }
         return;
     }
-    // Invalidate named attribute tables on mesh changes.
-    const bool attributes = !all_changes.Meshes.empty() && std::ranges::any_of(r.view<const MaterialProgram>(), [&](state::Entity e) { return !r.get<const MaterialProgram>(e).Attributes.empty(); });
-    all_changes.Meshes.clear();
-    if (!changes.empty() || attributes || AnyChanged(r.Resources.get<const RenderChanges>().Materials)) ++all_changes.Revision;
-    if (changes.empty() && !attributes) return;
+    if (!changes.empty() || AnyChanged(r.Resources.get<const RenderChanges>().Materials)) ++all_changes.Revision;
+    if (changes.empty()) return;
     std::vector<state::Entity> materials;
-    bool patterns = r.Resources.get<const MaterialPatterns>().Records || !r.view<const MaterialProgram>().empty();
     std::set<state::Entity> subgraphs;
     for (const auto e : changes) {
         const auto *node = r.valid(e) ? r.try_get<const GraphNode>(e) : nullptr;
@@ -1437,10 +1456,82 @@ void SettleMaterialGraphs(state::Registry &r) {
     }
     SortUnique(materials);
     CompileMaterials(r, materials);
-    patterns |= !materials.empty() || attributes;
     changes.clear();
-    if (!patterns) return;
     if (WritePatterns(r)) r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
+}
+
+// Material reads determine which UVs to generate before cooking. Bind their attribute storage
+// once the cook has published its records and compaction has assigned the final instance slots.
+void SyncPatternAttributes(state::Registry &r, bool slots_changed) {
+    auto &changes = r.Resources.get<MaterialGraphChanges>();
+    if (changes.Meshes.empty() && !slots_changed) return;
+    changes.Meshes.clear();
+    auto &patterns = r.Resources.get<MaterialPatterns>();
+    const auto slots = patterns.AttributeStart;
+    if (slots == InvalidOffset) return;
+    auto &buffer = *patterns.Records;
+    // Every program shares this slot-to-row mapping. Row zero supplies missing values.
+    const auto &store = r.Resources.get<const MeshStore>();
+    const auto count = r.Resources.get<const GpuBuffers>().Instances.Owners.size();
+    const auto append = [&](size_t start, size_t bytes) {
+        buffer.SetUsedSize(start + bytes);
+        return buffer.GetMutableRange(start, bytes).data();
+    };
+    auto *bindings = reinterpret_cast<PatternBinding *>(append(slots * sizeof(uint32_t), count * sizeof(PatternBinding)));
+    struct Row {
+        uint32_t Mesh;
+        Range Sources{};
+    };
+    std::vector<Row> rows;
+    std::vector<AttributeSource> sources;
+    for (const auto [mesh, models] : r.view<const ModelsBuffer>().each()) {
+        if (!models.InstanceCount) continue;
+        const auto id = DrawnStoreId(r, mesh);
+        if (id) rows.emplace_back(*id);
+        std::fill_n(bindings + models.InstanceRange.Offset, models.InstanceCount, PatternBinding{id ? uint32_t(rows.size()) : 0u, 0u});
+    }
+    const auto bind = [&](const PlacedEntities &placed) {
+        const auto &block = r.BlockAt(placed.First);
+        for (uint32_t k = 0; k < placed.Nodes.size(); ++k) {
+            if (placed.Nodes[k].MeshEntity == state::Null) continue;
+            const auto *draw = r.try_get<const RenderInstance>(r.BlockEntity(block, k, 0));
+            if (!draw) continue;
+            auto *out = bindings + draw->BufferIndex;
+            if (!out->Row) continue;
+            const auto first = uint32_t(sources.size());
+            for (auto i = k; i != InvalidOffset; i = placed.Nodes[i].Placer) {
+                const auto &source = placed.Nodes[i];
+                if (source.At == InvalidOffset) continue;
+                const auto points = r.get<const ObjectGeometry>(source.Source).Entity;
+                if (r.get<const GraphPlacements>(points).SurfacePreview) continue;
+                const auto mesh = GetMesh(r, points);
+                if (mesh.VertexCount()) sources.push_back({mesh.GetStoreId(), source.At == OwnPlacement ? InvalidOffset : *mesh.VertexAt(source.At)});
+            }
+            if (sources.size() == first) continue;
+            rows.push_back({rows[out->Row - 1].Mesh, {first, uint32_t(sources.size()) - first}});
+            const auto row = uint32_t(rows.size());
+            const auto [mesh, point] = sources.back();
+            if (point == InvalidOffset) {
+                for (auto v : Mesh{store, mesh}.vertices()) *out++ = {row, *v};
+            } else std::fill_n(out, block.Count, PatternBinding{row, 0u});
+        }
+    };
+    if (!r.view<const GraphPlacements>().empty())
+        for (const auto &[_, placed] : r.view<const PlacedEntities>().each()) bind(placed);
+
+    ForEachPattern(r, [&](state::Entity, const MaterialProgram &program, uint32_t index) {
+        if (program.Attributes.empty()) return;
+        const auto width = uint32_t(program.Attributes.size());
+        const auto first = buffer.Append(width);
+        auto *out = reinterpret_cast<OpAttributeRef *>(append(buffer.UsedSize, (1u + rows.size()) * width * sizeof(OpAttributeRef)));
+        out = std::fill_n(out, width, OpAttributeRef{});
+        for (const auto &[mesh, range] : rows)
+            out = std::ranges::copy(MaterialAttributes(store, mesh, ops::Domain::Surface, program.Attributes, std::span{sources}.subspan(range.Offset, range.Count)), out).out;
+        auto &pattern = buffer.GetMutableSpan<MaterialPattern>({index, 1})[0];
+        pattern.Program.Attributes = {buffer.Slot, first};
+        pattern.BindingOffset = slots;
+    });
+    r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
 }
 
 void ResetPrograms(state::Registry &r) {
