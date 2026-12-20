@@ -1,4 +1,3 @@
-#include "ConnectivityRead.metal"
 #include "EditTransform.metal"
 #include "ElementWorkShared.metal"
 #include "OpCall.metal"

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "gpu/PbrFeature.h"
-#include "metal/Buffer.h"
 #include "render/RayTracingScene.h"
 #include "render/RenderTargets.h"
 #include "viewport/RenderView.h"

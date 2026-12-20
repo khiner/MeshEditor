@@ -1,13 +1,10 @@
 #pragma once
 
 #include "gpu/MorphTargetVertex.h"
-#include "gpu/Types.h"
 
 #include <algorithm>
 #include <cmath>
 #include <ranges>
-#include <span>
-#include <string>
 #include <vector>
 
 struct ShapeLayer {

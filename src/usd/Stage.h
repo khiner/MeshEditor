@@ -4,15 +4,9 @@
 
 #include "usd/StageApi.h"
 
-#include <array>
 #include <filesystem>
 #include <map>
-#include <memory>
-#include <optional>
 #include <ranges>
-#include <span>
-#include <string>
-#include <string_view>
 #include <vector>
 
 namespace usd {

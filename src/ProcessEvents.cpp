@@ -1,10 +1,6 @@
 #include "ProcessEvents.h"
-#include "action/Core.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
-#include "mesh/MeshComponents.h"
-#include "mesh/MeshCreate.h"
-#include "mesh/MeshPipelines.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/SelectedChains.h"
 #include "metal/Gpu.h"
@@ -12,9 +8,7 @@
 #include "render/RenderStores.h"
 #include "render/SceneUpdates.h"
 
-#include "Parallel.h"
 #include "Profile.h"
-#include "SortUnique.h"
 #include "TransformMath.h"
 #include "animation/AnimationChanges.h"
 #include "animation/Clips.h"
@@ -27,8 +21,6 @@
 #include "audio/SoundVertexChanges.h"
 #include "audio/SoundVertices.h"
 #include "editor/AudioIntegration.h"
-#include "gpu/LightRecord.h"
-#include "graph/Cook.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "mesh/MeshChanges.h"
@@ -41,12 +33,9 @@
 #include "render/ClusterLodRepair.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
-#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/MeshletBoundsRefit.h"
 #include "render/ObjectGeometry.h"
-#include "render/Pipelines.h"
-#include "render/RayTracingScene.h"
 #include "render/RenderChanges.h"
 #include "render/Textures.h"
 #include "scene/Instance.h"
@@ -58,7 +47,6 @@
 #include "selection/SelectionState.h"
 #include "timeline/Timeline.h"
 #include "viewport/FrameState.h"
-#include "viewport/GizmoDrag.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/ViewCameraOps.h"
@@ -66,8 +54,6 @@
 #include "viewport/ViewportChanges.h"
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportEvents.h"
-
-#include <format>
 
 using state::On;
 

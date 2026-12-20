@@ -11,7 +11,6 @@
 #include "viewport/Viewport.h"
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportEvents.h"
-#include "viewport/ViewportInteractionState.h"
 #include "viewport/ViewportScene.h"
 
 namespace snapshot::detail {

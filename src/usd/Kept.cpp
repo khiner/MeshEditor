@@ -1,9 +1,5 @@
 #include "usd/Kept.h"
-#include "usd/Geom.h"
-#include "usd/Physics.h"
 #include "usd/Scene.h"
-
-#include <algorithm>
 
 namespace usd {
 namespace {

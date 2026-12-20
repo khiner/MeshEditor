@@ -5,7 +5,6 @@
 #include "state/Entity.h"
 
 #include <set>
-#include <vector>
 
 // Resolve ownership against survivors after the frame's actions and release queued records and ranges together in the Settle pass.
 struct PendingObjectRemovals {

@@ -1,15 +1,9 @@
 #pragma once
 
-#include "Range.h"
 #include "gpu/MaterialPattern.h"
-#include "gpu/PbrFeature.h"
 #include "metal/Buffer.h"
 #include "metal/Program.h"
-#include "project/store/Hash.h"
 #include "render/RenderSchema.h"
-
-#include <memory>
-#include <unordered_map>
 
 struct GpuBuffers;
 struct PBRMaterial;

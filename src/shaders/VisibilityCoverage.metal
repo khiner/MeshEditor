@@ -1,5 +1,4 @@
 #pragma once
-#include "SceneUBO.metal"
 #include "TiledAlpha.h"
 #include "VisibilityDecode.metal"
 

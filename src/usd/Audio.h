@@ -6,11 +6,6 @@
 #include "audio/ModalModes.h"
 #include "usd/Geom.h"
 
-#include <optional>
-#include <span>
-#include <string>
-#include <vector>
-
 // Use one mesheditor: subnamespace per audio component and convert to MeshEditor units and axes.
 namespace usd {
 struct Scene;

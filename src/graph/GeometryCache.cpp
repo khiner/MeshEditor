@@ -3,21 +3,14 @@
 #include "action/Nodes.h"
 #include "animation/Clips.h"
 #include "graph/Cook.h"
-#include "mesh/Mesh.h"
 #include "project/Assets.h"
 #include "state/Registry.h"
 #include "timeline/Timeline.h"
 #include "usd/AnimationImport.h"
 #include "usd/SceneImport.h"
 
-#include <algorithm>
-#include <fcntl.h>
-#include <format>
 #include <numeric>
-#include <set>
-#include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 namespace graph {
 namespace {

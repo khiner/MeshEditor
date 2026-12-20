@@ -6,7 +6,6 @@
 #include "object/ObjectOps.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
-#include "selection/Selection.h"
 #include "selection/SelectionComponents.h"
 #include "timeline/Timeline.h"
 #include "viewport/GizmoDrag.h"
@@ -14,7 +13,6 @@
 #include "viewport/ViewportInteractionState.h"
 
 #include <format>
-#include <map>
 #include <unordered_set>
 
 namespace {

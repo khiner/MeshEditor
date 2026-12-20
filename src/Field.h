@@ -4,10 +4,6 @@
 #include "state/Slot.h"
 
 #include <algorithm>
-#include <array>
-#include <optional>
-#include <string_view>
-#include <type_traits>
 
 // A radian field displays in degrees.
 enum class FieldUnit : uint8_t { None,

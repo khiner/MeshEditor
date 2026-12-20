@@ -6,7 +6,6 @@
 #include "action/Updatable.h"
 #include "armature/ArmatureComponents.h"
 #include "scene/WorldTransform.h"
-#include "selection/Selection.h"
 
 namespace action {
 // Inherit enclosing bounds for fields without explicit limits.

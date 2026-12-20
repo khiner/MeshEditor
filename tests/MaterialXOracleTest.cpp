@@ -1,16 +1,12 @@
 #include "OpsFixture.h"
 #include "Parallel.h"
 #include "materialx/Flatten.h"
-#include "metal/AutoreleaseScope.h"
 #include "metal/MetalCpp.h"
-#include "metal/MslSource.h"
 #include "metal/PassChain.h"
 #include "ops/TextureGraph.h"
 
 #include <MaterialXFormat/Util.h>
 #include <MaterialXGenMsl/MslShaderGenerator.h>
-#include <MaterialXGenShader/HwShaderGenerator.h>
-#include <MaterialXGenShader/Shader.h>
 
 using namespace boost::ut;
 namespace ref = MaterialX;

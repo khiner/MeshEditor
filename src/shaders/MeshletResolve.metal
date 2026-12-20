@@ -1,7 +1,6 @@
 #pragma once
 #include "EditSelection.metal"
 #include "MeshletShared.metal"
-#include "TransformUtils.metal"
 #include "gpu/MeshletDrawPushConstants.h"
 #include "gpu/MeshletRouteState.h"
 #include "gpu/VisibleMeshlet.h"

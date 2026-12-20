@@ -7,7 +7,6 @@
 #include "object/ObjectOps.h"
 #include "project/Assets.h"
 #include "render/Image.h"
-#include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/Instance.h"

@@ -3,13 +3,7 @@
 #include "graph/GraphSchema.h"
 #include "numeric/uvec2.h"
 #include "state/DirtySet.h"
-#include "state/Entity.h"
 #include <algorithm>
-#include <compare>
-#include <optional>
-#include <string>
-#include <variant>
-#include <vector>
 
 namespace state {
 struct Registry;

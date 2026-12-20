@@ -9,8 +9,6 @@
 #include "metal/Dispatch.h"
 #include "state/Registry.h"
 
-#include <atomic>
-
 namespace {
 uint32_t ClampWords(uint64_t n) { return uint32_t(std::min<uint64_t>(n, UINT32_MAX)); }
 

@@ -2,14 +2,11 @@
 
 #include "usd/SceneImport.h"
 
-#include <algorithm>
 #include <atomic>
-#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <unistd.h>
-#include <vector>
 
 inline std::filesystem::path ShadersDir(const char *argv0) {
     return std::filesystem::weakly_canonical(std::filesystem::path{argv0}).parent_path() / "shaders";

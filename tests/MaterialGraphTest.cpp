@@ -1,20 +1,10 @@
-#include "File.h"
 #include "GraphFixture.h"
 #include "Paths.h"
-#include "action/Io.h"
 #include "gltf/SourceAssets.h"
-#include "gpu/PbrFeature.h"
 #include "graph/MaterialGraphs.h"
-#include "materialx/Library.h"
-#include "metal/AutoreleaseScope.h"
 #include "metal/MetalCpp.h"
-#include "metal/MslSource.h"
-#include "metal/PassChain.h"
-#include "render/GpuBuffers.h"
-#include "render/MaterialComponents.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
-#include "viewport/ViewportDisplay.h"
 
 using boost::ut::expect;
 

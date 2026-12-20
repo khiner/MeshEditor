@@ -3,11 +3,6 @@
 #include "physics/PhysicsTypes.h"
 #include "usd/Kept.h"
 
-#include <array>
-#include <optional>
-#include <string>
-#include <vector>
-
 // Convert UsdPhysics to the same component units and axes as KHR_physics_rigid_bodies.
 namespace usd {
 struct Scene;

@@ -6,21 +6,15 @@
 #include "RbpBody.h"
 #include "RbpShape.h"
 #include "Solver.h"
-#include "SortUnique.h"
 #include "TransformMath.h"
 #include "graph/Cook.h"
-#include "mesh/Mesh.h"
 #include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "mesh/Neighborhood.h"
-#include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
 #include "viewport/ViewportEvents.h"
-
-#include <map>
-#include <set>
 
 using state::On;
 

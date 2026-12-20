@@ -2,10 +2,6 @@
 #include "animation/Clips.h"
 #include "numeric/Affine64.h"
 #include "scene/SceneGraph.h"
-#include "scene/WorldTransform.h"
-#include "state/Registry.h"
-#include <cmath>
-#include <numbers>
 
 TransformKeys::TransformKeys(const AnimationClips *clips) {
     if (!clips) return;

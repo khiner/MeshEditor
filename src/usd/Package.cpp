@@ -1,6 +1,5 @@
 #include "usd/Package.h"
 
-#include <cstdint>
 #include <fcntl.h>
 #include <string>
 #include <sys/mman.h>

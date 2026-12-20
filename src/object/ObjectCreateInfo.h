@@ -1,7 +1,6 @@
 #pragma once
 
 #include "gpu/Transform.h"
-#include "state/Entity.h"
 
 #include <string>
 

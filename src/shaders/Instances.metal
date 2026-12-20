@@ -1,9 +1,6 @@
 #include "Bindless.metal"
-#include "TRSUtils.metal"
 #include "gpu/InstanceJob.h"
-#include "gpu/MeshElementBlock.h"
 #include "gpu/PointGeometry.h"
-#include "gpu/Vertex.h"
 
 kernel void InstanceTransforms(JOB_TABLE_ARGS(InstanceTransformsJob)) {
     JOB_TILE(pc);

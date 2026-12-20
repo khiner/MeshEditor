@@ -2,8 +2,6 @@
 #include "Bindless.metal"
 #include "gpu/AABB.h"
 
-#include "TRSUtils.metal"
-
 template<typename SetT>
 inline float4 MeshletPosition(const thread SceneT<SetT> &scene, DrawData draw, Affine world, uint vertex_id) {
     const float3 world_pos = TransformPoint(world, scene.GetLocalPosition(draw, vertex_id));

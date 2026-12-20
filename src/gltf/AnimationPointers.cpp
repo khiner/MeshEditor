@@ -1,6 +1,5 @@
 #include "gltf/AnimationPointers.h"
 
-#include "CameraTypes.h"
 #include "animation/Fields.h"
 #include "armature/ArmatureComponents.h"
 #include "gltf/MaterialTable.h"

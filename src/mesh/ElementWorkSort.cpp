@@ -5,8 +5,6 @@
 #include "mesh/MeshPipelines.h"
 #include "metal/Dispatch.h"
 
-#include <ranges>
-
 namespace {
 uint32_t TemporaryWords(uint32_t capacity) { return capacity + 16u * TileCount(capacity, TileElements) + 16u; }
 } // namespace

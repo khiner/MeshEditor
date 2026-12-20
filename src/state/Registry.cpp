@@ -1,9 +1,5 @@
 #include "state/Registry.h"
-#include "Range.h"
-#include "SortUnique.h"
 #include "state/Allocation.h"
-
-#include <algorithm>
 
 namespace state {
 namespace {

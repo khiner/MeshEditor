@@ -5,8 +5,6 @@
 #include <Metal/MTLSampler.hpp>
 #include <Metal/MTLTexture.hpp>
 #include <bit>
-#include <optional>
-#include <span>
 
 namespace mtl {
 namespace Format {

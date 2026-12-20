@@ -2,7 +2,6 @@
 
 #include "metal/Command.h"
 #include "metal/Image.h"
-#include "metal/MetalSchema.h"
 #include "metal/MslSource.h"
 
 #include <future>

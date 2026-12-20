@@ -5,7 +5,6 @@
 #include "scene/Instance.h"
 
 #include "Path.h"
-#include "SortUnique.h"
 #include "armature/ArmatureComponents.h"
 #include "assets/MaterialImport.h"
 #include "graph/ItemGraph.h"
@@ -14,10 +13,8 @@
 #include "object/PendingSync.h"
 #include "physics/PhysicsTypes.h"
 #include "render/GpuBufferOps.h"
-#include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
 #include "render/ObjectGeometry.h"
-#include "render/Textures.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
 #include "viewport/ViewportEvents.h"

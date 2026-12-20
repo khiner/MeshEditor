@@ -8,12 +8,10 @@
 #include "metal/Shader.h"
 
 #import <AVFoundation/AVFoundation.h>
-#import <VideoToolbox/VideoToolbox.h>
 
 #include <cmath>
 #include <deque>
 #include <fstream>
-#include <mutex>
 #include <print>
 #include <thread>
 

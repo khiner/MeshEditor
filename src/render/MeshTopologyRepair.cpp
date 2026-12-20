@@ -1,10 +1,8 @@
 #include "render/MeshTopologyRepair.h"
 #include "Profile.h"
-#include "SortUnique.h"
 #include "mesh/MeshTopologyEdit.h"
 #include "metal/Dispatch.h"
 #include "render/ClusterLodRepair.h"
-#include "render/ElementWorkOps.h"
 #include "render/GpuBufferOps.h"
 #include "render/GpuSceneState.h"
 #include "render/LodNodeEdit.h"
@@ -16,7 +14,6 @@
 #include "render/MeshletStorage.h"
 #include "render/SceneUpdates.h"
 #include "state/Registry.h"
-#include <map>
 
 namespace {
 void PushBlock(std::vector<uint32_t> &blocks, uint32_t handle, size_t first) {

@@ -1,8 +1,6 @@
 #include "mesh/ScratchPasses.h"
 #include "gpu/PointEdit.h"
 
-#include <ranges>
-
 Range TakeScratch(mtl::ComputeChain &chain, uint64_t words) {
     if (words > UINT32_MAX) throw std::length_error("GPU scratch exceeds its 32-bit address space.");
     return chain.Scratch.Allocate(uint32_t(words));

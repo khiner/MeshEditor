@@ -1,7 +1,6 @@
 #pragma once
 
 #include "animation/AnimationData.h"
-#include "gpu/Transform.h"
 
 #include <fastgltf/types.hpp>
 

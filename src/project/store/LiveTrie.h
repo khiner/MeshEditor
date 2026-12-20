@@ -3,7 +3,6 @@
 #include "project/store/Blob.h"
 #include "project/store/Manifest.h"
 
-#include <span>
 #include <unordered_map>
 #include <vector>
 

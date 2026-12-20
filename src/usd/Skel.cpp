@@ -3,9 +3,6 @@
 #include "Parallel.h"
 
 #include <format>
-#include <map>
-#include <ranges>
-#include <set>
 
 namespace usd {
 namespace {

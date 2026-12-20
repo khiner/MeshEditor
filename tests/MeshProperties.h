@@ -2,10 +2,6 @@
 
 #include "MeshWalk.h"
 
-#include <set>
-#include <span>
-#include <vector>
-
 namespace test {
 // Return signed volumes of edge-connected closed components ordered by lowest face.
 inline std::vector<double> ClosedComponentVolumes(const Mesh &mesh) {

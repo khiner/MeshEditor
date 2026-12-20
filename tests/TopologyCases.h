@@ -4,7 +4,6 @@
 #include "graph/Graph.h"
 #include "mesh/BeautifyFaces.h"
 #include "mesh/GeometryRefresh.h"
-#include "mesh/TopologyOperations.h"
 #include "state/Registry.h"
 
 namespace test {

@@ -1,13 +1,11 @@
 #pragma once
 
 #include "action/Emit.h"
-#include "gpu/Transform.h"
 #include "graph/BuiltinSubgraphs.h"
 #include "graph/InlineSelection.h"
 #include "graph/ItemGraph.h"
 #include "graph/PlacementEdit.h"
 #include "render/Image.h"
-#include "state/Entity.h"
 
 namespace mx {
 enum class Type : uint8_t;

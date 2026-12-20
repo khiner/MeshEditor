@@ -10,15 +10,12 @@
 #include "gpu/CubeFacePushConstants.h"
 #include "gpu/PrefilterPushConstants.h"
 #include "gpu/RayEnvironment.h"
-#include "image/ImageDecode.h"
 #include "materialx/Library.h"
-#include "metal/Command.h"
 #include "metal/MetalCpp.h"
 #include "metal/Mipmaps.h"
 #include "metal/PassChain.h"
 #include "numeric/VectorMath.h"
 #include "render/GpuBuffers.h"
-#include "render/GpuSceneState.h"
 #include "render/HdriRefs.h"
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
@@ -27,14 +24,8 @@
 
 #include "project/Assets.h"
 #include "state/Registry.h"
-#include <array>
 #include <basisu_transcoder.h>
-#include <bit>
-#include <cmath>
 #include <format>
-#include <mutex>
-#include <ranges>
-#include <variant>
 
 // UsdLuxBlackbodyTemperatureAsRgb (OpenUSD 26.11), adapted to D65 at 6500 K and unit luminance.
 vec3 SceneLight::Tint() const {

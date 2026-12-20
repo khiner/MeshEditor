@@ -1,10 +1,6 @@
 #include "GeometryFixture.h"
-#include "MeshProperties.h"
-#include "MeshWalk.h"
 #include "TopologyCases.h"
 #include "mesh/Primitives.h"
-#include "mesh/Subdivision.h"
-#include "mesh/TopologyOperations.h"
 #include "usd/Scene.h"
 
 #include <opensubdiv/far/primvarRefiner.h>

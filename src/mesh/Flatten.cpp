@@ -1,11 +1,8 @@
 #include "mesh/Flatten.h"
-#include "SortUnique.h"
 #include "mesh/AttributeFields.h"
-#include "mesh/Mesh.h"
 #include "mesh/MeshStore.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/SelectedChains.h"
-#include "metal/Dispatch.h"
 
 #include <unordered_set>
 

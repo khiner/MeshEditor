@@ -2,7 +2,6 @@
 #include "MorphDeform.metal"
 #include "gpu/SurfacePose.h"
 #include "SurfaceWeights.metal"
-#include "ArmatureDeform.metal"
 #include "TransformUtils.metal"
 #include "BoundsShared.metal"
 #include "VertexBounds.metal"

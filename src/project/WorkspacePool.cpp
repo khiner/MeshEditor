@@ -1,7 +1,6 @@
 #include "project/WorkspacePool.h"
 #include "snapshot/Workspace.h"
 #include "state/Registry.h"
-#include <algorithm>
 
 namespace project {
 WorkspacePool::WorkspacePool(state::Registry &r, const snapshot::SnapshotEntries &entries) : R(r), Entries(entries) {

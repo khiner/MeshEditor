@@ -4,7 +4,6 @@
 #include "armature/ArmatureSchema.h"
 #include "armature/BoneId.h"
 #include "gpu/Transform.h"
-#include "state/Entity.h"
 
 struct ArmatureObject {
     state::Entity Entity;

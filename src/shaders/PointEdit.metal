@@ -1,8 +1,6 @@
 #include "PointSpan.metal"
 #include "RadixSort.metal"
-#include "gpu/MeshElementBlock.h"
 #include "gpu/PointEdit.h"
-#include "gpu/Vertex.h"
 
 inline device uint *EditWords(device const BindlessSet &b, SlotOffset binding) {
     return BindlessBufferMutable(uint, b, binding.Slot) + binding.Offset;

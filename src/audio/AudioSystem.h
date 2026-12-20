@@ -2,8 +2,6 @@
 
 #include "AudioSamples.h"
 #include "AudioTypes.h"
-#include "audio/AudioSchema.h"
-#include "state/Entity.h"
 
 struct Recording {
     Recording(uint32_t frame_count) : Frames(frame_count) {}

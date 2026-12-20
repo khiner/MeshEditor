@@ -1,16 +1,13 @@
 #include "render/RenderStores.h"
 #include "animation/MorphWeights.h"
 #include "armature/ArmatureComponents.h"
-#include "mesh/MeshComponents.h"
 #include "mesh/MeshStores.h"
 #include "metal/Gpu.h"
 #include "object/PendingSync.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
 #include "render/Image.h"
-#include "render/MaterialComponents.h"
 #include "render/Textures.h"
-#include "state/Registry.h"
 #include "viewport/ViewportDisplay.h"
 
 bool OwnsShading(const state::Registry &r) { return !r.Resources.find<ShadingOwner>(); }

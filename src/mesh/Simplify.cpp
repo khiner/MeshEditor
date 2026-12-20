@@ -8,10 +8,6 @@
 #include "metal/Dispatch.h"
 #include "state/Registry.h"
 
-#include <bit>
-#include <cmath>
-#include <cstddef>
-
 namespace {
 // Exit remaining pass pairs immediately after an empty election.
 constexpr uint32_t ElectionPairs{16u};

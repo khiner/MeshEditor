@@ -5,12 +5,9 @@
 #include "gpu/Vertex.h"
 #include "graph/GraphSchema.h"
 #include "mesh/ElementView.h"
-#include "mesh/GeometrySelection.h"
 #include "mesh/NamedAttribute.h"
 
-#include <functional>
 #include <map>
-#include <optional>
 
 namespace state {
 struct Registry;

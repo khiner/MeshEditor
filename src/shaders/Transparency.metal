@@ -1,7 +1,5 @@
 #pragma once
-#include "Varyings.metal"
 #include "VisibilityDecode.metal"
-#include "gpu/BindlessBindings.h"
 #include "gpu/FragmentList.h"
 
 // Sort the nearest four surfaces by raster depth, with larger values closer to the camera.

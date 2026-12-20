@@ -8,7 +8,6 @@
 #include "mesh/MeshComponents.h"
 #include "render/GpuBuffers.h"
 #include "render/RenderChanges.h"
-#include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneChanges.h"
 

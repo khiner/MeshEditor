@@ -7,7 +7,6 @@
 #include "editor/AudioIntegration.h"
 #include "project/Assets.h"
 #include "render/ObjectGeometry.h"
-#include "scene/Entity.h"
 #include "scene/Instance.h"
 
 namespace action::audio {

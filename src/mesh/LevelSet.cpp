@@ -1,6 +1,5 @@
 #include "mesh/LevelSet.h"
 #include "mesh/MeshStore.h"
-#include <cmath>
 
 uint32_t Lattice::Count() const {
     return uint32_t(Size[0]) * uint32_t(Size[1]) * uint32_t(Size[2]) + uint32_t(Size[0] + 1) * uint32_t(Size[1] + 1) * uint32_t(Size[2] + 1);

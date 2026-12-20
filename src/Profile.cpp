@@ -4,9 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
-#include <mutex>
 #include <print>
-#include <span>
 
 namespace profile {
 namespace {

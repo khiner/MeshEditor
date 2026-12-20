@@ -1,6 +1,5 @@
 #include "mesh/PositionOperations.h"
 #include "Profile.h"
-#include "SortUnique.h"
 #include "TransformMath.h"
 #include "gpu/FaceAttributeEditPushConstants.h"
 #include "mesh/EdgeChains.h"
@@ -11,7 +10,6 @@
 #include "mesh/Neighborhood.h"
 #include "mesh/SnapSymmetry.h"
 #include "metal/Dispatch.h"
-#include "numeric/QuaternionMath.h"
 #include "render/ElementWorkOps.h"
 
 namespace {

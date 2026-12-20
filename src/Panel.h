@@ -3,8 +3,6 @@
 #include "action/Nodes.h"
 #include "viewport/ViewportSchema.h"
 
-#include <array>
-
 struct TabSelection {
     uint32_t Bar{}, Tab{};
     bool operator==(const TabSelection &) const = default;

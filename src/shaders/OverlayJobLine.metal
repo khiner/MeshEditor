@@ -2,7 +2,6 @@
 #include "BoxWire.metal"
 #include "LineQuad.metal"
 #include "ObjectExtrasTransform.metal"
-#include "SceneUBO.metal"
 #include "gpu/AABB.h"
 #include "gpu/OverlayDispatch.h"
 #include "gpu/OverlayJob.h"

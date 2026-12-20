@@ -8,9 +8,6 @@
 #include "project/Assets.h"
 #include "state/Registry.h"
 
-#include <format>
-#include <map>
-
 namespace usd {
 void ImportAudio(state::Registry &r, const Scene &scene, std::span<const state::Entity> objects, graph::MaterialImport &context) {
     // Store package members by value and external files by reference.

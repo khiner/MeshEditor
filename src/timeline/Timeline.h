@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Field.h"
-#include "state/Entity.h"
 #include "timeline/TimelineSchema.h"
 
 // Start-frame and frame-rate changes invalidate baked physics frames.

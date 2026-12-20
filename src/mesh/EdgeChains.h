@@ -4,8 +4,6 @@
 #include "Range.h"
 #include "gpu/VertexPositionEditPushConstants.h"
 
-#include <functional>
-
 struct Mesh;
 class LocalMesh;
 struct MeshStore;

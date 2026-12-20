@@ -4,7 +4,6 @@
 #include "mesh/NamedAttribute.h"
 
 #include <format>
-#include <string_view>
 
 struct MeshStore;
 

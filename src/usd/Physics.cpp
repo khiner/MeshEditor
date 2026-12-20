@@ -1,19 +1,7 @@
 #include "usd/Physics.h"
-#include "usd/Conversion.h"
-#include "usd/Geom.h"
-#include "usd/Kept.h"
 #include "usd/Scene.h"
 
 #include "TransformMath.h"
-#include "numeric/MatrixMath.h"
-#include "numeric/VectorMath.h"
-
-#include <algorithm>
-#include <cmath>
-#include <format>
-#include <map>
-#include <numbers>
-#include <set>
 
 namespace usd {
 namespace {

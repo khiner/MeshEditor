@@ -4,8 +4,6 @@
 #include "project/store/LiveTrie.h"
 #include "project/store/RecordPage.h"
 
-#include <zpp_bits.h>
-
 namespace store {
 // Call Write before changing externally owned records and Settle after all writes.
 struct Records {

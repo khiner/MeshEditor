@@ -3,9 +3,6 @@
 #include "graph/Graph.h"
 #include "metal/Mipmaps.h"
 
-#include <map>
-#include <memory>
-
 namespace graph {
 // Store mipmapped texels from the top row, with a zero-filled channel view and an opaque display view.
 struct ImageViews {

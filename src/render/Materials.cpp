@@ -1,13 +1,10 @@
 #include "gpu/MaterialPattern.h"
-#include "gpu/PbrFeature.h"
 #include "materialx/Surface.h"
 #include "mesh/MeshStore.h"
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialTextureSchema.h"
 #include "state/Registry.h"
-#include <bit>
-#include <cmath>
 #include <format>
 
 std::string_view SurfaceInputName(PbrInput input, SurfaceModel model) { return mx::SurfaceInputs[size_t(input)].Names[size_t(model)]; }

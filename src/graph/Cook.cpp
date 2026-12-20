@@ -1,8 +1,4 @@
 #include "graph/Cook.h"
-#include "ProcessEvents.h"
-#include "animation/AnimationData.h"
-#include "animation/Keying.h"
-#include "gpu/MeshTopologyJob.h"
 #include "graph/GeometryCache.h"
 #include "graph/OccurrenceImages.h"
 #include "graph/OpNodes.h"
@@ -12,10 +8,8 @@
 #include "timeline/Timeline.h"
 #include "viewport/InteractionComponents.h"
 
-#include "SortUnique.h"
 #include "TransformMath.h"
 #include "Variant.h"
-#include "action/Core.h"
 #include "gpu/ElementRepairJob.h"
 #include "gpu/InstanceJob.h"
 #include "mesh/AttributeFields.h"
@@ -26,7 +20,6 @@
 #include "mesh/MeshChanges.h"
 #include "mesh/MeshClone.h"
 #include "mesh/MeshComponents.h"
-#include "mesh/MeshCreate.h"
 #include "mesh/MeshTopologyEdit.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/NormalDeriveGpu.h"
@@ -37,11 +30,8 @@
 #include "mesh/SharpnessOperations.h"
 #include "mesh/Simplify.h"
 #include "mesh/Unsubdivide.h"
-#include "object/ObjectOps.h"
 #include "object/PendingSync.h"
 #include "ops/Evaluate.h"
-#include "physics/PhysicsTypes.h"
-#include "render/ElementWorkOps.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
 #include "render/MaterialComponents.h"
@@ -51,17 +41,13 @@
 #include "render/Pipelines.h"
 #include "render/RenderChanges.h"
 #include "render/SceneUpdates.h"
-#include "render/Textures.h"
 #include "scene/SceneChanges.h"
 #include "scene/SceneGraph.h"
-#include "scene/SceneGraphOps.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionGpu.h"
 #include "viewport/FrameState.h"
 #include "viewport/Viewport.h"
 #include "viewport/ViewportEvents.h"
-
-#include <format>
 
 using state::On;
 

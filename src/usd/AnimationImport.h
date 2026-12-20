@@ -1,6 +1,5 @@
 #pragma once
 
-#include "animation/AnimationData.h"
 #include "mesh/MeshCreate.h"
 #include "object/ObjectCreateInfo.h"
 #include "usd/Scene.h"

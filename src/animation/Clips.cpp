@@ -2,7 +2,6 @@
 #include "TransformMath.h"
 
 #include "animation/Fields.h"
-#include "scene/Entity.h"
 #include "state/Registry.h"
 
 #include <set>

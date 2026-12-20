@@ -6,7 +6,6 @@
 #include "mesh/MeshStore.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
-#include "selection/Selection.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionGpu.h"
 #include "viewport/InteractionComponents.h"

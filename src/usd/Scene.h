@@ -1,24 +1,16 @@
 #pragma once
 
 #include "CameraTypes.h"
-#include "gpu/Transform.h"
-#include "gpu/Types.h"
 #include "gpu/Vertex.h"
 #include "mesh/MeshAttributes.h"
 #include "mesh/MeshData.h"
 #include "mesh/Subdivision.h"
 #include "render/LightComponents.h"
-#include "scene/TransformStack.h"
 #include "scene/VariantSet.h"
 #include "usd/Audio.h"
-#include "usd/Geom.h"
-#include "usd/Kept.h"
 #include "usd/Physics.h"
 #include "usd/Skel.h"
 #include "usd/Variants.h"
-
-#include <expected>
-#include <variant>
 
 // For meter scale and Y-up rotation combined as C, import transforms as C M C⁻¹ and points as C p.
 namespace usd {

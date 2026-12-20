@@ -4,7 +4,6 @@
 #include "state/Slot.h"
 
 #include <bit>
-#include <cassert>
 #include <vector>
 
 namespace state {

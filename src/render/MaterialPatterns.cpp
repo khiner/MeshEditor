@@ -1,6 +1,4 @@
 #include "render/MaterialPatterns.h"
-#include "gpu/MeshAttributeBit.h"
-#include "mesh/MeshStore.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"

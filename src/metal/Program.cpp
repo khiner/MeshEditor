@@ -5,7 +5,6 @@
 #include "metal/MetalCpp.h"
 
 #include <format>
-#include <thread>
 
 namespace mtl {
 namespace {

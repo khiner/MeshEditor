@@ -1,7 +1,6 @@
 #pragma METAL fp math_mode(relaxed)
 #pragma once
 #include "PbrLighting.h"
-#include "RayEnvironmentSampling.h"
 #include "RayPatternHits.h"
 #include "RayReuse.h"
 #include "RayWork.h"

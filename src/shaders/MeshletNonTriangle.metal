@@ -2,7 +2,6 @@
 #include "LineQuad.metal"
 #include "MeshletResolve.metal"
 #include "PointSurface.metal"
-#include "SceneUBO.metal"
 
 inline float2 PointQuadCorner(uint corner) {
     return float2((corner & 2u) != 0u ? 1.0f : -1.0f, (corner & 1u) != 0u ? -1.0f : 1.0f);

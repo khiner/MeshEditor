@@ -6,7 +6,6 @@
 using PartitionSides = uint4;
 #else
 #include <array>
-#include <cstdint>
 using PartitionSides = std::array<uint32_t, 4>;
 #endif
 

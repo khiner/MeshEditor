@@ -1,12 +1,8 @@
-#include "File.h"
 #include "GraphFixture.h"
 #include "animation/Fields.h"
 #include "gltf/GltfScene.h"
-#include "image/ImageDecode.h"
 #include "image/ImageEncode.h"
 #include "render/MaterialComponents.h"
-
-#include <cmath>
 
 namespace {
 namespace fs = std::filesystem;

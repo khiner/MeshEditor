@@ -15,7 +15,6 @@
 #include "gpu/MeshRecord.h"
 #include "gpu/MeshletRecord.h"
 #include "gpu/MeshletSpatialNode.h"
-#include "gpu/MorphTargetVertex.h"
 #include "gpu/PrimitiveRecord.h"
 #include "gpu/SelectionUpdatePushConstants.h"
 #include "mesh/CornerNormalView.h"
@@ -26,10 +25,6 @@
 #include "mesh/SelectionView.h"
 #include "mesh/VertexFanStore.h"
 #include "project/store/LiveTrie.h"
-
-#include <expected>
-#include <mutex>
-#include <set>
 
 namespace mtl {
 struct ComputeChain;

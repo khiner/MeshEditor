@@ -1,9 +1,6 @@
 #pragma once
 
-#include "gpu/Transform.h"
-#include "scene/SceneSchema.h"
 #include "scene/TransformStack.h"
-#include "state/Entity.h"
 
 // Use WorldTransform only without an instance slot.
 // UMA slots store world transforms except armature part slots, which store display transforms.

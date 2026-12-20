@@ -1,7 +1,6 @@
 #pragma once
 #include "BoneUtils.metal"
 #include "MeshletResolve.metal"
-#include "ScreenSpace.metal"
 #include "Varyings.metal"
 
 inline BoneSolidVaryings BoneSolidMeshVertexAt(const thread Scene &scene, DrawData draw, uint vertex_id) {

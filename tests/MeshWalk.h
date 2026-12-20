@@ -1,9 +1,6 @@
 #pragma once
 
-#include "mesh/Mesh.h"
 #include "mesh/MeshStore.h"
-
-#include <ranges>
 
 namespace test {
 inline Mesh::VH ToVertex(const Mesh &mesh, Mesh::HH h) {

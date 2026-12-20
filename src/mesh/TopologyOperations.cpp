@@ -1,5 +1,4 @@
 #include "mesh/TopologyOperations.h"
-#include "SortUnique.h"
 #include "gpu/ConvexHull.h"
 #include "gpu/PartitionDivisions.h"
 #include "mesh/AttributeFields.h"
@@ -14,9 +13,7 @@
 #include "metal/Dispatch.h"
 #include "numeric/MatrixMath.h"
 #include "state/Registry.h"
-#include <format>
 #include <map>
-#include <set>
 
 namespace {
 bool FiniteMatrix(const auto &value, uint32_t size) {

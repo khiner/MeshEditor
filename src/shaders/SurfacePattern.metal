@@ -1,6 +1,5 @@
 // Match lit-pass relaxed math for surface decoding while preserving Inf and NaN behavior.
 #pragma METAL fp math_mode(relaxed)
-#include "OpCall.metal"
 #include "RayPatternHits.h"
 #include "gpu/FragmentList.h"
 

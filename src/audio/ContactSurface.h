@@ -2,8 +2,6 @@
 #include "audio/AudioSchema.h"
 #include "state/Entity.h"
 
-#include <array>
-#include <optional>
 #include <vector>
 
 // Tangent-space normal map giving a surface's mesoscale structure, mirroring glTF's normalTextureInfo.

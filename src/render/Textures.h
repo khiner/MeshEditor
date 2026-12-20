@@ -5,11 +5,7 @@
 #include "metal/Image.h"
 #include "render/LightComponents.h"
 
-#include "state/Entity.h"
-#include <expected>
 #include <filesystem>
-#include <map>
-#include <optional>
 
 namespace mtl {
 struct BindlessSet;

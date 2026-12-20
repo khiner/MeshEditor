@@ -1,6 +1,5 @@
 #pragma once
 
-#include "gpu/InteractionMode.h"
 #include "gpu/SurfaceInputs.h"
 #include "graph/InlineSelection.h"
 #include "graph/ItemGraph.h"
@@ -10,16 +9,11 @@
 #include "action/Mesh.h"
 #include "gpu/Transform.h"
 #include "graph/BuiltinSubgraphs.h"
-#include "graph/GraphSchema.h"
 #include "graph/NumericValue.h"
-#include "mesh/MeshTopology.h"
 #include "mesh/Minkowski.h"
-#include "mesh/NamedAttribute.h"
 #include "mesh/PrimitiveType.h"
 #include "project/store/Hash.h"
 #include "render/Image.h"
-
-#include <map>
 
 namespace mx {
 enum class Type : uint8_t;

@@ -8,8 +8,6 @@
 
 #include "meshoptimizer.h"
 
-#include <atomic>
-
 namespace {
 constexpr size_t PartitionSize{ClusterLodPartitionSize};
 constexpr float SimplifyRatio{0.5f};

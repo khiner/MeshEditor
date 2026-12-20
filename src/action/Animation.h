@@ -1,7 +1,6 @@
 #pragma once
 
 #include "action/Core.h"
-#include "action/Emit.h"
 #include "animation/AnimationData.h"
 
 namespace action::animation {

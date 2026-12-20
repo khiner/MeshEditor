@@ -3,7 +3,6 @@
 #include "mesh/GeometrySelection.h"
 #include "mesh/MeshClosure.h"
 #include <functional>
-#include <optional>
 
 struct SharpnessOperationTarget {
     uint32_t StoreId;

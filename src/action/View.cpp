@@ -1,6 +1,5 @@
 #include "action/View.h"
 #include "Camera.h"
-#include "Field.h"
 #include "MoveTo.h"
 #include "TransformMath.h"
 #include "Variant.h"
@@ -25,7 +24,6 @@
 #include "viewport/InteractionComponents.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportEvents.h"
-#include "viewport/ViewportInteractionState.h"
 #include "viewport/ViewportOps.h"
 #include "viewport/ViewportScene.h"
 

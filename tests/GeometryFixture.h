@@ -8,7 +8,6 @@
 #include "state/Registry.h"
 
 #include <boost/ut.hpp>
-#include <print>
 
 struct GeometryFixture {
     NS::SharedPtr<NS::AutoreleasePool> Pool{NS::TransferPtr(NS::AutoreleasePool::alloc()->init())};

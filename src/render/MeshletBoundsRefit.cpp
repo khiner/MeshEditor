@@ -1,6 +1,5 @@
 #include "render/MeshletBoundsRefit.h"
 #include "Profile.h"
-#include "SortUnique.h"
 #include "gpu/MeshletBoundsJob.h"
 #include "mesh/MeshPipelines.h"
 #include "metal/Dispatch.h"

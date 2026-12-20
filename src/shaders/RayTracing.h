@@ -3,12 +3,7 @@
 #include "RayHistory.h"
 #include "SurfacePoint.metal"
 #include "TiledAlpha.h"
-#include "VisibilityDecode.metal"
-#include "gpu/Hash.h"
 #include "gpu/PbrFeature.h"
-#include "gpu/RayEnvironment.h"
-#include "gpu/RayTracingRecord.h"
-#include <metal_raytracing>
 using namespace raytracing;
 
 // Select 0, 1 or 4 coordinate sets by Textures and UvSets and use 4 for unspecialized pipelines.

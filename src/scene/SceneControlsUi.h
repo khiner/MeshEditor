@@ -2,9 +2,6 @@
 
 #include "state/Entity.h"
 
-#include <memory>
-#include <string>
-
 struct ObjectCreateInfo;
 void DrawLightMenu(std::unique_ptr<ObjectCreateInfo>);
 void DrawLightColorSpace(state::Entity, const std::string &);

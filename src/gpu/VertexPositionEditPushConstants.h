@@ -1,7 +1,5 @@
 #pragma once
 
-#include "gpu/ConnectivityRef.h"
-#include "gpu/ElementWork.h"
 #include "gpu/MorphTargetVertex.h"
 #include "gpu/OpDriver.h"
 #include "gpu/Transform.h"

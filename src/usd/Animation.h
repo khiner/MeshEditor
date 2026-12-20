@@ -2,9 +2,6 @@
 
 #include "usd/Stage.h"
 
-#include <span>
-#include <vector>
-
 namespace usd {
 // Components per key
 enum class ChannelField : uint8_t {

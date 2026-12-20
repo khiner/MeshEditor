@@ -6,7 +6,6 @@
 #include "gpu/SurfacePose.h"
 #include "mesh/GeometrySelection.h"
 #include <functional>
-#include <optional>
 
 // Create missing Boolean output attributes on the destination domain.
 struct TopologyOutput {

@@ -2,10 +2,6 @@
 
 #include "action/Emit.h"
 #include "gpu/Transform.h"
-#include "numeric/quat.h"
-#include "numeric/vec3.h"
-
-#include "state/Entity.h"
 
 #include <span>
 

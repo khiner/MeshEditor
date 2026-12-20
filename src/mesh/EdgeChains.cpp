@@ -1,6 +1,5 @@
 #include "mesh/EdgeChains.h"
 #include "mesh/EdgeKey.h"
-#include "mesh/Mesh.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/SelectedChains.h"
 

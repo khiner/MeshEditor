@@ -6,7 +6,6 @@
 
 #include "Range.h"
 #include "gpu/OpPoint.h"
-#include "gpu/SlotOffset.h"
 
 struct MeshPipelines;
 struct MeshStore;

@@ -7,7 +7,6 @@
 #include "metal/Command.h"
 
 #include "state/Entity.h"
-#include <span>
 
 namespace mtl {
 struct BindlessSet;

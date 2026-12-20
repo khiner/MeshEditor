@@ -1,5 +1,4 @@
 #include "mesh/SharpnessOperations.h"
-#include "SortUnique.h"
 #include "gpu/EditSharpnessJob.h"
 #include "mesh/CornerClassBatch.h"
 #include "mesh/ElementMembershipWork.h"
@@ -8,9 +7,6 @@
 #include "mesh/Neighborhood.h"
 #include "mesh/NormalDeriveGpu.h"
 #include "state/Registry.h"
-
-#include <cstring>
-#include <ranges>
 
 namespace {
 struct SharedClasses {

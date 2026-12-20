@@ -2,8 +2,6 @@
 
 #include "scene/TransformStack.h"
 
-#include <span>
-
 namespace animation {
 std::optional<Transform> EvaluatePose(const Transform *, std::span<const AnimationChannel>, double seconds, const UnkeyedPose * = nullptr);
 

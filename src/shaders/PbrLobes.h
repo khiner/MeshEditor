@@ -2,7 +2,6 @@
 #include "AreaLight.h"
 #include "EeveeDiffuse.h"
 #include "EeveeGlass.h"
-#include "MaterialX.h"
 #include "ibl.metal"
 
 // Define BSDF × cosine, directional albedo, prefiltered environment, area-light transform, sample and probability per lobe.

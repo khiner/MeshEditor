@@ -1,6 +1,5 @@
 #pragma once
 #include "Range.h"
-#include <vector>
 
 // Elements one threadgroup covers outside the scan passes, matching the shaders' ScanTileSize.
 constexpr uint32_t TileElements{256};

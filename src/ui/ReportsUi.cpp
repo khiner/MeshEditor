@@ -3,12 +3,9 @@
 #include "state/Registry.h"
 #include "ui/StatusColors.h"
 
-#include "imgui.h"
 #include "imgui_internal.h"
 
-#include <algorithm>
 #include <format>
-#include <ranges>
 
 using namespace ImGui;
 

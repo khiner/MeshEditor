@@ -1,6 +1,5 @@
 #pragma once
 #include "state/Entity.h"
-#include <optional>
 #include <span>
 #include <vector>
 

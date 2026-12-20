@@ -6,26 +6,19 @@
 #include "armature/ArmatureComponents.h"
 #include "audio/AudioSamples.h"
 #include "audio/ModalEigenSummary.h"
-#include "audio/ModalModes.h"
 #include "gltf/GltfScene.h"
 #include "graph/GeometryCache.h"
-#include "graph/Graph.h"
 #include "graph/NodeTheme.h"
 #include "mesh/MeshComponents.h"
-#include "mesh/TetBuffers.h"
-#include "numeric/Serialize.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "render/Textures.h"
-#include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
 #include "snapshot/SnapshotRoles.h"
 #include "timeline/TimelineTheme.h"
 #include "ui/InterfaceTheme.h"
-#include "usd/Kept.h"
-#include "usd/UsdSchema.h"
 #include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/ViewCameraSerialize.h"
@@ -33,10 +26,6 @@
 #include "viewport/ViewportScene.h"
 
 #include <boost/ut.hpp>
-
-#include <zpp_bits.h>
-
-#include <filesystem>
 
 using namespace action;
 

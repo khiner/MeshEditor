@@ -1,6 +1,5 @@
 #include "mesh/Neighborhood.h"
 
-#include "SortUnique.h"
 #include "gpu/NeighborhoodPushConstants.h"
 #include "mesh/EdgeKey.h"
 #include "mesh/MeshStore.h"

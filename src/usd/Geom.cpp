@@ -1,12 +1,7 @@
 #include "usd/Geom.h"
 #include "usd/Kept.h"
 
-#include <algorithm>
-#include <cctype>
-#include <cstring>
 #include <format>
-#include <map>
-#include <ranges>
 
 namespace usd {
 namespace {

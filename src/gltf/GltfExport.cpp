@@ -1,7 +1,6 @@
 #include "GltfConvert.h"
 #include "GltfScene.h"
 #include "MaterialTable.h"
-#include "SortUnique.h"
 #include "TransformExport.h"
 #include "project/Assets.h"
 #include "render/LightComponents.h"
@@ -26,7 +25,6 @@
 #include "gltf/AnimationPointers.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
-#include "image/ImageDecode.h"
 #include "image/ImageEncode.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshPipelines.h"
@@ -34,13 +32,10 @@
 #include "mesh/Neighborhood.h"
 #include "numeric/FastGltf.h"
 #include "render/GpuBuffers.h"
-#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "render/SceneUpdates.h"
-#include "scene/Entity.h"
 #include "scene/SceneGraph.h"
-#include "selection/Selection.h"
 
 #include <fastgltf/base64.hpp>
 #include <fastgltf/core.hpp>

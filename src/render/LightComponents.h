@@ -3,15 +3,10 @@
 #include "Field.h"
 #include "gpu/LightType.h"
 #include "render/RenderSchema.h"
-#include "state/Entity.h"
 
-#include <algorithm>
-#include <array>
 #include <cmath>
-#include <functional>
 #include <map>
 #include <numbers>
-#include <optional>
 #include <variant>
 #include <vector>
 

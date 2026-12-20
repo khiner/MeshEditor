@@ -3,7 +3,6 @@
 #include <filesystem>
 #include <functional>
 #include <span>
-#include <string>
 
 // Present a native macOS file dialog and run its completion callback asynchronously on the main thread.
 namespace FileDialog {

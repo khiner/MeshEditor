@@ -3,13 +3,10 @@
 #include "materialx/Xml.h"
 
 #include <array>
-#include <expected>
 #include <filesystem>
 #include <map>
-#include <optional>
 #include <span>
 #include <variant>
-#include <vector>
 
 namespace mx {
 enum class Type : uint8_t {

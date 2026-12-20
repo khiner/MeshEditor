@@ -4,10 +4,8 @@
 #include "gpu/DebugChannel.h"
 #include "gpu/InteractionMode.h"
 
-#include "state/Entity.h"
 #include "viewport/ViewportSchema.h"
 
-#include <algorithm>
 #include <string>
 
 enum class ViewportShadingMode : uint8_t {

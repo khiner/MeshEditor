@@ -2,8 +2,6 @@
 #include "metal/AutoreleaseScope.h"
 #include "metal/ImGuiTexture.h"
 
-#include "metal/MetalCpp.h"
-
 namespace mtl {
 namespace {
 constexpr uint32_t VertexBinding{0u}, ProjectionBinding{1u}, ImageBinding{0u}, SamplerBinding{0u};

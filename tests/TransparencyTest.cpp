@@ -6,7 +6,6 @@
 #include "metal/MslSource.h"
 #include "metal/RenderTarget.h"
 
-#include <algorithm>
 #include <print>
 #include <random>
 

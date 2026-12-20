@@ -1,8 +1,6 @@
 #include "metal/Mipmaps.h"
 #include "metal/AutoreleaseScope.h"
 
-#include "metal/MetalCpp.h"
-
 namespace mtl {
 MipChain CreateMipChain(const Texture &texture) {
     const AutoreleaseScope pool;

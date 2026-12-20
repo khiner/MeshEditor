@@ -2,12 +2,8 @@
 
 #include "Range.h"
 #include "metal/Image.h"
-#include "numeric/uvec2.h"
 #include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
-
-#include <memory>
-#include <optional>
 
 // Render one document material in a separate registry matching Blender's preview scene.
 // Create the registry on first preview.

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "CameraTypes.h"
 #include "mesh/PrimitiveType.h"
 #include "object/ObjectCreateInfo.h"
 #include "render/LightComponents.h"

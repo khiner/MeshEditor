@@ -1,8 +1,5 @@
 #pragma once
-#include "metal/Buffer.h"
 #include "metal/PassChain.h"
-#include <memory>
-#include <vector>
 
 namespace state {
 struct Registry;

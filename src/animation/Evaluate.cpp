@@ -1,9 +1,7 @@
 #include "animation/Evaluate.h"
 
-#include "TransformMath.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
-#include "scene/Entity.h"
 #include "scene/SceneChanges.h"
 #include "state/Registry.h"
 

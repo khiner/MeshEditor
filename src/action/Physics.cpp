@@ -1,5 +1,4 @@
 #include "action/Physics.h"
-#include "TypeList.h"
 
 #include "action/ScopeResolve.h"
 #include "gpu/Transform.h"

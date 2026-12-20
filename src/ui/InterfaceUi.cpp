@@ -1,6 +1,5 @@
 #include "ui/InterfaceUi.h"
 #include "action/View.h"
-#include "render/SvgResource.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceTheme.h"
 #include "viewport/ViewportIcons.h"

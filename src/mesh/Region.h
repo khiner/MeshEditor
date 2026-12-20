@@ -3,7 +3,6 @@
 #include "mesh/MeshData.h"
 #include "numeric/VectorMath.h"
 #include <functional>
-#include <optional>
 
 namespace mtl {
 struct ComputeChain;

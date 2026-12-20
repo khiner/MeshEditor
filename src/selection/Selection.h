@@ -1,7 +1,6 @@
 #pragma once
 
 #include "gpu/Element.h"
-#include "numeric/vec3.h"
 #include "selection/BoneSelection.h"
 
 #include "state/Entity.h"

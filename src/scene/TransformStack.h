@@ -2,8 +2,6 @@
 #include "animation/AnimationData.h"
 #include "gpu/Transform.h"
 #include "scene/SceneSchema.h"
-#include "state/Entity.h"
-#include <span>
 
 enum class OpKind : uint8_t {
     Translate,

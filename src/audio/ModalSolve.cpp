@@ -1,8 +1,6 @@
 #include "ModalSolve.h"
 #include "numeric/VectorMath.h"
 
-#include <algorithm>
-
 namespace {
 ModalModes Extend(fastfem::ModalModes modes) {
     ModalModes result;

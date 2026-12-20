@@ -1,7 +1,6 @@
 #pragma once
 #include "mesh/PoseAttributeView.h"
 #include "render/AttributeArena.h"
-#include "state/Entity.h"
 #include <unordered_set>
 
 // Typed payloads share one node arena and one value arena per attribute.

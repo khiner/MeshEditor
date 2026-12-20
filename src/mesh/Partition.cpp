@@ -1,6 +1,5 @@
 #include "mesh/Partition.h"
 #include "numeric/VectorMath.h"
-#include <cmath>
 
 namespace {
 using ivec4 = std::array<int32_t, 4>;

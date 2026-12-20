@@ -1,5 +1,4 @@
 #include "graph/MaterialGraphs.h"
-#include "SortUnique.h"
 #include "Variant.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
@@ -8,18 +7,11 @@
 #include "graph/OpNodes.h"
 #include "materialx/Flatten.h"
 #include "materialx/Surface.h"
-#include "mesh/Mesh.h"
-#include "mesh/MeshComponents.h"
-#include "mesh/MeshStore.h"
 #include "mesh/ScratchPasses.h"
-#include "metal/Dispatch.h"
-#include "metal/Gpu.h"
 #include "ops/Evaluate.h"
 #include "ops/TextureGraph.h"
 #include "project/Assets.h"
 #include "render/GpuBufferOps.h"
-#include "render/GpuBuffers.h"
-#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialPatterns.h"
 #include "render/ObjectGeometry.h"
@@ -27,14 +19,9 @@
 #include "render/RenderChanges.h"
 #include "render/RenderStores.h"
 #include "render/SurfaceFields.h"
-#include "scene/Entity.h"
 #include "scene/Instance.h"
-#include "state/Registry.h"
 #include "timeline/Timeline.h"
 #include "usd/Kept.h"
-#include "viewport/ViewportEvents.h"
-
-#include <format>
 
 namespace graph {
 // Invalidate previews on changes to graphs, material records, textures, mesh attributes or assignments.

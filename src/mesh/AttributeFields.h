@@ -1,11 +1,8 @@
 #pragma once
 #include "gpu/AttributeField.h"
 
-#include <cstdint>
 #include <functional>
-#include <optional>
 #include <span>
-#include <string_view>
 #include <vector>
 
 namespace state {

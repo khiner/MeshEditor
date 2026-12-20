@@ -1,10 +1,7 @@
 #include "mesh/BeautifyFaces.h"
 #include "Profile.h"
 #include "gpu/BeautifyJob.h"
-#include "mesh/Mesh.h"
-#include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
-#include "mesh/ScratchChunks.h"
 #include "mesh/ScratchPasses.h"
 #include "state/Registry.h"
 

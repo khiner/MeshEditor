@@ -1,6 +1,5 @@
 #pragma once
 
-#include "gpu/PbrFeature.h"
 #include "selection/Selection.h"
 struct GpuBuffers;
 namespace mtl {

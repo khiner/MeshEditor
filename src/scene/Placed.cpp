@@ -2,7 +2,6 @@
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
 #include "render/ObjectGeometry.h"
-#include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "usd/Kept.h"

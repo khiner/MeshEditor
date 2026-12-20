@@ -1,5 +1,4 @@
 #include "snapshot/SnapshotRegistration.h"
-#include <set>
 
 namespace snapshot {
 namespace {

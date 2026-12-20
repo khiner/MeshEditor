@@ -5,7 +5,6 @@
 #include "gpu/PbrFeature.h"
 #include "render/RenderSchema.h"
 #include "state/Entity.h"
-#include <array>
 
 namespace state {
 struct Registry;

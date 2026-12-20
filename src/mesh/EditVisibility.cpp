@@ -1,7 +1,6 @@
 #include "mesh/EditVisibility.h"
 #include "Profile.h"
 #include "gpu/EditVisibilityPushConstants.h"
-#include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "mesh/ScratchPasses.h"
 #include "state/Registry.h"

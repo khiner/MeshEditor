@@ -1,8 +1,6 @@
 #pragma once
 
-#include "metal/Bindless.h"
 #include "metal/Buffer.h"
-#include "metal/Image.h"
 #include "metal/Mipmaps.h"
 #include "project/store/Hash.h"
 #include "render/RenderSchema.h"

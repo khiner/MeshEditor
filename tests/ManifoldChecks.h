@@ -1,8 +1,6 @@
 #pragma once
 
 #include "MeshChecks.h"
-#include "gpu/PolygonTriangulation.h"
-#include "mesh/MeshData.h"
 
 #include <manifold/polygon.h>
 #include <numbers>

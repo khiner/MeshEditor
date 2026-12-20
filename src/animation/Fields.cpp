@@ -6,7 +6,6 @@
 #include "graph/Graph.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBufferOps.h"
-#include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"

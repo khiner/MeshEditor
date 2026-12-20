@@ -2,10 +2,7 @@
 
 #include "Profile.h"
 #include "gpu/ConvexHull.h"
-#include "mesh/MeshPipelines.h"
 #include "mesh/ScratchPasses.h"
-
-#include <algorithm>
 
 std::vector<std::vector<std::vector<uint32_t>>> ConvexHulls(state::Registry &r, mtl::ComputeChain &chain, uint32_t positions, std::span<const uint32_t> first_point) {
     const profile::CpuScope scope{"ConvexHulls"};

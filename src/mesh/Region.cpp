@@ -7,9 +7,7 @@
 #include "mesh/ScratchPasses.h"
 #include "state/Registry.h"
 
-#include <cstring>
 #include <numeric>
-#include <ranges>
 
 RegionPlane PlaneAt(vec3 point, vec3 normal) {
     const auto n = Normalize(normal);

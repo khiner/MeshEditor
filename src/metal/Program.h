@@ -4,8 +4,6 @@
 #include "project/store/Hash.h"
 
 #include <deque>
-#include <functional>
-#include <unordered_map>
 
 namespace MTL {
 class VisibleFunctionTable;

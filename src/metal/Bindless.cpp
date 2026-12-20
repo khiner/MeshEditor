@@ -4,7 +4,6 @@
 
 #include "metal/MetalCpp.h"
 
-#include <bit>
 #include <format>
 
 namespace mtl {

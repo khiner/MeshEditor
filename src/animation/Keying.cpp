@@ -7,8 +7,6 @@
 #include "timeline/Timeline.h"
 #include "usd/LightFields.h"
 
-#include <cmath>
-
 namespace animation {
 namespace {
 // Keys closer than this in seconds replace each other.

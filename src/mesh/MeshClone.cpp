@@ -3,7 +3,6 @@
 #include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "metal/Dispatch.h"
-#include "metal/MetalCpp.h"
 #include "state/Registry.h"
 
 namespace {

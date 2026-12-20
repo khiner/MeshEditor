@@ -1,6 +1,5 @@
 #include "materialx/Library.h"
 #include "Paths.h"
-#include "materialx/Xml.h"
 
 #include <algorithm>
 #include <charconv>

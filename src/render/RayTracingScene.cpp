@@ -1,19 +1,14 @@
 #include "render/RayTracingScene.h"
 #include "Profile.h"
-#include "SortUnique.h"
 #include "TransformMath.h"
 #include "armature/ArmatureComponents.h"
-#include "gpu/RayEnvironment.h"
 #include "gpu/RayTracingRecord.h"
-#include "mesh/MeshStore.h"
 #include "metal/MetalCpp.h"
 #include "render/GpuBufferOps.h"
 #include "render/ObjectGeometry.h"
 #include "render/Pipelines.h"
 #include "state/Registry.h"
 #include <Metal/MTL4AccelerationStructure.hpp>
-#include <bit>
-#include <map>
 
 namespace {
 using Heap = mtl::Resident<MTL::Heap>;

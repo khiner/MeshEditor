@@ -2,14 +2,9 @@
 #include "usd/Scene.h"
 
 #include "object/ObjectOps.h"
-#include "physics/PhysicsTypes.h"
 #include "render/ObjectGeometry.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
-#include "state/Registry.h"
-
-#include <format>
-#include <map>
 
 namespace usd {
 std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene, std::span<const state::Entity> objects, std::span<const state::Entity> meshes) {

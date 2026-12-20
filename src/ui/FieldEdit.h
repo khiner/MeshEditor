@@ -6,8 +6,6 @@
 
 #include "Variant.h"
 #include "action/Build.h"
-#include "action/Emit.h"
-#include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "animation/Keying.h"
 #include "graph/ItemGraph.h"
@@ -16,8 +14,6 @@
 #include "state/Registry.h"
 
 #include <imgui.h>
-
-#include <utility>
 
 namespace ui {
 using numeric::Degrees;

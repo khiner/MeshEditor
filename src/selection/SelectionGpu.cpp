@@ -1,4 +1,3 @@
-#include "SortUnique.h"
 #include "graph/Graph.h"
 
 #include "selection/SelectionGpu.h"
@@ -17,7 +16,6 @@
 #include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "metal/Dispatch.h"
-#include "metal/PassChain.h"
 #include "metal/RenderTarget.h"
 #include "render/Encoding.h"
 #include "render/GpuSceneState.h"

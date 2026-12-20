@@ -1,25 +1,16 @@
 #include "usd/AnimationImport.h"
 
-#include "CameraTypes.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "animation/MorphWeights.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
-#include "numeric/MatrixMath.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBuffers.h"
-#include "render/LightComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
-#include "state/Registry.h"
 #include "timeline/Timeline.h"
-
-#include <cmath>
-#include <format>
-#include <map>
-#include <ranges>
 
 namespace usd {
 void AttachDeform(Scene &scene, uint32_t mesh, MeshSource &source) {

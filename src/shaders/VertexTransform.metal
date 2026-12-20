@@ -1,11 +1,8 @@
 #pragma once
-#include "ArmatureDeform.metal"
 #include "ConnectivityRead.metal"
 #include "CornerNormalOffset.metal"
 #include "MeshletShared.metal"
 #include "MorphDeform.metal"
-#include "SceneUBO.metal"
-#include "TransformUtils.metal"
 #include "Varyings.metal"
 #include "gpu/CornerClassMode.h"
 

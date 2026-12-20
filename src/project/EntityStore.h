@@ -2,7 +2,6 @@
 
 #include "project/WorkspacePool.h"
 #include "project/store/Pages.h"
-#include "snapshot/SnapshotRoles.h"
 #include "state/DirtySet.h"
 
 namespace store {

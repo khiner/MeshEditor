@@ -2,7 +2,6 @@
 #include "EeveeDenoise.h"
 #include "LightCullingLib.h"
 #include "PbrMaterial.h"
-#include "RayGuide.h"
 #include "tonemapping.metal"
 
 // Return zero reflection weight when scene reflections are disabled.

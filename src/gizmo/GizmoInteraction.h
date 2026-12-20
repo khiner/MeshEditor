@@ -4,7 +4,6 @@
 #include "gizmo/TransformGizmoTypes.h"
 #include "numeric/ray.h"
 
-#include <optional>
 #include <string>
 
 namespace TransformGizmo {

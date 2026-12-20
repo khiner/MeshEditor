@@ -2,7 +2,6 @@
 
 #include "gpu/InteractionMode.h"
 #include "selection/Selection.h"
-#include "selection/SelectionSchema.h"
 
 #include <unordered_set>
 

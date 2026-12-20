@@ -2,12 +2,8 @@
 
 #include "gltf/GltfSchema.h"
 #include "gpu/TextureInfo.h"
-#include "state/Entity.h"
 
-#include <array>
 #include <map>
-#include <optional>
-#include <string>
 #include <vector>
 
 // Material texture slots in MaterialSourceMeta::TextureSlots order.

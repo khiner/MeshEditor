@@ -1,7 +1,6 @@
 #pragma once
 
 #include "scene/Defaults.h"
-#include "state/Entity.h"
 #include "viewport/ViewportSchema.h"
 
 // Preserve the active view on entry to camera mode.

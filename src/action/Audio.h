@@ -1,7 +1,6 @@
 #pragma once
 
 #include "action/Core.h"
-#include "action/Emit.h"
 #include "audio/AudioTypes.h"
 #include "audio/ContactModel.h"
 #include "audio/ContactSurface.h"

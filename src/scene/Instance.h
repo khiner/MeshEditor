@@ -1,17 +1,10 @@
 #pragma once
-#include <algorithm>
-#include <optional>
-#include <span>
-#include <string>
 
-#include "Range.h"
-#include "gpu/Transform.h"
 #include "graph/GraphSchema.h"
 #include "graph/NumericValue.h"
 #include "object/ObjectCreateInfo.h"
 #include "scene/Entity.h"
 #include "scene/VariantSet.h"
-#include "state/DirtySet.h"
 #include "state/Registry.h"
 
 struct InstanceBranch {

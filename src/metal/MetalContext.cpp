@@ -1,15 +1,11 @@
 #include "metal/MetalContext.h"
 #include "metal/AutoreleaseScope.h"
 #include "metal/Command.h"
-#include "metal/PhysicalPages.h"
 #include "metal/SparseBuffer.h"
 
 #include "metal/MetalCpp.h"
 
-#include <algorithm>
 #include <bit>
-#include <format>
-#include <mach/mach.h>
 #include <print>
 
 namespace mtl {

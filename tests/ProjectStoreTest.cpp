@@ -6,7 +6,6 @@
 #include <boost/ut.hpp>
 
 #include <csignal>
-#include <map>
 #include <random>
 #include <ranges>
 

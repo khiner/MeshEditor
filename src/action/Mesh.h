@@ -4,8 +4,6 @@
 #include "action/ActionSchema.h"
 #include "action/Emit.h"
 #include "mesh/TopologyOperations.h"
-#include "numeric/vec2.h"
-#include "state/Entity.h"
 #include <numbers>
 
 namespace action::mesh {

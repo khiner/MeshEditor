@@ -5,7 +5,6 @@
 #pragma once
 #include "EeveeThickness.h"
 #include "MaterialX.h"
-#include <metal_stdlib>
 using namespace metal;
 namespace eevee_microfacet {
 struct BsdfSample {

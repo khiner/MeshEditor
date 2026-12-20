@@ -3,10 +3,6 @@
 #include "usd/Geom.h"
 
 #include <functional>
-#include <map>
-#include <optional>
-#include <string>
-#include <vector>
 
 namespace usd {
 struct Scene;

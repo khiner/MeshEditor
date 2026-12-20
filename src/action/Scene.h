@@ -1,11 +1,8 @@
 #pragma once
 
 #include "action/Core.h"
-#include "action/Emit.h"
 
 #include <filesystem>
-#include <string>
-#include <variant>
 #include <vector>
 
 enum class BindingPurpose : uint8_t;

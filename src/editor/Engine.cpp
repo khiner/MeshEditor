@@ -1,6 +1,5 @@
 #include "editor/Engine.h"
 #include "editor/AudioIntegration.h"
-#include "metal/Gpu.h"
 #include "viewport/Viewport.h"
 
 Engine::Engine(mtl::Gpu &gpu, bool audio) : Audio(audio) {

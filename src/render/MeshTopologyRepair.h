@@ -1,8 +1,5 @@
 #pragma once
 #include "mesh/PageFootprint.h"
-#include "state/Entity.h"
-#include <span>
-#include <vector>
 struct MeshTopologyEdit;
 struct FaceTriangles;
 struct MeshletBuildSource;

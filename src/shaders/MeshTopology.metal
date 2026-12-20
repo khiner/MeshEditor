@@ -1,5 +1,4 @@
 #pragma once
-#include "MeshTopologyBevel.metal"
 #include "MeshTopologyLines.metal"
 #include "MeshTopologyLimited.metal"
 #include "MeshTopologyWireframe.metal"

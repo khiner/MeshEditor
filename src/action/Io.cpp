@@ -5,7 +5,6 @@
 
 #include "File.h"
 #include "Profile.h"
-#include "SortUnique.h"
 #include "Variant.h"
 #include "action/Errors.h"
 #include "animation/Fields.h"
@@ -16,16 +15,11 @@
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/MaterialImport.h"
-#include "mesh/MeshCreate.h"
-#include "mesh/MeshPipelines.h"
-#include "mesh/MeshStore.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/Primitives.h"
 #include "numeric/Angles.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBuffers.h"
-#include "render/Image.h"
-#include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "scene/Defaults.h"
 #include "timeline/Timeline.h"
@@ -33,8 +27,6 @@
 #include "usd/SceneImport.h"
 #include "viewport/Viewport.h"
 #include "viewport/ViewportEvents.h"
-
-#include <format>
 
 using numeric::Radians;
 

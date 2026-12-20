@@ -1,6 +1,5 @@
 #pragma once
 #include "Bindless.metal"
-#include "ScreenSpace.metal"
 #include "Varyings.metal"
 #include "gpu/SilhouetteEdgeColorPushConstants.h"
 

@@ -1,6 +1,5 @@
 #include "mesh/AttributeFields.h"
 
-#include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "mesh/ScratchPasses.h"
 #include "state/Registry.h"

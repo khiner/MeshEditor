@@ -2,7 +2,5 @@
 
 #include <zpp_bits.h>
 
-#include <span>
-
 // Reject containers larger than 1 GiB.
 inline auto StoredInput(std::span<const std::byte> bytes) { return zpp::bits::in{bytes, zpp::bits::alloc_limit<1u << 30>{}}; }

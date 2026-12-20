@@ -2,16 +2,11 @@
 #include "Variant.h"
 #include "gpu/BakeJob.h"
 #include "gpu/ImageFilterPushConstants.h"
-#include "gpu/OpDriver.h"
-#include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "mesh/PositionOperations.h"
 #include "mesh/ScratchPasses.h"
-#include "metal/Dispatch.h"
 #include "metal/Gpu.h"
 #include "state/Registry.h"
-
-#include <bit>
 
 namespace ops {
 namespace {

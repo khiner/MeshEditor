@@ -1,8 +1,6 @@
 #pragma once
 #include "mesh/MeshTopology.h"
 
-#include <functional>
-
 namespace mtl {
 struct ComputeChain;
 } // namespace mtl

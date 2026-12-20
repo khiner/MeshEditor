@@ -1,13 +1,8 @@
 #pragma once
 
-#include "Field.h"
 #include "render/RenderSchema.h"
 #include "scene/VariantSet.h"
-#include "state/Entity.h"
 
-#include <map>
-#include <span>
-#include <string>
 #include <vector>
 
 #include "gpu/PBRMaterial.h"

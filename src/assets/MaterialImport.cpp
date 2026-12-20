@@ -1,7 +1,6 @@
 #include "assets/MaterialImport.h"
 #include "File.h"
 #include "assets/MeshImport.h"
-#include "image/MimeType.h"
 #include "project/Assets.h"
 #include "render/GpuBuffers.h"
 #include "render/Image.h"

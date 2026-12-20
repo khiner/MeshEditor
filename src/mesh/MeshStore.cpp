@@ -2,19 +2,15 @@
 #include "gpu/InstanceJob.h"
 #include "gpu/PointEdit.h"
 #include "mesh/MeshClone.h"
-#include "mesh/MeshPipelines.h"
 #include "mesh/PageFootprint.h"
 #include "mesh/ScratchPasses.h"
-#include "metal/Dispatch.h"
 #include <format>
 
 #include "Profile.h"
-#include "SortUnique.h"
 #include "project/store/History.h"
 #include "project/store/Pages.h"
 #include "project/store/Records.h"
 
-#include <bitset>
 #include <map>
 
 namespace {

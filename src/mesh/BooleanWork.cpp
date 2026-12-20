@@ -3,7 +3,6 @@
 #include "Profile.h"
 #include "gpu/MeshBoolean.h"
 #include "mesh/MeshClosure.h"
-#include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "mesh/MeshTopology.h"
 #include "mesh/ScratchPasses.h"

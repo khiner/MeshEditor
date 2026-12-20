@@ -4,13 +4,8 @@
 #include "gpu/PointGeometry.h"
 #include "mesh/GeometrySelection.h"
 
-#include <algorithm>
 #include <expected>
 #include <ranges>
-#include <span>
-#include <string>
-#include <utility>
-#include <vector>
 
 struct PointView {
     std::span<const uint32_t> Words;

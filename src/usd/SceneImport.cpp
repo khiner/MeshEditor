@@ -3,11 +3,9 @@
 #include "usd/AudioImport.h"
 #include "usd/LightFields.h"
 #include "usd/PhysicsImport.h"
-#include "usd/Scene.h"
 
 #include "Path.h"
 #include "Profile.h"
-#include "SortUnique.h"
 #include "TransformMath.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
@@ -15,28 +13,17 @@
 #include "animation/Keying.h"
 #include "armature/ArmatureComponents.h"
 #include "armature/BoneConstraint.h"
-#include "gpu/PBRMaterial.h"
 #include "graph/GeometryCache.h"
-#include "graph/Graph.h"
 #include "graph/MaterialImport.h"
 #include "graph/OpNodes.h"
-#include "materialx/Library.h"
-#include "mesh/Mesh.h"
 #include "mesh/MeshComponents.h"
-#include "mesh/MeshCreate.h"
-#include "mesh/MeshStore.h"
 #include "object/ObjectOps.h"
-#include "physics/PhysicsTypes.h"
 #include "project/Assets.h"
-#include "project/store/Hash.h"
 #include "render/GpuBufferOps.h"
-#include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialTextureSchema.h"
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
-#include "render/Textures.h"
-#include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
@@ -45,12 +32,6 @@
 #include "viewport/ViewportEvents.h"
 
 #include <zpp_bits.h>
-
-#include <bit>
-#include <cstring>
-#include <format>
-#include <map>
-#include <set>
 
 namespace usd {
 void DisconnectLightInput(state::Registry &r, state::Entity e, uint32_t offset) {

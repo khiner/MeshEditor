@@ -2,23 +2,12 @@
 #include "mesh/EdgeKey.h"
 #include "mesh/PointGeometry.h"
 #include "usd/CameraFields.h"
-#include "usd/Conversion.h"
-#include "usd/Geom.h"
 #include "usd/LightFields.h"
 #include "usd/TransformOps.h"
 
 #include "Parallel.h"
 #include "TransformMath.h"
 #include "materialx/Library.h"
-
-#include <algorithm>
-#include <cmath>
-#include <format>
-#include <map>
-#include <numbers>
-#include <ranges>
-#include <set>
-#include <unordered_map>
 
 namespace usd {
 namespace {

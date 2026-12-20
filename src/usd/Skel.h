@@ -1,13 +1,11 @@
 #pragma once
 
-#include "gpu/Transform.h"
 #include "mesh/ArmatureDeformData.h"
 #include "mesh/MorphTargetData.h"
 #include "usd/Animation.h"
 #include "usd/Conversion.h"
 #include "usd/Geom.h"
 
-#include <functional>
 #include <set>
 
 namespace usd {

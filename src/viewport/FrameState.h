@@ -1,8 +1,6 @@
 #pragma once
 
 #include "ProcessEvents.h"
-#include "gpu/Transform.h"
-#include "state/Entity.h"
 #include "viewport/RenderView.h"
 #include "viewport/ViewportInteractionState.h"
 

@@ -1,8 +1,6 @@
-#include "metal/MetalCpp.h"
 #include "metal/Shader.h"
 
 #include <print>
-#include <stdexcept>
 
 // Supply a fresh shader directory and archive per scenario.
 // The unwind mode exits a write-mode cache through an exception.

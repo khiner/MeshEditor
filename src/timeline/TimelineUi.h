@@ -3,9 +3,6 @@
 #include "action/Timeline.h"
 #include "animation/AnimationData.h"
 
-#include <optional>
-#include <span>
-
 struct TimelineIcons;
 struct InterfaceTheme;
 struct TimelineTheme;

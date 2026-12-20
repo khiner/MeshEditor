@@ -1,11 +1,5 @@
 #include "usd/Audio.h"
-#include "usd/Conversion.h"
-#include "usd/Kept.h"
 #include "usd/Scene.h"
-
-#include <algorithm>
-#include <cmath>
-#include <format>
 
 namespace usd {
 namespace {

@@ -4,16 +4,13 @@
  * Metal port of Blender 222853b0d7e eevee_ray_denoise.bsl.hh temporal_main and
  * bilateral_main.
  */
-#include "EeveeDenoise.h"
 #include "EeveeFilm.h"
-#include "RayGuide.h"
 #include "RayWork.h"
 #include "RayHistory.h"
 #include "RayDeformationSurface.h"
 #include "gpu/RayTemporalConstant.h"
 constant bool FilmLayer [[function_constant(uint(RayTemporalConstant::FilmLayer))]];
 #include "gpu/RayFilmPushConstants.h"
-#include "gpu/RayReconstructPushConstants.h"
 using namespace eevee_denoise;
 
 inline float4 history_sample(texture2d<float, access::read> history, texture2d<uint, access::read> history_material, float2 previous, float4 current_guide, LocalStatistics local, texture2d<float, access::read> geometry, texture2d<float, access::read> normals, uint slot, float3 world, float3 normal, float footprint, bool virtual_hit, float4x4 previous_inverse, texture2d<float, access::read> moments, thread float2 &variance_history) {

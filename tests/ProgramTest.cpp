@@ -1,13 +1,9 @@
 #include "metal/Program.h"
 #include "Near.h"
 #include "TestPaths.h"
-#include "metal/MetalCpp.h"
 #include "metal/PassChain.h"
 #include "metal/RenderTarget.h"
 #include <boost/ut.hpp>
-
-#include <fstream>
-#include <functional>
 
 using namespace boost::ut;
 

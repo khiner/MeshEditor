@@ -6,8 +6,6 @@
 #include "mesh/MeshSchema.h"
 #include "state/Entity.h"
 
-#include <vector>
-
 struct RenderInstance {
     state::Entity Entity;
     uint32_t BufferIndex{0};

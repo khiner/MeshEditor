@@ -4,10 +4,6 @@
 #include "metal/MetalCpp.h"
 #include "metal/Program.h"
 
-#include <algorithm>
-#include <atomic>
-#include <exception>
-
 namespace mtl {
 namespace {
 std::atomic<uint64_t> NextSubmissionSerial{};

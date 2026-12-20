@@ -3,8 +3,6 @@
 #include "metal/MetalContext.h"
 
 #include <Metal/MTL4Counters.hpp>
-#include <optional>
-#include <string_view>
 
 namespace mtl {
 struct PassTimer {

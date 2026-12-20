@@ -2,14 +2,10 @@
 
 #include "gpu/Element.h"
 #include "gpu/PbrFeature.h"
-#include "metal/Command.h"
 #include "metal/Program.h"
-#include "metal/Shader.h"
 
 #include "render/RenderSchema.h"
 #include "state/Entity.h"
-
-#include <future>
 
 namespace Format = mtl::Format;
 

@@ -1,7 +1,5 @@
 #include "Paths.h"
 
-#include <cstdlib>
-
 namespace Paths {
 namespace {
 std::filesystem::path BaseDir;

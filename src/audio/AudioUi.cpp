@@ -11,7 +11,6 @@
 #include "audio/WavWriter.h"
 #include "editor/AudioExcitation.h"
 #include "editor/AudioJobs.h"
-#include "imgui_internal.h"
 #include "implot.h"
 #include "imspinner.h"
 #include "mesh/MeshStore.h"

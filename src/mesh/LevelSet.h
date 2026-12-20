@@ -1,10 +1,6 @@
 #pragma once
 #include "mesh/MeshTopology.h"
 
-#include <array>
-#include <optional>
-#include <vector>
-
 struct MeshStore;
 
 // List grid points before body centers offset half a step below them, with z varying fastest and x slowest.

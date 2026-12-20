@@ -1,15 +1,8 @@
 #pragma once
 
 #include "scene/TransformStack.h"
-#include "state/Entity.h"
 #include "usd/Stage.h"
 #include "usd/UsdSchema.h"
-
-#include <map>
-#include <optional>
-#include <span>
-#include <string>
-#include <vector>
 
 // Preserve composed data outside MeshEditor's component model for export.
 namespace usd {

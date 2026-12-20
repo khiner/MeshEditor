@@ -3,7 +3,6 @@
 #include "Variant.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
-#include "graph/Cook.h"
 #include "graph/MaterialGraphs.h"
 #include "materialx/Flatten.h"
 #include "render/GpuBuffers.h"

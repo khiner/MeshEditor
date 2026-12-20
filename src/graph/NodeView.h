@@ -1,6 +1,5 @@
 #pragma once
 
-#include "graph/BuiltinSubgraphs.h"
 #include "graph/Graph.h"
 
 struct NodesPanel;

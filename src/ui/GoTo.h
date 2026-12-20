@@ -1,11 +1,8 @@
 #pragma once
 
-#include "action/Emit.h"
 #include "action/Selection.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceUi.h"
-
-#include <imgui.h>
 
 namespace ui {
 // Activate the referenced node in the node editor and Properties panel.

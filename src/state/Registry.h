@@ -1,10 +1,7 @@
 #pragma once
 
-#include "state/DirtySet.h"
 #include "state/Resources.h"
 #include "state/View.h"
-
-#include <algorithm>
 
 namespace state {
 struct Allocation;

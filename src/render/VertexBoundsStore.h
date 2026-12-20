@@ -2,7 +2,6 @@
 #include "gpu/AABB.h"
 #include "gpu/VertexBounds.h"
 #include "render/AttributeArena.h"
-#include "state/Entity.h"
 #include <unordered_set>
 
 // Canonical bounds keys address one packed value arena.

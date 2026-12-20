@@ -2,10 +2,8 @@
 
 #include "metal/MetalSchema.h"
 
-#include <array>
 #include <atomic>
 #include <condition_variable>
-#include <memory>
 #include <mutex>
 #include <span>
 #include <unordered_map>

@@ -6,12 +6,9 @@
 #include "numeric/vec4.h"
 #include "scene/SceneSchema.h"
 #include <map>
-#include <string>
 #include <vector>
 
-#include <algorithm>
 #include <cmath>
-#include <optional>
 #include <variant>
 
 using numeric::vec2;

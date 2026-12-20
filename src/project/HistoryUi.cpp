@@ -9,7 +9,6 @@
 #include "ui/CtrlShortcut.h"
 #include "ui/FieldEdit.h"
 
-#include <format>
 #include <imgui_stdlib.h>
 
 namespace project {

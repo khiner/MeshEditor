@@ -9,9 +9,7 @@
 #include "mesh/Region.h"
 #include "mesh/Simplify.h"
 #include "mesh/TopologyOperations.h"
-#include "metal/Dispatch.h"
 #include "numeric/MatrixMath.h"
-#include "numeric/QuaternionMath.h"
 
 #include <manifold/cross_section.h>
 #include <manifold/manifold.h>

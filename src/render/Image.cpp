@@ -3,7 +3,6 @@
 #include "Variant.h"
 #include "action/Errors.h"
 #include "mesh/MeshStore.h"
-#include "metal/Bindless.h"
 #include "project/Assets.h"
 #include "render/GpuBuffers.h"
 

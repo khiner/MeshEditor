@@ -2,7 +2,6 @@
 
 #include "graph/Graph.h"
 #include "graph/PlacementEdit.h"
-#include "mesh/GeometrySelection.h"
 #include "mesh/MeshCreate.h"
 #include "usd/Scene.h"
 

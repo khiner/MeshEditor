@@ -6,12 +6,6 @@
 #include "usd/Geom.h"
 
 #include <expected>
-#include <filesystem>
-#include <map>
-#include <memory>
-#include <span>
-#include <string>
-#include <vector>
 
 namespace graph {
 struct ImportedMaterial {

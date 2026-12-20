@@ -2,8 +2,6 @@
 #include "mesh/MeshTopology.h"
 #include "mesh/Subdivision.h"
 
-#include <functional>
-
 struct Mesh;
 enum class PlaneSideKind : uint32_t;
 namespace mtl {

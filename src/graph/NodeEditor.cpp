@@ -1,45 +1,31 @@
 #include "graph/NodeEditor.h"
-#include "SortUnique.h"
-#include "graph/BuiltinSubgraphs.h"
 #include "materialx/Surface.h"
 #include "render/SurfaceFields.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
 
 #include "action/Bone.h"
-#include "action/Build.h"
 #include "action/Selection.h"
 #include "action/Timeline.h"
 #include "action/View.h"
-#include "animation/AnimationData.h"
 #include "armature/ArmatureComponents.h"
-#include "graph/Cook.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/NodeTheme.h"
 #include "graph/NodeView.h"
 #include "graph/OpNodes.h"
-#include "mesh/Mesh.h"
 #include "metal/ImGuiTexture.h"
-#include "metal/MetalContext.h"
-#include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "selection/SelectionComponents.h"
-#include "timeline/Timeline.h"
-#include "ui/ChoiceCombo.h"
-#include "ui/FieldEdit.h"
 #include "ui/InterfaceUi.h"
 #include "ui/MaterialEdit.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
 #include "viewport/ViewportConsumerFence.h"
 
-#include <imgui_internal.h>
 #include <imgui_stdlib.h>
 #include <imspinner.h>
 
-#include <bit>
-#include <format>
 #include <numeric>
 
 namespace graph {

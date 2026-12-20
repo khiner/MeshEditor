@@ -1,16 +1,12 @@
 #include "MoveTo.h"
 #include "Variant.h"
-#include "action/Core.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
-#include "animation/AnimationData.h"
 #include "graph/GeometryCache.h"
 #include "graph/NodeView.h"
 #include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
-#include "scene/Entity.h"
 #include "scene/Instance.h"
-#include "state/Registry.h"
 
 #include <numeric>
 

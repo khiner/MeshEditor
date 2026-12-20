@@ -1,13 +1,11 @@
 #include "render/MeshletPatchWork.h"
 #include "Profile.h"
-#include "SortUnique.h"
 
 #include "render/ElementWorkOps.h"
 #include "render/GpuBufferOps.h"
 #include "render/MeshletBuildGpu.h"
 #include "render/MeshletOwners.h"
 #include "state/Registry.h"
-#include <map>
 
 namespace {
 bool Contains(const BufferArena<uint32_t> &storage, ElementWork work, uint32_t element) {

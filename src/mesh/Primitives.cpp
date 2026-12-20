@@ -1,9 +1,5 @@
 #include "mesh/Primitives.h"
-#include "mesh/PointGeometry.h"
-#include "numeric/VectorMath.h"
 #include <numbers>
-#include <ranges>
-#include <unordered_map>
 using std::views::transform, std::ranges::iota_view, std::ranges::to;
 
 namespace primitive {

@@ -5,7 +5,6 @@
 #include "mesh/MeshSchema.h"
 #include "state/Entity.h"
 
-#include <mutex>
 #include <thread>
 
 enum class MeshPass : uint16_t {

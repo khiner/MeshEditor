@@ -2,8 +2,6 @@
 
 #include "numeric/MatrixMath.h"
 
-#include <algorithm>
-
 double StrikerMass(const Striker &s) {
     const double r = s.TipRadius, l = s.Length;
     return s.Material.Properties.Density * std::numbers::pi * (r * r * l + 4.0 / 3.0 * r * r * r);

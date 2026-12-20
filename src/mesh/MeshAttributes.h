@@ -4,8 +4,6 @@
 #include "gpu/MeshAttributeBit.h"
 #include "mesh/NamedAttribute.h"
 
-#include <optional>
-
 using numeric::vec2, numeric::vec3, numeric::vec4;
 
 // Edge channels index incoming edges by face corner in loop order and append one custom value per wire edge.

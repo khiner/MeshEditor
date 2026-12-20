@@ -4,7 +4,6 @@
 #include "materialx/Surface.h"
 
 #include <algorithm>
-#include <bit>
 #include <format>
 #include <fstream>
 

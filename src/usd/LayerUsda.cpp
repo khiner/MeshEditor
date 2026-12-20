@@ -2,9 +2,7 @@
 
 #include "File.h"
 
-#include <charconv>
 #include <cmath>
-#include <format>
 #include <ostream>
 
 // Write shortest round-trip numerals per AOUSD Core 1.0.1 §16.2.

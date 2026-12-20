@@ -1,7 +1,6 @@
 #pragma once
 
 #include "gpu/LightType.h"
-#include "gpu/SlotOffset.h"
 
 struct LightBinding {
     uint32_t Transform DEFAULT();

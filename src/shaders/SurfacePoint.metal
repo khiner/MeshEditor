@@ -2,7 +2,6 @@
 #include "OpCall.metal"
 #include "VisibilityDecode.metal"
 #include "gpu/MaterialPattern.h"
-#include "gpu/OpPoint.h"
 
 // Return the face material index for finest-level triangles and the primitive material index otherwise.
 inline uint SurfaceMaterialIndex(const thread Scene &scene, const thread ResolvedVisibility &resolved) {

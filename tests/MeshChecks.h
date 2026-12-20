@@ -1,8 +1,6 @@
 #pragma once
 
 #include "MeshWalk.h"
-#include "mesh/MeshStore.h"
-#include "numeric/dvec3.h"
 
 #include <boost/ut.hpp>
 

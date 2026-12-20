@@ -1,14 +1,10 @@
 #include "action/Animation.h"
-#include "action/Core.h"
 #include "action/Io.h"
 #include "action/Object.h"
 #include "action/Scene.h"
 #include "action/Selection.h"
-#include "action/Timeline.h"
 #include "action/View.h"
 #include "metal/AutoreleaseScope.h"
-#include "metal/Gpu.h"
-#include "viewport/ViewportSchema.h"
 
 #include "Compress.h"
 
@@ -18,12 +14,10 @@
 #include "Profile.h"
 #include "TransformMath.h"
 #include "WorkspaceState.h"
-#include "action/Build.h"
 #include "action/Errors.h"
 #include "audio/AudioDevice.h"
 #include "audio/AudioOutputConfig.h"
 #include "audio/AudioUi.h"
-#include "audio/ModalModes.h"
 #include "editor/AudioIntegration.h"
 #include "editor/Engine.h"
 #include "gizmo/GizmoInteraction.h"
@@ -31,19 +25,14 @@
 #include "graph/Cook.h"
 #include "graph/NodeEditor.h"
 #include "image/ImageEncode.h"
-#include "mesh/Mesh.h"
-#include "mesh/MeshComponents.h"
 #include "mesh/MeshStore.h"
 #include "metal/ImGuiRenderer.h"
 #include "metal/MetalCpp.h"
-#include "metal/PassChain.h"
 #include "metal/RenderTarget.h"
-#include "metal/Shader.h"
 #include "physics/PhysicsTypes.h"
 #include "project/HistoryUi.h"
 #include "project/Sessions.h"
 #include "render/GpuBuffers.h"
-#include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "render/Pipelines.h"
 #include "render/RenderStores.h"
@@ -51,7 +40,6 @@
 #include "render/Textures.h"
 #include "scene/Entity.h"
 #include "scene/SceneControlsUi.h"
-#include "scene/WorldTransform.h"
 #include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
 #include "timeline/TimelineTheme.h"
@@ -78,10 +66,7 @@
 #include "imspinner_demo.h"
 
 #include <charconv>
-#include <future>
-#include <iomanip>
 #include <print>
-#include <set>
 
 using std::ranges::any_of, std::ranges::all_of;
 

@@ -3,7 +3,6 @@
 
 #include "Parallel.h"
 #include "Profile.h"
-#include "SortUnique.h"
 #include "mesh/MeshConnectivityGpu.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/NormalDeriveGpu.h"

@@ -5,7 +5,6 @@
 #include "numeric/quat.h"
 #include "numeric/vec3.h"
 #include "physics/PhysicsSchema.h"
-#include "state/Entity.h"
 
 #include <vector>
 

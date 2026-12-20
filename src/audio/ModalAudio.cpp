@@ -2,8 +2,6 @@
 #include "ModalModes.h"
 #include "numeric/VectorMath.h"
 
-#include <algorithm>
-
 #ifdef __APPLE__
 #include <os/workgroup.h>
 #endif

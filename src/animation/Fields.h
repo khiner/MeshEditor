@@ -2,11 +2,9 @@
 
 #include "CameraTypes.h"
 #include "action/Core.h"
-#include "animation/AnimationData.h"
 #include "gpu/PBRMaterial.h"
 #include "scene/WorldTransform.h"
 
-#include <span>
 struct SceneLight;
 struct Visibility;
 struct Material;

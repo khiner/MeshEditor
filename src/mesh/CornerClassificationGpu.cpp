@@ -1,7 +1,6 @@
 #include "mesh/MeshStore.h"
 
 #include "mesh/CornerClassBatch.h"
-#include "mesh/ScratchChunks.h"
 #include "render/ElementWorkOps.h"
 
 namespace {

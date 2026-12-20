@@ -1,9 +1,7 @@
 #pragma once
 #include "gpu/SelectedChainsJob.h"
 
-#include <array>
 #include <functional>
-#include <optional>
 #include <span>
 #include <vector>
 

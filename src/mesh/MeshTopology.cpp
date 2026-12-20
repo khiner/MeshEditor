@@ -1,5 +1,4 @@
 #include "mesh/MeshTopology.h"
-#include "SortUnique.h"
 #include "mesh/MeshTopologyLayout.h"
 #include "mesh/Subdivision.h"
 
@@ -22,7 +21,6 @@
 #include "mesh/MeshTopologyEdit.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/NormalDeriveGpu.h"
-#include "mesh/ScratchPasses.h"
 #include "mesh/SpatialFaceWork.h"
 #include "mesh/TopologyReadView.h"
 #include "mesh/TopologyWritePages.h"

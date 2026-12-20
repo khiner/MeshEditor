@@ -5,15 +5,9 @@
 #include "TestPaths.h"
 #include "TransformMath.h"
 #include "animation/Evaluate.h"
-#include "numeric/MatrixMath.h"
-#include "numeric/QuaternionMath.h"
-#include "usd/Animation.h"
-#include "usd/Geom.h"
-#include "usd/Kept.h"
 #include "usd/Layer.h"
 #include "usd/Package.h"
 #include "usd/Scene.h"
-#include "usd/Stage.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <compression.h>
@@ -22,13 +16,8 @@
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
 
 #include <charconv>
-#include <cmath>
-#include <fcntl.h>
-#include <format>
-#include <set>
 #include <thread>
 
 // The writer failure check rejects compression on its calling thread.

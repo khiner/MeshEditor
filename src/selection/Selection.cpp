@@ -4,8 +4,6 @@
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
 #include "mesh/Mesh.h"
-#include "render/GpuBuffers.h"
-#include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"

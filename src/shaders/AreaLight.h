@@ -1,7 +1,6 @@
 #pragma once
 #include "EeveeLtc.h"
 #include "EeveeMicrofacet.h"
-#include "gpu/Hash.h"
 #include "punctual.metal"
 
 struct AreaEmitter {

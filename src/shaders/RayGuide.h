@@ -1,6 +1,5 @@
 #pragma once
 #include "gpu/RayReconstructPushConstants.h"
-#include <metal_stdlib>
 using namespace metal;
 // Encode z as roughness plus 2 for glass, 4 for deferred opaque or 6 with coat or sheen on the reflection ray.
 // Negative z marks inactive pixels.

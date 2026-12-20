@@ -2,7 +2,6 @@
 #include "BoundsShared.metal"
 #include "MeshletShared.metal"
 #include "PointSpan.metal"
-#include "gpu/AABB.h"
 #include "gpu/PosedMeshletBoundsPushConstants.h"
 
 kernel void PosedMeshletBoundsKernel(

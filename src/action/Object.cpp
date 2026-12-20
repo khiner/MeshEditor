@@ -1,7 +1,5 @@
 #include "action/Object.h"
-#include "Camera.h"
 #include "Profile.h"
-#include "SortUnique.h"
 #include "TransformMath.h"
 #include "action/Dispatch.h"
 #include "action/Errors.h"
@@ -16,9 +14,7 @@
 #include "object/ObjectOps.h"
 #include "physics/PhysicsTypes.h"
 #include "render/GpuBufferOps.h"
-#include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
-#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/MeshletBuildGpu.h"
 #include "render/ObjectGeometry.h"
@@ -29,8 +25,6 @@
 #include "scene/SceneGraphOps.h"
 #include "selection/SelectionState.h"
 #include "viewport/InteractionComponents.h"
-
-#include <format>
 
 namespace {
 struct MeshCopy {

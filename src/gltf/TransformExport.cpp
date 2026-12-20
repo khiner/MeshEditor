@@ -1,6 +1,5 @@
 #include "gltf/TransformExport.h"
 #include "TransformMath.h"
-#include <ranges>
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 

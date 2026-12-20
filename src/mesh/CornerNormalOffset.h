@@ -2,8 +2,6 @@
 
 #include "numeric/VectorMath.h"
 
-#include <cmath>
-
 // Construct the frame from the derived normal, first nondegenerate projected edge and cross product.
 // Use fixed fallback axes to match encoding and decoding.
 struct CornerNormalFrame {

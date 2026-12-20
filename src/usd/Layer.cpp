@@ -1,7 +1,6 @@
 #include "usd/Layer.h"
 #include "usd/LayerFormats.h"
 
-#include <functional>
 #include <sys/mman.h>
 #include <unistd.h>
 

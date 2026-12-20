@@ -5,17 +5,12 @@
 
 #pragma once
 
-#include "gltf/GltfSchema.h"
 #include "gltf/SourceAssets.h"
 #include "gpu/MaterialPattern.h"
-#include "state/Entity.h"
 
 #include <expected>
 #include <filesystem>
-#include <memory>
-#include <optional>
 #include <span>
-#include <vector>
 
 namespace fastgltf {
 class Asset;

@@ -1,5 +1,4 @@
 #pragma once
-#include "gpu/Types.h"
 #include "gpu/VisibilityShadingPushConstants.h"
 struct RayReconstructPushConstants {
     mat4 ClipToWorld DEFAULT();

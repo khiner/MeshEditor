@@ -1,6 +1,5 @@
 #pragma once
 
-#include "action/Emit.h"
 #include "gpu/Element.h"
 #include "gpu/PBRMaterial.h"
 

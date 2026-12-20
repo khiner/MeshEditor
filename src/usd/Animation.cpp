@@ -1,8 +1,6 @@
 #include "usd/Animation.h"
 
 #include <algorithm>
-#include <cmath>
-#include <cstring>
 
 namespace usd {
 namespace {

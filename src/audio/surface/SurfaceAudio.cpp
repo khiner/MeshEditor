@@ -1,14 +1,10 @@
 #include "SurfaceAudio.h"
-#include "audio/surface/AudioSurfaceSchema.h"
 
 #include "audio/ContactScene.h"
 #include "audio/Fft.h"
-#include "mesh/MeshPipelines.h"
-#include "mesh/Neighborhood.h"
 #include "physics/PhysicsContact.h"
 #include "physics/PhysicsTypes.h"
 #include "render/Image.h"
-#include "render/MaterialComponents.h"
 #include "viewport/ViewportEvents.h"
 
 #include <print>

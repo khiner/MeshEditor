@@ -1,7 +1,5 @@
 #include "timeline/TimelineUi.h"
 #include "action/Animation.h"
-#include "action/Core.h"
-#include "action/Timeline.h"
 #include "action/View.h"
 #include "graph/NodeEditor.h"
 #include "viewport/ViewportIcons.h"

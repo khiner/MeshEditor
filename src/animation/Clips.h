@@ -3,9 +3,6 @@
 #include "animation/AnimationData.h"
 #include "state/Entity.h"
 
-#include <span>
-#include <utility>
-
 namespace animation {
 const AnimationClip *ActiveClip(const state::Registry &, const AnimationClips &);
 

@@ -11,9 +11,6 @@
 #include "render/SceneUpdates.h"
 #include "state/Registry.h"
 
-#include <map>
-#include <unordered_set>
-
 std::vector<uint32_t> ClusterGroupClosure(const RenderArenas &buffers, const MeshStore::Record &owner, std::span<const uint32_t> seeds) {
     std::vector<uint32_t> closure(seeds.begin(), seeds.end());
     std::ranges::sort(closure);

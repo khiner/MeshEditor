@@ -1,21 +1,14 @@
 #include "viewport/MaterialPreview.h"
 
 #include "Paths.h"
-#include "ProcessEvents.h"
 #include "action/Io.h"
 #include "assets/MeshImport.h"
-#include "gpu/PBRMaterial.h"
 #include "graph/MaterialGraphs.h"
-#include "mesh/Mesh.h"
 #include "mesh/MeshChanges.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
-#include "mesh/MeshStore.h"
-#include "metal/Gpu.h"
-#include "metal/PassChain.h"
 #include "metal/RenderTarget.h"
 #include "numeric/Angles.h"
-#include "numeric/QuaternionMath.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBufferOps.h"
 #include "render/Pipelines.h"
@@ -24,11 +17,9 @@
 #include "timeline/Timeline.h"
 #include "viewport/FrameState.h"
 #include "viewport/RenderExtent.h"
-#include "viewport/ViewCamera.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/Viewport.h"
 #include "viewport/ViewportComponents.h"
-#include "viewport/ViewportDisplay.h"
 
 #include <format>
 

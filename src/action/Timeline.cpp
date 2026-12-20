@@ -8,8 +8,6 @@
 #include "selection/SelectionState.h"
 #include "viewport/ViewportEvents.h"
 
-#include <cmath>
-
 namespace action::timeline {
 namespace {
 int WrapFrame(int frame, const TimelineRange &range) {

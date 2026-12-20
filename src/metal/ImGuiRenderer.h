@@ -1,7 +1,5 @@
 #pragma once
 
-#include "metal/Command.h"
-#include "metal/Image.h"
 #include "metal/Shader.h"
 
 #include <imgui.h>

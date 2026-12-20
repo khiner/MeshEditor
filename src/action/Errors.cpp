@@ -1,8 +1,6 @@
 #include "action/Errors.h"
 #include "state/Registry.h"
 
-#include <algorithm>
-
 namespace action {
 void Fail(state::Registry &r, std::string message, bool unsupported_extensions) {
     auto &errors = r.Resources.get<Errors>();

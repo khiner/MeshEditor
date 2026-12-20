@@ -2,7 +2,6 @@
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
 #include "mesh/MeshComponents.h"
-#include "mesh/MeshStore.h"
 #include "mesh/Primitives.h"
 #include "object/ObjectOps.h"
 #include "render/ObjectGeometry.h"

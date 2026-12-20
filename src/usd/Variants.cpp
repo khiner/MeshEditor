@@ -1,9 +1,6 @@
 #include "usd/Variants.h"
 #include "usd/Scene.h"
 
-#include <algorithm>
-#include <array>
-
 namespace usd {
 namespace {
 // Binding changes leave the placed hierarchy intact. Compare composed values directly,

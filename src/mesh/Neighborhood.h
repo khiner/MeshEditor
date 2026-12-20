@@ -3,7 +3,6 @@
 
 #include <functional>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 struct Mesh;

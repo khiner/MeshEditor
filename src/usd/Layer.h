@@ -1,23 +1,11 @@
 #pragma once
 
-#include <cstdio>
-
 // Store layer specs independently of schema interpretation and composition.
 
 #include "usd/Stage.h"
 
-#include <cstring>
 #include <deque>
-#include <filesystem>
-#include <map>
-#include <memory>
-#include <optional>
-#include <span>
-#include <string>
-#include <string_view>
 #include <unordered_map>
-#include <variant>
-#include <vector>
 
 namespace usd {
 enum class SpecType : uint8_t {

@@ -2,7 +2,6 @@
 #include "ConnectivityRead.metal"
 #include "CornerNormalOffset.metal"
 #include "gpu/CornerClassMode.h"
-#include "gpu/NormalSector.h"
 #include "gpu/OpDriver.h"
 
 // Every op program uses this signature for indirect calls.

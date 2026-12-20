@@ -1,9 +1,6 @@
 #pragma once
 // Adapted from KhronosGroup/glTF-Sample-Renderer.
 #include "PbrLobes.h"
-#include "SceneUBO.metal"
-#include "gpu/MaterialPattern.h"
-#include "gpu/PbrFeature.h"
 
 struct NormalInfo {
     float3 ng;

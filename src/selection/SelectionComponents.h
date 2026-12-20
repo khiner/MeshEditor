@@ -1,6 +1,5 @@
 #pragma once
 
-#include "armature/BoneId.h"
 #include "selection/Selection.h"
 
 #include <map>

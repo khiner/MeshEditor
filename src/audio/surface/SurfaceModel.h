@@ -3,7 +3,6 @@
 #include "audio/ContactModel.h"
 #include "audio/ModalAudio.h"
 
-#include <algorithm>
 #include <cmath>
 
 constexpr uint32_t TrackSamples{131072};

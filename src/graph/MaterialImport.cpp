@@ -1,7 +1,6 @@
 #include "graph/MaterialImport.h"
 #include "File.h"
 #include "Parallel.h"
-#include "SortUnique.h"
 #include "Variant.h"
 #include "action/Errors.h"
 #include "animation/Fields.h"
@@ -19,12 +18,6 @@
 #include "usd/Package.h"
 
 #include <charconv>
-#include <cmath>
-#include <cstring>
-#include <deque>
-#include <format>
-#include <functional>
-#include <set>
 
 namespace graph {
 struct SampledInput {

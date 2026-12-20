@@ -2,7 +2,6 @@
 // Each byte contains one coverage class.
 // Integer maxima make crossing wires deterministic.
 #include "MeshletEditGeometry.metal"
-#include "OverlayOcclusion.metal"
 #include "gpu/WireCoverage.h"
 #include "gpu/WireRasterPushConstants.h"
 

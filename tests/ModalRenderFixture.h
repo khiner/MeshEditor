@@ -4,8 +4,6 @@
 #include "audio/ModalModes.h"
 #include "numeric/VectorMath.h"
 
-#include <algorithm>
-
 constexpr float SampleRate{48'000};
 constexpr uint32_t BlockSize{512};
 constexpr uint32_t SamplePoints{4};

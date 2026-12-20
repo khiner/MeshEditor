@@ -3,9 +3,7 @@
 #include "numeric/vec4.h"
 #include "state/Entity.h"
 
-#include "imgui.h"
 #include "imgui_internal.h"
-#include <optional>
 
 struct SvgResource;
 

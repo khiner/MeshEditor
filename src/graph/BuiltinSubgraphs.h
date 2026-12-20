@@ -2,7 +2,6 @@
 
 #include "state/Entity.h"
 
-#include <array>
 #include <variant>
 
 namespace state {

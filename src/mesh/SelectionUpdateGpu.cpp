@@ -1,7 +1,6 @@
 #include "mesh/MeshStore.h"
 
 #include "Profile.h"
-#include "SortUnique.h"
 #include "mesh/MeshPipelines.h"
 #include "mesh/ScratchChunks.h"
 #include "metal/Dispatch.h"

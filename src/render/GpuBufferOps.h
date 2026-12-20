@@ -2,8 +2,6 @@
 #include "mesh/MeshStore.h"
 #include "render/GpuBuffers.h"
 
-#include "gpu/PBRMaterial.h"
-
 // Mesh defaults are shared. Each override belongs to one instance.
 template<class T>
 struct MeshMaterialCache {

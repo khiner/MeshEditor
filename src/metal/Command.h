@@ -5,8 +5,6 @@
 #include <Metal/MTL4ComputeCommandEncoder.hpp>
 #include <Metal/MTL4RenderCommandEncoder.hpp>
 
-#include <array>
-
 namespace MTL {
 class Texture;
 class SamplerState;

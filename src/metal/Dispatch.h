@@ -4,11 +4,7 @@
 #include "metal/BufferArena.h"
 #include "metal/Command.h"
 
-#include <functional>
-#include <memory>
-#include <optional>
 #include <ranges>
-#include <unordered_map>
 
 namespace mtl {
 struct ComputePipeline;

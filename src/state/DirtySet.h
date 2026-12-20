@@ -2,8 +2,6 @@
 
 #include "state/Table.h"
 
-#include <iterator>
-
 namespace state {
 struct Registry;
 

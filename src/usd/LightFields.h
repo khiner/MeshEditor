@@ -1,7 +1,6 @@
 #pragma once
 
 #include "render/LightComponents.h"
-#include <numbers>
 
 namespace usd {
 // An authored edit replaces any imported connection to this input.

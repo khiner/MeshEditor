@@ -5,10 +5,6 @@
 #include "gpu/SurfacePattern.h"
 #include "metal/MetalCpp.h"
 
-#include <algorithm>
-#include <bit>
-#include <limits>
-
 namespace Format = mtl::Format;
 
 namespace {

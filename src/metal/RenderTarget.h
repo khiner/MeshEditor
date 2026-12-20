@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Metal/MTL4RenderPass.hpp>
-#include <Metal/MTLRenderPass.hpp>
 #include <span>
 
 namespace mtl {

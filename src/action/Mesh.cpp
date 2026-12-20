@@ -25,8 +25,6 @@
 #include "viewport/InteractionComponents.h"
 #include "viewport/ViewportInteractionState.h"
 
-#include <format>
-
 namespace {
 // Copy separated elements into new meshes and append a Delete node to each source.
 void SeparateSelected(state::Registry &r, const ::selection::PrimaryEditObjectMap &primaries, action::mesh::SeparateMode mode) {

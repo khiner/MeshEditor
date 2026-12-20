@@ -2,10 +2,6 @@
 
 #include "action/Emit.h"
 #include "selection/Selection.h"
-#include "state/Entity.h"
-
-#include <span>
-#include <vector>
 
 namespace action::selection {
 // Target the specified placement instead of its object.

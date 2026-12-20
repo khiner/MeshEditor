@@ -1,13 +1,5 @@
 #include "GraphFixture.h"
-#include "TransformMath.h"
-#include "graph/BuiltinSubgraphs.h"
-#include "scene/SceneGraph.h"
 #include "viewport/ViewCameraOps.h"
-
-#include <format>
-#include <limits>
-#include <numbers>
-#include <numeric>
 
 using boost::ut::expect, boost::ut::fatal;
 

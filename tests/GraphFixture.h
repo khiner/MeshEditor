@@ -7,7 +7,6 @@
 #include "mesh/GeometryRefresh.h"
 #include "mesh/MeshClone.h"
 #include "mesh/Primitives.h"
-#include "numeric/MatrixMath.h"
 #include "render/ViewportSubmission.h"
 #include <imgui.h>
 

@@ -2,7 +2,6 @@
 #include "metal/Gpu.h"
 
 #include "Paths.h"
-#include "metal/MetalContext.h"
 
 #include "state/Registry.h"
 

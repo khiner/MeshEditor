@@ -1,14 +1,9 @@
 #pragma once
 
 #include "gpu/Transform.h"
-#include "gpu/Types.h"
 #include "numeric/Affine64.h"
 #include "numeric/QuaternionMath.h"
 #include "usd/Stage.h"
-
-#include <algorithm>
-#include <cmath>
-#include <numbers>
 
 namespace usd {
 using numeric::Identity4;

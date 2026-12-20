@@ -4,7 +4,6 @@
 #include "state/Entity.h"
 #include "state/Slot.h"
 
-#include <functional>
 #include <vector>
 
 namespace state {

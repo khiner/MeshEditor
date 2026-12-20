@@ -14,7 +14,6 @@
 #include "project/Assets.h"
 #include "state/EntityReferences.h"
 #include "viewport/FrameState.h"
-#include "viewport/GizmoDrag.h"
 #include "viewport/Viewport.h"
 
 namespace {

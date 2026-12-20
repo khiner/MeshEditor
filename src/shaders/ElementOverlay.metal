@@ -1,7 +1,6 @@
 #pragma once
 #include "LineQuad.metal"
 #include "EditSelection.metal"
-#include "OverlayOcclusion.metal"
 #include "SceneUBO.metal"
 
 inline float4 EditEdgeColor(const thread Scene &scene, uint state, bool direct_selection) {

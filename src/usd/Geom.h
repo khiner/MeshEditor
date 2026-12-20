@@ -3,11 +3,6 @@
 #include "gpu/Types.h"
 #include "usd/Stage.h"
 
-#include <array>
-#include <map>
-#include <span>
-#include <variant>
-
 // Pass prim chains from the first prim below the pseudo-root to the target, with optional property names per prim.
 namespace usd {
 using ChainNames = std::span<const std::vector<std::string> *const>;

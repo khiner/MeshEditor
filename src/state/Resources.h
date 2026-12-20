@@ -3,7 +3,6 @@
 #include "state/Slot.h"
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 
 namespace state {

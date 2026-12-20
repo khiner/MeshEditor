@@ -3,13 +3,8 @@
 
 #include <Accelerate/Accelerate.h>
 #include <AppleEXR.h>
-#include <ImageIO/ImageIO.h>
-#include <array>
 #include <format>
 #include <fstream>
-#include <functional>
-#include <memory>
-#include <optional>
 
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION

@@ -4,27 +4,17 @@
 #include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "gltf/GltfScene.h"
-#include "graph/Cook.h"
 #include "graph/GeometryCache.h"
-#include "graph/Graph.h"
-#include "image/ImageDecode.h"
 #include "materialx/Library.h"
 #include "mesh/Neighborhood.h"
 #include "project/Assets.h"
 #include "render/GpuBufferOps.h"
-#include "render/Image.h"
-#include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
-#include "render/Textures.h"
-#include "scene/SceneGraph.h"
 
 #include "selection/SelectionState.h"
-#include "usd/Kept.h"
 #include "usd/SceneExport.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
-
-#include <numbers>
 
 using boost::ut::expect;
 

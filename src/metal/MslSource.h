@@ -1,7 +1,6 @@
 #pragma once
 
 #include <filesystem>
-#include <type_traits>
 #include <vector>
 
 #include <Foundation/NSSharedPtr.hpp>

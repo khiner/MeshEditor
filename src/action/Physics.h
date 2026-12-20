@@ -1,7 +1,6 @@
 #pragma once
 
 #include "action/Core.h"
-#include "action/Emit.h"
 #include "physics/PhysicsTypes.h"
 
 namespace action::physics {

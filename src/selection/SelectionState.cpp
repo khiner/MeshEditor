@@ -1,6 +1,5 @@
 #include "selection/SelectionState.h"
 
-#include "SortUnique.h"
 #include "TransformMath.h"
 #include "animation/AnimationChanges.h"
 #include "animation/Clips.h"

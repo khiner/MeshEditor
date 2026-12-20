@@ -4,8 +4,6 @@
 
 #include <boost/ut.hpp>
 
-#include <map>
-
 using namespace boost::ut;
 
 namespace fs = std::filesystem;

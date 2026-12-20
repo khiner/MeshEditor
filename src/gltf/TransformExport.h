@@ -1,7 +1,6 @@
 #pragma once
 #include "scene/TransformStack.h"
 #include <fastgltf/types.hpp>
-#include <functional>
 
 namespace gltf {
 fastgltf::TRS Trs(const Transform &);

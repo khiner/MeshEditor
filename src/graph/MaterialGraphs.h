@@ -3,15 +3,8 @@
 #include "animation/AnimationData.h"
 #include "gpu/MaterialPattern.h"
 #include "graph/Cook.h"
-#include "materialx/Library.h"
 #include "ops/Compile.h"
 #include "render/Image.h"
-#include "state/Entity.h"
-
-#include <map>
-#include <memory>
-#include <optional>
-#include <vector>
 
 struct PBRMaterial;
 enum class SurfaceModel : uint32_t;

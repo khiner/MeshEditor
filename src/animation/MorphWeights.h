@@ -2,7 +2,6 @@
 
 #include "Range.h"
 #include "animation/AnimationData.h"
-#include "animation/AnimationSchema.h"
 
 // Each independent logical range reserves a count and up to two (layer, weight) pairs per channel.
 inline constexpr uint32_t ShapeListOffset(uint32_t offset) { return 3u + 5u * offset; }

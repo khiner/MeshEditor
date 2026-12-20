@@ -1,7 +1,6 @@
 #pragma once
 
 #include "AcousticMaterial.h"
-#include "audio/AudioSchema.h"
 #include "numeric/mat3.h"
 #include "numeric/vec2.h"
 

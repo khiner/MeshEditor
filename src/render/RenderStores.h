@@ -1,6 +1,5 @@
 #pragma once
 #include "mesh/MeshComponents.h"
-#include "state/Entity.h"
 #include "state/Registry.h"
 namespace mtl {
 struct Context;

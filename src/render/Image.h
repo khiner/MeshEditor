@@ -5,13 +5,8 @@
 #include "numeric/vec2.h"
 #include "state/Entity.h"
 
-#include <expected>
-#include <filesystem>
 #include <map>
-#include <optional>
-#include <string>
 #include <variant>
-#include <vector>
 
 // The source is a file by asset reference, or the bytes the document embeds.
 struct Image {

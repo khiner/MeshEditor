@@ -1,9 +1,7 @@
 #pragma once
 
 #include "state/DirtySet.h"
-#include "state/Table.h"
 
-#include <bit>
 #include <ranges>
 
 namespace state {

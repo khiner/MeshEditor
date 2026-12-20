@@ -1,14 +1,10 @@
 #pragma once
 
 #include "gpu/PBRMaterial.h"
-#include "state/Entity.h"
 
-#include <array>
 #include <expected>
 #include <filesystem>
 #include <span>
-#include <string>
-#include <string_view>
 #include <vector>
 
 struct MeshSource;

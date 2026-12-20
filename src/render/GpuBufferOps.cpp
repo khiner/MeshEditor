@@ -1,7 +1,6 @@
 #include "render/GpuBufferOps.h"
 
 #include "gpu/MeshletClassification.h"
-#include "render/GpuBuffers.h"
 #include "render/RayTracingScene.h"
 
 #include "Paths.h"

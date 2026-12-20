@@ -4,13 +4,8 @@
 
 #include <compression.h>
 
-#include <algorithm>
-#include <deque>
-#include <format>
 #include <ostream>
-#include <ranges>
 #include <set>
-#include <unordered_map>
 
 // Crate format per AOUSD Core 1.0.1 §16.3 and OpenUSD crateFile.cpp.
 namespace usd {

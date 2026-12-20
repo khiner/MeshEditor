@@ -2,7 +2,6 @@
 
 #include "GeometryFixture.h"
 #include "MeshWalk.h"
-#include "metal/Gpu.h"
 #include "ops/Evaluate.h"
 
 #include <random>

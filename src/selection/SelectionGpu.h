@@ -5,8 +5,6 @@
 #include "metal/Bindless.h"
 
 #include "selection/Selection.h"
-#include "selection/SelectionSchema.h"
-#include "state/Entity.h"
 
 struct ElementRange;
 struct MeshStore;

@@ -1,8 +1,6 @@
 #pragma once
 
 #include "gpu/VisibilityShadingPushConstants.h"
-#include "metal/PassChain.h"
-#include "metal/Shader.h"
 #include "render/GpuBuffers.h"
 #include "viewport/Viewport.h"
 

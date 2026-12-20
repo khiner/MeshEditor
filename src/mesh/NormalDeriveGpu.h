@@ -3,7 +3,6 @@
 #include "gpu/NormalDeriveEntry.h"
 #include "gpu/NormalDerivePushConstants.h"
 #include "metal/BufferArena.h"
-#include "state/Entity.h"
 
 struct MeshStore;
 namespace mtl {
