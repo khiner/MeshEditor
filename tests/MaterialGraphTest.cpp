@@ -2,6 +2,7 @@
 #include "Paths.h"
 #include "gltf/SourceAssets.h"
 #include "graph/MaterialGraphs.h"
+#include "graph/OpNodes.h"
 #include "metal/MetalCpp.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
@@ -949,6 +950,36 @@ void OpenPbrLobes(GraphFixture &f) {
 void TestMaterialGraphs() {
     if (!Render) return;
     GraphFixture f, g, h;
+    boost::ut::test("material animated graph") = [&] {
+        const Scratch scratch{f, "animated"}, reload{g, "animated-reload"};
+        const auto m = MaterialCube(f);
+        f.Do(AddMaterialGraph{m});
+        const auto value = Constant(f, m, {0.f, 0.f, 1.f});
+        LinkInput(f, m, f.Append(m, "multiply", {From("in1", value), From("in2", value)}), PbrInput::BaseColor);
+        const auto key = [&] { f.Do(action::animation::InsertKey{{value, InputTarget(f.OpSocket(value, "value"), mx::Type::Color3)}}); };
+        key();
+        const auto blue = f.Image();
+        f.Do(action::timeline::SetFrame{25});
+        SetConstant(f, value, "value", {1.f, 0.f, 0.f});
+        key();
+        f.Do(action::timeline::SetFrame{13});
+        const auto middle = f.Image();
+        expect(middle != blue);
+        f.Do(action::nodes::Collapse{m, {value}});
+        const auto subgraph = GraphOf(f.R, value);
+        f.Do(action::nodes::ExposeSocket{subgraph, value, f.OpSocket(value, "value"), "Tint"});
+        f.Do(action::timeline::SetFrame{1});
+        expect(f.Image() == blue);
+        const auto path = scratch.Dir.Path / "animated.usda";
+        f.Do(action::io::SaveUsd{.Path = path});
+        MaterialView(g);
+        expect(LoadReporting(g, path).empty());
+        expect(g.Image() == blue);
+        g.Do(action::timeline::SetFrame{13});
+        expect(g.Image() == middle);
+        const auto &bindings = g.R.get<const MaterialProgram>(NewestMaterial(g)).Bindings;
+        expect(std::ranges::count_if(bindings, [&](const auto &b) { return b.Channel(g.R) != nullptr; }) == 1);
+    };
     Equivalences(f);
     MaterialPreviews(f);
     ValuePreviews(f);

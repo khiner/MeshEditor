@@ -3,6 +3,7 @@
 #include "action/Errors.h"
 #include "action/Nodes.h"
 #include "graph/GeometryCache.h"
+#include "graph/MaterialGraphs.h"
 #include "graph/NodeView.h"
 #include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
@@ -351,20 +352,47 @@ void DropUsePorts(state::Registry &r, state::Entity subgraph) {
         });
     }
 }
-void SetParameterDefault(state::Registry &r, state::Entity node, uint16_t socket, NumericValue value) {
+
+state::Entity DefaultOwner(const state::Registry &r, state::Entity node, uint16_t socket) {
+    const auto *use = r.try_get<const SubgraphNode>(node);
+    return use && !PortLiteral(r, node, socket) ? UserSubgraph(use->SubgraphId) : node;
+}
+} // namespace
+
+const NumericValue *PortLiteral(const state::Registry &r, state::Entity node, uint16_t socket) {
     if (r.all_of<SubgraphNode>(node)) {
-        r.patch<SubgraphNode>(node, [&](SubgraphNode &use) {
-            auto found = std::ranges::lower_bound(use.Ports, socket, {}, &SubgraphNodePort::PortId);
-            if (found == use.Ports.end() || found->PortId != socket) found = use.Ports.insert(found, {.PortId = socket});
-            found->Value = value;
-        });
-        return;
+        const auto *own = NodePortOf(r, node, socket);
+        return own && own->Value ? &*own->Value : nullptr;
     }
-    if (r.all_of<SubgraphInterface>(node)) {
-        r.patch<SubgraphInterface>(node, [&](auto &interface) {
-            for (auto &port : interface.Ports)
-                if (port.Id == socket) port.Default = value;
-        });
+    const auto *port = PortOf(r, node, socket);
+    return port && port->Default ? &*port->Default : nullptr;
+}
+
+// The closest override owns the value. Unmodified uses share the definition's default.
+SocketLink PortSource(const state::Registry &r, const CookPlan &plan, const PortRead &read) {
+    if (plan.Nodes[read.Use].InBuiltinSubgraph) return {};
+    return {DefaultOwner(r, plan.Nodes[read.Use].Entity, read.Port), read.Port};
+}
+
+void SetParameterDefault(state::Registry &r, state::Entity node, uint16_t socket, NumericValue value) {
+    // Only adding, clearing or changing the type of a port changes the graph layout.
+    if (r.any_of<SubgraphNode, SubgraphInterface>(node)) {
+        const auto *prior = PortLiteral(r, node, socket);
+        if (prior && *prior == value) return;
+        const bool layout = !prior || prior->Type != value.Type;
+        if (r.all_of<SubgraphNode>(node)) {
+            auto &ports = r.edit<SubgraphNode>(node).Ports;
+            auto it = std::ranges::lower_bound(ports, socket, {}, &SubgraphNodePort::PortId);
+            if (it == ports.end() || it->PortId != socket) it = ports.insert(it, {.PortId = socket});
+            it->Value = value;
+            if (layout) r.patch<SubgraphNode>(node);
+        } else {
+            std::ranges::find(r.edit<SubgraphInterface>(node).Ports, socket, &SubgraphPort::Id)->Default = value;
+            if (layout) r.patch<SubgraphInterface>(node);
+        }
+        if (layout) return;
+        NoteSharedInput(r, node, socket);
+        if (!r.all_of<GraphNode>(node) || !r.all_of<MaterialGraph>(GraphOf(r, node))) InvalidatePorts(r, node);
         return;
     }
     const auto descriptor = SocketOf(r, node, socket);
@@ -377,7 +405,6 @@ void SetParameterDefault(state::Registry &r, state::Entity node, uint16_t socket
         if constexpr (field::Walkable<K>) r.patch<K>(node, [&](auto &parameters) { AssignSocketParameter(parameters, descriptor, value.Words); });
     });
 }
-} // namespace
 
 void OrderGraph(state::Registry &r, state::Entity graph, std::span<const state::Entity> nodes) {
     for (size_t i = 0; i < nodes.size(); ++i) {
@@ -535,6 +562,30 @@ uint16_t AddPort(state::Registry &r, state::Entity subgraph, Socket descriptor, 
     });
     return uint16_t(next);
 }
+
+// An override replaces the input across all clips, including clips where it is static.
+void CopyInputKeys(state::Registry &r, state::Entity from, uint16_t input, state::Entity to, uint16_t output, DataType type) {
+    if (from == state::Null || !r.any_of<Op, SubgraphNode, SubgraphInterface>(to)) return;
+    RemoveInputKeys(r, to, output);
+    const auto *clips = r.try_get<const AnimationClips>(from);
+    if (!clips) return;
+    const auto target = [&](state::Entity node, uint16_t socket) {
+        return r.all_of<Op>(node) ? InputTarget(socket, ValueTypeOf(type)) : PortTarget(socket, type);
+    };
+    const auto source = target(from, input);
+    for (const auto &clip : clips->Clips) {
+        const auto *keys = clip.Find(source);
+        if (!keys) continue;
+        auto &dest = r.get_or_emplace<AnimationClips>(to).Ensure(clip.Animation);
+        dest.Channels.emplace_back(*keys).Target = target(to, output);
+    }
+    if (r.all_of<AnimationClips>(to)) r.patch<AnimationClips>(to);
+}
+
+void ApplyDefault(state::Registry &r, state::Entity node, uint16_t socket, state::Entity owner, uint16_t port, const NumericValue &value) {
+    SetParameterDefault(r, node, socket, value);
+    CopyInputKeys(r, DefaultOwner(r, owner, port), port, node, socket, value.Type);
+}
 } // namespace
 
 void Apply(state::Registry &r, const ExposeSocket &a) {
@@ -549,7 +600,13 @@ void Apply(state::Registry &r, const ExposeSocket &a) {
     if (descriptor.Direction == SocketDirection::In && descriptor.Multi) {
         InsertInput(r, a.Node, {a.Subgraph, AddPort(r, a.Subgraph, descriptor, name, {})}, UINT16_MAX);
     } else if (descriptor.Direction == SocketDirection::In) {
-        const auto port = AddPort(r, a.Subgraph, descriptor, name, {}, ParameterDefault(r, a.Node, a.Socket));
+        const auto value = ParameterDefault(r, a.Node, a.Socket);
+        const auto port = AddPort(r, a.Subgraph, descriptor, name, {}, value);
+        if (value) {
+            const auto owner = DefaultOwner(r, a.Node, a.Socket);
+            CopyInputKeys(r, owner, a.Socket, a.Subgraph, port, value->Type);
+            if (owner == a.Node) RemoveInputKeys(r, owner, a.Socket);
+        }
         SetInput(r, a.Node, a.Socket, {a.Subgraph, port});
     } else AddPort(r, a.Subgraph, descriptor, name, {a.Node, a.Socket});
 }
@@ -686,7 +743,10 @@ std::vector<state::Entity> ExpandNode(state::Registry &r, state::Entity use) {
         ForEachInput(from, original, [&](uint16_t slot, SocketLink link) {
             if (link.FromNode != subgraph.Entity || port_read(link.FromSocket).FromNode != state::Null) return;
             const auto resolved = ResolveSocket(r, NodePath{use}, link);
-            if (resolved.Constant) SetParameterDefault(r, copy, SlotSocketOf(r, copy, slot), *resolved.Constant);
+            if (resolved.Constant) {
+                const auto socket = SlotSocketOf(r, copy, slot);
+                ApplyDefault(r, copy, socket, use, link.FromSocket, *resolved.Constant);
+            }
             if (resolved.SelectionUse != state::Null) r.emplace_or_replace<InlineSelection>(copy, *NodePortOf(r, use, resolved.SelectionPort)->Selection);
         });
     }
@@ -728,6 +788,7 @@ void Apply(state::Registry &r, const MakeUnique &a) {
         port.Source() = source.FromNode == subgraph.Entity ? SocketLink{copy, source.FromSocket} : SocketLink{copies(source.FromNode), source.FromSocket};
     }
     r.replace<SubgraphInterface>(copy, std::move(interface));
+    if (const auto *clips = subgraph.Registry->try_get<const AnimationClips>(subgraph.Entity)) r.emplace<AnimationClips>(copy, *clips);
     r.patch<SubgraphNode>(a.Use, [&](SubgraphNode &use) { use.SubgraphId = copy; });
     RewritePaths(r, [&](NodePath &path) {
         const auto at = std::ranges::find(path, a.Use);
@@ -768,6 +829,7 @@ void Apply(state::Registry &r, const SetPortValue &a) {
 void Apply(state::Registry &r, const ClearPortValue &a) {
     const auto *port = r.any_of<SubgraphNode, Instance>(a.Owner) || r.all_of<Subgraph, GraphNodes>(a.Owner) ? PortOf(r, a.Owner, a.Port) : nullptr;
     if (!port || !(ReadsDefault(*port) || (port->Selection && port->Direction == SocketDirection::In) || (std::holds_alternative<PromotedField>(port->Binding) && r.all_of<Instance>(a.Owner)))) return Fail(r, "Clear the value of an input port of a subgraph node, an instance or a subgraph");
+    RemoveInputKeys(r, a.Owner, a.Port);
     if (const auto *instance = r.try_get<const Instance>(a.Owner)) {
         if (PortValueOf(*instance, a.Port)) r.patch<Instance>(a.Owner, [&](Instance &held) { std::erase_if(held.Primary().PortValues, [&](const PortValue &own) { return own.PortId == a.Port; }); });
     } else if (r.all_of<SubgraphNode>(a.Owner)) {
@@ -808,12 +870,13 @@ void Apply(state::Registry &r, const RemovePort &a) {
         for (const auto node : NodesOf(r, a.Subgraph)) {
             ForEachInput(r, node, [&](uint16_t slot, SocketLink link) {
                 if (link != SocketLink{a.Subgraph, a.Port}) return;
-                if (port.Default) SetParameterDefault(r, node, SlotSocketOf(r, node, slot), *port.Default);
+                if (port.Default) ApplyDefault(r, node, SlotSocketOf(r, node, slot), a.Subgraph, a.Port, *port.Default);
                 SetInput(r, node, slot, {});
             });
         }
         for (const auto use : SortedEntities(r.view<const SubgraphNode>())) {
             if (UserSubgraph(r.get<const SubgraphNode>(use).SubgraphId) != a.Subgraph) continue;
+            RemoveInputKeys(r, use, a.Port);
             ForEachGraphInput(r, GraphOf(r, use), [&](state::Entity node, uint16_t slot, SocketLink link) {
                 if (link == SocketLink{use, a.Port}) SetInput(r, node, slot, {});
             });
@@ -822,6 +885,7 @@ void Apply(state::Registry &r, const RemovePort &a) {
             }
         }
     }
+    RemoveInputKeys(r, a.Subgraph, a.Port);
     r.patch<SubgraphInterface>(a.Subgraph, [&](auto &interface) { std::erase_if(interface.Ports, [&](const auto &p) { return p.Id == a.Port; }); });
     DropUsePorts(r, a.Subgraph);
 }

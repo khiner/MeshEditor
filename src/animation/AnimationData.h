@@ -16,6 +16,7 @@ enum class ValueKind : uint8_t {
     Bool,
     Choice,
     Double,
+    Integer,
 };
 
 enum class AnimationInterpolation : uint8_t {
@@ -25,6 +26,7 @@ enum class AnimationInterpolation : uint8_t {
 };
 
 // PosedLocal targets use an object-local operation ID. The fixed translation, orientation and scale IDs are their Transform offsets.
+// Graph inputs use an operator socket or the stable ID of a subgraph port.
 // Other targets address Count values at a byte offset in the component, material buffer or morph weights.
 // Use each field's native units and byte layout, including quaternion storage.
 struct ChannelTarget {
@@ -33,7 +35,8 @@ struct ChannelTarget {
     uint16_t Count{0};
     ValueKind Kind{ValueKind::Float};
 
-    bool Held() const { return Kind == ValueKind::Bool || Kind == ValueKind::Choice; }
+    bool Held() const { return Kind == ValueKind::Bool || Kind == ValueKind::Choice || Kind == ValueKind::Integer; }
+    bool WideScalar() const { return Kind == ValueKind::Double || Kind == ValueKind::Integer; }
     bool operator==(const ChannelTarget &) const = default;
 };
 
@@ -53,10 +56,11 @@ struct AnimationChannel {
     std::vector<double> Times;
     std::vector<float> Values;
     std::vector<float> Rest;
-    // Double fields and operations use Wide instead of Values. Blocks holds the indices of keys without resolved values.
+    // Double fields, signed integers and double operations use Wide instead of Values. Blocks holds the indices of keys without resolved values.
     std::vector<double> Wide;
     std::vector<uint32_t> Blocks;
     double WideRest{};
+    bool NoDefault{}; // Numeric samples can exist without a default-time value.
 
     bool Blocked(size_t i) const { return std::ranges::binary_search(Blocks, uint32_t(i)); }
     size_t ValueOffset(size_t i) const { return (Interp == AnimationInterpolation::CubicSpline ? 3 * i + 1 : i) * Target.Count; }

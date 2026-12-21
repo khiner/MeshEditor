@@ -150,8 +150,15 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
         add(object, animation::WeightsTarget(r, object), weights.Field, std::move(weights.Times), std::move(weights.Values), nullptr);
     }
     for (auto &[material, channel] : material_channels) {
-        channel.Rest.resize(channel.Target.Count);
-        if (animation::ReadField(r, material, channel.Target, channel.Rest)) resolved.emplace_back(material, std::move(channel));
+        if (channel.Target.WideScalar()) {
+            const auto field = animation::FieldData(r, material, channel.Target);
+            if (!field) continue;
+            channel.WideRest = animation::WideField(channel.Target, field);
+        } else {
+            channel.Rest.resize(channel.Target.Count);
+            if (!animation::ReadField(r, material, channel.Target, channel.Rest)) continue;
+        }
+        resolved.emplace_back(material, std::move(channel));
     }
 
     const auto &time = animation.Time;

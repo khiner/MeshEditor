@@ -5,6 +5,7 @@
 #include "animation/Clips.h"
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
+#include "graph/MaterialGraphs.h"
 #include "mesh/MeshChanges.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshStore.h"
@@ -123,37 +124,37 @@ void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::spa
     const double fps = r.get<const TimelineRange>(state::Document).Fps;
     auto &frames = out.Frames;
     frames.clear();
-    const auto append = [&](state::Entity e, auto &&include) {
-        const auto *clip = animation::ActiveClip(r, e);
-        if (!clip) return;
-        for (const auto &channel : clip->Channels) {
-            if (include(channel)) {
-                for (const double t : channel.Times) frames.emplace_back(1. + t * fps);
-            }
-        }
+    if (r.view<const AnimationClips>().empty()) return;
+    const auto times = [&](const AnimationChannel &channel) {
+        for (const double t : channel.Times) frames.emplace_back(1. + t * fps);
     };
-    const auto all = [](const AnimationChannel &) { return true; };
-    if (!r.view<const AnimationClips>().empty()) {
-        // Show keys for selected bones in Pose mode and all bones of selected armatures in other modes.
-        const bool posing = scope.Mode == InteractionMode::Pose && scope.Bone;
-        for (const auto e : selected) {
-            append(e, all);
-            const auto *armature = r.try_get<const ArmatureObject>(e);
-            if (!armature) continue;
-            append(armature->Entity, all);
-            if (posing) continue;
-            for (const auto bone : armature->BoneEntities) append(bone, all);
-        }
-        if (posing) {
-            for (const auto bone : r.view<const BoneSelection>()) append(bone, all);
-        }
+    const auto append = [&](state::Entity e) {
+        for (const auto &channel : ChannelsOf(animation::ActiveClip(r, e))) times(channel);
+    };
+    // Show keys for selected bones in Pose mode and all bones of selected armatures in other modes.
+    const bool posing = scope.Mode == InteractionMode::Pose && scope.Bone;
+    for (const auto e : selected) {
+        append(e);
+        const auto *armature = r.try_get<const ArmatureObject>(e);
+        if (!armature) continue;
+        append(armature->Entity);
+        if (!posing)
+            for (const auto bone : armature->BoneEntities) append(bone);
     }
+    if (posing)
+        for (const auto bone : r.view<const BoneSelection>()) append(bone);
+    const auto append_material = [&](state::Entity material) {
+        append(material);
+        if (const auto *program = r.try_get<const graph::MaterialProgram>(material))
+            for (const auto &binding : program->Bindings)
+                if (const auto *ch = binding.Channel(r)) times(*ch);
+    };
     // Material keys show for the material slot the active mesh displays.
     if (const auto active = FindActiveEntity(r); active != state::Null) {
         const auto *geometry = r.try_get<const ObjectGeometry>(active);
-        if (const auto material = geometry ? DisplayedMaterial(r, geometry->Entity) : std::nullopt; material && *material != state::Null) append(*material, all);
+        if (const auto material = geometry ? DisplayedMaterial(r, geometry->Entity) : std::nullopt; material && *material != state::Null) append_material(*material);
     } else if (const auto node = FindActiveNode(r); node != state::Null && r.all_of<Material>(node)) {
-        append(node, all);
+        append_material(node);
     }
     SortUnique(frames);
 }

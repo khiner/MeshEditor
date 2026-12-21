@@ -556,9 +556,15 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         r.clear<UnkeyedPose>();
     }
     if (!rendering && (pass == EventPass::Restore || !animation_changes.Edited.empty())) {
-        animation_changes.SceneAnimated = std::ranges::any_of(r.view<const AnimationClips>(state::Stored), [&](state::Entity e) {
-            return std::ranges::any_of(ChannelsOf(animation::ActiveClip(r, e)), [](const auto &ch) { return ch.Target.Component != state::Key<CameraOptics>(); });
-        });
+        animation_changes.SceneAnimated = false;
+        animation_changes.GraphInputs.clear();
+        for (const auto [e, clips] : r.view<const AnimationClips>(state::Stored).each()) {
+            const auto channels = ChannelsOf(animation::ActiveClip(r, clips));
+            if (channels.empty()) continue;
+            if (r.any_of<graph::Op, graph::SubgraphNode, graph::SubgraphInterface>(e)) animation_changes.GraphInputs.push_back(e);
+            if (!animation_changes.SceneAnimated)
+                animation_changes.SceneAnimated = std::ranges::any_of(channels, [](const auto &ch) { return ch.Target.Component != state::Key<CameraOptics>(); });
+        }
     }
     animation::EvaluateOwners(r, eval_seconds, advance || rendering, pass != EventPass::Restore && (advance || rendering || !animation_changes.Edited.empty()));
     if (advance || !animation_changes.Edited.empty()) redraw();
@@ -1322,7 +1328,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (!render_changes.ObjectMaterials.empty()) request();
     // Editing a clip can change shutter sampling without changing the value at the current frame.
     if (shading_changed || animation_changes.Edited.contains(state::Document) ||
-        std::ranges::any_of(animation_changes.Edited.Documents(), [&](state::Entity e) { return r.valid(e) && r.all_of<Material>(e); }))
+        std::ranges::any_of(animation_changes.Edited.Documents(), [&](state::Entity e) { return r.valid(e) && r.any_of<Material, graph::Op, graph::SubgraphNode, graph::SubgraphInterface>(e); }))
         DeriveMaterialFeatures(r);
     if (sync.SlotsChanged || scenes_changed || mode_changed || mesh_layout || displays_refreshed || refit_geometry ||
         AnyChanged(mesh_changes.Geometry, mesh_changes.Material, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership, render_changes.ActiveMaterialVariant, render_changes.ObjectMaterials)) {
@@ -1414,10 +1420,10 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     armature.SkinBinding.bind(r).on<ArmatureModifier>(On::Create | On::Update | On::Destroy);
     r.Resources.emplace<ConstraintTargets>();
     auto &animation = r.Resources.emplace<AnimationChanges>();
-    animation.Edited.bind(r)
-        .on<AnimationClips>(On::Create | On::Update | On::Destroy)
-        .on<Animations>(On::Update);
-    animation.KeyframeSources.bind(r).on<TimelineRange>(On::Create | On::Update).on<MeshMaterialSlotSelection>(On::Create | On::Update | On::Destroy);
+    animation.Edited.bind(r).on<AnimationClips>(On::Create | On::Update).on<Animations>(On::Update);
+    // Managed sets forget destroyed owners. Invalidate the active channel list even when the whole node goes away.
+    r.on_destroy<AnimationClips, [](state::Registry &r, state::Entity) { r.Resources.get<AnimationChanges>().Edited.emplace(state::Document); }>();
+    animation.KeyframeSources.bind(r).on<TimelineRange>(On::Create | On::Update).on<MeshMaterialSlotSelection>(On::Create | On::Update | On::Destroy).on<graph::MaterialProgram>(On::Create | On::Update | On::Destroy);
     // Nodes tracks item titles and references and graph labels.
     // Pages tracks page membership and subgraph use counts.
     // Fields tracks removal of components exposed through value ports.

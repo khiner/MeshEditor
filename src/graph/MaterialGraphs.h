@@ -33,6 +33,14 @@ struct MaterialProgram : MaterialCode {
     std::unique_ptr<MaterialCode> Displacement;
     std::vector<uint32_t> Surface;
     std::vector<state::Entity> AlphaImages;
+    struct Binding {
+        state::Entity Owner;
+        uint16_t Input;
+        bool Shared, Displaced;
+        uint32_t Offset;
+        const AnimationChannel *Channel(const state::Registry &) const;
+    };
+    std::vector<Binding> Bindings; // Literal or port owning each active input.
     uint32_t Flags{};
     BoundaryProgram Coverage, Optics;
     // Direct reads use the same image table as the surface program.
@@ -43,7 +51,8 @@ void RegisterMaterialGraphHandlers(state::Registry &);
 // Resolve coverage and transmission once after graph compilation and material edits.
 void UpdateSurfaceModes(state::Registry &, state::Entity material);
 // Invalidate previews after changing material or subgraph literals.
-void NoteMaterialValues(state::Registry &);
+void NoteMaterialValues(state::Registry &, state::Entity, uint16_t);
+void NoteSharedInput(state::Registry &, state::Entity, uint16_t);
 // Refresh pattern image tables after texture changes.
 void NotePatternImages(state::Registry &, std::span<const state::Entity> images);
 // Track graph, material record and texture changes visible in previews.
@@ -74,9 +83,14 @@ inline bool MatchesDefault(const mx::Port &port, const auto &value) {
 }
 struct MaterialXAuthoring {
     bool DisplayColor{};
-    // Map animated literals to their node and input name. InvalidOffset denotes a terminal input.
-    using Sample = std::function<mx::Value(const PBRMaterial &)>;
-    std::map<std::pair<uint32_t, std::string_view>, Sample> Samples;
+    // A graph input uses its channel directly. A material input can combine two fields.
+    struct Field {
+        std::function<mx::Value(const PBRMaterial &)> Read;
+        const AnimationChannel *A{}, *B{};
+        explicit operator bool() const { return A || B; }
+    };
+    using Input = std::pair<uint32_t, std::string_view>;
+    std::map<Input, Field> Samples;
     std::map<uint32_t, const usd::KeptPrim *> ShaderMetadata;
 };
 // Export a MaterialX graph using surface, surface_unlit, open_pbr_surface, gltf_pbr or UsdPreviewSurface.

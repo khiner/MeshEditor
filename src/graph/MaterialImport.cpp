@@ -23,9 +23,17 @@ namespace graph {
 struct SampledInput {
     usd::Attribute Attribute;
     std::vector<double> Times; // Time codes
+    mx::Type Type;
+    std::string ColorSpace;
+    bool NoDefault, Resampled;
+    bool OpacityMode;
+    std::span<const uint32_t> Fallback;
+    uint32_t Uses{}, Constant{NoNode};
+    std::vector<ChannelTarget> UvChannels;
 };
 struct ShadeNetwork {
     std::string Name;
+    usd::StageTime Time;
     std::vector<mx::GraphNode> Nodes; // Each named by its prim's path
     std::vector<bool> Inlined; // By node
     uint32_t Surface;
@@ -33,6 +41,10 @@ struct ShadeNetwork {
     std::string DisplacementError;
     std::map<std::string, SampledInput> Sampled; // By attribute path
     std::map<std::pair<uint32_t, uint32_t>, std::string> SampledPorts;
+    bool Animated(uint32_t node) const {
+        const auto it = SampledPorts.lower_bound({node, 0});
+        return it != SampledPorts.end() && it->first.first == node;
+    }
     std::map<uint32_t, usd::KeptPrim> ShaderMetadata;
     std::set<std::string> UnconvertedSpaces; // Working color spaces requiring no conversion
     std::map<std::string, usd::HeldImage, std::less<>> Images; // Shader image settings by file
@@ -42,7 +54,6 @@ namespace {
 using Words = std::vector<uint32_t>;
 constexpr uint32_t Network{0};
 
-using InputTimes = std::function<usd::Time(const std::string &)>;
 
 std::optional<uint32_t> DeclarationNamed(const mx::Library &lib, std::string_view name) {
     const auto found = lib.DeclarationsByName.find(name);
@@ -175,9 +186,24 @@ usd::KeptPrim KeepShadingPrim(usd::Prim prim) {
     return kept;
 }
 
+std::optional<Words> InputWords(const usd::Value &value, mx::Type type, bool opacity_mode, const std::string &space, ShadeNetwork &net) {
+    if (opacity_mode && !value.Texts.empty()) return Words{value.Texts.front() == "presence" ? 1u : 0u};
+    auto words = WordsOf(value, type);
+    if (words && (type == mx::Type::Color3 || type == mx::Type::Color4)) {
+        const auto component = [&](uint32_t c) { return std::bit_cast<float>((*words)[c]); };
+        if (const auto converted = mx::ToLinearRec709(space, {component(0), component(1), component(2)})) {
+            for (uint32_t c = 0; c < 3u; ++c) (*words)[c] = std::bit_cast<uint32_t>((*converted)[c]);
+        } else net.UnconvertedSpaces.insert(space);
+    }
+    return words;
+}
+
+mx::TypedInput ShaderInput(const mx::Declaration &d, uint32_t port) {
+    return port < d.Inputs.size() ? mx::TypedInput{d.Inputs[port].Name, d.Inputs[port].Type} : mx::ExtensionInputs(d.Node)[port - d.Inputs.size()];
+}
+
 struct NetworkReader {
     const mx::Library &Lib;
-    const InputTimes &When;
     std::string_view DocumentColorSpace;
     ShadeNetwork Net;
     std::map<std::string, uint32_t, std::less<>> Nodes; // Prim indices change across lookups
@@ -210,7 +236,7 @@ struct NetworkReader {
         const auto extensions = mx::ExtensionInputs(d.Node);
         for (uint32_t p = 0; p < d.Inputs.size() + extensions.size(); ++p) {
             const bool extension = p >= d.Inputs.size();
-            const auto port = extension ? extensions[p - d.Inputs.size()] : mx::TypedInput{d.Inputs[p].Name, d.Inputs[p].Type};
+            const auto port = ShaderInput(d, p);
             if (terminal == mx::Type::SurfaceShader && d.Node == "UsdPreviewSurface" && port.Name == "displacement") continue;
             const auto name = extension ? std::format("{}{}", usd::MeshEditorNamespace, port.Name) : std::format("inputs:{}", port.Name);
             const auto source = usd::SourceOf(shader, name);
@@ -229,20 +255,8 @@ struct NetworkReader {
                 read = mx::NodeOutput{*from, named == outputs.end() ? 0u : uint32_t(named - outputs.begin())};
             } else if (const auto *property = std::get_if<usd::Property>(&source)) {
                 const auto attribute = usd::AttributeOf(property->Owner, property->Name);
-                // Sample numeric inputs at their times and file and string inputs at default time.
-                usd::Time time{};
-                if (port.Type != mx::Type::Filename && port.Type != mx::Type::String) {
-                    if (auto times = usd::TimeSamples(*attribute); !times.empty()) {
-                        auto attribute_path = std::format("{}.{}", usd::Path(property->Owner), property->Name);
-                        time = When(attribute_path);
-                        Net.SampledPorts.emplace(std::pair{index, p}, attribute_path);
-                        Net.Sampled.emplace(std::move(attribute_path), SampledInput{*attribute, std::move(times)});
-                    }
-                }
-                // Use port defaults for time-sampled inputs without default-time values.
-                const auto value = usd::GetValue(*attribute, time);
-                if (!value) {
-                } else if (port.Type == mx::Type::Filename) {
+                const auto value = usd::GetValue(*attribute);
+                if (port.Type == mx::Type::Filename && value) {
                     if (!value->Texts.empty()) {
                         auto file = FileOf(*attribute, *value);
                         Net.Images.try_emplace(file, usd::HeldImageOf(shader));
@@ -250,24 +264,27 @@ struct NetworkReader {
                     }
                     color_space = ColorSpaceOf(shader, usd_texture, *property, *attribute);
                     if (color_space.empty() && std::ranges::any_of(d.Outputs, [](const mx::Port &output) { return output.Type == mx::Type::Color3 || output.Type == mx::Type::Color4; })) color_space = DocumentColorSpace;
-                } else if (port.Type == mx::Type::String) {
+                } else if (port.Type == mx::Type::String && value) {
                     if (!value->Texts.empty()) read = mx::Value{value->Texts.front()};
-                } else if (port.Name == "opacityMode" && id->Text == "UsdPreviewSurface" && !value->Texts.empty()) {
-                    // Map opacity tokens to MaterialX enumeration indices.
-                    read = mx::Value{Words{value->Texts.front() == "presence" ? 1u : 0u}};
-                } else if (auto words = WordsOf(*value, port.Type)) {
-                    // Convert stage colors to the working space.
+                } else if (mx::Words(port.Type)) {
+                    std::string space;
                     if (port.Type == mx::Type::Color3 || port.Type == mx::Type::Color4) {
                         const auto source = usd::ColorSpaceOf(property->Owner, *attribute);
-                        const auto space = source.empty() ? std::string{DocumentColorSpace} : mx::SpaceName(source);
-                        const auto component = [&](uint32_t c) { return std::bit_cast<float>((*words)[c]); };
-                        if (const auto converted = mx::ToLinearRec709(space, {component(0), component(1), component(2)})) {
-                            for (uint32_t c = 0; c < 3u; ++c) (*words)[c] = std::bit_cast<uint32_t>((*converted)[c]);
-                        } else {
-                            Net.UnconvertedSpaces.insert(space);
-                        }
+                        space = source.empty() ? std::string{DocumentColorSpace} : mx::SpaceName(source);
                     }
-                    read = mx::Value{std::move(*words)};
+                    const bool mode = port.Name == "opacityMode" && id->Text == "UsdPreviewSurface";
+                    if (value)
+                        if (auto words = InputWords(*value, port.Type, mode, space, Net)) read = mx::Value{std::move(*words)};
+                    bool resampled = false;
+                    if (auto times = usd::SampleTimes(std::array{attribute}, Net.Time, resampled); !times.empty()) {
+                        const auto path = std::format("{}.{}", usd::Path(property->Owner), property->Name);
+                        Net.SampledPorts.emplace(std::pair{index, p}, path);
+                        const auto *fallback = extension ? nullptr : std::get_if<Words>(&d.Inputs[p].Default);
+                        const auto defaults = fallback ? std::span<const uint32_t>{*fallback} : std::span<const uint32_t>{};
+                        auto [it, inserted] = Net.Sampled.try_emplace(path, *attribute, std::move(times), port.Type, std::move(space), !value, resampled, mode, defaults);
+                        ++it->second.Uses;
+                        if (!read) read = mx::Value{defaults.empty() ? Words(mx::Words(port.Type)) : *fallback};
+                    }
                 }
             }
             if (usd_texture && (port.Name == "wrapS" || port.Name == "wrapT")) {
@@ -283,7 +300,7 @@ struct NetworkReader {
         }
         // MaterialX uses the same default for missing files and borders.
         // Use a transparent black border for resolved UsdUVTexture files and the fallback for missing files.
-        if (usd_texture) {
+        if (usd_texture && !Net.SampledPorts.contains({index, uint32_t(mx::PortOf(d, "fallback"))})) {
             const auto file = std::ranges::find(inputs, mx::PortOf(d, "file"), &mx::GraphInput::Input);
             const auto *value = file == inputs.end() ? nullptr : std::get_if<mx::Value>(&file->Source);
             const auto *path = value ? std::get_if<std::string>(value) : nullptr;
@@ -296,7 +313,14 @@ struct NetworkReader {
         if (d.Node == "UsdPrimvarReader") {
             if (const auto read = mx::FindDeclaration(Lib, "geompropvalue", std::array{mx::TypedInput{"geomprop", mx::Type::String}}, d.Outputs[0].Type)) {
                 const auto &g = Lib.Declarations[*read];
-                for (auto &input : inputs) input.Input = mx::PortOf(g, d.Inputs[input.Input].Name == "varname" ? "geomprop" : "default");
+                for (auto &input : inputs) {
+                    auto sampled = Net.SampledPorts.extract({index, input.Input});
+                    input.Input = mx::PortOf(g, d.Inputs[input.Input].Name == "varname" ? "geomprop" : "default");
+                    if (sampled) {
+                        sampled.key().second = input.Input;
+                        Net.SampledPorts.insert(std::move(sampled));
+                    }
+                }
                 Net.Nodes[index].Declaration = *read;
             }
         }
@@ -306,8 +330,8 @@ struct NetworkReader {
     }
 };
 
-std::expected<ShadeNetwork, std::string> ReadNetwork(usd::Prim material, const InputTimes &when, std::string_view document_color_space) {
-    NetworkReader reader{mx::Libraries(), when, document_color_space, {.Name = usd::DisplayName(material)}};
+std::expected<ShadeNetwork, std::string> ReadNetwork(usd::Prim material, std::string_view document_color_space, const usd::StageTime &time) {
+    NetworkReader reader{mx::Libraries(), document_color_space, {.Name = usd::DisplayName(material), .Time = time}};
     // Resolve displacement first. A broken branch must not discard the surface or block a usable universal output.
     for (const std::string_view name : {"outputs:mtlx:displacement", "outputs:displacement"}) {
         const auto source = usd::SourceOf(material, name);
@@ -316,7 +340,7 @@ std::expected<ShadeNetwork, std::string> ReadNetwork(usd::Prim material, const I
         reader.Net.Displacement = reader.Node(output->Owner, mx::Type::DisplacementShader);
         if (reader.Net.Displacement) break;
         reader.Nodes.clear();
-        reader.Net = {.Name = usd::DisplayName(material), .DisplacementError = std::move(reader.Error)};
+        reader.Net = {.Name = usd::DisplayName(material), .Time = time, .DisplacementError = std::move(reader.Error)};
     }
     if (const auto surface = usd::SurfaceOf(material)) {
         const auto node = reader.Node(surface->Owner, mx::Type::SurfaceShader);
@@ -373,6 +397,7 @@ struct AuthoredUvTransform {
     uint32_t Scope;
     mx::NodeOutput Degrees;
     std::array<std::string, 3> SampledPaths;
+    std::string Set;
     bool operator==(const AuthoredUvTransform &) const = default;
 };
 struct ImageSample {
@@ -466,7 +491,7 @@ struct Analysis {
     Expr Output(uint32_t scope, uint32_t node, uint32_t output) {
         const auto key = std::tuple{scope, node, output};
         if (const auto found = Memo.find(key); found != Memo.end()) return found->second;
-        if (scope == Network && Net.ShaderMetadata.contains(node)) return Unknown{};
+        if (scope == Network && (Net.ShaderMetadata.contains(node) || Net.Animated(node))) return Unknown{};
         auto expr = InlinesGraph(scope, node) && !SpecTransform(Lib.Declarations[NodesOf(scope)[node].Declaration]) ? GraphOutput(scope, node, output) : Node(scope, NodesOf(scope)[node], output);
         return Memo.emplace(key, std::move(expr)).first->second;
     }
@@ -489,9 +514,11 @@ struct Analysis {
         const auto node_at = [&](const mx::GraphNode *node, std::string_view port, std::string_view op) {
             return node ? LinkedNode(scope, SetSource(Lib, *node, port), op) : nullptr;
         };
-        const auto number = [&](const mx::GraphNode *node, std::string_view port) -> std::vector<float> {
+        const auto number = [&](const mx::GraphNode *node, std::string_view port, bool keyed = false) -> std::vector<float> {
             if (!node) return {};
-            const auto value = Get<Number>(Input(scope, *node, mx::PortOf(Lib.Declarations[node->Declaration], port)));
+            const auto index = mx::PortOf(Lib.Declarations[node->Declaration], port);
+            if (!keyed && scope == Network && Net.SampledPorts.contains({uint32_t(node - Net.Nodes.data()), uint32_t(index)})) return {};
+            const auto value = Get<Number>(Input(scope, *node, index));
             return value ? value->V : std::vector<float>{};
         };
         const auto flip = [&](const mx::GraphNode *node, std::string_view port) -> const mx::GraphNode * {
@@ -507,14 +534,14 @@ struct Analysis {
         if (!uv || number(radians, "in2") != std::vector{ops::DegreesPerRadian}) return {};
         const auto coordinates = Get<Coordinates>(Input(scope, *uv, mx::PortOf(Lib.Declarations[uv->Declaration], "in1")));
         if (!coordinates || coordinates->M != std::array<float, 6>{1, 0, 0, 0, 1, 0}) return {};
-        const auto along = number(offset, "in2"), by = number(scale, "in2"), angle = number(radians, "in1");
+        const auto along = number(offset, "in2", true), by = number(scale, "in2", true), angle = number(radians, "in1", true);
         if (along.size() != 2u || by.size() != 2u || angle.size() != 1u) return {};
         const auto path = [&](const mx::GraphNode *node, std::string_view port) -> std::string {
             if (scope != Network) return {};
             const auto found = Net.SampledPorts.find({uint32_t(node - Net.Nodes.data()), uint32_t(mx::PortOf(Lib.Declarations[node->Declaration], port))});
             return found == Net.SampledPorts.end() ? std::string{} : found->second;
         };
-        return AuthoredUvTransform{{{along[0], along[1]}, {by[0], by[1]}, angle[0]}, scope, std::get<mx::NodeOutput>(*SetSource(Lib, *rotate, "amount")), {path(offset, "in2"), path(scale, "in2"), path(radians, "in1")}};
+        return AuthoredUvTransform{{{along[0], along[1]}, {by[0], by[1]}, angle[0]}, scope, std::get<mx::NodeOutput>(*SetSource(Lib, *rotate, "amount")), {path(offset, "in2"), path(scale, "in2"), path(radians, "in1")}, coordinates->Set};
     }
 
     Expr Node(uint32_t scope, const mx::GraphNode &node, uint32_t output) {
@@ -534,13 +561,14 @@ struct Analysis {
                 return *value;
             }
             const auto *at = std::get_if<Coordinates>(&texcoord);
-            if (!at) return Unknown{};
+            const auto transform = AuthoredTransform(scope, node);
+            if (!at && !transform) return Unknown{};
             const auto address = [&](std::string_view name) {
                 const auto mode = Get<Text>(in(name));
                 return mode ? mode->V : std::string{};
             };
-            ImageSample sample{text->V, text->ColorSpace, *at, address("uaddressmode"), address("vaddressmode"), address("filtertype"), value->V};
-            sample.Transform = AuthoredTransform(scope, node);
+            ImageSample sample{text->V, text->ColorSpace, at ? *at : Coordinates{transform->Set}, address("uaddressmode"), address("vaddressmode"), address("filtertype"), value->V};
+            sample.Transform = transform;
             for (const auto &extension : node.Extensions) {
                 const auto *name = std::get_if<mx::Value>(&extension.Source);
                 if (const auto *filter = name ? std::get_if<std::string>(name) : nullptr) sample.Filters[extension.Input] = *filter;
@@ -964,8 +992,10 @@ const ImportedImage &ImportImage(state::Registry &r, MaterialImport &context, co
 void ReadNetworks(MaterialImport &context, std::span<const usd::Prim> materials) {
     const auto &lib = mx::Libraries();
     std::vector<decltype(context.Images)::iterator> pending;
+    if (materials.empty()) return;
+    const auto time = usd::TimeOf(*materials.front().Owner);
     for (const auto material : materials) {
-        auto network = ReadNetwork(material, [](const std::string &) { return usd::Time{}; }, context.DocumentColorSpace);
+        auto network = ReadNetwork(material, context.DocumentColorSpace, time);
         if (!network) continue;
         for (const auto &node : network->Nodes) {
             for (const auto &input : node.Inputs) {
@@ -974,7 +1004,7 @@ void ReadNetworks(MaterialImport &context, std::span<const usd::Prim> materials)
                     if (const auto [it, fresh] = context.Images.try_emplace(*file); fresh) pending.push_back(it);
             }
         }
-        context.Networks.emplace(usd::Path(material), std::make_shared<const ShadeNetwork>(std::move(*network)));
+        context.Networks.emplace(usd::Path(material), std::make_shared<ShadeNetwork>(std::move(*network)));
     }
     ParallelFor(uint32_t(pending.size()), [&](uint32_t i) { ReadHeads(pending[i]->second, pending[i]->first); });
 }
@@ -1078,7 +1108,6 @@ struct Builder {
         return !Floating(head) && (sample.ColorSpace == "auto" ? head.AutoSrgb : sample.ColorSpace == mx::SrgbTexture);
     }
     PBRMaterial RecordValue{.DoubleSided = 1u};
-    std::map<std::string, std::vector<ChannelTarget>> UvChannels;
     // Require an exact factor and zero bias for direct texture reads.
     std::optional<TextureInfo> Read(const Texels &texels, const TextureInfo &destination) {
         const auto &sample = A.Samples[texels.Sample];
@@ -1090,7 +1119,7 @@ struct Builder {
         if (texture && sample.Transform) {
             const auto targets = animation::TextureTransformTargets(RecordValue, destination);
             for (const auto &[path, target] : std::views::zip(sample.Transform->SampledPaths, targets)) {
-                if (!path.empty()) UvChannels[path].push_back(target);
+                if (!path.empty()) Net.Sampled.at(path).UvChannels.push_back(target);
             }
         }
         return texture;
@@ -1188,7 +1217,7 @@ struct Builder {
             const auto &transform = A.Samples[rotated->Components.Sample].Transform;
             if (transform && rotated->Scope == transform->Scope && rotated->Degrees == transform->Degrees && map->second.Scale == vec2{1}) t = &rotated->Components;
         }
-        if (t && Rgb(*t) && t->Bias[0] == (1.f - t->Scale[0]) / 2.f && t->Bias[1] == (1.f - t->Scale[1]) / 2.f && t->Scale[2] == 1.f && t->Bias[2] == 0.f) {
+        if (!map->second.ScaleSource && t && Rgb(*t) && t->Bias[0] == (1.f - t->Scale[0]) / 2.f && t->Bias[1] == (1.f - t->Scale[1]) / 2.f && t->Scale[2] == 1.f && t->Bias[2] == 0.f) {
             if (const auto info = Read(*t, texture)) {
                 texture = *info;
                 scale = vec2{map->second.Scale.x * t->Scale[0], map->second.Scale.y * t->Scale[1]};
@@ -1212,7 +1241,9 @@ struct Builder {
     }
     struct NormalMapped {
         mx::Source Encoded;
-        vec2 Scale;
+        vec2 Scale{1};
+        const mx::Source *ScaleSource{};
+        mx::Type ScaleType{};
     };
     std::optional<std::pair<uint32_t, NormalMapped>> NormalMap(mx::Source source, uint32_t scope = Network) {
         for (uint32_t step = 0; step < 64u; ++step) {
@@ -1234,12 +1265,15 @@ struct Builder {
                 for (const auto *frame : {"normal", "tangent", "bitangent"}) {
                     if (std::ranges::contains(node.Inputs, mx::PortOf(d, frame), &mx::GraphInput::Input)) return {};
                 }
-                const auto scale = A.Input(scope, node, mx::PortOf(d, "scale"));
-                const auto *k = std::get_if<Number>(&scale);
-                if (!k) return {};
-                const auto encoded = SetSource(Lib, node, "in");
-                if (!encoded) return {};
-                return std::pair{scope, NormalMapped{*encoded, vec2{k->V[0], k->V.back()}}};
+                NormalMapped mapped{SourceOrDefault(d, node, mx::PortOf(d, "in"))};
+                const auto port = mx::PortOf(d, "scale");
+                const auto scale = A.Input(scope, node, port);
+                if (const auto *k = std::get_if<Number>(&scale)) mapped.Scale = vec2{k->V[0], k->V.back()};
+                else {
+                    mapped.ScaleSource = SetSource(node, port);
+                    mapped.ScaleType = d.Inputs[port].Type;
+                }
+                return std::pair{scope, std::move(mapped)};
             }
             if (d.Node != "dot" && !A.InlinesGraph(scope, output->Node)) return {};
             if (d.Node == "dot") {
@@ -1300,6 +1334,8 @@ struct Builder {
             if (const auto *link = std::get_if<mx::NodeOutput>(&source)) return OpOutput(scope, link->Node, link->Output);
             return {};
         }
+        if (type == mx::Type::Integer)
+            if (const auto *value = std::get_if<mx::Value>(&source)) return Literal{type, std::get<Words>(*value)};
         const auto expr = A.Source(scope, source, type, color_space);
         // Keep authored numeric nodes shared across graph branches, even if all their current inputs are uniform.
         if (const auto *n = std::get_if<Number>(&expr); n && mx::Words(type)) {
@@ -1326,7 +1362,7 @@ struct Builder {
                     const auto &node = A.NodesOf(scope)[output.Node];
                     const auto &d = Lib.Declarations[node.Declaration];
                     const auto vector_color = [](mx::Type a, mx::Type b) { return (a == mx::Type::Vector3 && b == mx::Type::Color3) || (a == mx::Type::Vector4 && b == mx::Type::Color4); };
-                    if (d.Node == "convert" && node.Inputs.size() == 1u && (vector_color(d.Inputs[0].Type, d.Outputs[0].Type) || vector_color(d.Outputs[0].Type, d.Inputs[0].Type))) return Emit(scope, node.Inputs[0].Source, d.Inputs[0].Type);
+                    if (d.Node == "convert" && (scope != Network || !Net.SampledPorts.contains({output.Node, 0})) && node.Inputs.size() == 1u && (vector_color(d.Inputs[0].Type, d.Outputs[0].Type) || vector_color(d.Outputs[0].Type, d.Inputs[0].Type))) return Emit(scope, node.Inputs[0].Source, d.Inputs[0].Type);
                     const bool inline_graph = A.InlinesGraph(scope, output.Node) && !OpSelects(node.Declaration) && !(scope == Network && Net.ShaderMetadata.contains(output.Node));
                     if ((scope == Network && Net.Inlined[output.Node]) || inline_graph) {
                         const auto inner = A.InnerScope(scope, output.Node);
@@ -1526,7 +1562,15 @@ struct Builder {
         const auto scalar = [](float v) { return Literal{mx::Type::Float, {std::bit_cast<uint32_t>(v)}}; };
         const auto encoding = EncodedNormal(map->first, map->second.Encoded);
         auto unit = encoding ? AsLink(Emit(map->first, *encoding, mx::Type::Vector3)) : Make("subtract", {{"in1", Make("multiply", {{"in1", AsLink(Emit(map->first, map->second.Encoded, mx::Type::Vector3))}, {"in2", scalar(2.f)}}, mx::Type::Vector3)}, {"in2", scalar(1.f)}}, mx::Type::Vector3);
-        if (const auto k = map->second.Scale; k != vec2{1}) unit = Make("multiply", {{"in1", unit}, {"in2", Literal{mx::Type::Vector3, {std::bit_cast<uint32_t>(k.x), std::bit_cast<uint32_t>(k.y), std::bit_cast<uint32_t>(1.f)}}}}, mx::Type::Vector3);
+        if (const auto &m = map->second; m.ScaleSource) {
+            const auto scale = Emit(map->first, *m.ScaleSource, m.ScaleType);
+            const auto axis = [&](uint32_t index) -> Emitted {
+                if (m.ScaleType == mx::Type::Float) return scale;
+                return Make("extract", {{"in", scale}, {"index", Literal{mx::Type::Integer, {index}}}}, mx::Type::Float);
+            };
+            const auto xy = Make("combine3", {{"in1", axis(0)}, {"in2", axis(1)}, {"in3", scalar(1.f)}}, mx::Type::Vector3);
+            unit = Make("multiply", {{"in1", unit}, {"in2", xy}}, mx::Type::Vector3);
+        } else if (const auto k = m.Scale; k != vec2{1}) unit = Make("multiply", {{"in1", unit}, {"in2", Literal{mx::Type::Vector3, {std::bit_cast<uint32_t>(k.x), std::bit_cast<uint32_t>(k.y), std::bit_cast<uint32_t>(1.f)}}}}, mx::Type::Vector3);
         SetInput(R, SurfaceNode, uint16_t(input), unit.From);
     }
     // Recover x from the encoded tangent normal add(multiply(x, 0.5), 0.5).
@@ -1534,6 +1578,7 @@ struct Builder {
         const auto first_of = [&](const mx::Source *source, std::string_view op) -> const mx::Source * {
             const auto *node = A.LinkedNode(scope, source, op);
             if (!node || Lib.Declarations[node->Declaration].Inputs.size() != 2u || node->Inputs.size() != 2u) return nullptr;
+            if (scope == Network && Net.Animated(uint32_t(node - Net.Nodes.data()))) return nullptr;
             const auto *half = SetSource(*node, 1u);
             const auto *value = std::get_if<mx::Value>(half);
             const auto *words = std::get_if<Words>(value);
@@ -1698,7 +1743,8 @@ void ReadModel(Builder &b, PBRMaterial &m) {
         const auto &source = *b.Surface.at(std::string{name}).Source;
         const auto *from = std::get_if<mx::NodeOutput>(&source);
         const bool constant = from && b.Lib.Declarations[b.Net.Nodes[from->Node].Declaration].Node == "constant";
-        if (constant || input == PbrInput::Tangent || input == PbrInput::CoatTangent) b.Computed.emplace_back(input, name);
+        const bool world_normal = !b.TangentNormal && (input == PbrInput::Normal || input == PbrInput::ClearcoatNormal);
+        if ((constant && !world_normal) || input == PbrInput::Tangent || input == PbrInput::CoatTangent) b.Computed.emplace_back(input, name);
         else if (m.Anisotropy.Texture.Slot != InvalidSlot && (input == PbrInput::AnisotropyStrength || input == PbrInput::AnisotropyRotation)) continue;
         else VisitSurfaceValue(m, input, [&](auto &value, auto *texture) { b.ReadInput(name, input, value, texture); });
     }
@@ -1721,10 +1767,11 @@ void TakeDisplayColor(Builder &b) {
         if (!reader) continue;
         const auto &read = b.Net.Nodes[reader->Node];
         const auto &r = b.Lib.Declarations[read.Declaration];
+        if (r.Node != "geompropvalue" || b.Net.Animated(reader->Node) || b.Net.Animated(product->Node)) continue;
         const auto value = [&](std::string_view name) { return b.A.Input(Network, read, mx::PortOf(r, name)); };
         const auto geomprop = Get<Text>(value("geomprop"));
         const auto unit = Get<Number>(value("default"));
-        if (r.Node == "geompropvalue" && geomprop && geomprop->V == primvar && unit && std::ranges::all_of(unit->V, [](float v) { return v == 1.f; })) source = operand("in1");
+        if (geomprop && geomprop->V == primvar && unit && std::ranges::all_of(unit->V, [](float v) { return v == 1.f; })) source = operand("in1");
     }
 }
 
@@ -1827,104 +1874,121 @@ std::expected<PBRMaterial, std::string> Record(Builder &b) {
         m.AlphaMode = SurfaceAlphaMode(m, !b.Constant(alpha_input));
     } else if (b.OpacityBlends) {
         const auto opacity = b.Constant(alpha_input);
-        m.AlphaMode = b.Cutoff ? MaterialAlphaMode::Mask : opacity && (*opacity)[0] == 1.f ? MaterialAlphaMode::Opaque :
-                                                                                             MaterialAlphaMode::Blend;
+        const auto &d = b.Lib.Declarations[b.Net.Nodes[b.Net.Surface].Declaration];
+        const bool animated = b.Net.SampledPorts.contains({b.Net.Surface, uint32_t(mx::PortOf(d, "opacity"))});
+        m.AlphaMode = b.Cutoff ? MaterialAlphaMode::Mask : !animated && opacity && (*opacity)[0] == 1.f ? MaterialAlphaMode::Opaque :
+                                                                                                          MaterialAlphaMode::Blend;
         if (b.Cutoff) m.AlphaCutoff = *b.Cutoff;
     }
     return m;
 }
 
-void ForEachKeyableField(const PBRMaterial &root, const auto &value, auto &&f) {
-    field::ForEach(value, [&](const auto &member, auto) {
-        using F = std::remove_cvref_t<decltype(member)>;
-        if constexpr (animation::KeyableField<F>) f(ChannelTarget{animation::StoreOf<PBRMaterial>(), uint16_t(reinterpret_cast<const std::byte *>(&member) - reinterpret_cast<const std::byte *>(&root)), animation::FieldCount<F>(), animation::FieldKind<F>()});
-        else if constexpr (std::same_as<F, uint32_t>) {
-            if (&member == &root.SpecularWorkflow || &member == &root.Presence)
-                f(ChannelTarget{animation::StoreOf<PBRMaterial>(), uint16_t(reinterpret_cast<const std::byte *>(&member) - reinterpret_cast<const std::byte *>(&root)), 1, ValueKind::Bool});
-        } else if constexpr (field::Walkable<F>) ForEachKeyableField(root, member, f);
-    });
-}
-float FloatAt(const PBRMaterial &m, size_t offset) {
-    float v;
-    std::memcpy(&v, reinterpret_cast<const std::byte *>(&m) + offset, sizeof v);
-    return v;
+// These settings live on the material and have no graph socket, even when
+// their animated USD input also drives a graph.
+std::optional<ChannelTarget> SettingTarget(std::string_view name) {
+    using M = PBRMaterial;
+    if (name == "useSpecularWorkflow") return animation::Target<&M::SpecularWorkflow>();
+    if (name == "opacityMode") return animation::Target<&M::Presence>();
+    if (name == "opacityThreshold" || name == "alpha_cutoff") return animation::Target<&M::AlphaCutoff>();
+    if (name == "alpha_mode") return animation::Target<&M::AlphaMode>();
+    if (name == "geometry_thin_walled") return animation::Target<&M::Volume, &Volume::ThicknessFactor>();
+    return {};
 }
 
-// Detect keyable fields by comparing sampled records with and without each input.
-// Key inputs affecting the same field together and unwrap rotation to the nearest preceding angle.
-// Report varying inputs imported at default time.
-std::vector<AnimationChannel> KeyInputs(state::Registry &r, MaterialImport &context, usd::Prim material, const ShadeNetwork &network, const PBRMaterial &base, const std::map<std::string, std::vector<ChannelTarget>> &uv_channels) {
-    // Build at the requested sample times using defaults elsewhere and return the default-time record on failure.
-    const auto record_at = [&](const auto &sampled, double time) {
-        auto at = ReadNetwork(material, [&](const std::string &path) { return sampled(path) ? usd::Time{time} : usd::Time{}; }, context.DocumentColorSpace);
-        if (!at) return base;
-        Builder b{.R = r, .Context = context, .Net = std::move(*at)};
-        if (auto i = context.Texcoords.find(usd::Path(material)); i != context.Texcoords.end()) b.Assigned = &i->second;
-        return Record(b).value_or(base);
-    };
-    const auto differs = [&](const PBRMaterial &m, const ChannelTarget &target, const PBRMaterial &from) {
-        return std::ranges::any_of(std::views::iota(uint16_t(0), target.Count), [&](uint16_t c) { return FloatAt(m, target.Offset + c * sizeof(float)) != FloatAt(from, target.Offset + c * sizeof(float)); });
-    };
-    const auto stage_time = usd::TimeOf(*material.Owner);
-    std::vector<AnimationChannel> channels;
-    for (const auto &[path, targets] : uv_channels) {
-        const auto &input = network.Sampled.at(path);
-        for (const auto &target : targets) {
-            AnimationChannel channel{.Target = target};
-            for (const double time : input.Times) {
-                const auto value = usd::GetValue(input.Attribute, time);
-                if (!value || value->Bytes.size() != target.Count * sizeof(float)) continue;
-                channel.Times.push_back(stage_time.Seconds(time));
-                const auto at = channel.Values.size();
-                channel.Values.resize(at + target.Count);
-                std::memcpy(channel.Values.data() + at, value->Bytes.data(), value->Bytes.size());
-            }
-            if (!channel.Times.empty()) channels.push_back(std::move(channel));
+// A shared source must stay upstream of its consumers. Inputs of adapted nodes
+// likewise need a value that survives the translation to ordinary graph operators.
+void BindSources(Builder &b) {
+    auto &net = b.Net;
+    std::erase_if(net.SampledPorts, [&](const auto &entry) {
+        const auto &[key, path] = entry;
+        auto &input = net.Sampled.at(path);
+        const auto [index, port] = key;
+        const auto &d = b.Lib.Declarations[net.Nodes[index].Declaration];
+        const auto name = ShaderInput(d, port).Name;
+        const bool adapted = d.Node == "standard_surface" || SpecTransform(d) || d.Node == "normalmap" ||
+            (index == net.Surface && (name == "tangent" || name == "geometry_tangent" || name == "geometry_coat_tangent")) ||
+            (d.Node == "surface_unlit" && (name == "emission" || name == "emission_color")) ||
+            (d.Node == "gltf_pbr" && name == "occlusion") ||
+            (d.Node == "UsdPreviewSurface" && name == "normal") ||
+            (net.Displacement && index != *net.Displacement && d.Node == "displacement") ||
+            d.Name == "ND_mix_displacementshader";
+        if (!adapted && (input.Uses == 1 || (index == net.Surface && SettingTarget(name)))) return false;
+        auto &owner = net.Nodes[index];
+        const bool extension = port >= d.Inputs.size();
+        auto &inputs = extension ? owner.Extensions : owner.Inputs;
+        const auto at = std::ranges::find(inputs, extension ? port - d.Inputs.size() : port, &mx::GraphInput::Input);
+        const bool first = input.Constant == NoNode;
+        if (first) input.Constant = net.Nodes.size();
+        auto source = std::exchange(at->Source, mx::NodeOutput{input.Constant, 0});
+        if (first) {
+            const auto declaration = *mx::FindDeclaration(b.Lib, "constant", std::array{mx::TypedInput{"value", input.Type}}, input.Type);
+            net.Nodes.push_back({.Name = path, .Declaration = declaration, .Inputs = {{0, std::move(source)}}});
+            net.Inlined.push_back(false);
         }
-    }
-    const auto direct_count = channels.size();
-    const auto has_uv_channel = [&](const ChannelTarget &target) { return std::ranges::contains(std::span{channels}.first(direct_count), target, &AnimationChannel::Target); };
-    const auto inferred = [&](const std::string &path) { return network.Sampled.contains(path) && !uv_channels.contains(path); };
-    std::set<double> times;
-    std::set<std::string> keyed;
-    for (const auto &[path, input] : network.Sampled) {
-        if (uv_channels.contains(path)) continue;
-        const bool lands = std::ranges::any_of(input.Times, [&](double t) {
-            const auto m = record_at(inferred, t);
-            const auto others = record_at([&](const std::string &p) { return p != path && inferred(p); }, t);
-            bool different = false;
-            ForEachKeyableField(base, base, [&](const ChannelTarget &target) { different |= !has_uv_channel(target) && differs(m, target, others); });
-            return different;
-        });
-        if (lands) {
-            keyed.insert(path);
-            times.insert(input.Times.begin(), input.Times.end());
-            continue;
-        }
-        const auto rest = usd::GetValue(input.Attribute);
-        if (std::ranges::any_of(input.Times, [&](double t) { const auto v = usd::GetValue(input.Attribute, t); return !v || !rest || v->Bytes != rest->Bytes; })) {
-            action::Warn(r, std::format("Material '{}' has the time-sampled input '{}', which imports at its default value", network.Name, path));
-        }
-    }
-    std::vector<PBRMaterial> records;
-    std::vector<float> seconds;
-    for (const auto t : times) {
-        records.push_back(record_at([&](const std::string &p) { return keyed.contains(p); }, t));
-        seconds.push_back(stage_time.Seconds(t));
-    }
-    std::set<size_t> rotations;
-    ForEachTexture(base, [&](const TextureInfo &t) { rotations.insert(animation::TextureTransformTargets(base, t).back().Offset); });
-    ForEachKeyableField(base, base, [&](const ChannelTarget &target) {
-        if (has_uv_channel(target) || !std::ranges::any_of(records, [&](const PBRMaterial &m) { return differs(m, target, base); })) return;
-        AnimationChannel channel{.Target = target, .Times = {seconds.begin(), seconds.end()}};
-        for (const auto &m : records)
-            for (uint16_t c = 0; c < target.Count; ++c) channel.Values.push_back(target.Held() ? float(FloatAt(m, target.Offset) != 0.f) : FloatAt(m, target.Offset + c * sizeof(float)));
-        if (rotations.contains(target.Offset)) {
-            constexpr double Turn = 2 * std::numbers::pi;
-            for (size_t i = 1; i < channel.Values.size(); ++i) channel.Values[i] = float(channel.Values[i] + std::round((double(channel.Values[i - 1]) - channel.Values[i]) / Turn) * Turn);
-        }
-        channels.push_back(std::move(channel));
+        return true;
     });
+    for (const auto &[path, input] : net.Sampled)
+        if (input.Constant != NoNode) net.SampledPorts.emplace(std::pair{input.Constant, 0u}, path);
+}
+
+auto KeyInputs(Builder &b) {
+    std::vector<std::pair<state::Entity, AnimationChannel>> channels;
+    const auto &net = b.Net;
+    for (const auto &[key, path] : net.SampledPorts) {
+        const auto [index, port] = key;
+        const auto &d = b.Lib.Declarations[net.Nodes[index].Declaration];
+        const auto name = ShaderInput(d, port).Name;
+        const auto &input = net.Sampled.at(path);
+        if (input.Resampled) b.Problems.push_back(std::format("sampled the spline on '{}' at the display rate", path));
+        const auto before = channels.size();
+        const auto bind = [&](state::Entity owner, ChannelTarget target, unsigned start = 0, float scale = 1.f, bool invert = false) {
+            AnimationChannel channel{.Target = target, .NoDefault = input.NoDefault};
+            if (input.Type == mx::Type::Boolean || input.Type == mx::Type::Integer) channel.Interp = AnimationInterpolation::Step;
+            channel.Times.reserve(input.Times.size());
+            if (target.WideScalar()) channel.Wide.reserve(input.Times.size());
+            else channel.Values.reserve(input.Times.size() * target.Count);
+            for (const double t : input.Times) {
+                const auto value = usd::GetValue(input.Attribute, t);
+                const auto words = value ? InputWords(*value, input.Type, input.OpacityMode, input.ColorSpace, b.Net) : std::nullopt;
+                if (words && words->size() < start + target.Count) return;
+                if (!words) channel.Blocks.push_back(channel.Times.size());
+                channel.Times.push_back(net.Time.Seconds(t));
+                for (uint32_t c = start; c < start + target.Count; ++c) {
+                    const auto w = words ? (*words)[c] : c < input.Fallback.size() ? input.Fallback[c] :
+                                                                                     0u;
+                    if (target.Kind == ValueKind::Integer) channel.Wide.push_back(int32_t(w));
+                    else if (invert) channel.Values.push_back(float(!w));
+                    else if (target.Held()) channel.Values.push_back(float(w));
+                    else channel.Values.push_back(std::bit_cast<float>(w) * scale);
+                }
+            }
+            channels.emplace_back(owner, std::move(channel));
+        };
+        if (const auto it = b.Ops.find({Network, index}); it != b.Ops.end() && it->second.Op != state::Null) {
+            const auto *def = DefinitionOf(d.Node);
+            if (const auto socket = InputSocket(*def, name)) bind(it->second.Op, InputTarget(*socket, input.Type));
+        }
+        for (const auto &target : input.UvChannels) bind(b.Material, target);
+        if (net.Displacement == index && name == "displacement") {
+            const bool vector = input.Type == mx::Type::Vector3;
+            if (vector) bind(b.Material, animation::Target<&PBRMaterial::DisplacementUV>());
+            bind(b.Material, animation::Target<&PBRMaterial::Displacement>(), vector ? 2 : 0, b.Context.MetersPerUnit);
+        } else if (net.Displacement == index && name == "scale") {
+            const bool computed = b.Surface.contains("displacement") && b.Surface.at("displacement").Source && b.Surface.at("displacement").Type == mx::Type::Float;
+            bind(b.Material, animation::Target<&PBRMaterial::DisplacementScale>(), 0, computed ? b.Context.MetersPerUnit : 1.f);
+        } else if (index == net.Surface) {
+            if (const auto setting = SettingTarget(name)) bind(b.Material, *setting, 0, 1.f, name == "geometry_thin_walled");
+            else {
+                const auto port_name = name == "opacity" && (b.Unlit || d.Name == "ND_surface") ? "alpha" : name;
+                for (uint32_t s = 0; s < uint32_t(PbrInput::Count); ++s) {
+                    if (SurfaceInputName(PbrInput(s), b.RecordValue.Model) != port_name) continue;
+                    const auto target = animation::SurfaceTarget(PbrInput(s));
+                    if (target.Count == mx::Words(input.Type)) bind(b.Material, target);
+                }
+            }
+        }
+        if (channels.size() == before) b.Problems.push_back(std::format("could not animate '{}'", path));
+    }
     return channels;
 }
 
@@ -1932,9 +1996,9 @@ std::expected<ImportedMaterial, std::string> Build(state::Registry &r, MaterialI
     auto surface_metadata = network.ShaderMetadata.extract(network.Surface);
     Builder b{.R = r, .Context = context, .Net = std::move(network)};
     if (auto i = context.Texcoords.find(usd::Path(material)); i != context.Texcoords.end()) b.Assigned = &i->second;
+    if (!b.Net.Sampled.empty()) BindSources(b);
     const auto m = Record(b);
     if (!m) return std::unexpected{m.error()};
-    auto channels = b.Net.Sampled.empty() ? std::vector<AnimationChannel>{} : KeyInputs(r, context, material, b.Net, *m, b.UvChannels);
     b.Material = AddMaterial(r, *m, b.Net.Name);
     usd::KeptPrims metadata;
     if (auto kept = usd::Keep(material, {}); usd::HoldsData(kept)) metadata.Prims.emplace("", std::move(kept));
@@ -1981,23 +2045,21 @@ std::expected<ImportedMaterial, std::string> Build(state::Registry &r, MaterialI
     for (const auto &kept : b.Unmapped)
         action::Warn(r, std::format("Material '{}' has input '{}', which it does not compute", b.Net.Name, kept.Name));
     for (const auto &file : b.A.MissingFiles) action::Warn(r, std::format("Material '{}' reads the missing texture '{}', which reads as its default", b.Net.Name, file));
+    auto channels = KeyInputs(b);
     for (const auto &space : b.Net.UnconvertedSpaces) action::Warn(r, std::format("Material '{}' reads color space '{}', which it reads as the working space", b.Net.Name, space));
     for (const auto &problem : b.Problems) action::Warn(r, std::format("Material '{}' {}", b.Net.Name, problem));
     return ImportedMaterial{b.Material, b.Sets, std::move(channels)};
 }
 } // namespace
 
-std::expected<ImportedMaterial, std::string> ImportMaterial(state::Registry &r, usd::Prim material, MaterialImport &context) {
-    auto path = usd::Path(material);
-    if (const auto found = context.Materials.find(path); found != context.Materials.end()) return found->second;
-    auto network = [&]() -> std::expected<ShadeNetwork, std::string> {
-        if (const auto read = context.Networks.find(path); read != context.Networks.end()) return *read->second;
-        return ReadNetwork(material, [](const std::string &) { return usd::Time{}; }, context.DocumentColorSpace);
-    }();
+std::expected<ImportedMaterial, std::string> ImportMaterial(state::Registry &r, usd::Prim material, MaterialImport &context, bool reuse) {
+    if (const auto read = context.Networks.find(usd::Path(material)); read != context.Networks.end()) {
+        if (reuse) return Build(r, context, material, *read->second);
+        return Build(r, context, material, std::move(*context.Networks.extract(read).mapped()));
+    }
+    auto network = ReadNetwork(material, context.DocumentColorSpace, usd::TimeOf(*material.Owner));
     if (!network) return std::unexpected{std::move(network.error())};
-    auto built = Build(r, context, material, std::move(*network));
-    if (built) context.Materials.emplace(std::move(path), *built);
-    return built;
+    return Build(r, context, material, std::move(*network));
 }
 
 std::expected<std::vector<ImportedMaterial>, std::string> ImportMaterialX(state::Registry &r, const std::filesystem::path &path) {

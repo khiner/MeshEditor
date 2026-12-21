@@ -4,7 +4,11 @@
 
 struct AnimationChanges {
     bool SceneAnimated{}; // Active channels other than optics require scene evaluation at shutter times.
-    friend void Reset(AnimationChanges &changes, state::Registry &) { changes.SceneAnimated = false; }
+    std::vector<state::Entity> GraphInputs;
+    friend void Reset(AnimationChanges &changes, state::Registry &) {
+        changes.SceneAnimated = false;
+        changes.GraphInputs.clear();
+    }
     state::DirtySet Edited;
     state::DirtySet KeyframeSources; // The timeline rate or a mesh's displayed material slot changed.
 };

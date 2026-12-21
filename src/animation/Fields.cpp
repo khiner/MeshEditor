@@ -3,12 +3,13 @@
 #include "animation/Clips.h"
 
 #include "animation/MorphWeights.h"
-#include "graph/Graph.h"
+#include "graph/OpNodes.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
+#include "render/SurfaceFields.h"
 
 namespace animation {
 namespace {
@@ -22,6 +23,19 @@ bool ForChannelComponent(state::TypeKey key, auto &&f) {
 
 bool NearlyEqual(float a, float b) { return std::abs(a - b) <= 1e-5f * std::max({1.f, std::abs(a), std::abs(b)}); }
 } // namespace
+
+// The material record packs independent surface inputs for color and opacity into one vec4.
+ChannelTarget SurfaceTarget(PbrInput input) {
+    ChannelTarget target{};
+    VisitSurfaceField(input, [&]<PbrInput Id, auto Value, auto Texture = nullptr, auto... Parent>() {
+        if constexpr (Value != nullptr) target = Target<Parent..., Value>(); });
+    if (input == PbrInput::BaseColor) target.Count = 3;
+    if (input == PbrInput::Alpha) {
+        target.Offset += sizeof(vec3);
+        target.Count = 1;
+    }
+    return target;
+}
 
 std::array<ChannelTarget, 3> TextureTransformTargets(const PBRMaterial &record, const TextureInfo &texture) {
     const auto target = [&](const auto &value) {
@@ -42,11 +56,16 @@ std::array<ChannelTarget, 3> TransformTargets(const state::Registry &r, state::E
 }
 
 bool IsChannelStore(state::TypeKey key) {
-    return key == state::Key<Material>() || key == state::Key<MorphWeightRange>() || ForChannelComponent(key, []<typename> {});
+    return key == state::Key<Material>() || key == state::Key<graph::Op>() || key == state::Key<graph::SubgraphInterface>() || key == state::Key<MorphWeightRange>() || ForChannelComponent(key, []<typename> {});
 }
 
-std::string FieldLabel(const ChannelTarget &target) {
-    if (target.Component == state::Key<Material>()) return "Material: " + action::FieldAt<PBRMaterial>(target.Offset).Path;
+std::string FieldLabel(const state::Registry &r, state::Entity e, const ChannelTarget &target) {
+    if (target.Component == state::Key<graph::Op>()) return graph::SocketOf(r, e, target.Offset).Name;
+    if (target.Component == state::Key<graph::SubgraphInterface>()) return graph::PortOf(r, e, target.Offset)->Name;
+    if (target.Component == state::Key<Material>()) {
+        if (target.Offset == offsetof(PBRMaterial, BaseColorFactor) + sizeof(vec3)) return "Material: Opacity";
+        return "Material: " + action::FieldAt<PBRMaterial>(target.Offset).Path;
+    }
     if (target.Component == state::Key<MorphWeightRange>()) return "Morph weights";
     std::string label;
     ForChannelComponent(target.Component, [&]<typename C> {
@@ -58,6 +77,8 @@ std::string FieldLabel(const ChannelTarget &target) {
 
 const std::byte *FieldData(const state::Registry &r, state::Entity e, const ChannelTarget &target) {
     if (!target.Count) return nullptr;
+    if (target.Component == state::Key<graph::Op>() || target.Component == state::Key<graph::SubgraphInterface>())
+        return std::as_bytes(graph::SocketWords(r, e, target.Offset, &target)).data();
     const void *record = nullptr;
     if (target.Component == state::Key<Material>()) {
         if (const auto *m = r.try_get<const Material>(e)) record = &GetMaterials(r)[m->Index];
@@ -80,7 +101,7 @@ const std::byte *FieldData(const state::Registry &r, state::Entity e, const Chan
 }
 
 bool ReadField(const state::Registry &r, state::Entity e, const ChannelTarget &target, std::span<float> out) {
-    if (target.Kind == ValueKind::Double || out.size() != target.Count) return false;
+    if (target.WideScalar() || out.size() != target.Count) return false;
     const auto *field = FieldData(r, e, target);
     if (!field) return false;
     if (target.Kind == ValueKind::Choice) out.front() = float(*reinterpret_cast<const uint32_t *>(field));
@@ -103,6 +124,10 @@ struct FieldSample {
     float Local[4];
 
     std::span<const std::byte> Get(const AnimationChannel &ch, std::optional<double> seconds, std::vector<float> &scratch) {
+        if (ch.Target.Kind == ValueKind::Integer) {
+            Flag = uint32_t(int32_t(SampleDouble(ch, seconds)));
+            return std::as_bytes(std::span{&Flag, 1});
+        }
         if (ch.Target.Kind == ValueKind::Double) {
             Scalar = SampleDouble(ch, seconds);
             return std::as_bytes(std::span{&Scalar, 1});
@@ -124,11 +149,11 @@ struct FieldSample {
 };
 } // namespace
 
-void ApplyField(std::byte *record, const AnimationChannel &ch, std::optional<double> seconds) {
+void SampleField(const AnimationChannel &ch, std::optional<double> seconds, void *out) {
     FieldSample sample;
     std::vector<float> scratch;
     const auto data = sample.Get(ch, seconds, scratch);
-    std::ranges::copy(data, record + ch.Target.Offset);
+    if (!data.empty()) std::memcpy(out, data.data(), data.size());
 }
 
 void WriteField(state::Registry &r, state::Entity e, const AnimationChannel &ch, std::optional<double> seconds, std::vector<float> *scratch) {
@@ -140,7 +165,15 @@ void WriteField(state::Registry &r, state::Entity e, const AnimationChannel &ch,
     if (data.empty()) return;
     const auto *field = FieldData(r, e, target);
     if (!field || std::memcmp(field, data.data(), data.size()) == 0) return;
-    if (target.Component == state::Key<Material>()) {
+    if (target.Component == state::Key<graph::Op>()) {
+        auto &buffer = r.Resources.get<GpuBuffers>().OpValues.Buffer;
+        buffer.Update(data, field - buffer.Contents().data());
+        graph::NoteOpInput(r, e, target.Offset);
+    } else if (target.Component == state::Key<graph::SubgraphInterface>()) {
+        auto value = *graph::PortLiteral(r, e, target.Offset);
+        std::memcpy(value.Words.data(), data.data(), data.size());
+        graph::SetParameterDefault(r, e, target.Offset, value);
+    } else if (target.Component == state::Key<Material>()) {
         const auto offset = uint64_t(r.get<const Material>(e).Index) * sizeof(PBRMaterial) + target.Offset;
         r.Resources.get<MaterialRecords>().Update(data, offset);
         r.Resources.get<RenderChanges>().Materials.emplace(e);

@@ -32,10 +32,10 @@ struct MaterialEdit : FieldWidgets<Prefix...> {
     auto Read() const { return field::Get<Prefix..., Ms...>(GetMaterials(R)[Index]); }
 
     template<auto... Ms>
-    bool Run(auto widget, bool = false) {
+    bool Run(auto widget, bool = false, ChannelTarget channel = detail::Channel<Prefix..., Ms...>()) {
         using Field = action::detail::last_field<Prefix..., Ms...>;
         return detail::RunField(
-            R, Material, detail::Channel<Prefix..., Ms...>(), Read<Ms...>(), widget,
+            R, Material, channel, Read<Ms...>(), widget,
             false, false, [&](action::Target, const Field &v) { action::Emit(Action<Ms...>(v), action::Phase::Stage); }
         );
     }

@@ -183,7 +183,7 @@ struct GpuBuffers {
     );
 
     struct RenderPose {
-        std::shared_ptr<mtl::Buffer> Transforms, ArmatureDeform, MorphWeights, Materials, Sources, Lights, Links;
+        std::shared_ptr<mtl::Buffer> Transforms, ArmatureDeform, MorphWeights, Materials, Sources, Lights, Links, Patterns;
         bool operator==(const RenderPose &) const = default;
 
         void ApplyTo(::SceneViewUBO &view) const {
@@ -194,6 +194,7 @@ struct GpuBuffers {
             view.InstanceLinkSlot = Links->Slot;
             view.LightSourceSlot = Sources->Slot;
             view.MaterialSlot = Materials->Slot;
+            if (Patterns) view.PatternSlot = Patterns->Slot;
         }
     };
 

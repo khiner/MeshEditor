@@ -1,11 +1,13 @@
 #include "render/SceneUpdates.h"
 #include "Parallel.h"
 #include "Profile.h"
+#include "animation/AnimationChanges.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
+#include "graph/OpNodes.h"
 #include "mesh/MeshChanges.h"
 #include "mesh/MeshStores.h"
 #include "object/PendingSync.h"
@@ -21,7 +23,6 @@
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
 #include "render/RenderStores.h"
-#include "render/SurfaceFields.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
@@ -317,7 +318,9 @@ PbrFeatureMask TextureFeatures(const state::Registry &r) {
 void SyncDisplacement(state::Registry &r, bool bindings_changed, bool patterns_changed, bool time_changed, bool moved) {
     auto &scene = r.Resources.get<GpuSceneState>();
     const auto active = r.view<const MeshDisplacement>();
+    const bool displaced = std::exchange(r.Resources.get<MaterialPatterns>().DisplacementEdited, false);
     if (!bindings_changed) {
+        patterns_changed &= displaced;
         const auto changed = (time_changed ? OpNeedsTime : 0u) | (moved ? OpNeedsWorld : 0u);
         if (!patterns_changed && !(changed & scene.DisplacementNeeds)) return;
         for (const auto [e, use] : active.each()) {
@@ -468,15 +471,14 @@ static uint64_t AnimatedInputs(const AnimationClip &clip) {
     static const auto inputs = [] {
         std::array<uint64_t, sizeof(PBRMaterial) / sizeof(float)> slots{};
         for (uint32_t i = 0; i < uint32_t(PbrInput::Count); ++i) {
-            VisitSurfaceField(PbrInput(i), [&]<PbrInput Id, auto Value, auto Texture = nullptr, auto... Parent>() {
-                if constexpr (Value != nullptr) {
-                    const auto start = action::detail::FieldOffset<Parent..., Value>() / sizeof(float);
-                    for (size_t j = 0; j < sizeof(field::Type<Value>) / sizeof(float); ++j) slots[start + j] |= PbrInputBit(Id);
-                } });
+            const auto target = animation::SurfaceTarget(PbrInput(i));
+            for (uint32_t j = 0; j < target.Count; ++j) slots[target.Offset / sizeof(float) + j] |= PbrInputBit(PbrInput(i));
         }
         for (size_t i = 0; i < 2; ++i) slots[offsetof(PBRMaterial, DisplacementUV) / sizeof(float) + i] = PbrInputBit(PbrInput::Displacement);
         slots[offsetof(PBRMaterial, DisplacementScale) / sizeof(float)] = PbrInputBit(PbrInput::Displacement);
         slots[offsetof(PBRMaterial, SpecularWorkflow) / sizeof(float)] = PbrInputBit(PbrInput::Metallic);
+        for (auto offset : {offsetof(PBRMaterial, AlphaMode), offsetof(PBRMaterial, AlphaCutoff), offsetof(PBRMaterial, Presence)})
+            slots[offset / sizeof(float)] = PbrInputBit(PbrInput::Alpha);
         return slots;
     }();
     uint64_t mask{};
@@ -490,7 +492,7 @@ static uint64_t AnimatedInputs(const AnimationClip &clip) {
 
 void DeriveMaterialFeatures(state::Registry &r) {
     r.Resources.get<GpuSceneState>().TextureFeatures = TextureFeatures(r);
-    const auto &patterns = r.Resources.get<const MaterialPatterns>();
+    auto &patterns = r.Resources.get<MaterialPatterns>();
     const auto &meshes = r.Resources.get<const MeshStore>();
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto materials = GetMaterials(r);
@@ -501,7 +503,19 @@ void DeriveMaterialFeatures(state::Registry &r) {
         if (animated.empty()) animated.resize(materials.size());
         animated[material.Index] = AnimatedInputs(*clip);
     }
-    r.Resources.get<GpuSceneState>().AnimatedDisplacement = std::ranges::any_of(animated, [](uint64_t inputs) { return inputs & PbrInputBit(PbrInput::Displacement); });
+    auto &displaced = r.Resources.get<GpuSceneState>().AnimatedDisplacement;
+    displaced = std::ranges::any_of(animated, [](uint64_t inputs) { return inputs & PbrInputBit(PbrInput::Displacement); });
+    patterns.Animated.clear();
+    if (!r.Resources.get<const AnimationChanges>().GraphInputs.empty())
+        for (const auto [_, material, program, block] : r.view<const Material, const graph::MaterialProgram, const graph::OpValueBlock>().each()) {
+            bool keyed = false;
+            for (const auto &binding : program.Bindings)
+                if (binding.Channel(r)) {
+                    displaced |= binding.Displaced;
+                    keyed = true;
+                }
+            if (keyed && program.Inputs) patterns.Animated.push_back({material.Index, block.Block});
+        }
     for (const auto scene : r.view<const SceneBuffers>()) {
         auto &shown = r.edit<SceneBuffers>(scene);
         auto usage = DrawnMaterials(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>(), animated);

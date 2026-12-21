@@ -8,6 +8,12 @@
 #include "usd/LightFields.h"
 
 namespace animation {
+void PublishClips(state::Registry &r, state::Entity e, AnimationClips &clips) {
+    std::erase_if(clips.Clips, [](const auto &clip) { return clip.Channels.empty(); });
+    if (clips.Clips.empty()) r.remove<AnimationClips>(e);
+    else r.patch<AnimationClips>(e);
+}
+
 namespace {
 // Keys closer than this in seconds replace each other.
 constexpr float KeyEpsilon{1e-4f};
@@ -46,17 +52,6 @@ void SetKey(AnimationChannel &channel, double seconds, const auto &value, auto &
     std::ranges::copy(value, data.begin() + channel.ValueOffset(i));
 }
 
-void PublishClips(state::Registry &r, state::Entity e, AnimationClips &clips) {
-    std::erase_if(clips.Clips, [](const auto &clip) { return clip.Channels.empty(); });
-    if (clips.Clips.empty()) r.remove<AnimationClips>(e);
-    else r.patch<AnimationClips>(e);
-}
-
-void EraseChannels(state::Registry &r, state::Entity e, AnimationClips &clips, auto match) {
-    for (auto &clip : clips.Clips) std::erase_if(clip.Channels, match);
-    PublishClips(r, e, clips);
-}
-
 // Missing fields count as unchanged.
 bool FieldChanged(const state::Registry &r, state::Entity e, const AnimationChannel &channel, double seconds, std::vector<float> &scratch) {
     if (StackChannel(channel.Target)) {
@@ -68,9 +63,9 @@ bool FieldChanged(const state::Registry &r, state::Entity e, const AnimationChan
         const auto *op = r.get<const TransformStack>(e).Find(edit->Id);
         return !std::ranges::equal(op->Sample(channel, seconds, sample), edit->Value);
     }
-    if (channel.Target.Kind == ValueKind::Double) {
+    if (channel.Target.WideScalar()) {
         const auto *field = FieldData(r, e, channel.Target);
-        return field && SampleDouble(channel, seconds) != *reinterpret_cast<const double *>(field);
+        return field && SampleDouble(channel, seconds) != WideField(channel.Target, field);
     }
     scratch.resize(2 * channel.Target.Count);
     const auto current = std::span{scratch}.first(channel.Target.Count), animated = std::span{scratch}.last(channel.Target.Count);
@@ -156,10 +151,10 @@ void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seco
             if (!op || OpTarget(*op) != key.Target) continue;
             sample = OpValue(r, key.Entity, *op, seconds);
             if (sample.empty()) continue;
-        } else if (key.Target.Kind == ValueKind::Double) {
+        } else if (key.Target.WideScalar()) {
             const auto *field = FieldData(r, key.Entity, key.Target);
             if (!field) continue;
-            sample = {*reinterpret_cast<const double *>(field)};
+            sample = {WideField(key.Target, field)};
         } else {
             value.resize(key.Target.Count);
             if (value.empty() || !ReadField(r, key.Entity, key.Target, value)) continue;
@@ -178,10 +173,10 @@ void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seco
             auto *channel = clip->Find(target);
             if (!channel) {
                 channel = &clip->Channels.emplace_back(AnimationChannel{.Target = target});
-                if (target.Kind == ValueKind::Double) channel->WideRest = sample[0];
+                if (target.WideScalar()) channel->WideRest = sample[0];
                 else if (target.Component != state::Key<PosedLocal>()) channel->Rest.assign_range(fields);
             }
-            if (target.Kind == ValueKind::Double || (op && op->Precision == OpPrecision::Double)) SetKey(*channel, seconds, sample, channel->Wide);
+            if (target.WideScalar() || (op && op->Precision == OpPrecision::Double)) SetKey(*channel, seconds, sample, channel->Wide);
             else if (op) SetKey(*channel, seconds, sample, channel->Values);
             else SetKey(*channel, seconds, fields, channel->Values);
         };

@@ -1,4 +1,5 @@
 #include "usd/Geom.h"
+#include "usd/Animation.h"
 #include "usd/Kept.h"
 
 #include <format>
@@ -291,7 +292,7 @@ InputSource SourceOf(Prim prim, std::string_view property, uint32_t depth) {
         if (!name.starts_with("outputs:") && !name.starts_with("inputs:")) continue;
         if (auto source = SourceOf(*target, name, depth + 1u); !std::holds_alternative<std::monostate>(source)) return source;
     }
-    if ((property.starts_with("inputs:") || property.starts_with(MeshEditorNamespace)) && IsAuthored(*attribute) && (GetValue(*attribute) || !TimeSamples(*attribute).empty())) return Property{prim, std::string{property}};
+    if ((property.starts_with("inputs:") || property.starts_with(MeshEditorNamespace)) && IsAuthored(*attribute) && (GetValue(*attribute) || HasTimeSamplesOrSpline(*attribute))) return Property{prim, std::string{property}};
     return {};
 }
 } // namespace

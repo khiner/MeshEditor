@@ -2,6 +2,7 @@
 #include "TransformMath.h"
 
 #include "animation/Fields.h"
+#include "graph/GraphSchema.h"
 #include "state/Registry.h"
 
 #include <set>
@@ -63,7 +64,12 @@ bool Sample(const AnimationChannel &ch, double time, const std::vector<T> &data,
     if (!n || n != out.size() || ch.Times.empty() || data.empty()) return false;
     const size_t j = std::ranges::upper_bound(ch.Times, time) - ch.Times.begin();
     const size_t i = j ? j - 1 : 0;
-    if (ch.Blocked(i)) return false;
+    // A shader value block selects the input declaration's fallback, independent of its default-time value.
+    if (ch.Blocked(i)) {
+        if (ch.Target.Component != StoreOf<PBRMaterial>() && ch.Target.Component != state::Key<graph::Op>() && ch.Target.Component != state::Key<graph::SubgraphInterface>()) return false;
+        std::copy_n(data.data() + ch.ValueOffset(i), n, out.begin());
+        return true;
+    }
     const bool cubic = ch.Interp == AnimationInterpolation::CubicSpline;
     const auto ptr = [&](size_t k) { return data.data() + ch.ValueOffset(k); };
     if (time <= ch.Times[i] || j == ch.Times.size() || ch.Blocked(j) || ch.Interp == AnimationInterpolation::Step || ch.Target.Held()) {

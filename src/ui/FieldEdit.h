@@ -75,7 +75,7 @@ struct KeyTint {
 
 // Show a dot for no channel, a diamond for a channel and a filled diamond for a key at this frame.
 // Click to toggle a key using OnActive for the active entity or the specific identity otherwise.
-void KeyDecorator(const state::Registry &, state::Entity, const ChannelTarget &, const animation::ChannelState &);
+void KeyDecorator(const state::Registry &, state::Entity, const ChannelTarget &, const animation::ChannelState &, bool interactive = true, const std::function<void()> &prepare = {});
 inline void KeyDecorator(const state::Registry &r, state::Entity entity, const ChannelTarget &target) {
     if (const auto state = QueryKey(r, entity, target)) KeyDecorator(r, entity, target, *state);
 }
@@ -83,16 +83,20 @@ inline void KeyDecorator(const state::Registry &r, state::Entity entity, const C
 void FieldPromotionMenu(const state::Registry &, const graph::PromotedField &);
 
 namespace detail {
+bool RunWidget(const std::optional<animation::ChannelState> &state, auto widget, bool selection, bool delta_capable, bool interactive, auto emit) {
+    RunKey = state;
+    RunSelection = selection;
+    const KeyTint tint{state};
+    const bool changed = widget();
+    if (interactive)
+        if (const auto target = FieldGesture(changed, selection, delta_capable)) emit(*target);
+    return changed;
+}
+
 // Stage widget changes through emit(scope, v) and apply keying colors and controls to animated targets.
 bool RunField(state::Registry &r, state::Entity entity, const ChannelTarget &channel, auto v, auto widget, bool selection, bool delta_capable, auto emit, const graph::PromotedField *promoted = nullptr) {
     const auto state = channel.Count ? QueryKey(r, entity, channel) : std::nullopt;
-    RunKey = state;
-    RunSelection = selection;
-    const bool changed = [&] {
-        const KeyTint tint{state};
-        return widget(v);
-    }();
-    if (const auto target = FieldGesture(changed, selection, delta_capable)) emit(*target, v);
+    const bool changed = RunWidget(state, [&] { return widget(v); }, selection, delta_capable, true, [&](auto target) { emit(target, v); });
     if (promoted) FieldPromotionMenu(r, *promoted);
     if (state) KeyDecorator(r, entity, channel, *state);
     return changed;

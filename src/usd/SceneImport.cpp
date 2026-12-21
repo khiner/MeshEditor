@@ -305,15 +305,13 @@ struct Loader {
             auto &[path, material] = *entry;
             for (const bool double_sided : {false, true}) {
                 if (!builds(material, double_sided)) continue;
-                // Rebuild the second side to avoid reusing the cached first side.
-                Context.Materials.erase(path);
-                auto imported = graph::ImportMaterial(R, *material.Handle, Context);
+                auto imported = graph::ImportMaterial(R, *material.Handle, Context, !double_sided && builds(material, true));
                 if (!imported) {
                     action::Warn(R, std::format("{}, so the gprims that bind it take their display color", imported.error()));
                     break;
                 }
                 if (!double_sided) action::object::Apply(R, action::object::Action{action::object::UpdateMaterial<uint32_t>{imported->Material, uint16_t(offsetof(PBRMaterial, DoubleSided)), 0u}});
-                for (auto &channel : imported->Channels) Channels.emplace_back(imported->Material, std::move(channel));
+                Channels.append_range(imported->Channels | std::views::as_rvalue);
                 if (!material.Source.Value.starts_with("/__Prototype")) {
                     R.emplace<PrimPath>(imported->Material, material.Source);
                     R.emplace<::Path>(imported->Material, File);

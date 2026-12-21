@@ -25,8 +25,14 @@ struct MaterialPatterns {
     std::unique_ptr<mtl::Buffer> Records;
     store::Hash128 Hash{};
     uint32_t Count{}, AttributeStart{InvalidOffset};
+    bool DisplacementEdited{};
     bool HasDisplacement{}; // A second table of Count records follows the surface table.
     std::vector<Range> Values;
+    struct AnimatedBlock {
+        uint32_t Material;
+        Range Values;
+    };
+    std::vector<AnimatedBlock> Animated;
 };
 void Reset(MaterialPatterns &, state::Registry &);
 // Omit patterns when all material inputs are static.

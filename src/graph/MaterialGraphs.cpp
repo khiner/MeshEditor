@@ -30,6 +30,10 @@ namespace graph {
 struct MaterialGraphChanges {
     state::DirtySet Changed, Meshes;
     uint64_t Revision{};
+    using Input = std::pair<state::Entity, uint16_t>;
+    std::map<Input, std::vector<uint32_t>> Destinations;
+    std::set<Input> Displacement;
+    std::vector<Input> Edited;
     // Shading revision of the owner at the last pattern update.
     uint64_t Borrowed{~uint64_t{0}};
     // Borrowed default records use the selected material's value block for base color.
@@ -706,6 +710,10 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     }
     CompiledMaterial m{.Material = material};
     auto &kept = m.Program;
+    for (const auto &slot : links.Layout.Slots) {
+        const auto source = slot.Source(r, plan);
+        if (source.FromNode != state::Null) kept.Bindings.push_back({source.FromNode, source.FromSocket, slot.Kind != OpSlotKind::Literal, false, slot.Offset});
+    }
     const auto compile = [&](const OpGraph &source, MaterialCode &code) -> const ops::Compiled * {
         const auto &compiled = ops::CompileShared(ops::GetDrivers(r), source.Graph, ops::Domain::Surface);
         if (!compiled.Program) {
@@ -732,7 +740,17 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         field.Graph.ThreadOutput = true;
         MaterialCode code;
         m.Displacement = compile(field, code);
-        if (m.Displacement) kept.Displacement = std::make_unique<MaterialCode>(std::move(code));
+        if (m.Displacement) {
+            kept.Displacement = std::make_unique<MaterialCode>(std::move(code));
+            // Only inputs read by the displacement branch require a new geometry sample.
+            for (const auto &node : field.Graph.Nodes)
+                for (const auto &input : node.Inputs)
+                    if (const auto *word = std::get_if<ops::Word>(&input.Source)) {
+                        const auto offset = field.Base + word->Offset;
+                        const auto binding = std::ranges::lower_bound(kept.Bindings, offset, {}, &MaterialProgram::Binding::Offset);
+                        if (binding != kept.Bindings.end() && binding->Offset == offset) binding->Displaced = true;
+                    }
+        }
         links.Outputs.erase(links.Outputs.begin() + i);
         links.Sockets.erase(links.Sockets.begin() + i);
         links.Inputs &= ~displacement;
@@ -744,7 +762,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     if (!graph.Outputs.empty() || graph.Surface) {
         m.Compiled = compile(source, kept);
         if (!m.Compiled) {
-            kept = {.Displacement = std::move(kept.Displacement), .AlphaImages = std::move(kept.AlphaImages)};
+            kept = {.Displacement = std::move(kept.Displacement), .AlphaImages = std::move(kept.AlphaImages), .Bindings = std::move(kept.Bindings)};
             return m;
         }
     }
@@ -817,6 +835,8 @@ bool WritePatterns(state::Registry &r) {
     const auto count = r.Resources.get<const MaterialRecords>().Count<PBRMaterial>();
     patterns.Count = count;
     patterns.Values.clear();
+    changes.Destinations.clear();
+    changes.Displacement.clear();
     bool named = false;
     if (!patterns.Records) patterns.Records = std::make_unique<mtl::Buffer>(buffers.Ctx, 0);
     auto &records = *patterns.Records;
@@ -845,7 +865,14 @@ bool WritePatterns(state::Registry &r) {
             }
         }
         records.Update(BytesOf(pattern), index * sizeof(MaterialPattern));
-        if (block && (index < count || !surface.Inputs)) patterns.Values.push_back(block->Block);
+        if (block && (index < count || !surface.Inputs)) {
+            patterns.Values.push_back(block->Block);
+            if (&r == &m)
+                for (const auto &[owner, input, shared, displaced, offset] : surface.Bindings) {
+                    if (shared) changes.Destinations[{owner, input}].push_back(block->Block.Offset + offset);
+                    if (displaced) changes.Displacement.emplace(owner, input);
+                }
+        }
     });
     patterns.AttributeStart = named ? records.Count<uint32_t>() : InvalidOffset;
     if (named) changes.Meshes.emplace(state::Document);
@@ -857,17 +884,6 @@ bool WritePatterns(state::Registry &r) {
         hash.B ^= content.B;
     }
     return std::exchange(patterns.Hash, hash) != hash;
-}
-
-// Prefer port constants to node literals and return none for omitted inputs.
-std::optional<std::vector<uint32_t>> WordValue(const state::Registry &r, const CookPlan &plan, uint32_t n, std::string_view input, mx::Type type) {
-    const auto &authored = Authored(r, plan.Nodes[n]);
-    const auto &op = authored.get<const Op>(plan.Nodes[n].Entity);
-    const auto socket = InputSocket(*DefinitionOf(op.Node), input);
-    const auto *constant = socket ? &plan.Inputs[plan.InputFirst[n] + *socket].Constant : nullptr;
-    if (constant && *constant) return std::vector<uint32_t>{(*constant)->Words.begin(), (*constant)->Words.begin() + mx::Words(type)};
-    if (!op.Literals.contains(input)) return {};
-    return std::vector<uint32_t>{std::from_range, LiteralWords(authored, plan.Nodes[n].Entity, input, type)};
 }
 
 // A direct read can vary between placements sharing one UV layout. A linked fallback still needs baking.
@@ -883,11 +899,13 @@ std::optional<MaterialBake::PrimvarReader> PreviewPrimvar(const state::Registry 
     const auto &plan = links.Plan;
     const auto &op = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity);
     const auto socket = *InputSocket(*DefinitionOf(op.Node), "default");
-    if (plan.Inputs[plan.InputFirst[n] + socket].FromNode != NoNode) return {};
+    const auto &link = plan.Inputs[plan.InputFirst[n] + socket];
+    if (link.FromNode != NoNode) return {};
     const auto name = TextOf(op, "geomprop", *decl);
     if (name.empty()) return {};
-    auto words = WordValue(r, plan, n, "default", type);
-    return MaterialBake::PrimvarReader{std::string{name}, type, words ? mx::Value{std::move(*words)} : d.Inputs[mx::PortOf(d, "default")].Default};
+    const auto &node = plan.Nodes[n];
+    const auto words = link.Constant ? std::span{link.Constant->Words}.first(mx::Words(type)) : LiteralWords(Authored(r, node), node.Entity, "default", type);
+    return MaterialBake::PrimvarReader{std::string{name}, type, words.empty() ? d.Inputs[mx::PortOf(d, "default")].Default : mx::Value{std::vector<uint32_t>{std::from_range, words}}};
 }
 
 } // namespace
@@ -938,6 +956,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         mx::Source Source;
         mx::Type Type;
         bool Srgb{};
+        const AnimationChannel *Channel{};
     };
     const auto resolve = [&](std::string_view op, const std::vector<Input> &inputs, std::optional<mx::Type> output = {}) {
         const auto typed = inputs | std::views::transform([](const Input &i) { return mx::TypedInput{i.Name, i.Type}; }) | std::ranges::to<std::vector>();
@@ -947,14 +966,22 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         const auto &d = lib.Declarations[declaration];
         mx::GraphNode written{.Name = index == InvalidOffset ? std::format("{}_{}", d.Node, nodes.size()) : std::format("{}{}", d.Node, index), .Declaration = declaration};
         written.Inputs.reserve(inputs.size());
-        for (auto &[input, source, type, srgb] : inputs) {
+        for (auto &[input, source, type, srgb, channel] : inputs) {
             const auto port = PortOf(d, input);
             const auto to = d.Inputs[port].Type;
             if (index != InvalidOffset && type != to && to != mx::Type::String && to != mx::Type::Filename) source = converted(std::move(source), type, to, std::format("convert{}_{}", index, input));
             written.Inputs.push_back({port, std::move(source), std::string{srgb ? mx::SrgbTexture : std::string_view{}}});
         }
+        const auto n = uint32_t(nodes.size());
+        if (index != InvalidOffset && authoring)
+            for (const auto &[input, in] : std::views::zip(inputs, written.Inputs)) {
+                if (!input.Channel) continue;
+                const auto *conversion = std::get_if<mx::NodeOutput>(&in.Source);
+                const auto entry = conversion ? MaterialXAuthoring::Input{conversion->Node, "in"} : MaterialXAuthoring::Input{n, d.Inputs[in.Input].Name};
+                authoring->Samples.emplace(entry, MaterialXAuthoring::Field{.A = input.Channel});
+            }
         nodes.push_back(std::move(written));
-        return mx::NodeOutput{uint32_t(nodes.size() - 1u), 0u};
+        return mx::NodeOutput{n, 0u};
     };
     const auto node = [&](std::string_view op, std::vector<Input> inputs) { return append(resolve(op, inputs)->Declaration, inputs); };
     std::vector<Input> sources;
@@ -975,8 +1002,11 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
                 sources.emplace_back(input.Name, mx::Value{std::move(*file)}, mx::Type::Filename, graph.Images[image->Slot].Read.Srgb);
             } else if (const auto *word = std::get_if<ops::Word>(&input.Source)) {
                 // Use declaration defaults for field fallbacks and omitted inputs.
-                auto value = std::ranges::contains(graph.Reads, i, &OpRead::Node) ? std::nullopt : WordValue(r, plan, n, input.Name, word->Type);
-                if (value) sources.emplace_back(input.Name, mx::Value{std::move(*value)}, word->Type);
+                const auto &slots = links.Layout.Slots;
+                const auto slot = std::ranges::lower_bound(slots, graph.Base + word->Offset, {}, &OpLayout::Slot::Offset);
+                if (slot->Kind == OpSlotKind::Read) continue;
+                std::vector<uint32_t> value{std::from_range, slot->Values(r, plan)};
+                sources.emplace_back(input.Name, mx::Value{std::move(value)}, word->Type, false, authoring ? InputChannel(r, slot->Source(r, plan)) : nullptr);
             } else {
                 const auto &literal = std::get<ops::Literal>(input.Source);
                 sources.emplace_back(input.Name, literal.Value, literal.Type);
@@ -1013,25 +1043,28 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     }
     const auto words = [](auto... values) { return mx::Value{std::vector<uint32_t>{std::bit_cast<uint32_t>(values)...}}; };
     const auto color = [&](vec3 c) { return words(c.x, c.y, c.z); };
-    std::vector<uint32_t> keyed;
-    if (const auto *clips = r.try_get<const AnimationClips>(material))
-        for (const auto &clip : clips->Clips)
-            for (const auto &channel : clip.Channels)
-                if (channel.Target.Component == animation::StoreOf<PBRMaterial>()) keyed.push_back(channel.Target.Offset);
+    const auto keyed = ChannelsOf(animation::ActiveClip(r, material));
+    const auto animated = [&](size_t offset) -> const AnimationChannel * {
+        for (const auto &ch : keyed)
+            if (ch.Target.Component == animation::StoreOf<PBRMaterial>() && offset - ch.Target.Offset < ch.Target.Count * sizeof(float)) return &ch;
+        return nullptr;
+    };
     const auto *sets = r.try_get<const MaterialUvSets>(material);
     const bool implicit_uv = !sets || sets->Names.empty() || sets->Names[0].empty() || sets->Names[0] == UvSetName(0);
-    const auto animated = [&](size_t offset) { return std::ranges::contains(keyed, offset); };
     const auto track = [&](uint32_t n, std::string_view port, auto sample) {
         if (authoring) authoring->Samples.emplace(std::pair{n, port}, sample);
     };
     // Scalars, colors and UV transforms use contiguous words in the material record.
-    const auto sample_field = [](size_t offset, uint32_t count, bool normal = false) {
-        return [=](const PBRMaterial &m) -> mx::Value {
-            std::vector<uint32_t> v(count);
-            std::memcpy(v.data(), reinterpret_cast<const std::byte *>(&m) + offset, count * sizeof(float));
-            if (normal) v.push_back(std::bit_cast<uint32_t>(1.f));
-            return v;
-        };
+    const auto sample_field = [&](ChannelTarget target, bool normal = false) -> MaterialXAuthoring::Field {
+        const auto *ch = animated(target.Offset);
+        if (!ch) return {};
+        return {[=](const PBRMaterial &m) -> mx::Value {
+                    std::vector<uint32_t> v(target.Count);
+                    std::memcpy(v.data(), reinterpret_cast<const std::byte *>(&m) + target.Offset, target.Count * sizeof(float));
+                    if (normal) v.push_back(std::bit_cast<uint32_t>(1.f));
+                    return v;
+                },
+                ch};
     };
     std::map<const TextureInfo *, mx::NodeOutput> channel_samples;
     // Preserve sample type, channel and address modes.
@@ -1069,21 +1102,21 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         }
         if (transform_keyed)
             for (const auto &[i, t] : std::views::enumerate(targets))
-                if (animated(t.Offset)) track(first + transform_nodes[i], i == 2u ? "in1" : "in2", sample_field(t.Offset, t.Count));
+                if (auto field = sample_field(t)) track(first + transform_nodes[i], i == 2u ? "in1" : "in2", field);
         const mx::NodeOutput output{first + graph.Outputs[0].Node, graph.Outputs[0].Output};
         if (!channel) return output;
         channel_samples.emplace(&texture, output);
         return extract(output);
     };
     const auto scalar = [&](const TextureChannel &texture) { return sample(texture.Texture, mx::Type::Float, uint32_t(texture.Channel)); };
-    const auto times = [&](mx::Source source, mx::Type type, mx::Value factor, const MaterialXAuthoring::Sample &sample_factor = {}) -> mx::Source {
+    const auto times = [&](mx::Source source, mx::Type type, mx::Value factor, const MaterialXAuthoring::Field &sample_factor = {}) -> mx::Source {
         if (!sample_factor && std::ranges::all_of(std::get<std::vector<uint32_t>>(factor), [](uint32_t v) { return v == std::bit_cast<uint32_t>(1.f); })) return source;
         const auto product = node("multiply", {{"in1", std::move(source), type}, {"in2", std::move(factor), type}});
         if (sample_factor) track(product.Node, "in2", sample_factor);
         return product;
     };
     // Decode tangent normals to [-1, 1] before scaling the tangent axes.
-    const auto normal = [&](const TextureInfo &texture, vec2 scale, const MaterialXAuthoring::Sample &factor) -> mx::Source {
+    const auto normal = [&](const TextureInfo &texture, vec2 scale, const MaterialXAuthoring::Field &factor) -> mx::Source {
         std::optional<mx::NodeOutput> rotation;
         const auto read = sample(texture, mx::Type::Vector3, {}, &rotation);
         const auto unit = node("subtract", {{"in1", node("multiply", {{"in1", read, mx::Type::Vector3}, {"in2", words(2.f), mx::Type::Float}}), mx::Type::Vector3}, {"in2", words(1.f), mx::Type::Float}});
@@ -1102,19 +1135,23 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         return {uint32_t(nodes.size() - 1u), 0u};
     };
     // Keep the shader's input types stable across samples, including zero height and unit scale.
-    const bool scaled = record.DisplacementScale != 1.f || animated(offsetof(PBRMaterial, DisplacementScale));
+    const auto scale = sample_field(animation::Target<&PBRMaterial::DisplacementScale>());
+    const auto *height = animated(offsetof(PBRMaterial, Displacement));
+    const auto *tangent = animated(offsetof(PBRMaterial, DisplacementUV));
+    const bool scaled = record.DisplacementScale != 1.f || scale;
     auto &displacement = document.Displacement;
     if (displacement.empty()) {
         const auto uv = record.DisplacementUV;
-        if (uv != vec2{} || animated(offsetof(PBRMaterial, DisplacementUV))) displacement.push_back({"displacement", mx::Type::Vector3, words(uv.x, uv.y, record.Displacement)});
-        else if (scaled || record.Displacement != 0.f || animated(offsetof(PBRMaterial, Displacement))) displacement.push_back({"displacement", mx::Type::Float, words(record.Displacement)});
+        if (uv != vec2{} || tangent) displacement.push_back({"displacement", mx::Type::Vector3, words(uv.x, uv.y, record.Displacement)});
+        else if (scaled || record.Displacement != 0.f || height) displacement.push_back({"displacement", mx::Type::Float, words(record.Displacement)});
     }
     if (scaled) displacement.push_back({"scale", mx::Type::Float, words(record.DisplacementScale)});
-    if (animated(offsetof(PBRMaterial, DisplacementScale))) track(InvalidOffset, "scale", [words](const PBRMaterial &m) { return words(m.DisplacementScale); });
-    if ((animated(offsetof(PBRMaterial, Displacement)) || animated(offsetof(PBRMaterial, DisplacementUV))) && std::holds_alternative<mx::Value>(displacement.front().Source)) {
-        track(InvalidOffset, "displacement", [words, vector = displacement.front().Type == mx::Type::Vector3](const PBRMaterial &m) {
-            return vector ? words(m.DisplacementUV.x, m.DisplacementUV.y, m.Displacement) : words(m.Displacement);
-        });
+    if (scale) track(InvalidOffset, "scale", scale);
+    if ((height || tangent) && std::holds_alternative<mx::Value>(displacement.front().Source)) {
+        track(InvalidOffset, "displacement", MaterialXAuthoring::Field{[words, vector = displacement.front().Type == mx::Type::Vector3](const PBRMaterial &m) {
+                                                                           return vector ? words(m.DisplacementUV.x, m.DisplacementUV.y, m.Displacement) : words(m.Displacement);
+                                                                       },
+                                                                       height, tangent});
     }
     const bool preview = record.Model == SurfaceModel::UsdPreview;
     const bool open = record.Model == SurfaceModel::OpenPbr;
@@ -1158,7 +1195,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         auto &inputs = extension ? document.Extensions : document.Surface;
         const auto type = SurfaceInputType(s);
         const bool map_normal = !preview && (p == PbrInput::Normal || p == PbrInput::ClearcoatNormal);
-        const auto output = [&](mx::Source source, const MaterialXAuthoring::Sample &factor = {}) {
+        const auto output = [&](mx::Source source, const MaterialXAuthoring::Field &factor = {}) {
             if (map_normal) source = normalmap(name, std::move(source));
             if (display & PbrInputBit(p)) {
                 const auto prop = p == PbrInput::Alpha ? "displayOpacity" : "displayColor";
@@ -1180,13 +1217,8 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         }
         VisitSurfaceValue(record, p, [&](const auto &value, const auto *texture) {
             using T = std::remove_cvref_t<decltype(value)>;
-            MaterialXAuthoring::Sample factor;
-            if (!keyed.empty()) {
-                // VisitSurfaceValue splits RGB from the shared RGBA field.
-                const auto offset = p == PbrInput::BaseColor ? offsetof(PBRMaterial, BaseColorFactor) : size_t(reinterpret_cast<const std::byte *>(&value) - reinterpret_cast<const std::byte *>(&record));
-                if (animated(offset) || (p == PbrInput::Alpha && animated(offsetof(PBRMaterial, BaseColorFactor))))
-                    factor = sample_field(offset, animation::FieldCount<T>(), std::same_as<T, vec2>);
-            }
+            MaterialXAuthoring::Field factor;
+            if (!keyed.empty()) factor = sample_field(animation::SurfaceTarget(p), std::same_as<T, vec2>);
             const auto literal = [&] {
                 if (!factor && !extension && !(display & PbrInputBit(p)) && omit(name, value, p)) return;
                 if constexpr (std::same_as<T, vec3>) output(color(value), factor);
@@ -1214,10 +1246,10 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
                         output(node("add", {{"in1", times(less, type, words(value), factor), type}, {"in2", words(1.f), type}}));
                     } else if (p == PbrInput::IridescenceThickness) {
                         const float minimum = record.Iridescence.ThicknessMinimum;
-                        const bool keyed_min = animated(offsetof(PBRMaterial, Iridescence) + offsetof(Iridescence, ThicknessMinimum));
-                        if (factor || keyed_min) factor = [words](const PBRMaterial &m) { return words(m.Iridescence.ThicknessMaximum - m.Iridescence.ThicknessMinimum); };
+                        const auto keyed_min = sample_field(animation::Target<&PBRMaterial::Iridescence, &Iridescence::ThicknessMinimum>());
+                        if (factor || keyed_min) factor = {[words](const PBRMaterial &m) { return words(m.Iridescence.ThicknessMaximum - m.Iridescence.ThicknessMinimum); }, factor.A, keyed_min.A};
                         const auto scaled = times(read, type, words(value - minimum), factor);
-                        if (keyed_min) track(uint32_t(nodes.size()), "in2", [words](const PBRMaterial &m) { return words(m.Iridescence.ThicknessMinimum); });
+                        if (keyed_min) track(uint32_t(nodes.size()), "in2", keyed_min);
                         output(node("add", {{"in1", scaled, type}, {"in2", words(minimum), type}}));
                     } else output(times(read, type, words(value), factor));
                 } else {
@@ -1234,7 +1266,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         auto &inputs = unlit ? document.Extensions : document.Surface;
         const auto setting = [&](std::string_view name, mx::Type type, size_t offset, auto read, bool skip = false) {
             const auto value = read(record);
-            if (animated(offset)) track(InvalidOffset, name, [words, read](const PBRMaterial &m) { return words(read(m)); });
+            if (const auto *ch = animated(offset)) track(InvalidOffset, name, MaterialXAuthoring::Field{[words, read](const PBRMaterial &m) { return words(read(m)); }, ch});
             else if (skip || (!unlit && omit(name, value))) return;
             inputs.push_back({std::string{name}, type, words(value)});
         };
@@ -1253,7 +1285,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         const auto by_name = *mx::FindDeclaration(lib, "geompropvalue", std::array{mx::TypedInput{"geomprop", mx::Type::String}}, mx::Type::Vector2);
         for (auto &written : nodes) {
             const auto &d = lib.Declarations[written.Declaration];
-            if (d.Node != "texcoord") continue;
+            if (d.Node != "texcoord" || (authoring && authoring->Samples.contains({uint32_t(&written - nodes.data()), "index"}))) continue;
             const auto index = std::ranges::find(written.Inputs, PortOf(d, "index"), &mx::GraphInput::Input);
             const auto *value = index == written.Inputs.end() ? nullptr : std::get_if<mx::Value>(&index->Source);
             if (index != written.Inputs.end() && !value) continue;
@@ -1716,14 +1748,40 @@ void RegisterMaterialGraphHandlers(state::Registry &r) {
         .on<SubgraphInterface>(On::Create | On::Update)
         .on<NodeInputs>(On::Update)
         .on<Op>(On::Update)
-        .on<OpValueBlock>(On::Create | On::Update)
+        .on<OpValueBlock>(On::Create | On::Update | On::Destroy)
         .on<Material>(On::Create | On::Update | On::Destroy)
         .on<Image>(On::Create | On::Update | On::Destroy)
         .on<Udim>(On::Create | On::Update | On::Destroy);
     changes.Meshes.bind(r).on<MeshGeometryDirty>(On::Create | On::Update).on<EvaluatedMesh>(On::Create | On::Update).on<MeshHandle>(On::Create | On::Update).on<MeshMaterialAssignment>(On::Create | On::Update);
 }
 
-void NoteMaterialValues(state::Registry &r) { ++r.Resources.get<MaterialGraphChanges>().Revision; }
+void NoteSharedInput(state::Registry &r, state::Entity node, uint16_t input) {
+    r.Resources.get<MaterialGraphChanges>().Edited.emplace_back(node, input);
+}
+
+// Settle layouts before writing offsets. Several edits in a gesture can target the same input.
+static void UpdateSharedInputs(state::Registry &r, MaterialGraphChanges &changes) {
+    if (changes.Edited.empty()) return;
+    SortUnique(changes.Edited);
+    auto &values = r.Resources.get<GpuBuffers>().OpValues;
+    for (const auto &key : changes.Edited) {
+        const auto found = changes.Destinations.find(key);
+        if (found == changes.Destinations.end()) continue;
+        const auto [node, input] = key;
+        const auto words = SocketWords(r, node, input);
+        for (const auto offset : found->second) std::ranges::copy(words, values.GetMutable({offset, uint32_t(words.size())}).begin());
+        NoteMaterialValues(r, node, input);
+    }
+    changes.Edited.clear();
+}
+
+const AnimationChannel *MaterialProgram::Binding::Channel(const state::Registry &r) const { return InputChannel(r, {Owner, Input}); }
+
+void NoteMaterialValues(state::Registry &r, state::Entity node, uint16_t input) {
+    auto &changes = r.Resources.get<MaterialGraphChanges>();
+    if (changes.Displacement.contains({node, input})) r.Resources.get<MaterialPatterns>().DisplacementEdited = true;
+    ++changes.Revision;
+}
 void NotePatternImages(state::Registry &r, std::span<const state::Entity> images) {
     auto &changes = r.Resources.get<MaterialGraphChanges>().Changed;
     for (const auto image : images) changes.emplace(image);
@@ -1744,7 +1802,7 @@ void SettleMaterialGraphs(state::Registry &r) {
         return;
     }
     if (!changes.empty() || AnyChanged(r.Resources.get<const RenderChanges>().Materials)) ++all_changes.Revision;
-    if (changes.empty()) return;
+    if (changes.empty()) return UpdateSharedInputs(r, all_changes);
     std::vector<state::Entity> materials;
     std::set<state::Entity> subgraphs;
     for (const auto e : changes) {
@@ -1775,6 +1833,8 @@ void SettleMaterialGraphs(state::Registry &r) {
     CompileMaterials(r, materials);
     changes.clear();
     if (WritePatterns(r)) r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
+    r.Resources.get<MaterialPatterns>().DisplacementEdited = true;
+    UpdateSharedInputs(r, all_changes);
 }
 
 // Material reads determine which UVs to generate before cooking. Bind their attribute storage

@@ -262,7 +262,7 @@ void DrawAnimationTargets(const state::Registry &r, NodesPanel &panel, uint32_t 
             PushID(int(i));
             const auto *stack = channel.Target.Component == state::Key<PosedLocal>() ? r.try_get<const TransformStack>(entity) : nullptr;
             const auto *op = stack ? stack->Find(channel.Target.Offset) : nullptr;
-            Text("%s (%zu keys)", (op ? op->Name() : animation::FieldLabel(channel.Target)).c_str(), channel.Times.size());
+            Text("%s (%zu keys)", (op ? op->Name() : animation::FieldLabel(r, entity, channel.Target)).c_str(), channel.Times.size());
             PopID();
         }
         PopID();

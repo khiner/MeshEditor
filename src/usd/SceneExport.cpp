@@ -274,9 +274,9 @@ struct Writer {
         SortUnique(times);
         return times;
     }
-    void AddFrames(const AnimationChannel &channel, std::vector<float> &times) const {
+    void AddFrames(const AnimationChannel &channel, auto &times) const {
         const double last = StartCode + double(channel.Times.back()) * CodesPerSecond;
-        for (double code = std::floor(StartCode + double(channel.Times.front()) * CodesPerSecond) + 1; code < last; ++code) times.push_back(float((code - StartCode) / CodesPerSecond));
+        for (double code = std::floor(StartCode + double(channel.Times.front()) * CodesPerSecond) + 1; code < last; ++code) times.push_back((code - StartCode) / CodesPerSecond);
     }
     static std::vector<float> Evaluate(const AnimationChannel &channel, float seconds) {
         std::vector<float> out(channel.Target.Count);
@@ -444,6 +444,37 @@ struct Writer {
             Problem("Sampled nonlinear target focus for USD interpolation");
     }
 
+    // Keep a single channel's keys in place. Only combined inputs and splines need a new timeline.
+    void WriteSamples(AttributeSpec attr, const AnimationChannel *a, const AnimationChannel *b, bool discrete, auto put) {
+        const auto &first = a ? *a : *b;
+        std::vector<double> merged;
+        if ((a && b) || first.Interp == AnimationInterpolation::CubicSpline) {
+            for (const auto *ch : {a, b}) {
+                if (!ch) continue;
+                merged.append_range(ch->Times);
+                if (ch->Interp == AnimationInterpolation::CubicSpline && !ch->Times.empty()) AddFrames(*ch, merged);
+            }
+            SortUnique(merged);
+        }
+        const auto &times = merged.empty() ? first.Times : merged;
+        const auto held = [](const AnimationChannel *ch) { return ch && (ch->Interp == AnimationInterpolation::Step || ch->Target.Held()); };
+        const bool step = !discrete && (held(a) || held(b));
+        bool previous_blocked = false;
+        for (size_t i = 0; i < times.size(); ++i) {
+            const auto t = times[i];
+            const auto code = CodeOf(t);
+            const auto blocked = [&](const AnimationChannel *ch) {
+                if (!ch || ch->Blocks.empty()) return false;
+                const auto j = std::ranges::upper_bound(ch->Times, t) - ch->Times.begin();
+                return ch->Blocked(j ? j - 1 : 0);
+            };
+            if (i && step && !previous_blocked) put(std::nextafter(t, times[i - 1]), std::nextafter(code, CodeOf(times[i - 1])));
+            previous_blocked = blocked(a) || blocked(b);
+            if (previous_blocked) Block(attr, code);
+            else put(t, code);
+        }
+    }
+
     // Author a property from one field, or two when USD combines independently keyed values.
     AttributeSpec WriteField(PrimSpec prim, std::string_view name, std::string_view type, const auto &base, const AnimationChannel *a, const AnimationChannel *b, auto value, bool nonlinear = false) {
         auto attr = MakeAttribute(prim, name, type, name.starts_with(MeshEditorNamespace), false);
@@ -455,34 +486,17 @@ struct Writer {
             if (b) animation::ApplyChannel(v, *b, time);
             return value(v);
         };
-        const auto put = [&](double t, auto v) { Set(attr, v, CodeOf(t)); };
         const auto &channel = a ? *a : *b;
-        std::vector<double> merged;
-        const bool refine = std::same_as<decltype(value(base)), float> && (b || nonlinear || channel.Interp == AnimationInterpolation::CubicSpline);
-        if (refine || (a && b)) {
-            for (const auto *ch : {a, b})
-                if (ch) animation::AppendTimes(merged, *ch);
-            if constexpr (std::same_as<decltype(value(base)), float>) {
-                if (refine && channel.Blocks.empty() && (!b || b->Blocks.empty())) {
-                    if (animation::Refine(merged, sample, put)) Problem(std::format("Sampled nonlinear {} for USD interpolation", name));
-                    return attr;
-                }
+        if constexpr (std::same_as<decltype(value(base)), float>) {
+            if ((b || nonlinear || channel.Interp == AnimationInterpolation::CubicSpline) && channel.Blocks.empty() && (!b || b->Blocks.empty())) {
+                std::vector<double> times;
+                for (const auto *ch : {a, b})
+                    if (ch) animation::AppendTimes(times, *ch);
+                if (animation::Refine(times, sample, [&](double t, float v) { Set(attr, v, CodeOf(t)); })) Problem(std::format("Sampled nonlinear {} for USD interpolation", name));
+                return attr;
             }
-            SortUnique(merged);
         }
-        const auto &times = merged.empty() ? channel.Times : merged;
-        for (size_t i = 0; i < times.size(); ++i) {
-            const auto t = times[i];
-            const auto blocked = [&](const AnimationChannel *ch) {
-                if (!ch || ch->Blocks.empty()) return false;
-                const auto j = std::ranges::upper_bound(ch->Times, t) - ch->Times.begin();
-                return ch->Blocked(j ? j - 1 : 0);
-            };
-            if (i && merged.empty() && channel.Interp == AnimationInterpolation::Step && !channel.Target.Held() && !channel.Blocked(i - 1))
-                Set(attr, sample(times[i - 1]), std::nextafter(CodeOf(t), CodeOf(times[i - 1])));
-            if (blocked(a) || blocked(b)) Block(attr, CodeOf(t));
-            else put(t, sample(t));
-        }
+        WriteSamples(attr, a, b, channel.Target.Held(), [&](double t, double code) { Set(attr, sample(t), code); });
         return attr;
     }
 
@@ -662,7 +676,7 @@ struct Writer {
     }
 
     std::optional<vec4> DisplayColorOf(state::Entity material) const {
-        if (R.all_of<graph::MaterialGraph>(material) || NameStem(R.get<const Material>(material).Name) != "displayColor") return {};
+        if (R.all_of<graph::MaterialGraph>(material) || NameStem(R.get<const Material>(material).Name) != "displayColor" || animation::ActiveClip(R, material)) return {};
         const auto &record = GetMaterials(R)[R.get<const Material>(material).Index];
         const auto generated = DisplayColorRecord(GetMaterials(R)[0], record.BaseColorFactor, record.AlphaMode, record.DoubleSided);
         if (std::memcmp(&generated, &record, sizeof record) != 0) return {};
@@ -686,10 +700,14 @@ struct Writer {
             const auto &o = R.get<const Material>(other);
             const auto *source = R.try_get<const MaterialSource>(material), *other_source = R.try_get<const MaterialSource>(other);
             const auto *kept = R.try_get<const KeptPrims>(material), *other_kept = R.try_get<const KeptPrims>(other);
+            const auto animated = [&](state::Entity e) {
+                const auto *program = R.try_get<const graph::MaterialProgram>(e);
+                return ClipOf(e) || (program && std::ranges::any_of(program->Bindings, [&](const auto &binding) { return binding.Channel(R); }));
+            };
             auto sided = records[m.Index];
             sided.DoubleSided = records[o.Index].DoubleSided;
             if (o.Name == m.Name && bool(records[o.Index].DoubleSided) != double_sided && std::memcmp(&sided, &records[o.Index], sizeof sided) == 0 && ColoredMaterials.contains(material) == ColoredMaterials.contains(other) &&
-                MaterialChannels(material).empty() && MaterialChannels(other).empty() && graph::MaterialXOf(R, material, sided) == graph::MaterialXOf(R, other, records[o.Index]) &&
+                !animated(material) && !animated(other) && graph::MaterialXOf(R, material, sided) == graph::MaterialXOf(R, other, records[o.Index]) &&
                 (source && other_source ? *source == *other_source : source == other_source) && (kept && other_kept ? *kept == *other_kept : kept == other_kept)) {
                 MaterialPaths.emplace(material, found->second);
                 return found->second;
@@ -720,6 +738,7 @@ struct Writer {
         }
         WriteNetwork(prim, path, material, *document, authoring);
         if (PreviewSize) {
+            if (std::ranges::any_of(authoring.Samples, [](const auto &entry) { return !entry.second.Read; })) Problem(std::format("Preview Surface bakes animated graph inputs of '{}' at the current frame", m.Name));
             const auto &d = document->Displacement;
             if (!d.empty() && d.front().Type == mx::Type::Vector3 && std::holds_alternative<mx::Value>(d.front().Source)) Problem(std::format("Preview Surface omits vector displacement on '{}'", m.Name));
             Previews.emplace(path, Preview{material, !d.empty() && d.front().Type == mx::Type::Float});
@@ -754,30 +773,40 @@ struct Writer {
             const auto &outputs = lib.Declarations[graph.Nodes[from.Node].Declaration].Outputs;
             return std::format("{}.outputs:{}", node_path(from.Node), outputs[from.Output].Name);
         };
-        // Bind animated values to the final shader attributes once, then sample just those values.
-        struct Sample {
-            AttributeSpec Attribute;
-            mx::Type Type;
-            const graph::MaterialXAuthoring::Sample *Read;
-            const mx::Value *Rest;
-            bool Varying{};
+        const auto &record = GetMaterials(R)[R.get<const Material>(entity).Index];
+        const auto animate = [&](AttributeSpec attr, mx::Type type, const graph::MaterialXAuthoring::Field &field) {
+            const auto &[read, a, b] = field;
+            const auto put = [&](Time seconds, Time code) {
+                if (read) {
+                    auto at = record;
+                    if (a) animation::ApplyChannel(at, *a, seconds);
+                    if (b) animation::ApplyChannel(at, *b, seconds);
+                    SetValue(attr, *ShadeValue(type, read(at)), code);
+                } else {
+                    std::vector<uint32_t> words(a->Target.Count);
+                    animation::SampleField(*a, seconds, words.data());
+                    SetValue(attr, *ShadeValue(type, mx::Value{std::move(words)}), code);
+                }
+            };
+            if ((a && !a->NoDefault) || (b && !b->NoDefault)) put({}, {});
+            WriteSamples(attr, a, b, type == mx::Type::Integer || type == mx::Type::Boolean, put);
         };
-        std::vector<Sample> samples;
         std::vector<std::string> outputs(document.Outputs.size());
         const auto write = [&](PrimSpec prim, uint32_t n, std::string_view name, mx::Type type, const auto &source, const mx::Value *fallback, std::string_view space = {}, bool extension = false) {
             const auto *value = std::get_if<mx::Value>(&source);
             const auto sample = authoring.Samples.find({n, name});
-            if (value && fallback && *value == *fallback && sample == authoring.Samples.end()) return;
+            const bool animated = sample != authoring.Samples.end();
+            if (!animated && value && fallback && *value == *fallback) return;
             const auto attribute = extension ? Custom(prim, name, ShadeTypeName(type)) : Attr(prim, std::format("inputs:{}", name), ShadeTypeName(type));
             if (value) {
-                if (auto shade = ShadeValue(type, *value)) {
+                if (animated) animate(attribute, type, sample->second);
+                else if (auto shade = ShadeValue(type, *value)) {
                     if (type == mx::Type::Filename) {
                         PutHeldImage(prim, shade->Texts.front());
                         shade->Texts.front() = AssetOf(shade->Texts.front());
                     }
                     SetValue(attribute, *shade);
                 }
-                if (sample != authoring.Samples.end()) samples.push_back({attribute, type, &sample->second, value});
             } else if constexpr (std::same_as<std::remove_cvref_t<decltype(source)>, mx::Source>) {
                 if (const auto *from = std::get_if<mx::NodeOutput>(&source)) SetConnections(attribute, std::array{output_of(*from)});
             } else SetConnections(attribute, std::array{outputs[std::get<uint32_t>(source)]});
@@ -816,23 +845,6 @@ struct Writer {
             for (const auto &s : document.Displacement) write(disp, InvalidOffset, s.Name, s.Type, s.Source, nullptr);
             Attr(disp, "outputs:displacement", "token");
             SetConnections(Attr(material, "outputs:mtlx:displacement", "token"), std::array{disp_path + ".outputs:displacement"});
-        }
-        if (!samples.empty()) {
-            const auto &record = GetMaterials(R)[R.get<const Material>(entity).Index];
-            const auto times = TimesOf(MaterialChannels(entity));
-            for (size_t i = 0; i < times.size(); ++i) {
-                const auto at = At(entity, record, times[i]);
-                for (auto &[attribute, type, read, rest, varying] : samples) {
-                    const auto value = (*read)(at);
-                    // Color and opacity can share an animation channel. Start each input at its first change.
-                    if (!varying) {
-                        if (value == *rest) continue;
-                        if (i) SetValue(attribute, *ShadeValue(type, *rest), CodeOf(times[i - 1]));
-                        varying = true;
-                    }
-                    SetValue(attribute, *ShadeValue(type, value), CodeOf(times[i]));
-                }
-            }
         }
         // Preserve uncomputed shader values without their connections.
         if (source && source->Shader == document.Shader) {

@@ -4,6 +4,8 @@
 #include "graph/Graph.h"
 #include "ops/Compile.h"
 
+struct ChannelTarget;
+struct AnimationChannel;
 namespace MTL {
 class Texture;
 } // namespace MTL
@@ -12,6 +14,14 @@ namespace graph {
 // Return none for strings, filenames, shaders and materials.
 std::optional<DataType> DataTypeOf(mx::Type);
 mx::Type ValueTypeOf(DataType);
+ChannelTarget InputTarget(uint16_t socket, mx::Type type);
+ChannelTarget PortTarget(uint16_t port, DataType type);
+SocketLink PortSource(const state::Registry &, const CookPlan &, const PortRead &);
+const AnimationChannel *InputChannel(const state::Registry &, SocketLink);
+std::span<const uint32_t> SocketWords(const state::Registry &, state::Entity, uint16_t, const ChannelTarget *expected = nullptr);
+const NumericValue *PortLiteral(const state::Registry &, state::Entity, uint16_t port);
+void SetParameterDefault(state::Registry &, state::Entity, uint16_t socket, NumericValue);
+void RemoveInputKeys(state::Registry &, state::Entity, uint16_t input);
 
 // Derive domains from one or two inputs, the selection or a fixed domain.
 enum class StoredDomainRule { Text,
@@ -85,21 +95,24 @@ struct OpLayout {
         mx::Type Type;
         OpSlotKind Kind;
         uint32_t Offset; // In words from the block's start
+        std::optional<uint16_t> Socket; // Only active literals and port constants have a source
+        SocketLink Source(const state::Registry &, const CookPlan &) const;
+        std::span<const uint32_t> Values(const state::Registry &, const CookPlan &) const;
     };
     std::vector<Node> Nodes; // By plan node
     std::vector<Slot> Slots; // By offset
-    std::vector<std::vector<uint32_t>> Initial; // Initial words by nonliteral slot
     uint32_t Words{};
 };
 OpLayout LayoutOf(const state::Registry &, const CookPlan &);
 // Return none for faults and outputs without a numeric, matrix or image value.
 std::optional<mx::Type> OutputType(const state::Registry &, const CookPlan &, const OpLayout &, uint32_t node, uint16_t socket);
 
-const OpSlot *FindOpSlot(const OpValueBlock &, const NodePath &node, std::string_view input, mx::Type, OpSlotKind);
+const OpSlot *FindOpSlot(const OpValueBlock &, std::span<const state::Entity> node, std::string_view input, mx::Type, OpSlotKind);
 // Rebuild the layout when adding a literal or changing its type.
 // Propagate definition literals to each occurrence and reevaluate affected meshes.
 // Write built-in literals to their registry's literal store.
 void WriteOpLiteral(state::Registry &, state::Entity node, std::string_view input, mx::Type, std::span<const uint32_t> words);
+void NoteOpInput(state::Registry &, state::Entity node, uint16_t socket);
 // Return the literal words from the graph or built-in store, or an empty span for a missing or mismatched literal.
 std::span<const uint32_t> LiteralWords(const state::Registry &, state::Entity node, std::string_view input, mx::Type);
 // Preserve explicit literals and update only changed words on unchanged layouts.

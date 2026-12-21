@@ -1,4 +1,7 @@
 #include "graph/Cook.h"
+#include "animation/AnimationChanges.h"
+#include "animation/Fields.h"
+#include "animation/Keying.h"
 #include "graph/GeometryCache.h"
 #include "graph/OccurrenceImages.h"
 #include "graph/OpNodes.h"
@@ -1954,7 +1957,7 @@ struct OpPass {
     std::optional<MaskArenas> Masks;
 };
 OpPass PassAt(const state::Registry &r, double frame) {
-    return {.Frame = frame, .Time = float(std::max(0., frame - 1) / r.get<const TimelineRange>(state::Document).Fps)};
+    return {.Frame = frame, .Time = float(animation::FrameSeconds(r, frame))};
 }
 // Published and display evaluations cache images per occurrence at the cook frame.
 // Unheld lists filters without images in evaluation order for direct reads of their inputs.
@@ -5066,12 +5069,29 @@ struct TransientMeshes {
     state::DirtySet &Inputs{R.Resources.get<CookChanges>().Inputs};
     decltype(Inputs.Masks) Changed{Inputs.Masks};
     MeshStore::Version Pin;
+    std::vector<std::span<uint32_t>> Sampled;
+    std::vector<uint32_t> Saved;
+    void Sample(const AnimationChannel &channel, double seconds, uint32_t *words) {
+        Saved.append_range(Sampled.emplace_back(words, channel.Target.Count));
+        animation::SampleField(channel, seconds, words);
+    }
+    void SampleInputs(OpPass &pass, state::Entity mesh, const CookPlan &plan, double seconds) {
+        const auto *block = R.try_get<const OpValueBlock>(mesh);
+        if (!block) return;
+        auto &arena = R.Resources.get<GpuBuffers>().OpValues;
+        for (const auto &slot : LayoutIn(pass, R, mesh, plan).Slots) {
+            if (const auto *channel = InputChannel(R, slot.Source(R, plan)))
+                Sample(*channel, seconds, arena.GetMutable({block->Block.Offset + slot.Offset, channel->Target.Count}).data());
+        }
+    }
     explicit TransientMeshes(state::Registry &r) : R(r) {
         WaitForRender(R);
         Pin = Store.Pin();
     }
     ~TransientMeshes() {
         WaitForRender(R);
+        auto saved = Saved.begin();
+        for (auto words : Sampled) saved = std::ranges::copy_n(saved, words.size(), words.begin()).in;
         Store.Restore(Pin);
         Store.Release(Pin);
         ReconcileRestoredStore(R, state::Null);
@@ -5079,13 +5099,19 @@ struct TransientMeshes {
     }
 };
 
-void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Entity, const CookPlan *>> plans, double frame, RunMode mode, auto &&read, ShutterSample *shutter = nullptr, std::span<const state::Entity> prototypes = {}) {
+void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Entity, const CookPlan *>> plans, double frame, RunMode mode, auto &&read, ShutterSample *shutter = nullptr, std::span<const state::Entity> prototypes = {}, std::span<const std::pair<const AnimationChannel *, uint32_t *>> ports = {}) {
     TransientMeshes guard{r};
     CacheReadBatch batch{r.Resources.get<CacheReaders>()};
     auto pass = PassAt(r, frame);
     pass.Shutter = shutter;
     for (auto e : prototypes) pass.Records.emplace(e, InvalidOffset);
-    for (const auto [mesh, plan] : plans) PrepareOpPrograms(r, pass, mesh, *plan);
+    const bool animated = mode == RunMode::Transient && !r.Resources.get<const AnimationChanges>().GraphInputs.empty();
+    const auto seconds = animation::FrameSeconds(r, frame);
+    for (const auto &[channel, words] : ports) guard.Sample(*channel, seconds, words);
+    for (const auto [mesh, plan] : plans) {
+        if (animated) guard.SampleInputs(pass, mesh, *plan, seconds);
+        PrepareOpPrograms(r, pass, mesh, *plan);
+    }
     if (!pass.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
     for (const auto [mesh, plan] : plans) pass.Records.emplace(mesh, Evaluate(r, mesh, *plan, pass, {}, mode));
     read(std::as_const(pass.Records));
@@ -5641,6 +5667,18 @@ std::vector<state::Entity> TimeDependentMeshes(const state::Registry &r) {
     for (const auto [mesh, reads, plan] : r.view<const TimeReads, const CookPlan>().each()) {
         if (!reads.Frame.empty() || !ActiveTimeReads(r, plan, reads).empty()) meshes.push_back(mesh);
     }
+    std::vector<state::Entity> definitions;
+    for (const auto e : r.Resources.get<const AnimationChanges>().GraphInputs) {
+        const auto graph = r.all_of<GraphNode>(e) ? GraphOf(r, e) : e;
+        if (r.all_of<GeometryGraph>(graph)) meshes.push_back(graph);
+        else if (r.all_of<Subgraph, GraphNodes>(graph)) definitions.push_back(graph);
+    }
+    if (!definitions.empty()) {
+        SortUnique(definitions);
+        for (const auto [mesh, plan] : r.view<const CookPlan>().each())
+            if (std::ranges::any_of(plan.Subgraphs, [&](state::Entity d) { return std::ranges::binary_search(definitions, d); })) meshes.push_back(mesh);
+    }
+    if (!r.Resources.get<const AnimationChanges>().GraphInputs.empty()) SortUnique(meshes);
     const auto &readers = r.Resources.get<const CookChanges>().Readers;
     for (size_t i = 0; i < meshes.size(); ++i) {
         const auto [first, last] = std::ranges::equal_range(readers, meshes[i], {}, &std::pair<state::Entity, state::Entity>::first);
@@ -5687,24 +5725,33 @@ FrameReader::FrameReader(state::Registry &r, std::span<const state::Entity> mesh
     SortUnique(evaluated);
     Plans.reserve(evaluated.size());
     Targets.reserve(cages.size());
+    const bool animated = !r.Resources.get<const AnimationChanges>().GraphInputs.empty();
     for (const auto e : ReadOrder(evaluated, readers)) {
         if (r.all_of<MeshHandle>(e)) {
             Prototypes.push_back(e);
             continue;
         }
         const auto &plan = r.get<const CookPlan>(e);
-        if (!std::ranges::binary_search(cages, e)) Plans.emplace_back(e, &plan);
-        else {
-            auto &target = Targets.emplace_back(plan);
-            target.ResultNode = SurfaceInput(plan);
-            Demand(target, std::array{target.ResultNode});
-            Plans.emplace_back(e, &target);
+        CookPlan *target = nullptr;
+        if (std::ranges::binary_search(cages, e)) {
+            target = &Targets.emplace_back(plan);
+            target->ResultNode = SurfaceInput(plan);
+            Demand(*target, std::array{target->ResultNode});
+        }
+        Plans.emplace_back(e, target ? target : &plan);
+        if (!animated) continue;
+        for (const auto &input : plan.PortReads) {
+            if (!plan.Inputs[input.Input].Constant) continue;
+            if (const auto *channel = InputChannel(r, PortSource(r, plan, input))) {
+                if (!target) target = &r.edit<CookPlan>(e);
+                Ports.emplace_back(channel, target->Inputs[input.Input].Constant->Words.data());
+            }
         }
     }
 }
 void FrameReader::Read(double frame, const std::function<void(std::span<const uint32_t>)> &read, ShutterSample *shutter) const {
     using namespace graph;
-    EvaluateAndRestore(R, Plans, frame, RunMode::Transient, [&](const auto &records) { read(Meshes | std::views::transform([&](state::Entity e) { return records.at(e); }) | std::ranges::to<std::vector>()); }, shutter, Prototypes);
+    EvaluateAndRestore(R, Plans, frame, RunMode::Transient, [&](const auto &records) { read(Meshes | std::views::transform([&](state::Entity e) { return records.at(e); }) | std::ranges::to<std::vector>()); }, shutter, Prototypes, Ports);
 }
 
 state::Entity SurfaceMesh(const state::Registry &r, state::Entity mesh) {
@@ -5865,6 +5912,7 @@ void NoteImageTextures(state::Registry &r, std::span<const state::Entity> images
     auto &textures = r.Resources.get<graph::CookChanges>().Textures;
     for (const auto image : images) textures.emplace(image);
 }
+void InvalidatePorts(state::Registry &r, state::Entity owner) { r.Resources.get<graph::CookChanges>().Graph.emplace(owner); }
 void InvalidateNode(state::Registry &r, state::Entity node) { r.Resources.get<graph::CookChanges>().Inputs.emplace(node); }
 
 bool CooksDependOnEarlierCooks(const state::Registry &r) { return r.Resources.get<const graph::CookPass>().DependsOnEarlierCooks; }

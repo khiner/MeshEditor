@@ -1,6 +1,7 @@
 #include "render/GpuBufferOps.h"
 
 #include "gpu/MeshletClassification.h"
+#include "render/MaterialPatterns.h"
 #include "render/RayTracingScene.h"
 
 #include "Paths.h"
@@ -263,4 +264,31 @@ void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, co
     capture(buffers.LightSources, &Pose::Sources);
     capture(buffers.LightBindings, &Pose::Lights);
     capture(buffers.LightGroups, &Pose::Links);
+
+    // Keep static graph inputs in the live arena. Only animated blocks follow the pattern table in each pose.
+    const auto &patterns = r.Resources.get<const MaterialPatterns>();
+    if (patterns.Animated.empty()) return dst.Patterns.reset();
+    const auto table = patterns.Records->GetSpan<uint32_t>();
+    uint32_t count = table.size();
+    for (const auto &block : patterns.Animated) count += block.Values.Count;
+    if (previous && previous->Patterns && previous->Patterns->Count<uint32_t>() == count) {
+        uint32_t offset = table.size();
+        if (std::ranges::all_of(patterns.Animated, [&](const auto &block) {
+                const auto saved = previous->Patterns->GetSpan<uint32_t>({offset, block.Values.Count});
+                offset += block.Values.Count;
+                return std::ranges::equal(saved, buffers.OpValues.Get(block.Values));
+            })) {
+            dst.Patterns = previous->Patterns;
+            return;
+        }
+    }
+    if (!dst.Patterns || dst.Patterns.use_count() != 1) dst.Patterns = std::make_shared<mtl::Buffer>(buffers.Ctx, 0);
+    auto words = dst.Patterns->SetCount<uint32_t>(count);
+    auto out = std::ranges::copy(table, words.begin()).out;
+    const auto records = dst.Patterns->GetMutableSpan<MaterialPattern>({0, patterns.Count});
+    for (const auto &[index, range] : patterns.Animated) {
+        auto &base = records[index].Program.Values;
+        base = {dst.Patterns->Slot, uint32_t(out - words.begin()) + base.Offset - range.Offset};
+        out = std::ranges::copy(buffers.OpValues.Get(range), out).out;
+    }
 }

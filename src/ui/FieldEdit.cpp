@@ -42,7 +42,7 @@ KeyTint::~KeyTint() {
     if (Pushed) ImGui::PopStyleColor(Pushed);
 }
 
-void KeyDecorator(const state::Registry &r, state::Entity entity, const ChannelTarget &target, const animation::ChannelState &d) {
+void KeyDecorator(const state::Registry &r, state::Entity entity, const ChannelTarget &target, const animation::ChannelState &d, bool interactive, const std::function<void()> &prepare) {
     ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
     ImGui::PushID(int(uint32_t(target.Component) ^ (uint32_t(target.Offset) << 16)));
     const float h = ImGui::GetFrameHeight();
@@ -60,10 +60,13 @@ void KeyDecorator(const state::Registry &r, state::Entity entity, const ChannelT
     }
     Describe("Keyframe", d.KeyAtFrame ? "Delete the keyframe at the current frame." : d.HasChannel ? "Insert a keyframe at the current frame." :
                                                                                                      "Insert a keyframe and start animating this property.");
-    if (clicked) {
+    if (clicked && interactive) {
         const action::animation::KeyScope keys{entity == FindActiveEntity(r) ? action::Target{action::OnActive{}} : action::Target{entity}, target};
         if (d.KeyAtFrame) action::Emit(action::animation::DeleteKey{keys});
-        else action::Emit(action::animation::InsertKey{keys});
+        else if (action::Begin(action::Phase::Record)) {
+            if (prepare) prepare();
+            action::AddToGesture(action::animation::InsertKey{keys});
+        }
     }
     ImGui::PopID();
 }

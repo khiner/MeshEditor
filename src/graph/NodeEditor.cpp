@@ -8,6 +8,7 @@
 #include "action/Selection.h"
 #include "action/Timeline.h"
 #include "action/View.h"
+#include "animation/Clips.h"
 #include "armature/ArmatureComponents.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
@@ -2502,6 +2503,19 @@ bool DrawLiteral(const char *label, mx::Type type, std::span<uint32_t> words, co
     std::unreachable(); // Numeric and matrix literals only
 }
 
+// The first key also authors an implicit socket default or a local override.
+void DrawKeyedInput(const state::Registry &r, state::Entity e, ChannelTarget target, bool interactive, bool authored, auto widget, auto make) {
+    if (!r.all_of<Animations>(state::Document)) {
+        widget();
+        return;
+    }
+    const auto key = animation::QueryChannel(r, {e, target}, animation::CurrentSeconds(r));
+    ui::detail::RunWidget(key, widget, false, false, interactive, [&](auto) { action::Emit(make(), action::Phase::Stage); });
+    ui::KeyDecorator(r, e, target, key, interactive, [&] {
+        if (!authored) action::AddToGesture(make());
+    });
+}
+
 void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, uint32_t node, bool interactive) {
     using namespace action::nodes;
     const auto &lib = mx::Libraries();
@@ -2595,10 +2609,11 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
                 SameLine();
                 PushItemWidth(std::max(1.f, CalcItemWidth() - width - GetStyle().ItemSpacing.x));
             }
-            const bool changed = DrawLiteral(label, type, words, port);
+            DrawKeyedInput(r, entity, InputTarget(s, type), interactive, literal != op.Literals.end(), [&] {
+                const bool changed = DrawLiteral(label, type, words, port);
+                hovered(nullptr);
+                return changed; }, [&] { return set_input(name, OpLiteral{type, words}); });
             if (typed) PopItemWidth();
-            hovered(nullptr);
-            if (interactive && ui::detail::FieldGesture(changed, false, false)) action::Emit(set_input(name, OpLiteral{type, std::move(words)}), action::Phase::Stage);
         }
         PopID();
     }
@@ -2697,7 +2712,7 @@ void DrawSubgraphNode(state::Registry &r, NodesPanel &panel, const NodePage &pag
         } else if (ReadsDefault(port)) {
             auto value = own && own->Value ? *own->Value : port.Default ? *port.Default :
                                                                           ExposedValue(*subgraph.Registry, subgraph.Entity, port);
-            ui::Gesture(DrawPortValue("Value", value) && interactive, [&] { return SetPortValue{use, port.Id, value.Words}; });
+            DrawKeyedInput(r, use, PortTarget(port.Id, value.Type), interactive, own && own->Value, [&] { return DrawPortValue("Value", value); }, [&] { return SetPortValue{use, port.Id, value.Words}; });
             SameLine();
             BeginDisabled(!own || !own->Value);
             if (Button("Reset") && interactive) action::Emit(ClearPortValue{use, port.Id});
@@ -3032,7 +3047,7 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
         const auto field = [&]<PbrInput Id, auto Value, auto Texture = nullptr, auto... Parent>() {
             if constexpr (Value == nullptr) TextDisabled("%s (geometry)", label);
             else {
-                edit.Draw<Parent..., Value>([&](const char *, auto &v) {
+                const auto draw_value = [&](auto &v) {
                     using T = std::remove_cvref_t<decltype(v)>;
                     if constexpr (std::same_as<T, vec2>) return ui::DrawField(label, v, field::ChainSpecOf<Parent..., Value>);
                     else if constexpr (Id == PbrInput::Alpha) return ui::DrawField(label, v.w, PortSpec(port.Type, port));
@@ -3042,7 +3057,14 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
                         v = vec4{rgb, v.w};
                         return true;
                     } else return ui::DrawField(label, v, PortSpec(port.Type, port));
-                });
+                };
+                if constexpr (Id == PbrInput::BaseColor || Id == PbrInput::Alpha) {
+                    // A packed RGBA track drives both controls. Independent RGB and opacity tracks retain their own keys.
+                    auto target = animation::Target<&M::BaseColorFactor>();
+                    if (const auto *clip = animation::ActiveClip(r, material); clip && !clip->Find(target) &&
+                        std::ranges::any_of(clip->Channels, [&](const auto &ch) { return ch.Target.Offset - target.Offset < sizeof(vec4); })) target = animation::SurfaceTarget(Id);
+                    edit.Run<Value>(draw_value, false, target);
+                } else edit.Draw<Parent..., Value>([&](const char *, auto &v) { return draw_value(v); });
                 if (!port.Doc.empty()) ui::Describe(label, port.Doc.c_str());
                 if constexpr (Texture != nullptr) ui::DrawMaterialTexture(edit.Sub<Parent..., Texture>(), images);
             }
@@ -3172,8 +3194,9 @@ void DrawSubgraphInterface(state::Registry &r, SubgraphRef subgraph, bool intera
             if (field) DrawPromotedField(r, port, field->Entity, interactive);
             else if (numeric) {
                 auto value = port.Default ? *port.Default : ExposedValue(a, subgraph.Entity, port);
-                ui::Gesture(DrawPortValue("##value", value) && interactive && editable, [&] { return SetPortValue{subgraph.Entity, port.Id, value.Words}; });
-                ui::Describe("Default", port.Default ? "Used when this input is unlinked. Clear the default in port settings to use the exposed socket's value." : "Using the exposed socket's value. Edit to set a default for unlinked inputs.");
+                DrawKeyedInput(a, subgraph.Entity, PortTarget(port.Id, value.Type), interactive && editable, port.Default.has_value(), [&] { const bool changed = DrawPortValue("##value", value);
+                    ui::Describe("Default", port.Default ? "Used when this input is unlinked. Clear the default in port settings to use the exposed socket's value." : "Using the exposed socket's value. Edit to set a default for unlinked inputs.");
+                    return changed; }, [&] { return SetPortValue{subgraph.Entity, port.Id, value.Words}; });
             }
             row.Buttons();
             if (ui::BeginEditPopup(r, "Edit port", "Edit this port on the shared subgraph.")) {

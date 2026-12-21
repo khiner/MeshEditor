@@ -3,6 +3,8 @@
 #include "Variant.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
+#include "animation/Clips.h"
+#include "animation/Keying.h"
 #include "graph/MaterialGraphs.h"
 #include "materialx/Flatten.h"
 #include "render/GpuBuffers.h"
@@ -123,22 +125,28 @@ std::optional<mx::Type> TextType(const OpDefinition &definition, std::string_vie
     const auto found = std::ranges::find(definition.Texts, name, &std::pair<std::string_view, mx::Type>::first);
     return found == definition.Texts.end() ? std::nullopt : std::optional{found->second};
 }
-std::vector<uint32_t> ReadDefault(mx::Type type) {
+std::span<const uint32_t> ReadDefault(mx::Type type) {
     const auto &lib = mx::Libraries();
     const std::array inputs{mx::TypedInput{"geomprop", mx::Type::String}};
     const auto &ports = lib.Declarations[*mx::FindDeclaration(lib, "geompropvalue", inputs, type)].Inputs;
     return std::get<std::vector<uint32_t>>(std::ranges::find(ports, "default", &mx::Port::Name)->Default);
 }
+void CopyWords(std::span<uint32_t> dst, std::span<const uint32_t> src) {
+    std::fill(std::ranges::copy(src, dst.begin()).out, dst.end(), 0u);
+}
 // Preserve existing literals by slot and fill other slots from `initial(i)`.
 void Reblock(state::Registry &r, state::Entity owner, const OpValueBlock *held, std::vector<OpSlot> slots, uint32_t words, auto &&initial) {
     auto &store = r.Resources.get<GpuBuffers>().OpValues;
-    std::vector<uint32_t> values(words);
+    const auto block = store.Allocate(words);
+    const auto values = store.GetMutable(block);
     for (size_t i = 0; i < slots.size(); ++i) {
         const auto &slot = slots[i];
         const auto *kept = held && slot.Kind == OpSlotKind::Literal ? FindOpSlot(*held, slot.Node, slot.Input, slot.Type, slot.Kind) : nullptr;
-        std::ranges::copy(kept ? store.Get({held->Block.Offset + kept->Offset, mx::Words(slot.Type)}) : initial(i), values.begin() + slot.Offset);
+        const auto dst = values.subspan(slot.Offset, mx::Words(slot.Type));
+        if (kept) std::ranges::copy(store.Get({held->Block.Offset + kept->Offset, uint32_t(dst.size())}), dst.begin());
+        else if (slot.Kind == OpSlotKind::Literal) std::ranges::fill(dst, 0u);
+        else CopyWords(dst, initial(i));
     }
-    const auto block = store.Allocate(std::span<const uint32_t>{values});
     if (held) store.Release(held->Block);
     r.emplace_or_replace<OpValueBlock>(owner, block, std::move(slots));
 }
@@ -194,8 +202,8 @@ std::optional<mx::Type> OutputType(const state::Registry &r, const CookPlan &pla
     return ValueTypeOf(DataType(std::countr_zero(types)));
 }
 
-const OpSlot *FindOpSlot(const OpValueBlock &block, const NodePath &node, std::string_view input, mx::Type type, OpSlotKind kind) {
-    const auto found = std::ranges::find_if(block.Slots, [&](const OpSlot &slot) { return slot.Node == node && slot.Input == input && slot.Type == type && slot.Kind == kind; });
+const OpSlot *FindOpSlot(const OpValueBlock &block, std::span<const state::Entity> node, std::string_view input, mx::Type type, OpSlotKind kind) {
+    const auto found = std::ranges::find_if(block.Slots, [&](const OpSlot &slot) { return std::ranges::equal(slot.Node, node) && slot.Input == input && slot.Type == type && slot.Kind == kind; });
     return found == block.Slots.end() ? nullptr : &*found;
 }
 
@@ -235,35 +243,33 @@ bool OpVaries(const state::Registry &r, state::Entity node) {
 OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
     const auto &lib = mx::Libraries();
     OpLayout layout{.Nodes = std::vector<OpLayout::Node>(plan.Nodes.size())};
-    std::vector<std::vector<mx::TypedInput>> given(plan.Nodes.size());
+    std::vector<mx::TypedInput> given;
+    const auto unlinked = [](const Op &op, const PlanLink &link, std::string_view name) -> std::optional<mx::Type> {
+        if (link.Constant) return ValueTypeOf(link.Constant->Type);
+        if (op.Images.contains(name)) return mx::Type::Filename;
+        if (const auto literal = op.Literals.find(name); literal != op.Literals.end()) return literal->second;
+        return {};
+    };
     for (const auto n : plan.Order) {
         if (!IsOp(plan, n)) continue;
         const auto &op = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity);
         const auto *definition = DefinitionOf(op.Node);
         if (!definition) continue;
+        given.clear();
         bool reads_fault = false;
         for (uint16_t s = 0; s < definition->Inputs; ++s) {
             const auto &link = plan.Inputs[plan.InputFirst[n] + s];
             const std::string_view name{definition->Sockets[s].Name};
-            std::optional<mx::Type> type;
-            if (link.FromNode != NoNode && definition->Sockets[s].Types == TypeBit(DataType::Image)) {
-                type = mx::Type::Filename; // Unconnected images can occupy empty image table slots
-            } else if (link.FromNode != NoNode) {
-                type = OutputType(r, plan, layout, link.FromNode, link.FromSocket);
-                reads_fault |= !type;
-            } else if (link.Constant) {
-                type = ValueTypeOf(link.Constant->Type);
-            } else if (op.Images.contains(name)) {
-                type = mx::Type::Filename;
-            } else if (const auto literal = op.Literals.find(name); literal != op.Literals.end()) {
-                type = literal->second;
-            }
-            if (type) given[n].push_back({name, *type});
+            if (link.FromNode == NoNode) {
+                if (const auto type = unlinked(op, link, name)) given.push_back({name, *type});
+            } else if (definition->Sockets[s].Types == TypeBit(DataType::Image)) given.push_back({name, mx::Type::Filename});
+            else if (const auto type = OutputType(r, plan, layout, link.FromNode, link.FromSocket)) given.push_back({name, *type});
+            else reads_fault = true;
         }
         if (reads_fault) continue;
         for (const auto &[name, text] : op.Texts)
-            if (const auto type = TextType(*definition, name)) given[n].push_back({name, *type});
-        const auto resolution = ops::Resolve(lib, op.Node, given[n], op.Output);
+            if (const auto type = TextType(*definition, name)) given.push_back({name, *type});
+        const auto resolution = ops::Resolve(lib, op.Node, given, op.Output);
         if (!resolution || !HasResults(lib.Declarations[resolution->Declaration])) continue;
         const auto &declaration = lib.Declarations[resolution->Declaration];
         auto &resolved = layout.Nodes[n];
@@ -274,55 +280,58 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
             resolved.Outputs.push_back(port == declaration.Outputs.end() ? mx::Type::MultiOutput : port->Type);
         }
     }
-    const auto add = [&](uint32_t node, std::string_view input, mx::Type type, OpSlotKind kind, std::vector<uint32_t> initial) {
-        layout.Slots.push_back({node, std::string{input}, type, kind, layout.Words});
-        initial.resize(mx::Words(type));
-        layout.Initial.push_back(std::move(initial));
+    const auto add = [&](uint32_t n, std::string_view input, mx::Type type, OpSlotKind kind, std::optional<uint16_t> socket = {}) {
+        layout.Slots.push_back({n, std::string{input}, type, kind, layout.Words, socket});
         layout.Words += mx::Words(type);
     };
-    // Copy subgraph literals per occurrence and store top-level literals directly.
-    const auto literal = [&](uint32_t n, std::string_view input, mx::Type type) {
-        const auto &node = plan.Nodes[n];
-        if (node.Parent == NoNode) return std::pair{OpSlotKind::Literal, std::vector<uint32_t>{}};
-        return std::pair{OpSlotKind::Copy, std::vector<uint32_t>{std::from_range, LiteralWords(Authored(r, node), node.Entity, input, type)}};
-    };
     // Follow compiler slot order, then append field defaults and unused literals.
+    std::vector<std::string_view> placed;
     for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
         if (!IsOp(plan, n)) continue;
         const auto &op = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity);
         const auto *definition = DefinitionOf(op.Node);
+        const auto literal = plan.Nodes[n].Parent == NoNode ? OpSlotKind::Literal : OpSlotKind::Copy;
         auto &resolved = layout.Nodes[n];
         resolved.Values = layout.Words;
-        std::vector<std::string_view> placed;
+        placed.clear();
         if (resolved.Declaration) {
             for (const auto &port : lib.Declarations[*resolved.Declaration].Inputs) {
                 const auto socket = InputSocket(*definition, port.Name);
-                const auto in = std::ranges::find(given[n], std::string_view{port.Name}, &mx::TypedInput::Name);
-                if (in == given[n].end()) continue;
-                if (!socket || in->Type == mx::Type::Filename) continue; // Embed text in programs and resolve images through the table
+                if (!socket) continue;
                 const auto &link = plan.Inputs[plan.InputFirst[n] + *socket];
-                if (link.FromNode == NoNode && link.Constant) {
-                    add(n, port.Name, in->Type, OpSlotKind::Constant, {link.Constant->Words.begin(), link.Constant->Words.end()});
-                } else if (link.FromNode == NoNode) {
-                    auto [kind, initial] = literal(n, port.Name, in->Type);
-                    add(n, port.Name, in->Type, kind, std::move(initial));
-                    placed.push_back(port.Name);
-                }
+                if (link.FromNode != NoNode) continue;
+                const auto type = unlinked(op, link, port.Name);
+                if (!type || *type == mx::Type::Filename) continue;
+                add(n, port.Name, *type, link.Constant ? OpSlotKind::Constant : literal, socket);
+                if (!link.Constant) placed.push_back(port.Name);
             }
             for (uint16_t s = 0; s < definition->Inputs && !definition->Stored; ++s) {
                 const auto &link = plan.Inputs[plan.InputFirst[n] + s];
                 if (link.FromNode == NoNode || IsInlineOp(r, plan, link.FromNode)) continue;
                 const auto type = *OutputType(r, plan, layout, link.FromNode, link.FromSocket);
-                if (type != mx::Type::Filename) add(n, definition->Sockets[s].Name, type, OpSlotKind::Read, ReadDefault(type));
+                if (type != mx::Type::Filename) add(n, definition->Sockets[s].Name, type, OpSlotKind::Read);
             }
         }
-        for (const auto &[name, type] : op.Literals) {
-            if (std::ranges::contains(placed, std::string_view{name})) continue;
-            auto [kind, initial] = literal(n, name, type);
-            add(n, name, type, kind, std::move(initial));
-        }
+        for (const auto &[name, type] : op.Literals)
+            if (!std::ranges::contains(placed, std::string_view{name})) add(n, name, type, literal);
     }
     return layout;
+}
+
+// Cook plans of the same shape share a layout but can read different port overrides.
+SocketLink OpLayout::Slot::Source(const state::Registry &r, const CookPlan &plan) const {
+    if (!Socket) return {};
+    if (Kind != OpSlotKind::Constant) return plan.Nodes[Node].InBuiltinSubgraph ? SocketLink{} : SocketLink{plan.Nodes[Node].Entity, *Socket};
+    const auto input = plan.InputFirst[Node] + *Socket;
+    const auto read = std::ranges::lower_bound(plan.PortReads, input, {}, &PortRead::Input);
+    return read != plan.PortReads.end() && read->Input == input ? PortSource(r, plan, *read) : SocketLink{};
+}
+
+std::span<const uint32_t> OpLayout::Slot::Values(const state::Registry &r, const CookPlan &plan) const {
+    if (Kind == OpSlotKind::Read) return ReadDefault(Type);
+    if (Kind == OpSlotKind::Constant) return std::span{plan.Inputs[plan.InputFirst[Node] + *Socket].Constant->Words}.first(mx::Words(Type));
+    const auto &node = plan.Nodes[Node];
+    return LiteralWords(Authored(r, node), node.Entity, Input, Type);
 }
 
 void LayoutOpValues(state::Registry &r, state::Entity mesh_entity, const CookPlan &plan, const OpLayout &layout) {
@@ -334,15 +343,16 @@ void LayoutOpValues(state::Registry &r, state::Entity mesh_entity, const CookPla
     }
     const auto same = [&](const OpSlot &a, const OpLayout::Slot &b) { return a.Input == b.Input && a.Type == b.Type && a.Kind == b.Kind && a.Offset == b.Offset && std::ranges::equal(a.Node, PathOf(plan, b.Node)); };
     if (held && std::ranges::equal(held->Slots, layout.Slots, same)) {
-        for (size_t i = 0; i < layout.Slots.size(); ++i) {
-            const auto &slot = layout.Slots[i];
-            Range range{held->Block.Offset + slot.Offset, uint32_t(layout.Initial[i].size())};
-            if (slot.Kind != OpSlotKind::Literal && !std::ranges::equal(store.Get(range), layout.Initial[i])) store.Update(range, std::span<const uint32_t>{layout.Initial[i]});
+        for (const auto &slot : layout.Slots) {
+            if (slot.Kind == OpSlotKind::Literal) continue;
+            const auto values = slot.Values(r, plan);
+            const Range range{held->Block.Offset + slot.Offset, mx::Words(slot.Type)};
+            if (!std::ranges::equal(store.Get(range), values)) CopyWords(store.GetMutable(range), values);
         }
         return;
     }
     auto slots = layout.Slots | std::views::transform([&](const OpLayout::Slot &slot) { return OpSlot{{std::from_range, PathOf(plan, slot.Node)}, slot.Input, slot.Type, slot.Kind, slot.Offset}; }) | std::ranges::to<std::vector>();
-    Reblock(r, mesh_entity, held, std::move(slots), layout.Words, [&](size_t i) { return std::span<const uint32_t>{layout.Initial[i]}; });
+    Reblock(r, mesh_entity, held, std::move(slots), layout.Words, [&](size_t i) { return layout.Slots[i].Values(r, plan); });
 }
 
 void LayoutSubgraphValues(state::Registry &r, state::Entity definition) {
@@ -381,7 +391,7 @@ std::span<const uint32_t> LiteralWords(const state::Registry &r, state::Entity n
         return found == literals->Words.end() ? std::span<const uint32_t>{} : std::span<const uint32_t>{found->second};
     }
     const auto *block = r.try_get<const OpValueBlock>(GraphOf(r, node));
-    const auto *slot = block ? FindOpSlot(*block, NodePath{node}, input, type, OpSlotKind::Literal) : nullptr;
+    const auto *slot = block ? FindOpSlot(*block, std::span{&node, 1}, input, type, OpSlotKind::Literal) : nullptr;
     return slot ? r.Resources.get<const GpuBuffers>().OpValues.Get({block->Block.Offset + slot->Offset, mx::Words(type)}) : std::span<const uint32_t>{};
 }
 
@@ -405,7 +415,7 @@ void WriteLiterals(state::Registry &r, state::Entity node, const OpLiteralWords 
     for (const auto &[name, type] : literals) {
         const auto written = words.find(name);
         if (written == words.end() || written->second.first != type) continue;
-        const auto *slot = FindOpSlot(block, NodePath{node}, name, type, OpSlotKind::Literal);
+        const auto *slot = FindOpSlot(block, std::span{&node, 1}, name, type, OpSlotKind::Literal);
         Range range{block.Block.Offset + slot->Offset, mx::Words(type)};
         store.Update(range, std::span<const uint32_t>{written->second.second});
     }
@@ -602,6 +612,54 @@ uint32_t Rebase(ops::Graph &graph) {
     return base.value_or(0u);
 }
 
+const AnimationChannel *InputChannel(const state::Registry &r, SocketLink source) {
+    if (source.FromNode != state::Null)
+        for (const auto &ch : ChannelsOf(animation::ActiveClip(r, source.FromNode)))
+            if (ch.Target.Offset == source.FromSocket) return &ch;
+    return nullptr;
+}
+
+ChannelTarget InputTarget(uint16_t socket, mx::Type type) {
+    return {state::Key<Op>(), socket, uint16_t(mx::Words(type)), type == mx::Type::Boolean ? ValueKind::Bool : type == mx::Type::Integer ? ValueKind::Integer :
+                                                                                                                                           ValueKind::Float};
+}
+ChannelTarget PortTarget(uint16_t port, DataType type) {
+    auto target = InputTarget(port, ValueTypeOf(type));
+    target.Component = state::Key<SubgraphInterface>();
+    return target;
+}
+
+// Read from the owner's storage, including when several material programs use the same input.
+std::span<const uint32_t> SocketWords(const state::Registry &r, state::Entity node, uint16_t socket, const ChannelTarget *expected) {
+    if (const auto *op = r.try_get<const Op>(node)) {
+        const auto &def = *DefinitionOf(op->Node);
+        if (socket >= def.Inputs) return {};
+        const auto name = std::string_view{def.Sockets[socket].Name};
+        const auto it = op->Literals.find(name);
+        if (it == op->Literals.end() || (expected && InputTarget(socket, it->second) != *expected)) return {};
+        return LiteralWords(r, node, name, it->second);
+    }
+    const auto *v = PortLiteral(r, node, socket);
+    if (!v || (expected && PortTarget(socket, v->Type) != *expected)) return {};
+    return std::span{v->Words}.first(mx::Words(ValueTypeOf(v->Type)));
+}
+
+// Keep compatible inputs by name when replacing an operator.
+static void RemapKeys(state::Registry &r, state::Entity node, auto remap) {
+    if (auto *clips = r.try_edit<AnimationClips>(node))
+        animation::EraseChannels(r, node, *clips, [&](auto &channel) {
+            auto &t = channel.Target;
+            if (t.Component != state::Key<Op>() && t.Component != state::Key<SubgraphInterface>()) return false;
+            const auto to = remap(t.Offset);
+            if (!to) return true;
+            t.Offset = *to;
+            return false;
+        });
+}
+void RemoveInputKeys(state::Registry &r, state::Entity node, uint16_t input) {
+    RemapKeys(r, node, [&](uint16_t i) { return i == input ? std::nullopt : std::optional{i}; });
+}
+
 void WriteOpLiteral(state::Registry &r, state::Entity node, std::string_view input, mx::Type type, std::span<const uint32_t> words) {
     if (auto *literals = r.Resources.find<BuiltinSubgraphLiterals>()) {
         r.patch<Op>(node, [&](Op &op) { op.Literals.insert_or_assign(std::string{input}, type); });
@@ -609,33 +667,29 @@ void WriteOpLiteral(state::Registry &r, state::Entity node, std::string_view inp
         return;
     }
     const auto graph = GraphOf(r, node);
-    const auto literal = r.get<const Op>(node).Literals.find(input);
-    const bool held = literal != r.get<const Op>(node).Literals.end() && literal->second == type;
+    const auto &op = r.get<const Op>(node);
+    const auto socket = *InputSocket(*DefinitionOf(op.Node), input);
+    const auto literal = op.Literals.find(input);
+    const bool held = literal != op.Literals.end() && literal->second == type;
     const auto *block = r.try_get<const OpValueBlock>(graph);
-    const auto *slot = held && block ? FindOpSlot(*block, NodePath{node}, input, type, OpSlotKind::Literal) : nullptr;
-    const bool definition = r.all_of<Subgraph>(graph);
+    const auto *slot = held && block ? FindOpSlot(*block, std::span{&node, 1}, input, type, OpSlotKind::Literal) : nullptr;
     if (!slot) {
+        if (!held && literal != op.Literals.end()) RemoveInputKeys(r, node, socket);
         if (!held) r.patch<Op>(node, [&](Op &op) { op.Literals.insert_or_assign(std::string{input}, type); });
         LayoutGraphValues(r, graph);
         block = &r.get<const OpValueBlock>(graph);
-        slot = FindOpSlot(*block, NodePath{node}, input, type, OpSlotKind::Literal);
+        slot = FindOpSlot(*block, std::span{&node, 1}, input, type, OpSlotKind::Literal);
     }
     auto &store = r.Resources.get<GpuBuffers>().OpValues;
     Range range{block->Block.Offset + slot->Offset, uint32_t(words.size())};
     store.Update(range, words);
-    // Replicate literals in each mesh and material occurrence.
-    if (definition) {
-        const auto update_copies = [&](const OpValueBlock *held_block) {
-            for (const auto &copy : held_block ? std::span{held_block->Slots} : std::span<const OpSlot>{}) {
-                if (copy.Kind != OpSlotKind::Copy || copy.Node.back() != node || copy.Input != input || copy.Type != type) continue;
-                Range copied{held_block->Block.Offset + copy.Offset, uint32_t(words.size())};
-                store.Update(copied, words);
-            }
-        };
-        for (const auto [mesh, plan] : r.view<const CookPlan>().each()) update_copies(std::ranges::binary_search(plan.Subgraphs, graph) ? r.try_get<const OpValueBlock>(mesh) : nullptr);
-        for (const auto [material, block] : r.view<const MaterialGraph, const OpValueBlock>().each()) update_copies(&block);
-    }
-    if (definition || r.all_of<MaterialGraph>(graph)) NoteMaterialValues(r);
+    NoteOpInput(r, node, socket);
+}
+
+void NoteOpInput(state::Registry &r, state::Entity node, uint16_t socket) {
+    const auto graph = GraphOf(r, node);
+    if (r.all_of<MaterialGraph>(graph)) return NoteMaterialValues(r, node, socket);
+    if (r.all_of<Subgraph>(graph)) NoteSharedInput(r, node, socket);
     InvalidateNode(r, node);
 }
 } // namespace graph
@@ -780,6 +834,10 @@ void Apply(state::Registry &r, const ChangeOp &a) {
             if (definition->Sockets[s].Name == name) return SocketLink{a.Node, s};
         return SocketLink{};
     };
+    RemapKeys(r, a.Node, [&](uint16_t slot) {
+        const std::string_view name{prior->Sockets[slot].Name};
+        return changed.Literals.contains(name) ? InputSocket(*definition, name) : std::nullopt;
+    });
     r.replace<Op>(a.Node, std::move(changed));
     r.replace<NodeInputs>(a.Node, std::move(links));
     ForEachGraphInput(r, graph, [&](state::Entity node, uint16_t slot, SocketLink link) {

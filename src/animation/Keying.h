@@ -24,6 +24,12 @@ ChannelState QueryChannel(const state::Registry &, const KeyTarget &, double sec
 void InsertKeys(state::Registry &, std::span<const KeyTarget>, double seconds);
 void DeleteKeys(state::Registry &, state::Entity, const std::optional<ChannelTarget> &, double seconds);
 
+void PublishClips(state::Registry &, state::Entity, AnimationClips &);
+void EraseChannels(state::Registry &r, state::Entity e, AnimationClips &clips, auto match) {
+    for (auto &clip : clips.Clips) std::erase_if(clip.Channels, match);
+    PublishClips(r, e, clips);
+}
+
 // Drop one operation or the entire local transform across all clips.
 void RemoveTransformChannels(state::Registry &, state::Entity, std::optional<uint32_t> id = {});
 

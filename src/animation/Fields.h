@@ -8,6 +8,7 @@
 struct SceneLight;
 struct Visibility;
 struct Material;
+enum class PbrInput : uint32_t;
 
 namespace state {
 struct Registry;
@@ -33,7 +34,7 @@ template<typename C> consteval state::TypeKey StoreOf() {
 }
 
 template<class C, class F>
-concept KeyableMember = KeyableField<F> || (std::same_as<F, uint32_t> && (std::same_as<C, SceneLight> || std::same_as<C, Visibility> || std::same_as<C, CameraOptics>));
+concept KeyableMember = KeyableField<F> || std::same_as<F, MaterialAlphaMode> || (std::same_as<F, uint32_t> && (std::same_as<C, SceneLight> || std::same_as<C, Visibility> || std::same_as<C, CameraOptics>));
 
 template<auto Member> constexpr bool MaterialChoice = [] {
     if constexpr (std::same_as<decltype(Member), uint32_t PBRMaterial::*>) return Member == &PBRMaterial::Presence || Member == &PBRMaterial::SpecularWorkflow;
@@ -46,10 +47,12 @@ ChannelTarget Target() {
     using F = action::detail::last_field<Ms...>;
     using C = action::detail::first_class<Ms...>;
     const auto offset = action::detail::FieldOffset<Ms...>();
-    if constexpr (std::same_as<F, uint32_t>) return {StoreOf<C>(), offset, 1, std::same_as<C, SceneLight> ? ValueKind::Choice : ValueKind::Bool};
+    if constexpr (std::same_as<F, MaterialAlphaMode>) return {StoreOf<C>(), offset, 1, ValueKind::Choice};
+    else if constexpr (std::same_as<F, uint32_t>) return {StoreOf<C>(), offset, 1, std::same_as<C, SceneLight> ? ValueKind::Choice : ValueKind::Bool};
     else return {StoreOf<C>(), offset, FieldCount<F>(), FieldKind<F>()};
 }
 
+ChannelTarget SurfaceTarget(PbrInput);
 std::array<ChannelTarget, 3> TextureTransformTargets(const PBRMaterial &, const TextureInfo &);
 
 // Return a zero-count target when the entity has no morph weights.
@@ -58,13 +61,16 @@ ChannelTarget WeightsTarget(const state::Registry &, state::Entity);
 std::array<ChannelTarget, 3> TransformTargets(const state::Registry &, state::Entity);
 
 const std::byte *FieldData(const state::Registry &, state::Entity, const ChannelTarget &);
+inline double WideField(const ChannelTarget &t, const std::byte *p) {
+    return t.Kind == ValueKind::Integer ? double(*reinterpret_cast<const int32_t *>(p)) : *reinterpret_cast<const double *>(p);
+}
 double SampleDouble(const AnimationChannel &, std::optional<double>);
-void ApplyField(std::byte *record, const AnimationChannel &, std::optional<double>);
+void SampleField(const AnimationChannel &, std::optional<double> seconds, void *out);
 template<class C> void ApplyChannel(C &record, const AnimationChannel &channel, std::optional<double> seconds = {}) {
-    if (channel.Target.Component == StoreOf<C>()) ApplyField(reinterpret_cast<std::byte *>(&record), channel, seconds);
+    if (channel.Target.Component == StoreOf<C>()) SampleField(channel, seconds, reinterpret_cast<std::byte *>(&record) + channel.Target.Offset);
 }
 bool IsChannelStore(state::TypeKey);
-std::string FieldLabel(const ChannelTarget &);
+std::string FieldLabel(const state::Registry &, state::Entity, const ChannelTarget &);
 
 // Read the current value, using Transform for a missing pose, and return false for absent fields.
 bool ReadField(const state::Registry &, state::Entity, const ChannelTarget &, std::span<float> out);
