@@ -54,7 +54,6 @@ namespace {
 using Words = std::vector<uint32_t>;
 constexpr uint32_t Network{0};
 
-
 std::optional<uint32_t> DeclarationNamed(const mx::Library &lib, std::string_view name) {
     const auto found = lib.DeclarationsByName.find(name);
     return found == lib.DeclarationsByName.end() ? std::nullopt : std::optional{found->second};
@@ -125,8 +124,8 @@ std::optional<Words> WordsOf(const usd::Value &value, mx::Type type) {
 
 // Prefer stage color space metadata over UsdUVTexture's source color space.
 // Treat values other than sRGB and raw as auto.
-std::string ColorSpaceOf(usd::Prim shader, bool usd_texture, const usd::Property &file, usd::Attribute attribute) {
-    if (const auto space = usd::ColorSpaceOf(file.Owner, attribute); !space.empty()) return mx::SpaceName(space);
+std::string ColorSpaceOf(usd::Prim shader, bool usd_texture, usd::Attribute attribute) {
+    if (const auto space = usd::ColorSpaceOf(attribute); !space.empty()) return mx::SpaceName(space);
     if (!usd_texture) return "";
     const auto source = usd::AttributeOf(shader, "inputs:sourceColorSpace");
     const auto token = source ? usd::Get<usd::Token>(*source) : std::nullopt;
@@ -262,14 +261,14 @@ struct NetworkReader {
                         Net.Images.try_emplace(file, usd::HeldImageOf(shader));
                         read = mx::Value{std::move(file)};
                     }
-                    color_space = ColorSpaceOf(shader, usd_texture, *property, *attribute);
+                    color_space = ColorSpaceOf(shader, usd_texture, *attribute);
                     if (color_space.empty() && std::ranges::any_of(d.Outputs, [](const mx::Port &output) { return output.Type == mx::Type::Color3 || output.Type == mx::Type::Color4; })) color_space = DocumentColorSpace;
                 } else if (port.Type == mx::Type::String && value) {
                     if (!value->Texts.empty()) read = mx::Value{value->Texts.front()};
                 } else if (mx::Words(port.Type)) {
                     std::string space;
                     if (port.Type == mx::Type::Color3 || port.Type == mx::Type::Color4) {
-                        const auto source = usd::ColorSpaceOf(property->Owner, *attribute);
+                        const auto source = usd::ColorSpaceOf(*attribute);
                         space = source.empty() ? std::string{DocumentColorSpace} : mx::SpaceName(source);
                     }
                     const bool mode = port.Name == "opacityMode" && id->Text == "UsdPreviewSurface";
@@ -913,9 +912,10 @@ bool AutoSrgb(std::span<const std::byte> bytes) {
 }
 
 ImageHead HeadOf(const std::string &path) {
-    const auto member = usd::MapPackageMember(path);
-    const auto bytes = member ? std::vector<std::byte>{member->Bytes.begin(), member->Bytes.begin() + std::min<size_t>(member->Bytes.size(), 1u << 16u)} : File::ReadHead(path, 1u << 16u).value_or({});
-    return {SniffMimeType(bytes), AutoSrgb(bytes)};
+    constexpr size_t limit = 1u << 16u;
+    const auto inspect = [](std::span<const std::byte> bytes) { return ImageHead{SniffMimeType(bytes), AutoSrgb(bytes)}; };
+    if (const auto member = usd::MapPackageMember(path)) return inspect(member->Bytes.first(std::min(member->Bytes.size(), limit)));
+    return inspect(File::ReadHead(path, limit).value_or({}));
 }
 
 bool Linear(std::string_view space) { return space.empty() || space == "lin_rec709" || space == "raw" || space == "none"; }

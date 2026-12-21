@@ -18,7 +18,7 @@ void Init(std::filesystem::path base, std::filesystem::path user_data) {
     ShadersDir = BaseDir / "shaders";
     UserDataDir = std::move(user_data);
 
-    // USDKit resolves MaterialX nodes when it opens a stage, before our graph compiler sees them.
+    // OpenUSD's MaterialX discovery skips symlinks at the search root.
     constexpr auto key = "PXR_MTLX_STDLIB_SEARCH_PATHS";
     auto paths = std::filesystem::canonical(MaterialX()).string();
     if (const auto *extra = std::getenv(key); extra && *extra) paths.append(":").append(extra);

@@ -8,10 +8,7 @@
 
 namespace {
 std::expected<std::string, std::string> Read(const std::filesystem::path &path) {
-    if (path.native().ends_with(']')) {
-        if (auto member = usd::MapPackageMember(path.native()))
-            return std::string(reinterpret_cast<const char *>(member->Bytes.data()), member->Bytes.size());
-    }
+    if (auto member = usd::MapPackageMember(path.native())) return std::string(reinterpret_cast<const char *>(member->Bytes.data()), member->Bytes.size());
     return File::ReadAsString(path);
 }
 

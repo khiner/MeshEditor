@@ -122,11 +122,9 @@ Value Anchored(Value value) {
 }
 
 std::map<std::string, Value> MetadataOf(const auto &object, std::span<const std::string_view> mapped) {
-    std::map<std::string, Value> metadata;
-    for (auto &key : MetadataKeys(object)) {
-        if (std::ranges::contains(mapped, key)) continue;
-        if (auto value = Metadata(object, key)) metadata.emplace(std::move(key), Anchored(std::move(*value)));
-    }
+    auto metadata = AuthoredMetadata(object, mapped);
+    std::erase_if(metadata, [](const auto &entry) { return entry.second.Type == UsdStorageUnsupported; });
+    for (auto &[_, value] : metadata) value = Anchored(std::move(value));
     return metadata;
 }
 void ReadProperties(Prim prim, std::span<const std::string> property_names, KeptPrim &kept, auto skip) {

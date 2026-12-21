@@ -343,7 +343,7 @@ struct Reader {
     }
 
     // Read filter system indices from custom group attributes.
-    void ReadHeldGroups(std::span<const PhysicsPrim> groups) {
+    void ReadHeldGroups(std::span<const PhysicsPrim> groups, std::span<const Membership> memberships) {
         P.Systems = *HeldSystems;
         const auto systems = [&](Prim prim, std::string_view name) {
             const auto attribute = AttributeOf(prim, name);
@@ -365,22 +365,21 @@ struct Reader {
             });
         }
         for (auto &collider : P.Colliders) {
-            for (const auto &group : groups) {
-                const auto path = Path(group.P);
-                if (!CollectionIncludes(S, path + ".collection:colliders", collider.Path)) continue;
-                collider.Filter = FilterByGroup.at(path);
+            for (uint32_t g = 0; g < groups.size(); ++g) {
+                if (!Includes(memberships[g], collider.Path)) continue;
+                collider.Filter = FilterByGroup.at(Path(groups[g].P));
                 break;
             }
         }
     }
 
     void ReadGroups(std::span<const PhysicsPrim> groups) {
-        if (HeldSystems) return ReadHeldGroups(groups);
+        const auto memberships = groups | std::views::transform([](const PhysicsPrim &group) { return MembershipOf(group.P, "colliders"); }) | std::ranges::to<std::vector>();
+        if (HeldSystems) return ReadHeldGroups(groups, memberships);
         // Groups with the same merge name share a system.
         std::vector<uint32_t> system_of_group;
         std::map<std::string, uint32_t> system_by_merge;
         for (const auto &group : groups) {
-            const auto path = Path(group.P);
             const auto merge = ValueOf<std::string>(group.P, "physics:mergeGroup", "");
             if (!merge.empty()) {
                 const auto [it, inserted] = system_by_merge.try_emplace(merge, uint32_t(P.Systems.size()));
@@ -401,7 +400,7 @@ struct Reader {
             std::set<uint32_t> collide;
             bool inverted{false}, plain{false};
             for (uint32_t g = 0; g < groups.size(); ++g) {
-                if (!CollectionIncludes(S, Path(groups[g].P) + ".collection:colliders", path)) continue;
+                if (!Includes(memberships[g], path)) continue;
                 if (!std::ranges::contains(filter.Systems, system_of_group[g])) filter.Systems.push_back(system_of_group[g]);
                 const bool invert = ValueOf<bool>(groups[g].P, "physics:invertFilteredGroups", false);
                 (invert ? inverted : plain) = true;

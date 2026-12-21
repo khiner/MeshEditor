@@ -1,6 +1,6 @@
 """Dump USD and MaterialX stages as OpenUSD reads them.
 
-Usage: UsdOracle.py <repo_root> <corpus directory> <output directory>
+Usage: UsdOracle.py <repo_root> <corpus directory> <output directory> [usd-core directory]
        UsdOracle.py --stdout <stage path>
 
 Use an OpenUSD Python build with -I to isolate downloaded corpora.
@@ -24,6 +24,8 @@ import subprocess
 import sys
 
 import numpy as np
+if len(sys.argv) == 4 and sys.argv[1] == "--stdout":
+    sys.path.insert(0, sys.argv[3])
 from pxr import Ar, Gf, Sdf, Tf, Usd, UsdGeom, UsdPhysics, UsdShade, UsdSkel, Vt
 
 Tf.Debug.SetOutputFile(sys.__stderr__)
@@ -525,7 +527,10 @@ def physics_lines(stage):
 
 def dump_file(path):
     """Isolate each stage in a subprocess to contain OpenUSD crashes."""
-    result = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "--stdout", path], capture_output=True, text=True)
+    command = [sys.executable, "-I", os.path.abspath(__file__), "--stdout", path]
+    result = subprocess.run(command + ([] if path.endswith(".mtlx") else sys.argv[4:]), capture_output=True, text=True)
+    if result.returncode == 3:
+        result = subprocess.run(command, capture_output=True, text=True)
     status = {0: "ok", 1: "error", 2: "unopened"}.get(result.returncode, "crash")
     return status, result.stdout if status == "ok" else None, result.stderr
 
@@ -535,6 +540,9 @@ def main():
         path = sys.argv[2]
         try:
             stage = Usd.Stage.Open(path)
+            # The usd-core wheel lacks the MaterialX plug-in. Compose these stages with Blender's build.
+            if len(sys.argv) == 4 and any(".mtlx" in str(error) for error in stage.GetCompositionErrors()):
+                sys.exit(3)
         except Tf.ErrorException as error:
             print(error, file=sys.stderr)
             sys.exit(2)

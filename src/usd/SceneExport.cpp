@@ -313,7 +313,7 @@ struct Writer {
             auto name = std::filesystem::path{std::string{InnermostPath(embedded->Name)}}.filename().string();
             if (std::filesystem::path{name}.extension().empty()) name += ExtensionOf(embedded->MimeType);
             asset = WriteAsset(name, std::get<std::vector<std::byte>>(embedded->Source));
-        } else if (const auto member = file.contains('[') ? MapPackageMember(file) : std::nullopt) {
+        } else if (const auto member = MapPackageMember(file)) {
             asset = WriteAsset(InnermostPath(file), member->Bytes);
         } else if (Package && std::filesystem::exists(file)) {
             if (const auto bytes = File::Read(file)) asset = WriteAsset(std::filesystem::path{file}.filename().string(), std::as_bytes(std::span{*bytes}));

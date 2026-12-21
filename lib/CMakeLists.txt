@@ -53,7 +53,11 @@ foreach(option PYTHON VIEWER GRAPH_EDITOR GEN_OSL GEN_MDL RENDER TESTS USE_CCACH
     set(MATERIALX_BUILD_${option} OFF CACHE BOOL "" FORCE)
 endforeach()
 set(MATERIALX_TEST_RENDER OFF CACHE BOOL "" FORCE)
-add_subdirectory(materialx EXCLUDE_FROM_ALL)
+include(FetchContent)
+FetchContent_Declare(MaterialX SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/materialx" EXCLUDE_FROM_ALL OVERRIDE_FIND_PACKAGE)
+FetchContent_MakeAvailable(MaterialX)
 foreach(target MaterialXCore MaterialXFormat MaterialXGenShader MaterialXGenGlsl MaterialXGenMsl)
     target_compile_options(${target} PRIVATE -w)
 endforeach()
+
+include(../cmake/OpenUSD.cmake)

@@ -151,7 +151,7 @@ std::optional<Bracket> Brackets(Prim prim, std::string_view name, Time time) {
     const auto attr = AttributeOf(prim, name);
     if (!time || !attr) return {};
     Bracket range{};
-    if (!usd_brackets(prim.Owner->Handle.get(), attr->Index, *time, &range.Lower, &range.Upper)) return {};
+    if (!Brackets(*attr, *time, range.Lower, range.Upper)) return {};
     return range;
 }
 
@@ -291,7 +291,7 @@ struct Reader {
     std::vector<VariantPrim> VariantPrims;
     std::vector<std::array<std::string, 3>> SkeletalPrims;
     std::map<std::string, bool, std::less<>> ColorMultiplied;
-    std::vector<std::pair<std::string, uint32_t>> LightPrims;
+    std::vector<std::pair<Prim, uint32_t>> LightPrims;
     std::string Root;
     bool Reached{false};
 
@@ -483,10 +483,6 @@ struct Reader {
         return names;
     }
 
-    MaterialSlot SlotOf(std::span<const Prim> chain, bool double_sided) {
-        return {MaterialOpinions(chain, NamesOf(chain)), double_sided};
-    }
-
     bool MultipliesDisplayColor(const std::string &material) {
         if (const auto found = ColorMultiplied.find(material); found != ColorMultiplied.end()) return found->second;
         const auto prim = PrimAt(S, material);
@@ -602,11 +598,8 @@ struct Reader {
     }
 
     MaterialSlot ReadSubsetSlot(Prim subset, bool double_sided) {
-        Chain.push_back(subset);
         // Custom attributes preserve subset sidedness differences.
-        auto slot = SlotOf(Chain, Read<bool>(subset, "mesheditor:doubleSided", double_sided));
-        Chain.pop_back();
-        return slot;
+        return {MaterialOpinions(subset), Read<bool>(subset, "mesheditor:doubleSided", double_sided)};
     }
 
     bool ReadMesh(Prim prim, SceneNode &node, MeshKind kind) {
@@ -630,7 +623,7 @@ struct Reader {
                     slot.Opinions = std::move(binding.Opinions);
                     slot.DoubleSided = binding.DoubleSided;
                 };
-                read_slot(0u, SlotOf(Chain, double_sided));
+                read_slot(0u, MaterialSlot{MaterialOpinions(prim), double_sided});
                 ReadSubsets(prim, node, [&](Prim child) {
                     const auto subset = std::ranges::find(original.SubsetNames, PrimIdentifier(child));
                     if (subset != original.SubsetNames.end()) read_slot(uint32_t(subset - original.SubsetNames.begin()) + 1u, ReadSubsetSlot(child, double_sided));
@@ -658,7 +651,7 @@ struct Reader {
         if (const auto attr = AttributeOf(prim, "normals"); (attr && IsAuthored(*attr)) || std::ranges::contains(primvars, std::string_view{"normals"}, &Primvar::Name)) mesh.Samples.PointsOnly = false;
         job.LeftHanded = AuthoredToken(prim, "orientation") == "leftHanded";
         const bool double_sided = Read<bool>(prim, "doubleSided", false);
-        mesh.Slots.push_back(SlotOf(Chain, double_sided));
+        mesh.Slots.push_back(MaterialSlot{MaterialOpinions(prim), double_sided});
         const auto field = [&](std::string_view name) -> std::optional<FetchedPrimvar> {
             if (const auto found = std::ranges::find(primvars, name, &Primvar::Name); found != primvars.end()) return FetchPrimvar(*found, time);
             const auto attr = AttributeOf(prim, name);
@@ -822,8 +815,8 @@ struct Reader {
                 shape.Length = float(ReadNumber(prim, "length", 2) * s);
                 break;
         }
-        shape.Slot = SlotOf(Chain, Read<bool>(prim, "doubleSided", shape.Type == ShapeType::Plane));
-        MeshJob ignored{.Points = Array<Float3>{UsdArrayView{}}};
+        shape.Slot = {MaterialOpinions(prim), Read<bool>(prim, "doubleSided", shape.Type == ShapeType::Plane)};
+        MeshJob ignored{.Points = {}};
         const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
         ReadGprimColors(ignored, primvars, {&shape.Slot, 1u});
         for (const auto &pv : primvars) {
@@ -900,7 +893,7 @@ struct Reader {
 
     vec3 LinearColor(Prim prim, std::string_view name, Float3 c) {
         if (const auto attr = AttributeOf(prim, name)) {
-            const auto space = ColorSpaceOf(prim, *attr);
+            const auto space = ColorSpaceOf(*attr);
             if (const auto linear = mx::ToLinearRec709(mx::SpaceName(space), {c[0], c[1], c[2]})) return {(*linear)[0], (*linear)[1], (*linear)[2]};
             Problem(std::format("Light colors in color space '{}' read as linear Rec. 709", space));
         }
@@ -939,7 +932,7 @@ struct Reader {
         asset.template operator()<&SceneLight::Profile>("inputs:shaping:ies:file", data.Profiles);
         if (light.UsesImage()) {
             asset.template operator()<&SceneLight::Map>("inputs:texture:file", data.Images);
-            if (const auto texture = AttributeOf(prim, "inputs:texture:file")) data.ColorSpace = mx::SpaceName(ColorSpaceOf(prim, *texture));
+            if (const auto texture = AttributeOf(prim, "inputs:texture:file")) data.ColorSpace = mx::SpaceName(ColorSpaceOf(*texture));
             data.Image = HeldImageOf(prim);
         }
         if (light.Type == LightType::Dome) {
@@ -973,7 +966,7 @@ struct Reader {
     void ReadDome(Prim prim) {
         const auto texture = AttributeOf(prim, "inputs:texture:file");
         const auto file = texture ? Get<AssetPath>(*texture) : std::nullopt;
-        const auto space = file && !file->Authored.empty() ? mx::SpaceName(ColorSpaceOf(prim, *texture)) : std::string{};
+        const auto space = file && !file->Authored.empty() ? mx::SpaceName(ColorSpaceOf(*texture)) : std::string{};
         if (!std::ranges::contains(mx::LinearRec709Spaces(), space)) Problem(std::format("Dome light texture color space '{}' uses automatic decoding", space));
         const auto &world = Stack.back().World;
         mat3 frame;
@@ -991,12 +984,12 @@ struct Reader {
     }
 
     // Preserve prim membership outside prototypes through node rules.
-    Link ReadLink(std::string_view light_path, std::string_view name, std::vector<std::vector<uint32_t>> &parts) {
-        const auto membership = LightLinkMembership(S, light_path, name);
-        const auto &rules = membership.Rules;
-        if (membership.Expressions.empty() && rules.size() == 1u && rules.begin()->first == "/" && rules.begin()->second == Expansion::ExpandPrims) return {};
-        Link link{.IncludeRoot = Includes(membership, "/"), .ExplicitOnly = membership.ExplicitOnly};
-        if (membership.Expressions.size() == 1 && rules.empty()) link.Expression = membership.Expressions.front();
+    Link ReadLink(Prim light, std::string_view name, std::vector<std::vector<uint32_t>> &parts) {
+        CollectionRules rules;
+        const auto membership = MembershipOf(light, name, &rules);
+        // The root expansion rule applies to descendants. The pseudo-root itself is never a collection member.
+        Link link{.IncludeRoot = rules.Paths.contains("/"), .Expression = std::move(rules.Expression), .ExplicitOnly = rules.ExplicitOnly};
+        if (link.IncludeRoot && rules.Paths.size() == 1u) return {};
         if (parts.empty() && !Out.Prototypes.empty()) {
             parts.resize(Out.Prototypes.size());
             for (uint32_t n = 0; n < Out.Nodes.size(); ++n)
@@ -1009,11 +1002,11 @@ struct Reader {
             const bool value = Includes(membership, path);
             (route.empty() ? included : proxy)[n] = value;
             route.push_back(n);
-            if (value != (inherited && !link.ExplicitOnly) || rules.contains(path)) link.Rules.emplace(route, value);
+            if (value != (inherited && !link.ExplicitOnly) || rules.Paths.contains(path)) link.Rules.emplace(route, value);
             if (const auto *instance = std::get_if<Instance>(&node.Content); instance && instance->Prototype < Out.Prototypes.size()) {
                 const auto &prefix = Out.Prototypes[instance->Prototype].Path;
-                const auto next = rules.lower_bound(path + "/");
-                if (!membership.Expressions.empty() || (next != rules.end() && next->first.starts_with(path + "/"))) {
+                const auto next = rules.Paths.lower_bound(path + "/");
+                if (!link.Expression.empty() || (next != rules.Paths.end() && next->starts_with(path + "/"))) {
                     for (uint32_t child : parts[instance->Prototype]) {
                         const auto &part = Out.Nodes[child];
                         if (part.Path.size() <= prefix.size()) continue;
@@ -1027,15 +1020,14 @@ struct Reader {
             const auto &node = Out.Nodes[n];
             visit(n, node.Path, node.Parent == NoIndex ? link.IncludeRoot : bool(included[node.Parent]));
         }
-        if (!membership.Unsupported.empty()) Problem(std::format("Unsupported collection predicate or reference '{}' on {}", membership.Unsupported, light_path));
         return link;
     }
     void ReadLinks() {
         std::vector<std::vector<uint32_t>> parts;
-        for (const auto &[path, node] : LightPrims) {
+        for (const auto &[prim, node] : LightPrims) {
             auto &light = std::get<Light>(Out.Nodes[node].Content);
-            light.LightLink = ReadLink(path, "lightLink", parts);
-            light.ShadowLink = ReadLink(path, "shadowLink", parts);
+            light.LightLink = ReadLink(prim, "lightLink", parts);
+            light.ShadowLink = ReadLink(prim, "shadowLink", parts);
         }
     }
 
@@ -1271,7 +1263,7 @@ struct Reader {
             hold_kept = false;
         } else if (std::ranges::contains(LightTypes, type)) {
             node_here().Content = Light{};
-            LightPrims.emplace_back(Path(prim), Stack.back().Node);
+            LightPrims.emplace_back(prim, Stack.back().Node);
         } else if (type == "PointInstancer") {
             node_here();
             ReadPointInstancer(prim, Stack.back().Node);
@@ -1750,7 +1742,7 @@ std::expected<PointInstancer, std::string> SampleInstances(const Stage &stage, s
     };
     const auto positions = GetArray<Float3>(prim, "positions", sample("positions"));
     if (!indices || !positions || positions->Elements.size() != count || count > UINT32_MAX)
-        return std::unexpected{std::format("at code {} needs matching protoIndices and positions. USDKit resolved {} indices and {} positions. Check the arrays at that time code.", time, indices ? std::to_string(count) : "no", positions ? std::to_string(positions->Elements.size()) : "no")};
+        return std::unexpected{std::format("at code {} needs matching protoIndices and positions. OpenUSD resolved {} indices and {} positions. Check the arrays at that time code.", time, indices ? std::to_string(count) : "no", positions ? std::to_string(positions->Elements.size()) : "no")};
     const auto scales = GetArray<Float3>(prim, "scales", sample("scales"));
     const auto qf = full ? GetArray<Quatf>(prim, rotation, sample(rotation)) : std::nullopt;
     const auto qh = !full ? GetArray<Quath>(prim, rotation, sample(rotation)) : std::nullopt;

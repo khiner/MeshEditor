@@ -33,11 +33,8 @@ std::optional<store::Hash128> Identity(state::Registry &r, const std::filesystem
 }
 } // namespace
 std::map<std::string, store::Hash128> CacheRevision(state::Registry &r, const usd::Stage &stage, const std::filesystem::path &path) {
-    std::set<std::string> files{path.string()};
-    usd_cache_layers(stage.Handle.get(), &files, [](void *context, const char *data, int64_t count) {
-        const std::string_view text{data, size_t(count)};
-        static_cast<std::set<std::string> *>(context)->emplace(text.substr(0, text.find('[')));
-    });
+    auto files = usd::CacheLayers(stage);
+    files.insert(path.string());
     std::map<std::string, store::Hash128> result;
     for (const auto &file : files) {
         const auto asset = project::AssetReference(r, file);
@@ -123,7 +120,7 @@ std::expected<CacheReaders::Reader *, std::string> OpenReader(state::Registry &r
     }
     const bool held = mode == CacheInterpolation::Held;
     if (!cache.Reading || it->Held != held) {
-        usd_begin_sample(it->Stage.Handle.get(), held);
+        usd::BeginSample(it->Stage, held);
         if (cache.Reading) it->Held = held;
     }
     return &*it;
@@ -377,7 +374,7 @@ void Apply(state::Registry &r, const EditCache &action) {
         if (!scene || choices != link.Choices) {
             choices = link.Choices;
             auto stage = usd::Open(path, true, choices);
-            if (!stage || !usd_reload(stage->Handle.get())) return Fail(r, std::format("Cannot load {}", path.string()));
+            if (!stage || !usd::Reload(*stage)) return Fail(r, std::format("Cannot load {}", path.string()));
             revision = CacheRevision(r, *stage, path);
             auto loaded = usd::ReadScene(*stage);
             if (!loaded) return Fail(r, loaded.error());

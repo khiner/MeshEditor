@@ -2,11 +2,13 @@
 
 // Use borrowed handles only on the stage thread and fetched arrays on any thread.
 
-#include "usd/StageApi.h"
+#include "usd/Storage.h"
 
 #include <filesystem>
 #include <map>
 #include <ranges>
+#include <set>
+#include <variant>
 #include <vector>
 
 namespace usd {
@@ -79,7 +81,7 @@ inline constexpr std::array<std::string_view, UsdStorageUnsupported + 1> Storage
 constexpr size_t ElementSize(Storage type) { return type == UsdStorageTimeCode ? sizeof(double) : size_t(UsdStorageSize(type)); }
 decltype(auto) WithComponent(Storage type, auto &&f) {
     switch (type) {
-#define USD_COMPONENT(tag, name, crate, element, scalar, count) \
+#define USD_COMPONENT(tag, name, crate, element, scalar, count, ...) \
     case UsdStorage##tag: return f.template operator()<scalar>();
         USD_STORAGE_TYPES(USD_COMPONENT, USD_SKIP_STORAGE)
 #undef USD_COMPONENT
@@ -98,7 +100,6 @@ struct ValueType {
     Storage Type{UsdStorageUnsupported};
     bool IsArray{false};
 };
-ValueType TypeOfName(std::string_view);
 
 struct Value {
     Storage Type{UsdStorageUnsupported};
@@ -114,14 +115,13 @@ struct Value {
     bool operator==(const Value &) const = default;
 };
 
-template<auto Free> struct Releaser {
-    void operator()(void *handle) const { Free(handle); }
+struct StageData;
+struct StageDeleter {
+    void operator()(StageData *);
 };
-
 struct Stage {
-    std::unique_ptr<void, Releaser<usd_release>> Handle;
+    std::unique_ptr<StageData, StageDeleter> Handle;
     std::vector<std::string> ExpandedInstances{};
-    explicit Stage(void *handle) : Handle{handle} {}
 };
 
 template<UsdObjectKind K> struct [[gsl::Pointer(Stage)]] Object {
@@ -133,11 +133,10 @@ using Prim = Object<UsdObjectKindPrim>;
 using Attribute = Object<UsdObjectKindAttribute>;
 using Relationship = Object<UsdObjectKindRelationship>;
 
-// Array elements remain valid for the lifetime of the fetched array.
+// The VtArray owner keeps mapped or composed elements alive across stage reads.
 template<Flat T> struct Array {
-    std::unique_ptr<void, Releaser<usd_array_release>> Holder;
+    std::shared_ptr<const void> Holder;
     std::span<const T> Elements;
-    explicit Array(UsdArrayView view) : Holder{view.Holder}, Elements{static_cast<const T *>(view.Data), size_t(view.Count)} {}
 };
 
 // Empty clears the selection.
@@ -162,14 +161,14 @@ std::optional<Prim> DefaultPrim(const Stage &stage [[clang::lifetimebound]]);
 inline Prim Root(const Stage &stage [[clang::lifetimebound]]) { return {&stage, 0}; }
 std::optional<Prim> PrimAt(const Stage &stage [[clang::lifetimebound]], std::string_view path);
 
-inline auto PrimRange(Prim prim, auto append) {
-    int32_t first{0};
-    const auto count = append(prim.Owner->Handle.get(), prim.Index, &first);
+std::pair<int32_t, int32_t> AppendPrims(Prim, bool recursive);
+inline auto PrimRange(Prim prim, bool recursive) {
+    const auto [first, count] = AppendPrims(prim, recursive);
     return std::views::iota(first, first + count) | std::views::transform([owner = prim.Owner](int32_t index) { return Prim{owner, index}; });
 }
 // Include inactive, abstract and undefined children.
-inline auto Children(Prim prim) { return PrimRange(prim, usd_children); }
-inline auto Descendants(Prim prim) { return PrimRange(prim, usd_descendants); }
+inline auto Children(Prim prim) { return PrimRange(prim, false); }
+inline auto Descendants(Prim prim) { return PrimRange(prim, true); }
 
 std::string Path(Prim);
 bool HasPrefix(std::string_view path, std::string_view prefix);
@@ -202,11 +201,13 @@ inline std::string_view OpProperty(const Token &op) {
 bool ResetsTransformStack(Prim);
 
 namespace detail {
-std::vector<std::string> MetadataKeys(const Stage *, UsdObjectKind, int32_t);
+std::map<std::string, Value> AuthoredMetadata(const Stage *, UsdObjectKind, int32_t, std::span<const std::string_view> excluded);
 std::optional<Value> Metadata(const Stage *, UsdObjectKind, int32_t, std::string_view key);
 } // namespace detail
 
-std::vector<std::string> MetadataKeys(const auto &object) { return detail::MetadataKeys(object.Owner, object.Kind, object.Index); }
+auto AuthoredMetadata(const auto &object, std::span<const std::string_view> excluded) {
+    return detail::AuthoredMetadata(object.Owner, object.Kind, object.Index, excluded);
+}
 std::optional<Value> Metadata(const auto &object, std::string_view key) { return detail::Metadata(object.Owner, object.Kind, object.Index, key); }
 std::optional<std::string> MetadataToken(const auto &object, std::string_view key) {
     const auto value = Metadata(object, key);
@@ -217,10 +218,18 @@ std::optional<std::string> MetadataToken(const auto &object, std::string_view ke
 std::string DisplayName(Prim);
 
 std::string TypeName(Attribute);
-inline ValueType TypeOf(Attribute attribute) { return TypeOfName(TypeName(attribute)); }
+ValueType TypeOf(Attribute);
 bool IsUniform(Attribute);
-bool IsCustom(const auto &property) { return usd_property_custom(property.Owner->Handle.get(), property.Kind, property.Index); }
-bool IsAuthored(const auto &property) { return usd_property_authored(property.Owner->Handle.get(), property.Kind, property.Index); }
+bool IsCustom(Attribute);
+bool IsCustom(Relationship);
+bool IsAuthored(Attribute);
+bool IsAuthored(Relationship);
+bool HasDefault(Attribute);
+bool HasSpline(Attribute);
+bool Brackets(Attribute, double time, double &lower, double &upper);
+std::set<std::string> CacheLayers(const Stage &);
+void BeginSample(const Stage &, bool held);
+bool Reload(Stage &);
 // Include clip times in ascending order.
 std::vector<double> TimeSamples(Attribute);
 std::vector<std::string> Connections(Attribute);
@@ -229,11 +238,12 @@ std::optional<std::string> AnchoredAssetPath(Attribute);
 std::vector<std::string> Targets(Relationship);
 
 namespace detail {
-std::optional<Value> GetText(Attribute, Storage, bool is_array, Time);
-template<Text T> T TextElement(const Value &value, size_t i) {
-    if constexpr (std::is_same_v<T, std::string>) return value.Texts[i];
-    else if constexpr (std::is_same_v<T, AssetPath>) return {value.Texts[i], value.Resolved[i]};
-    else return {value.Texts[i]};
+bool ReadScalar(Attribute, Storage, Time, void *);
+std::shared_ptr<const void> ReadArray(Attribute, Storage, Time, size_t &count);
+std::optional<Value> ReadText(Attribute, Storage, bool is_array, Time);
+template<Text T> T TextElement(Value &value, size_t i) {
+    if constexpr (std::is_same_v<T, AssetPath>) return {std::move(value.Texts[i]), std::move(value.Resolved[i])};
+    else return {std::move(value.Texts[i])};
 }
 } // namespace detail
 
@@ -241,23 +251,25 @@ template<Text T> T TextElement(const Value &value, size_t i) {
 template<Element T> std::optional<T> Get(Attribute attribute, Time time = {}) {
     if constexpr (Flat<T>) {
         T value;
-        if (!usd_get_scalar(attribute.Owner->Handle.get(), attribute.Index, StorageOf<T>, time.value_or(0), !time, &value)) return {};
+        if (!detail::ReadScalar(attribute, StorageOf<T>, time, &value)) return {};
         return value;
     } else {
-        const auto value = detail::GetText(attribute, StorageOf<T>, false, time);
+        auto value = detail::ReadText(attribute, StorageOf<T>, false, time);
         if (!value) return {};
         return detail::TextElement<T>(*value, 0);
     }
 }
 
 template<Flat T> std::optional<Array<T>> GetArray(Attribute attribute, Time time = {}) {
-    UsdArrayView view;
-    if (!usd_get_array(attribute.Owner->Handle.get(), attribute.Index, StorageOf<T>, time.value_or(0), !time, &view)) return {};
-    return Array<T>{view};
+    size_t count;
+    auto holder = detail::ReadArray(attribute, StorageOf<T>, time, count);
+    if (!holder.use_count()) return {};
+    const std::span elements{static_cast<const T *>(holder.get()), count};
+    return Array<T>{std::move(holder), elements};
 }
 
 template<Text T> std::optional<std::vector<T>> GetArray(Attribute attribute, Time time = {}) {
-    const auto value = detail::GetText(attribute, StorageOf<T>, true, time);
+    auto value = detail::ReadText(attribute, StorageOf<T>, true, time);
     if (!value) return {};
     const auto count = value->Texts.size();
     std::vector<T> elements;
@@ -284,4 +296,44 @@ bool SetVariantSelection(Prim, std::string_view set, std::string_view variant, s
 std::optional<std::string> VariantReference(const Stage &, std::string_view owner, std::string_view set, std::string_view variant);
 // An empty variant target denotes an explicit empty relationship.
 std::optional<std::string> AuthoredVariantTarget(const Stage &, std::string_view owner, std::string_view set, std::string_view variant, std::string_view target, std::string_view relationship);
+
+enum class MaterialPurpose : uint8_t {
+    All,
+    Full,
+    Preview,
+    Physics,
+};
+constexpr std::array<std::string_view, 4> MaterialRelationships{"material:binding", "material:binding:full", "material:binding:preview", "material:binding:physics"};
+// Resolve the effective binding, including fallback to all-purpose.
+std::optional<Prim> BoundMaterial(Prim, MaterialPurpose);
+std::optional<Prim> BoundMaterial(const Stage &, std::string_view path, MaterialPurpose);
+
+constexpr std::array ShadingPurposes{MaterialPurpose::All, MaterialPurpose::Full, MaterialPurpose::Preview};
+using ShadingOpinions = std::array<std::optional<std::string>, ShadingPurposes.size()>;
+// Include authored empty relationships per shading purpose.
+ShadingOpinions MaterialOpinions(Prim);
+ShadingOpinions MaterialOpinions(const Stage &, std::string_view path);
+
+// Use fully qualified names such as inputs:file.
+struct Property {
+    Prim Owner;
+    std::string Name;
+};
+struct ShaderOutput : Property {};
+using InputSource = std::variant<std::monostate, Property, ShaderOutput>;
+// Follow graph outputs and interface inputs to the first connected source.
+// Unresolved inputs and mesheditor: attributes use their own authored values or samples.
+InputSource SourceOf(Prim, std::string_view property);
+// Accept MaterialX aliases as well as USD color space names.
+std::string ColorSpaceOf(Attribute);
+
+struct CollectionQuery;
+using Membership = std::shared_ptr<const CollectionQuery>;
+struct CollectionRules {
+    std::set<std::string, std::less<>> Paths;
+    std::string Expression;
+    bool ExplicitOnly{};
+};
+Membership MembershipOf(Prim, std::string_view name, CollectionRules * = nullptr);
+bool Includes(const Membership &, const std::string &path);
 } // namespace usd

@@ -893,7 +893,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
                 auto &properties = r.edit<KeptPrims>(objects[i]).Prims.at(path).Properties;
                 const auto read = [&]<class T>(const char *key) -> std::optional<T> {
                     auto a = AttributeOf(*p, key);
-                    if (!a || !usd_has_default(a->Owner->Handle.get(), a->Index)) return {};
+                    if (!a || !HasDefault(*a)) return {};
                     auto value = Get<T>(*a);
                     if (!value) out.Blocks.emplace_back(key, TypeName(*a));
                     properties.erase(key);

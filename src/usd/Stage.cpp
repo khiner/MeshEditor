@@ -1,157 +1,277 @@
-#include "usd/Stage.h"
+#include "usd/Animation.h"
+#include "usd/Package.h"
 
-#include <algorithm>
-#include <cmath>
-#include <os/log.h>
+#include <deque>
+
+#include <pxr/base/gf/matrix2d.h>
+#include <pxr/base/gf/matrix3d.h>
+#include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/quatd.h>
+#include <pxr/base/gf/quatf.h>
+#include <pxr/base/gf/quath.h>
+#include <pxr/base/tf/errorMark.h>
+#include <pxr/usd/ar/asset.h>
+#include <pxr/usd/ar/packageUtils.h>
+#include <pxr/usd/ar/resolver.h>
+#include <pxr/usd/sdf/layerUtils.h>
+#include <pxr/usd/sdf/primSpec.h>
+#include <pxr/usd/usd/attributeQuery.h>
+#include <pxr/usd/usd/clipsAPI.h>
+#include <pxr/usd/usd/colorSpaceAPI.h>
+#include <pxr/usd/usd/primRange.h>
+#include <pxr/usd/usd/primTypeInfo.h>
+#include <pxr/usd/usd/variantSets.h>
+#include <pxr/usd/usdGeom/metrics.h>
+#include <pxr/usd/usdGeom/xformable.h>
+#include <pxr/usd/usdPhysics/metrics.h>
+#include <pxr/usd/usdShade/material.h>
+#include <pxr/usd/usdShade/materialBindingAPI.h>
+#include <pxr/usd/usdShade/utils.h>
 
 namespace usd {
-namespace {
-// Initialize logging before opening the first stage to prevent a USDKit signpost crash.
-void CreateLog() { static const auto log [[maybe_unused]] = os_log_create("MeshEditor", "usd"); }
+using namespace pxr;
 
-UsdText ToText(std::string_view text) { return {text.data(), int64_t(text.size())}; }
-
-void AssignString(void *context, const char *data, int64_t count) { static_cast<std::string *>(context)->assign(data, size_t(count)); }
-void AppendString(void *context, const char *data, int64_t count) { static_cast<std::vector<std::string> *>(context)->emplace_back(data, size_t(count)); }
-
-std::string ReadString(auto fn, auto... args) {
-    std::string text;
-    fn(args..., &text, AssignString);
-    return text;
-}
-std::optional<std::string> ReadOptionalString(auto fn, auto... args) {
-    std::string text;
-    if (!fn(args..., &text, AssignString)) return {};
-    return text;
-}
-std::vector<std::string> ReadStrings(auto fn, auto... args) {
-    std::vector<std::string> texts;
-    fn(args..., &texts, AppendString);
-    return texts;
-}
-
-struct ValueBuilder {
-    Value Root{};
-    Value *Current{&Root};
-    bool Received{false};
+using Site = std::pair<SdfLayerHandle, SdfPath>;
+struct BindingCaches {
+    // OpenUSD keys bindings by path alone, but builds each entry for one purpose.
+    UsdShadeMaterialBindingAPI::BindingsCache Bindings[MaterialRelationships.size()];
+    UsdShadeMaterialBindingAPI::CollectionQueryCache Collections;
 };
+struct StageData {
+    UsdStageRefPtr Source;
+    std::deque<UsdPrim> Prims{Source->GetPseudoRoot()};
+    std::deque<UsdAttribute> Attributes;
+    std::deque<UsdRelationship> Relationships;
+    std::map<SdfLayerHandle, SdfLayerHandleVector> Layers;
+    std::map<Site, SdfReferenceVector> References;
+    std::unique_ptr<BindingCaches> Bindings;
+    // Only playback stages reuse resolved value sources between reads.
+    std::optional<std::unordered_map<UsdAttribute, UsdAttributeQuery, TfHash>> Queries;
 
-void ReceiveValue(void *context, UsdValueEvent event, UsdStorage storage, bool is_array, const void *data, int64_t count) {
-    auto &builder = *static_cast<ValueBuilder *>(context);
-    builder.Received = true;
-    if (event == UsdValueEventKey) {
-        builder.Root.Type = UsdStorageDictionary;
-        builder.Current = &builder.Root.Entries[std::string{static_cast<const char *>(data), size_t(count)}];
-        return;
+    void ClearHandles() {
+        Prims.resize(1);
+        Attributes.clear();
+        Relationships.clear();
     }
-    auto &value = *builder.Current;
-    value.Type = storage;
-    value.IsArray = is_array;
-    if (event == UsdValueEventElements) {
-        const auto *bytes = static_cast<const std::byte *>(data);
-        if (bytes) value.Bytes.insert(value.Bytes.end(), bytes, bytes + size_t(count) * ElementSize(storage));
-    } else {
-        auto &texts = event == UsdValueEventString ? value.Texts : value.Resolved;
-        texts.emplace_back(static_cast<const char *>(data), size_t(count));
+    void Invalidate() {
+        Layers.clear();
+        References.clear();
+        Queries.reset();
+        Bindings.reset();
     }
+};
+void StageDeleter::operator()(StageData *stage) { delete stage; }
+
+namespace {
+const UsdPrim &Native(Prim prim) { return prim.Owner->Handle->Prims[prim.Index]; }
+const UsdAttribute &Native(Attribute attr) { return attr.Owner->Handle->Attributes[attr.Index]; }
+const UsdRelationship &Native(Relationship rel) { return rel.Owner->Handle->Relationships[rel.Index]; }
+const UsdObject &Native(const Stage &stage, UsdObjectKind kind, int32_t index) {
+    if (kind == UsdObjectKindPrim) return stage.Handle->Prims[index];
+    if (kind == UsdObjectKindAttribute) return stage.Handle->Attributes[index];
+    return stage.Handle->Relationships[index];
 }
 
-// A dictionary with no entries sends no events.
-std::optional<Value> ReadValue(auto fn, auto... args) {
-    ValueBuilder builder;
-    if (!fn(args..., &builder, ReceiveValue)) return {};
-    if (!builder.Received) builder.Root.Type = UsdStorageDictionary;
-    return std::move(builder.Root);
+template<class T> std::optional<T> Append(const Stage &stage, auto &table, auto value) {
+    if (!value) return {};
+    table.push_back(std::move(value));
+    return T{&stage, int32_t(table.size() - 1)};
 }
 
-template<typename T> std::optional<T> Found(const Stage *owner, int32_t index) { return index < 0 ? std::nullopt : std::optional<T>{T{owner, index}}; }
-} // namespace
-
-ValueType TypeOfName(std::string_view name) {
-    static const auto Storages = [] {
-        std::map<std::string, Storage, std::less<>> storages;
-        for (int32_t storage = 0; storage <= UsdStoragePathExpression; ++storage) {
-            if (storage != UsdStorageTokenList) storages.emplace(StorageNames[storage], Storage(storage));
-        }
-        for (const std::string role : {"point3", "vector3", "normal3", "color3", "texCoord3"}) {
-            storages.emplace(role + "h", UsdStorageHalf3);
-            storages.emplace(role + "f", UsdStorageFloat3);
-            storages.emplace(role + "d", UsdStorageDouble3);
-        }
-        storages.insert({{"color4h", UsdStorageHalf4}, {"color4f", UsdStorageFloat4}, {"color4d", UsdStorageDouble4}});
-        storages.insert({{"texCoord2h", UsdStorageHalf2}, {"texCoord2f", UsdStorageFloat2}, {"texCoord2d", UsdStorageDouble2}});
-        storages.emplace("frame4d", UsdStorageMatrix4d);
-        return storages;
-    }();
-    const bool is_array = name.ends_with("[]");
-    if (is_array) name.remove_suffix(2);
-    const auto it = Storages.find(name);
-    return {it == Storages.end() ? UsdStorageUnsupported : it->second, is_array};
+TfToken Name(std::string_view text) { return TfToken(std::string(text)); }
+UsdTimeCode Code(Time time) { return time ? UsdTimeCode(*time) : UsdTimeCode::Default(); }
+std::vector<std::string> Strings(const auto &values) {
+    std::vector<std::string> result;
+    result.reserve(values.size());
+    for (const auto &v : values) result.push_back(v.GetString());
+    return result;
 }
 
-std::optional<Stage> Open(const std::filesystem::path &path, bool load_payloads, std::span<const VariantChoice> selections) {
-    CreateLog();
-    std::vector<UsdText> texts;
-    texts.reserve(selections.size() * 4u);
-    for (const auto &[prim, set, variant, instance] : selections)
-        texts.insert(texts.end(), {ToText(prim), ToText(set), ToText(variant), ToText(instance)});
-    auto *handle = usd_open(ToText(path.native()), load_payloads, texts.data(), int32_t(selections.size()));
-    if (!handle) return {};
-    Stage stage{handle};
-    for (const auto &choice : selections)
-        if (!choice.Instance.empty()) stage.ExpandedInstances.push_back(choice.Instance);
+// OpenUSD scales layer offsets by the ratio of the two rates. A zero or non-finite
+// rate can crash GetTimeSamples on the composed attribute.
+bool ValidRates(const UsdStageRefPtr &stage) {
+    for (const auto &layer : stage->GetUsedLayers(false)) {
+        const auto rate = layer->GetTimeCodesPerSecond();
+        if (!std::isfinite(rate) || rate == 0) return false;
+    }
+    return true;
+}
+
+std::optional<Stage> Wrap(UsdStageRefPtr source) {
+    if (!source || !ValidRates(source)) return {};
+    Stage stage;
+    stage.Handle.reset(new StageData{std::move(source)});
     return stage;
 }
+} // namespace
+
+std::optional<Stage> Open(const std::filesystem::path &path, bool load_payloads, std::span<const VariantChoice> selections) {
+    const auto policy = load_payloads ? UsdStage::LoadAll : UsdStage::LoadNone;
+    if (selections.empty()) return Wrap(UsdStage::Open(path.native(), policy));
+    auto root = SdfLayer::FindOrOpen(path.native());
+    if (!root) return {};
+    auto session = SdfLayer::CreateAnonymous();
+    for (const auto &[prim, set, variant, instance] : selections) {
+        const SdfPath at{prim};
+        auto spec = SdfCreatePrimInLayer(session, at);
+        if (!spec) return {};
+        // Instance proxies cannot own overrides. Expand just the ancestors of this choice.
+        if (!instance.empty()) {
+            const SdfPath enclosing{instance};
+            for (auto parent = at.GetParentPath(); parent.HasPrefix(enclosing); parent = parent.GetParentPath())
+                SdfCreatePrimInLayer(session, parent)->SetInstanceable(false);
+        }
+        if (variant.empty()) spec->BlockVariantSelection(set);
+        else spec->SetVariantSelection(set, variant);
+    }
+    auto stage = Wrap(UsdStage::Open(root, session, policy));
+    if (stage)
+        for (const auto &choice : selections)
+            if (!choice.Instance.empty()) stage->ExpandedInstances.push_back(choice.Instance);
+    return stage;
+}
+
 std::optional<Stage> OpenOver(const Stage &stage, std::span<const Prim> prims) {
-    const auto indices = prims | std::views::transform(&Prim::Index) | std::ranges::to<std::vector>();
-    auto *handle = usd_open_over(stage.Handle.get(), indices.data(), int32_t(indices.size()));
-    return handle ? std::optional<Stage>{std::in_place, handle} : std::nullopt;
+    auto layer = SdfLayer::CreateAnonymous();
+    layer->SetSubLayerPaths({stage.Handle->Source->GetRootLayer()->GetIdentifier()});
+    for (auto prim : prims) {
+        auto &at = Native(prim);
+        SdfCreatePrimInLayer(layer, at.GetPath());
+        for (auto parent = at.GetParent(); parent; parent = parent.GetParent())
+            if (parent.IsInstance()) SdfCreatePrimInLayer(layer, parent.GetPath())->SetInstanceable(false);
+    }
+    return Wrap(UsdStage::Open(layer));
 }
 
-std::string UpAxis(const Stage &stage) { return ReadString(usd_up_axis, stage.Handle.get()); }
-double MetersPerUnit(const Stage &stage) { return usd_meters_per_unit(stage.Handle.get()); }
-double KilogramsPerUnit(const Stage &stage) {
-    double kilograms{1};
-    if (const auto value = Metadata(Root(stage), "kilogramsPerUnit"); value && value->Type == UsdStorageDouble && value->Bytes.size() == sizeof(double)) std::memcpy(&kilograms, value->Bytes.data(), sizeof(double));
-    return kilograms;
-}
-double TimeCodesPerSecond(const Stage &stage) { return usd_time_codes_per_second(stage.Handle.get()); }
+std::string UpAxis(const Stage &stage) { return UsdGeomGetStageUpAxis(stage.Handle->Source).GetString(); }
+double MetersPerUnit(const Stage &stage) { return UsdGeomGetStageMetersPerUnit(stage.Handle->Source); }
+double KilogramsPerUnit(const Stage &stage) { return UsdPhysicsGetStageKilogramsPerUnit(stage.Handle->Source); }
+double TimeCodesPerSecond(const Stage &stage) { return stage.Handle->Source->GetTimeCodesPerSecond(); }
 std::array<double, 2> TimeCodeRange(const Stage &stage) {
-    std::array<double, 2> range;
-    usd_time_code_range(stage.Handle.get(), range.data());
-    return range;
+    auto root = stage.Handle->Source->GetRootLayer();
+    return {root->GetStartTimeCode(), root->GetEndTimeCode()};
 }
-std::optional<Prim> DefaultPrim(const Stage &stage) { return Found<Prim>(&stage, usd_default_prim(stage.Handle.get())); }
 
-std::optional<Prim> PrimAt(const Stage &stage, std::string_view path) { return Found<Prim>(&stage, usd_prim_at(stage.Handle.get(), ToText(path))); }
+StageTime TimeOf(const Stage &stage) {
+    const auto root = stage.Handle->Source->GetRootLayer();
+    const bool start = root->HasStartTimeCode(), end = root->HasEndTimeCode();
+    auto range = TimeCodeRange(stage);
+    // Layer-local times omit composed clips and reference offsets.
+    if (!start || !end) {
+        if (!start) range[0] = INFINITY;
+        if (!end) range[1] = -INFINITY;
+        std::vector<double> times;
+        for (auto prim : stage.Handle->Source->TraverseAll())
+            for (const auto &a : prim.GetAuthoredAttributes())
+                if (a.GetTimeSamples(&times) && !times.empty()) {
+                    if (!start) range[0] = std::min(range[0], times.front());
+                    if (!end) range[1] = std::max(range[1], times.back());
+                }
+    }
+    const bool valid = range[0] <= range[1];
+    const double tcps = TimeCodesPerSecond(stage), fps = stage.Handle->Source->GetFramesPerSecond();
+    return {valid ? range[0] : 0, valid ? range[1] : 0, tcps > 0 ? tcps : 24, fps > 0 ? fps : 24, valid};
+}
 
-std::string Path(Prim prim) { return ReadString(usd_prim_path, prim.Owner->Handle.get(), prim.Index); }
+std::optional<Prim> DefaultPrim(const Stage &stage) { return Append<Prim>(stage, stage.Handle->Prims, stage.Handle->Source->GetDefaultPrim()); }
+std::optional<Prim> PrimAt(const Stage &stage, std::string_view path) {
+    if (path.empty()) return {};
+    return Append<Prim>(stage, stage.Handle->Prims, stage.Handle->Source->GetPrimAtPath(SdfPath(std::string(path))));
+}
+std::pair<int32_t, int32_t> AppendPrims(Prim prim, bool recursive) {
+    auto &prims = prim.Owner->Handle->Prims;
+    const auto first = int32_t(prims.size());
+    if (recursive)
+        for (auto p : Native(prim).GetAllDescendants()) prims.push_back(p);
+    else
+        for (auto p : Native(prim).GetAllChildren()) prims.push_back(p);
+    return {first, int32_t(prims.size()) - first};
+}
+std::string Path(Prim prim) { return Native(prim).GetPath().GetString(); }
+std::string PrimIdentifier(Prim prim) { return Native(prim).GetName().GetString(); }
+std::string DisplayName(Prim prim) {
+    auto name = Native(prim).GetDisplayName();
+    return name.empty() ? PrimIdentifier(prim) : name;
+}
+std::string TypeName(Prim prim) { return Native(prim).GetTypeName().GetString(); }
+Specifier SpecifierOf(Prim prim) { return Specifier(Native(prim).GetSpecifier()); }
+bool IsActive(Prim prim) { return Native(prim).IsActive(); }
+std::optional<Prim> Prototype(Prim prim) { return Append<Prim>(*prim.Owner, prim.Owner->Handle->Prims, Native(prim).GetPrototype()); }
+bool IsSchema(Prim prim, std::string_view schema) { return Native(prim).IsA(Name(schema)); }
+bool HasApiSchema(Prim prim, std::string_view schema) { return Native(prim).HasAPI(Name(schema)); }
+std::vector<std::string> ApiSchemas(Prim prim) { return Strings(Native(prim).GetPrimTypeInfo().GetAppliedAPISchemas()); }
+std::vector<std::string> PropertyNames(Prim prim) { return Strings(Native(prim).GetPropertyNames()); }
+std::optional<Attribute> AttributeOf(Prim prim, std::string_view name) {
+    return Append<Attribute>(*prim.Owner, prim.Owner->Handle->Attributes, Native(prim).GetAttribute(Name(name)));
+}
+std::optional<Relationship> RelationshipOf(Prim prim, std::string_view name) {
+    return Append<Relationship>(*prim.Owner, prim.Owner->Handle->Relationships, Native(prim).GetRelationship(Name(name)));
+}
+
+std::optional<Matrix4d> LocalTransform(Prim prim, Time time) {
+    if (!Native(prim).HasAttribute(UsdGeomTokens->xformOpOrder)) return {};
+    GfMatrix4d m;
+    bool reset;
+    if (!UsdGeomXformable(Native(prim)).GetLocalTransformation(&m, &reset, Code(time))) return {};
+    Matrix4d result;
+    std::memcpy(result.Rows.data(), m.GetArray(), sizeof m);
+    return result;
+}
+bool ResetsTransformStack(Prim prim) { return UsdGeomXformable(Native(prim)).GetResetXformStack(); }
+
+std::string TypeName(Attribute attr) { return Native(attr).GetTypeName().GetAsToken().GetString(); }
+bool IsUniform(Attribute attr) { return Native(attr).GetVariability() == SdfVariabilityUniform; }
+bool IsCustom(Attribute attr) { return Native(attr).IsCustom(); }
+bool IsCustom(Relationship rel) { return Native(rel).IsCustom(); }
+bool IsAuthored(Attribute attr) { return Native(attr).IsAuthored(); }
+bool IsAuthored(Relationship rel) { return Native(rel).IsAuthored(); }
+bool HasDefault(Attribute attr) { return Native(attr).HasAuthoredMetadata(SdfFieldKeys->Default); }
+bool HasSpline(Attribute attr) { return Native(attr).HasSpline(); }
+
+namespace {
+decltype(auto) Query(Attribute attr, auto fn) {
+    const auto &a = Native(attr);
+    auto &queries = attr.Owner->Handle->Queries;
+    if (!queries) return fn(a);
+    return fn(queries->try_emplace(a, a).first->second);
+}
+} // namespace
+bool HasTimeSamplesOrSpline(Attribute attr) {
+    return Query(attr, [](const auto &a) { return a.GetNumTimeSamples() != 0 || a.HasSpline(); });
+}
+std::vector<double> TimeSamples(Attribute attr) {
+    std::vector<double> times;
+    Query(attr, [&](const auto &a) { a.GetTimeSamples(&times); });
+    return times;
+}
+bool Brackets(Attribute attr, double time, double &lower, double &upper) {
+    bool has;
+    return Query(attr, [&](const auto &a) { return a.GetBracketingTimeSamples(time, &lower, &upper, &has); }) && has;
+}
+std::vector<std::string> Connections(Attribute attr) {
+    SdfPathVector paths;
+    Native(attr).GetConnections(&paths);
+    return Strings(paths);
+}
+std::vector<std::string> Targets(Relationship rel) {
+    SdfPathVector paths;
+    Native(rel).GetTargets(&paths);
+    return Strings(paths);
+}
+std::optional<std::string> AnchoredAssetPath(Attribute attr) {
+    const auto &a = Native(attr);
+    SdfAssetPath asset;
+    if (!a.Get(&asset) || asset.GetAssetPath().empty()) return {};
+    for (const auto &spec : a.GetPropertyStack())
+        if (spec->HasDefaultValue()) return SdfComputeAssetPathRelativeToLayer(spec->GetLayer(), asset.GetAssetPath());
+    return {};
+}
+
 bool HasPrefix(std::string_view path, std::string_view prefix) {
     if (prefix == "/") return path.starts_with('/');
     return path.starts_with(prefix) && (path.size() == prefix.size() || path[prefix.size()] == '/' || path[prefix.size()] == '.');
 }
-std::string PrimIdentifier(Prim prim) {
-    const auto path = Path(prim);
-    return path.substr(path.rfind('/') + 1u);
-}
-std::string DisplayName(Prim prim) {
-    if (auto name = MetadataToken(prim, "displayName")) return std::move(*name);
-    return PrimIdentifier(prim);
-}
-std::string TypeName(Prim prim) { return ReadString(usd_prim_type, prim.Owner->Handle.get(), prim.Index); }
-Specifier SpecifierOf(Prim prim) { return usd_prim_specifier(prim.Owner->Handle.get(), prim.Index); }
-bool IsActive(Prim prim) { return usd_prim_active(prim.Owner->Handle.get(), prim.Index); }
-std::optional<Prim> Prototype(Prim prim) { return Found<Prim>(prim.Owner, usd_prototype(prim.Owner->Handle.get(), prim.Index)); }
-std::string GeometrySource(const Stage &stage, std::string_view path) { return ReadString(usd_geometry_source, stage.Handle.get(), ToText(path)); }
-bool IsSchema(Prim prim, std::string_view schema) { return usd_is_schema(prim.Owner->Handle.get(), prim.Index, ToText(schema)); }
-bool HasApiSchema(Prim prim, std::string_view schema) { return usd_has_api_schema(prim.Owner->Handle.get(), prim.Index, ToText(schema)); }
-std::vector<std::string> ApiSchemas(Prim prim) { return ReadStrings(usd_api_schemas, prim.Owner->Handle.get(), prim.Index); }
-std::vector<std::string> PropertyNames(Prim prim) { return ReadStrings(usd_property_names, prim.Owner->Handle.get(), prim.Index); }
-std::optional<Attribute> AttributeOf(Prim prim, std::string_view name) { return Found<Attribute>(prim.Owner, usd_attribute(prim.Owner->Handle.get(), prim.Index, ToText(name))); }
-std::optional<Relationship> RelationshipOf(Prim prim, std::string_view name) { return Found<Relationship>(prim.Owner, usd_relationship(prim.Owner->Handle.get(), prim.Index, ToText(name))); }
-std::vector<std::string> VariantSets(Prim prim) { return ReadStrings(usd_variant_sets, prim.Owner->Handle.get(), prim.Index); }
-std::vector<std::string> Variants(Prim prim, std::string_view set) { return ReadStrings(usd_variants, prim.Owner->Handle.get(), prim.Index, ToText(set)); }
-std::optional<std::string> VariantSelection(Prim prim, std::string_view set) { return ReadOptionalString(usd_variant_selection, prim.Owner->Handle.get(), prim.Index, ToText(set)); }
+
 std::span<const Token> EffectiveOrder(std::span<const Token> ops) {
     for (size_t i = ops.size(); i > 0; --i)
         if (ops[i - 1].Text == "!resetXformStack!") return ops.subspan(i);
@@ -162,72 +282,436 @@ bool ComposesAsComponents(const Quatd &q) {
     const double imaginary = x * x + y * y + z * z;
     return std::abs(imaginary + q.Real * q.Real - 1) <= 1e-6 && std::abs(std::acos(std::clamp(q.Real, -1.0, 1.0)) - std::atan2(std::sqrt(imaginary), q.Real)) <= 5e-6;
 }
-std::optional<Matrix4d> LocalTransform(Prim prim, Time time) {
-    Matrix4d matrix;
-    if (!usd_local_transform(prim.Owner->Handle.get(), prim.Index, time.value_or(0), !time, matrix.Rows.data())) return {};
-    return matrix;
-}
-bool ResetsTransformStack(Prim prim) { return usd_resets_transform_stack(prim.Owner->Handle.get(), prim.Index); }
 
-std::vector<std::string> detail::MetadataKeys(const Stage *owner, UsdObjectKind kind, int32_t index) { return ReadStrings(usd_metadata_keys, owner->Handle.get(), kind, index); }
-std::optional<Value> detail::Metadata(const Stage *owner, UsdObjectKind kind, int32_t index, std::string_view key) { return ReadValue(usd_metadata, owner->Handle.get(), kind, index, ToText(key)); }
-std::string TypeName(Attribute attribute) { return ReadString(usd_attribute_type, attribute.Owner->Handle.get(), attribute.Index); }
-bool IsUniform(Attribute attribute) { return usd_attribute_uniform(attribute.Owner->Handle.get(), attribute.Index); }
-std::vector<double> TimeSamples(Attribute attribute) {
-    std::vector<double> times;
-    usd_time_samples(attribute.Owner->Handle.get(), attribute.Index, &times, [](void *context, const double *data, int64_t count) { static_cast<std::vector<double> *>(context)->assign(data, data + count); });
-    return times;
+namespace {
+bool Read(Attribute attr, Time time, VtValue &value) {
+    return Query(attr, [&](const auto &a) { return a.Get(&value, Code(time)); });
 }
-std::vector<std::string> Connections(Attribute attribute) { return ReadStrings(usd_connections, attribute.Owner->Handle.get(), attribute.Index); }
-std::optional<std::string> AnchoredAssetPath(Attribute attribute) { return ReadOptionalString(usd_anchored_asset, attribute.Owner->Handle.get(), attribute.Index); }
-std::vector<std::string> Targets(Relationship relationship) { return ReadStrings(usd_targets, relationship.Owner->Handle.get(), relationship.Index); }
 
-std::optional<Value> detail::GetText(Attribute attribute, Storage storage, bool is_array, Time time) {
-    return ReadValue(usd_get_text, attribute.Owner->Handle.get(), attribute.Index, storage, is_array, time.value_or(0), !time);
+#define USD_TEXT_TYPES(F)                \
+    F(Token, TfToken)                    \
+    F(String, std::string)               \
+    F(Asset, SdfAssetPath)               \
+    F(PathExpression, SdfPathExpression) \
+    F(TimeCode, SdfTimeCode)
+
+template<class T> Value Elements(Storage type, bool array, const T *data, size_t count) {
+    Value out{type, array};
+    if constexpr (std::is_same_v<T, SdfTimeCode>) {
+        out.Bytes.resize(count * sizeof(double));
+        for (size_t i = 0; i < count; ++i) {
+            const double t = data[i].GetValue();
+            std::memcpy(out.Bytes.data() + i * sizeof(t), &t, sizeof(t));
+        }
+    } else if constexpr (std::is_same_v<T, SdfAssetPath>) {
+        out.Texts.reserve(count);
+        out.Resolved.reserve(count);
+        for (const auto &asset : std::span(data, count)) {
+            out.Texts.push_back(asset.GetAuthoredPath());
+            out.Resolved.push_back(asset.GetResolvedPath());
+        }
+    } else if constexpr (std::is_same_v<T, TfToken>) out.Texts = Strings(std::span(data, count));
+    else if constexpr (std::is_same_v<T, std::string>) out.Texts.assign_range(std::span(data, count));
+    else if constexpr (std::is_same_v<T, SdfPathExpression>) {
+        for (const auto &expr : std::span(data, count)) out.Texts.push_back(expr.GetText());
+    } else out.Bytes.assign_range(std::as_bytes(std::span(data, count)));
+    return out;
 }
-std::optional<Value> GetValue(Attribute attribute, Time time) {
-    const auto type = TypeOf(attribute);
-    const auto size = size_t(UsdStorageSize(type.Type));
-    if (size == 0) return type.Type == UsdStorageUnsupported ? std::nullopt : detail::GetText(attribute, type.Type, type.IsArray, time);
-    Value value{.Type = type.Type, .IsArray = type.IsArray};
-    if (type.IsArray) {
-        UsdArrayView view;
-        if (!usd_get_array(attribute.Owner->Handle.get(), attribute.Index, type.Type, time.value_or(0), !time, &view)) return {};
-        const auto *bytes = static_cast<const std::byte *>(view.Data);
-        if (bytes) value.Bytes.assign(bytes, bytes + size_t(view.Count) * size);
-        usd_array_release(view.Holder);
-    } else {
-        value.Bytes.resize(size);
-        if (!usd_get_scalar(attribute.Owner->Handle.get(), attribute.Index, type.Type, time.value_or(0), !time, value.Bytes.data())) return {};
+
+std::optional<Value> Convert(const VtValue &value) {
+#define USD_CONVERT(tag, T)                                                                         \
+    if (value.IsHolding<T>()) return Elements(UsdStorage##tag, false, &value.UncheckedGet<T>(), 1); \
+    if (value.IsHolding<VtArray<T>>()) {                                                            \
+        const auto &a = value.UncheckedGet<VtArray<T>>();                                           \
+        return Elements(UsdStorage##tag, true, a.cdata(), a.size());                                \
     }
-    return value;
-}
-
-bool ValuesEqual(Attribute a, Attribute b, Time time) {
-    const auto type = TypeOf(a);
-    const auto size = size_t(UsdStorageSize(type.Type));
-    if (!type.IsArray || !size) return GetValue(a, time) == GetValue(b, time);
-    const auto read = [&](Attribute attribute) {
-        UsdArrayView view{};
-        if (!usd_get_array(attribute.Owner->Handle.get(), attribute.Index, type.Type, time.value_or(0), !time, &view)) return UsdArrayView{};
-        return view;
+    USD_TEXT_TYPES(USD_CONVERT)
+#define USD_FLAT(tag, name, crate, element, scalar, count, T) USD_CONVERT(tag, T)
+    USD_STORAGE_TYPES(USD_FLAT, USD_SKIP_STORAGE)
+#undef USD_FLAT
+#undef USD_CONVERT
+    if (value.IsHolding<TfTokenVector>()) return Value{.Type = UsdStorageTokenList, .IsArray = true, .Texts = Strings(value.UncheckedGet<TfTokenVector>())};
+    if (value.IsHolding<SdfInt64ListOp>()) {
+        auto items = value.UncheckedGet<SdfInt64ListOp>().GetAppliedItems();
+        return Elements(UsdStorageInt64, true, items.data(), items.size());
+    }
+    if (!value.IsHolding<VtDictionary>()) return {};
+    Value out{.Type = UsdStorageDictionary};
+    auto visit = [&](auto &&self, const VtDictionary &dict, const std::string &prefix) -> void {
+        for (const auto &[key, item] : dict) {
+            auto path = prefix + key;
+            if (item.IsHolding<VtDictionary>()) self(self, item.UncheckedGet<VtDictionary>(), path + ":");
+            else out.Entries.emplace(std::move(path), Convert(item).value_or(Value{}));
+        }
     };
-    const auto x = read(a), y = read(b);
-    const std::unique_ptr<void, Releaser<usd_array_release>> hold_x{x.Holder}, hold_y{y.Holder};
-    if (bool(x.Holder) != bool(y.Holder) || x.Count != y.Count) return false;
-    return x.Data == y.Data || (x.Data && y.Data && std::memcmp(x.Data, y.Data, size * size_t(x.Count)) == 0);
+    visit(visit, value.UncheckedGet<VtDictionary>(), "");
+    return out;
+}
+} // namespace
+
+ValueType TypeOf(Attribute attr) {
+    const auto type = Native(attr).GetTypeName();
+    const auto &value = type.GetScalarType().GetDefaultValue();
+#define USD_TYPE(tag, T) \
+    if (value.IsHolding<T>()) return {UsdStorage##tag, type.IsArray()};
+#define USD_FLAT(tag, name, crate, element, scalar, count, T) USD_TYPE(tag, T)
+    USD_STORAGE_TYPES(USD_FLAT, USD_SKIP_STORAGE)
+    USD_TEXT_TYPES(USD_TYPE)
+#undef USD_FLAT
+#undef USD_TYPE
+#undef USD_TEXT_TYPES
+    return {};
 }
 
-bool SetVariantSelection(Prim prim, std::string_view set, std::string_view variant, std::span<const Token> blocked) {
-    const auto names = blocked | std::views::transform([](const Token &name) { return ToText(name.Text); }) | std::ranges::to<std::vector>();
-    return usd_set_variant_selection(prim.Owner->Handle.get(), prim.Index, ToText(set), ToText(variant), names.data(), int32_t(names.size()));
+bool detail::ReadScalar(Attribute attr, Storage type, Time time, void *out) {
+    VtValue value;
+    if (!Read(attr, time, value)) return false;
+    switch (type) {
+#define USD_SCALAR(tag, name, crate, element, scalar, count, T)                        \
+    case UsdStorage##tag: {                                                            \
+        static_assert(sizeof(T) == sizeof(element) && alignof(T) >= alignof(element)); \
+        if (!value.IsHolding<T>()) return false;                                       \
+        std::memcpy(out, &value.UncheckedGet<T>(), sizeof(T));                         \
+        return true;                                                                   \
+    }
+        USD_STORAGE_TYPES(USD_SCALAR, USD_SKIP_STORAGE)
+#undef USD_SCALAR
+        default: return false;
+    }
 }
+
+std::shared_ptr<const void> detail::ReadArray(Attribute attr, Storage type, Time time, size_t &count) {
+    VtValue value;
+    if (!Read(attr, time, value)) return {};
+    switch (type) {
+#define USD_ARRAY(tag, name, crate, element, scalar, width, T)    \
+    case UsdStorage##tag: {                                       \
+        if (!value.IsHolding<VtArray<T>>()) return {};            \
+        auto owner = std::make_shared<VtValue>(std::move(value)); \
+        const auto &array = owner->UncheckedGet<VtArray<T>>();    \
+        count = array.size();                                     \
+        return {std::move(owner), array.cdata()};                 \
+    }
+        USD_STORAGE_TYPES(USD_ARRAY, USD_SKIP_STORAGE)
+#undef USD_ARRAY
+        default: return {};
+    }
+}
+std::optional<Value> GetValue(Attribute attr, Time time) {
+    VtValue value;
+    if (!Read(attr, time, value) || value.GetTypeid() != Native(attr).GetTypeName().GetType().GetTypeid()) return {};
+    return Convert(value);
+}
+std::optional<Value> detail::ReadText(Attribute attr, Storage type, bool array, Time time) {
+    const auto declared = TypeOf(attr);
+    if (declared.Type != type || declared.IsArray != array) return {};
+    return GetValue(attr, time);
+}
+bool ValuesEqual(Attribute a, Attribute b, Time time) {
+    VtValue x, y;
+    const bool left = Read(a, time, x), right = Read(b, time, y);
+    return left == right && (!left || x == y);
+}
+std::map<std::string, Value> detail::AuthoredMetadata(const Stage *owner, UsdObjectKind kind, int32_t index, std::span<const std::string_view> excluded) {
+    std::map<std::string, Value> result;
+    for (const auto &[key, value] : Native(*owner, kind, index).GetAllAuthoredMetadata()) {
+        if (!std::ranges::contains(excluded, key.GetString())) result.emplace(key.GetString(), Convert(value).value_or(Value{}));
+    }
+    return result;
+}
+std::optional<Value> detail::Metadata(const Stage *owner, UsdObjectKind kind, int32_t index, std::string_view field) {
+    const auto &obj = Native(*owner, kind, index);
+    auto key = Name(field);
+    if (!obj.HasAuthoredMetadata(key)) return {};
+    // GetMetadata merges schema defaults into dictionaries. Preserve only authored entries.
+    if (key == SdfFieldKeys->CustomData || key == SdfFieldKeys->AssetInfo) {
+        const auto all = obj.GetAllAuthoredMetadata();
+        const auto it = all.find(key);
+        return it == all.end() ? std::nullopt : Convert(it->second);
+    }
+    VtValue value;
+    return obj.GetMetadata(key, &value) ? Convert(value) : std::nullopt;
+}
+
+std::optional<PackageMember> detail::OpenPackageMember(const std::string &path) {
+    if (!ArIsPackageRelativePath(path)) return {};
+    const auto asset = ArGetResolver().OpenAsset(ArResolvedPath(path));
+    if (!asset) return {};
+    auto buffer = asset->GetBuffer();
+    if (!buffer) return {};
+    return PackageMember{buffer, std::as_bytes(std::span{buffer.get(), asset->GetSize()})};
+}
+
+struct CollectionQuery {
+    UsdCollectionMembershipQuery Query;
+};
+Membership MembershipOf(Prim prim, std::string_view name, CollectionRules *rules) {
+    auto membership = std::make_shared<CollectionQuery>();
+    const UsdCollectionAPI collection(Native(prim), Name(name));
+    auto &query = membership->Query;
+    collection.ComputeMembershipQuery(&query);
+    if (rules) {
+        rules->ExplicitOnly = query.GetTopExpansionRule() == UsdTokens->explicitOnly;
+        for (const auto &[path, _] : query.GetAsPathExpansionRuleMap()) rules->Paths.insert(path.GetString());
+        SdfPathExpression expr;
+        if (!query.UsesPathExpansionRuleMap() && query.HasExpression() && collection.GetMembershipExpressionAttr().Get(&expr)) rules->Expression = expr.GetText();
+    }
+    return membership;
+}
+bool Includes(const Membership &membership, const std::string &path) { return membership->Query.IsPathIncluded(SdfPath(path)); }
+
+namespace {
+UsdShadeMaterial ResolveMaterial(Prim prim, MaterialPurpose purpose, UsdRelationship *winner = nullptr) {
+    auto &cache = prim.Owner->Handle->Bindings;
+    if (!cache) cache = std::make_unique<BindingCaches>();
+    static const TfToken purposes[]{UsdShadeTokens->allPurpose, UsdShadeTokens->full, UsdShadeTokens->preview, TfToken("physics")};
+    const auto i = uint8_t(purpose);
+    return UsdShadeMaterialBindingAPI(Native(prim)).ComputeBoundMaterial(&cache->Bindings[i], &cache->Collections, purposes[i], winner);
+}
+
+// Variant edits can remove the target while leaving bindings on its ancestors.
+std::optional<Prim> BindingSite(const Stage &stage, std::string_view path) {
+    for (SdfPath at{std::string(path)}; at.IsPrimPath(); at = at.GetParentPath())
+        if (auto prim = stage.Handle->Source->GetPrimAtPath(at)) return Append<Prim>(stage, stage.Handle->Prims, prim);
+    return {};
+}
+
+bool AuthoredEmpty(const UsdPrim &prim, MaterialPurpose purpose) {
+    const auto name = Name(MaterialRelationships[uint8_t(purpose)]);
+    for (auto p = prim; !p.IsPseudoRoot(); p = p.GetParent()) {
+        if (auto rel = p.GetRelationship(name)) {
+            SdfPathVector targets;
+            rel.GetTargets(&targets);
+            if (targets.empty() && rel.IsAuthored()) return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+std::optional<Prim> BoundMaterial(Prim prim, MaterialPurpose purpose) {
+    auto material = ResolveMaterial(prim, purpose);
+    return material ? Append<Prim>(*prim.Owner, prim.Owner->Handle->Prims, material.GetPrim()) : std::nullopt;
+}
+std::optional<Prim> BoundMaterial(const Stage &stage, std::string_view path, MaterialPurpose purpose) {
+    const auto prim = BindingSite(stage, path);
+    return prim ? BoundMaterial(*prim, purpose) : std::nullopt;
+}
+ShadingOpinions MaterialOpinions(Prim prim) {
+    ShadingOpinions result;
+    UsdRelationship all;
+    for (const auto purpose : ShadingPurposes) {
+        auto &opinion = result[uint8_t(purpose)];
+        UsdRelationship winner;
+        const auto material = ResolveMaterial(prim, purpose, &winner);
+        // A fallback must not become an authored full or preview binding on export.
+        if (material && winner != all) opinion = material.GetPath().GetString();
+        else if (AuthoredEmpty(Native(prim), purpose)) opinion.emplace();
+        if (purpose == MaterialPurpose::All) all = winner;
+    }
+    return result;
+}
+ShadingOpinions MaterialOpinions(const Stage &stage, std::string_view path) {
+    const auto prim = BindingSite(stage, path);
+    return prim ? MaterialOpinions(*prim) : ShadingOpinions{};
+}
+
+InputSource SourceOf(Prim prim, std::string_view property) {
+    const auto attr = Native(prim).GetAttribute(Name(property));
+    if (!attr) return {};
+    const bool shader_only = property.starts_with("outputs:");
+    // Read the first hop as an attribute so mesheditor: ports can share the same traversal.
+    for (const auto &source : UsdShadeConnectableAPI::GetConnectedSources(attr)) {
+        UsdShadeAttributeVector values;
+        if (source.sourceType == UsdShadeAttributeType::Output) {
+            auto output = source.source.GetOutput(source.sourceName);
+            if (source.source.IsContainer()) values = UsdShadeUtils::GetValueProducingAttributes(output, shader_only);
+            else values.push_back(output.GetAttr());
+        } else if (source.source.IsContainer()) {
+            values = UsdShadeUtils::GetValueProducingAttributes(source.source.GetInput(source.sourceName), shader_only);
+        }
+        if (values.empty()) continue;
+        const auto &value = values.front();
+        const auto owner = value.GetPrim() == Native(prim) ? prim : *Append<Prim>(*prim.Owner, prim.Owner->Handle->Prims, value.GetPrim());
+        Property result{owner, value.GetName().GetString()};
+        if (UsdShadeOutput::IsOutput(value)) return ShaderOutput{std::move(result)};
+        return result;
+    }
+    if (!shader_only && attr.HasAuthoredValue()) return Property{prim, std::string{property}};
+    return {};
+}
+
+std::string ColorSpaceOf(Attribute attribute) {
+    const auto &attr = Native(attribute);
+    if (auto space = attr.GetColorSpace(); !space.IsEmpty()) return space.GetString();
+    // ComputeColorSpaceName discards inherited names such as sRGB and acescg that MaterialX understands.
+    for (auto p = attr.GetPrim(); p; p = p.GetParent()) {
+        TfToken space;
+        if (p.HasAPI<UsdColorSpaceAPI>() && UsdColorSpaceAPI(p).GetColorSpaceNameAttr().Get(&space) && !space.IsEmpty()) return space.GetString();
+    }
+    return {};
+}
+
+std::vector<std::string> VariantSets(Prim prim) { return Native(prim).GetVariantSets().GetNames(); }
+std::vector<std::string> Variants(Prim prim, std::string_view set) { return Native(prim).GetVariantSet(std::string(set)).GetVariantNames(); }
+std::optional<std::string> VariantSelection(Prim prim, std::string_view set) {
+    auto selection = Native(prim).GetVariantSet(std::string(set)).GetVariantSelection();
+    if (selection.empty()) return {};
+    return selection;
+}
+bool SetVariantSelection(Prim prim, std::string_view set, std::string_view variant, std::span<const Token> blocked) {
+    auto &stage = *prim.Owner->Handle;
+    auto layer = stage.Source->GetRootLayer();
+    const auto path = Native(prim).GetPath();
+    SdfVariantSelectionMap choices;
+    for (auto &item : blocked) choices[item.Text] = "";
+    if (!set.empty()) choices[std::string(set)] = variant;
+    stage.Invalidate();
+    SdfChangeBlock change;
+    if (!SdfCreatePrimInLayer(layer, path)) return false;
+    if (choices.empty()) layer->EraseField(path, SdfFieldKeys->VariantSelection);
+    else layer->SetField(path, SdfFieldKeys->VariantSelection, choices);
+    return true;
+}
+
+namespace {
+SdfReferenceVector References(const SdfLayerHandle &layer, const SdfPath &path) {
+    SdfReferenceListOp op;
+    layer->HasField(path, SdfFieldKeys->References, &op);
+    return op.GetAppliedItems();
+}
+} // namespace
 
 std::optional<std::string> VariantReference(const Stage &stage, std::string_view owner, std::string_view set, std::string_view variant) {
-    return ReadOptionalString(usd_variant_reference, stage.Handle.get(), ToText(owner), ToText(set), ToText(variant));
+    auto path = SdfPath(std::string(owner)).AppendVariantSelection(std::string(set), std::string(variant));
+    const auto single = [](const auto &items) { return items.size() == 1 && items.front().IsInternal() && !items.front().GetPrimPath().IsEmpty(); };
+    for (const auto &layer : stage.Handle->Source->GetLayerStack(false)) {
+        auto refs = References(layer, path);
+        if (refs.empty()) continue;
+        if (!single(refs)) return {};
+        auto &source = refs.front().GetPrimPath();
+        auto child = References(layer, source.AppendChild(Name(set)));
+        return (single(child) ? child.front().GetPrimPath() : source).GetString();
+    }
+    return {};
 }
 
 std::optional<std::string> AuthoredVariantTarget(const Stage &stage, std::string_view owner, std::string_view set, std::string_view variant, std::string_view target, std::string_view relationship) {
-    return ReadOptionalString(usd_authored_variant_target, stage.Handle.get(), ToText(owner), ToText(set), ToText(variant), ToText(target), ToText(relationship));
+    const SdfPath root{std::string(owner)}, prim{std::string(target)};
+    if (!prim.HasPrefix(root)) return {};
+    auto branch = root.AppendVariantSelection(std::string(set), std::string(variant));
+    auto property = prim.ReplacePrefix(root, branch).AppendProperty(Name(relationship));
+    for (const auto &layer : stage.Handle->Source->GetLayerStack(false)) {
+        SdfPathListOp op;
+        if (!layer->HasField(property, SdfFieldKeys->TargetPaths, &op)) continue;
+        auto paths = op.GetAppliedItems();
+        if (paths.size() > 1) return {};
+        return paths.empty() ? std::string{} : paths.front().MakeAbsolutePath(prim).GetString();
+    }
+    return {};
+}
+
+void BeginSample(const Stage &stage, bool held) {
+    auto &data = *stage.Handle;
+    data.ClearHandles();
+    data.Source->SetInterpolationType(held ? UsdInterpolationTypeHeld : UsdInterpolationTypeLinear);
+    if (!data.Queries) data.Queries.emplace();
+}
+bool Reload(Stage &stage) {
+    auto &data = *stage.Handle;
+    data.ClearHandles();
+    data.Invalidate();
+    TfErrorMark errors;
+    data.Source->Reload();
+    return errors.IsClean() && ValidRates(data.Source);
+}
+std::set<std::string> CacheLayers(const Stage &stage) {
+    auto &source = stage.Handle->Source;
+    std::set<std::string> files;
+    auto add = [&](const std::string &path) {
+        if (!path.empty()) files.insert(ArSplitPackageRelativePathOuter(path).first);
+    };
+    for (const auto &layer : source->GetUsedLayers()) add(layer->GetRealPath());
+    // Include unopened clips and template expansions in the revision before sampling.
+    auto visit = [&](const UsdPrim &root) {
+        for (auto prim : UsdPrimRange::AllPrims(root)) {
+            if (!prim.HasAuthoredMetadata(UsdTokens->clips)) continue;
+            UsdClipsAPI api(prim);
+            VtDictionary sets;
+            api.GetClips(&sets);
+            for (const auto &[name, _] : sets) {
+                for (const auto &asset : api.ComputeClipAssetPaths(name)) add(asset.GetResolvedPath());
+                SdfAssetPath manifest;
+                if (api.GetClipManifestAssetPath(&manifest, name)) add(manifest.GetResolvedPath());
+            }
+        }
+    };
+    visit(source->GetPseudoRoot());
+    for (const auto &prototype : source->GetPrototypes()) visit(prototype);
+    return files;
+}
+
+// Share geometry only through unretimed references. The caller verifies the composed attributes before sharing.
+std::string GeometrySource(const Stage &stage, std::string_view path) {
+    auto &data = *stage.Handle;
+    const auto &source = data.Source;
+    const SdfPath placement{std::string(path)};
+    const auto prim = source->GetPrimAtPath(placement);
+    if (!prim) return {};
+    const auto root = source->GetRootLayer();
+    const auto layers = [&](const SdfLayerHandle &layer) -> const SdfLayerHandleVector & {
+        auto [it, added] = data.Layers.try_emplace(layer);
+        auto &list = it->second;
+        const auto visit = [&](auto &&self, const SdfLayerHandle &sub) -> void {
+            if (!sub || std::ranges::contains(list, sub) || source->IsLayerMuted(sub->GetIdentifier())) return;
+            list.push_back(sub);
+            for (const std::string &file : sub->GetSubLayerPaths()) self(self, SdfLayer::FindRelativeToLayer(sub, file));
+        };
+        if (added) visit(visit, layer);
+        return list;
+    };
+    const auto refs = [&](const SdfLayerHandle &layer, const SdfPath &at, bool local) -> const SdfReferenceVector & {
+        auto [it, added] = data.References.try_emplace(Site{layer, at});
+        auto &list = it->second;
+        if (!added) return list;
+        list = References(layer, at);
+        if (local)
+            if (auto owner = source->GetPrimAtPath(at)) {
+                for (auto &set : owner.GetVariantSets().GetNames()) {
+                    const auto choice = owner.GetVariantSet(set).GetVariantSelection();
+                    if (!choice.empty()) list.append_range(References(layer, at.AppendVariantSelection(set, choice)));
+                }
+            }
+        std::erase_if(list, [](const auto &ref) { return !ref.GetLayerOffset().IsIdentity(); });
+        return list;
+    };
+    const auto next = [&](const Site &site) -> Site {
+        const auto &[stack, src] = site;
+        for (auto at = src; at.IsPrimPath(); at = at.GetParentPath()) {
+            for (const auto &layer : layers(stack)) {
+                for (const auto &ref : refs(layer, at, stack == root)) {
+                    auto child = ref.IsInternal() ? stack : SdfLayer::FindRelativeToLayer(layer, ref.GetAssetPath());
+                    if (!child) continue;
+                    const auto dest = ref.GetPrimPath().IsEmpty() ? child->GetDefaultPrimAsPath() : ref.GetPrimPath();
+                    if (!dest.IsAbsolutePath()) continue;
+                    const auto target = src.ReplacePrefix(at, dest);
+                    if (child == root) {
+                        if (auto p = source->GetPrimAtPath(target); p && p.GetTypeName() == prim.GetTypeName()) return {child, target};
+                    } else if (std::ranges::any_of(layers(child), [&](const auto &l) { return l->HasSpec(target); })) return {child, target};
+                }
+            }
+        }
+        return site;
+    };
+    Site site{root, placement};
+    std::set<Site> seen{site};
+    while (true) {
+        auto dest = next(site);
+        if (!seen.insert(dest).second) break;
+        site = std::move(dest);
+    }
+    const auto &[layer, target] = site;
+    if (layer != root) return layer->GetIdentifier() + ":" + target.GetString();
+    return target == placement ? std::string{} : target.GetString();
 }
 } // namespace usd

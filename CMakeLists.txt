@@ -1,9 +1,7 @@
 cmake_minimum_required(VERSION 4.4)
 
 include(lib/FastFEM/cmake/Compiler.cmake)
-# Each Swift compile runs on one thread.
-set(CMAKE_Swift_NUM_THREADS 1)
-project(MeshEditor LANGUAGES C CXX OBJCXX Swift)
+project(MeshEditor LANGUAGES C CXX OBJCXX)
 
 if(NOT APPLE)
     message(FATAL_ERROR "MeshEditor targets macOS on Apple Silicon.")

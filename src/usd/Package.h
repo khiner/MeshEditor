@@ -3,15 +3,11 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <string_view>
+#include <string>
 
 namespace usd {
 struct PackageMember {
-    struct Unmap {
-        size_t Size;
-        void operator()(void *) const;
-    };
-    std::unique_ptr<void, Unmap> Mapping;
+    std::shared_ptr<const char> Mapping;
     std::span<const std::byte> Bytes;
 };
 
@@ -23,6 +19,12 @@ inline std::string_view InnermostPath(std::string_view resolved_path) {
     return inner.substr(0, inner.find(']'));
 }
 
-// Map nested package paths like `<package>.usdz[inner/path]` unless missing, compressed or ZIP64.
-std::optional<PackageMember> MapPackageMember(std::string_view resolved_path);
+namespace detail {
+std::optional<PackageMember> OpenPackageMember(const std::string &path);
+} // namespace detail
+
+// Avoid initializing OpenUSD for ordinary files.
+inline std::optional<PackageMember> MapPackageMember(const std::string &path) {
+    return path.ends_with(']') ? detail::OpenPackageMember(path) : std::nullopt;
+}
 } // namespace usd

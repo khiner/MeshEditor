@@ -43,15 +43,10 @@ mesheditor_library(mesheditor_support src/File.cpp src/Paths.cpp src/Compress.cp
 target_include_directories(mesheditor_support SYSTEM PRIVATE lib/basis_universal/zstd)
 target_link_libraries(mesheditor_support PRIVATE basisu_transcoder)
 
-# C++ calls Stage.swift through StageApi.h.
-# The first call loads the dylib, USDKit and the Swift runtime.
-add_library(MeshEditorUsdSwift SHARED src/usd/Stage.swift src/usd/ArrayEdits.swift)
-target_compile_options(MeshEditorUsdSwift PRIVATE -O -parse-as-library -disable-bridging-pch -import-objc-header "${CMAKE_SOURCE_DIR}/src/usd/StageApi.h")
-set_target_properties(MeshEditorUsdSwift PROPERTIES Swift_LANGUAGE_VERSION 5)
-mesheditor_library(MeshEditorUsd src/usd/Layer.cpp src/usd/LayerUsda.cpp src/usd/LayerUsdc.cpp src/usd/LayerUsdz.cpp src/usd/Stage.cpp src/usd/Package.cpp src/usd/Geom.cpp src/usd/Scene.cpp src/usd/Animation.cpp src/usd/Skel.cpp src/usd/Kept.cpp src/usd/Physics.cpp src/usd/Audio.cpp src/usd/Variants.cpp)
-add_dependencies(MeshEditorUsd MeshEditorUsdSwift)
+mesheditor_library(MeshEditorUsd src/usd/Layer.cpp src/usd/LayerUsda.cpp src/usd/LayerUsdc.cpp src/usd/LayerUsdz.cpp src/usd/Geom.cpp src/usd/Scene.cpp src/usd/Animation.cpp src/usd/Skel.cpp src/usd/Kept.cpp src/usd/Physics.cpp src/usd/Audio.cpp src/usd/Variants.cpp)
+add_dependencies(MeshEditorUsd usd_m)
 target_link_libraries(MeshEditorUsd PRIVATE mesheditor_support compression MeshEditorMaterialX)
-target_link_options(MeshEditorUsd INTERFACE "LINKER:-delay_library,$<TARGET_FILE:MeshEditorUsdSwift>" "LINKER:-rpath,$<TARGET_FILE_DIR:MeshEditorUsdSwift>")
+target_link_options(MeshEditorUsd INTERFACE "LINKER:-delay_library,$<TARGET_FILE:usd_m>" "LINKER:-rpath,@executable_path" "LINKER:-rpath,@executable_path/..")
 
 mesheditor_library(MeshEditorMaterialX
     src/materialx/Flatten.cpp

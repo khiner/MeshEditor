@@ -79,3 +79,9 @@
 [submodule "external/usd-museum"]
 	path = external/usd-museum
 	url = https://github.com/beersandrew/usd-museum
+[submodule "lib/openusd"]
+	path = lib/openusd
+	url = https://github.com/PixarAnimationStudios/OpenUSD.git
+[submodule "lib/oneTBB"]
+	path = lib/oneTBB
+	url = https://github.com/uxlfoundation/oneTBB.git

@@ -147,7 +147,9 @@ glTF cannot represent a hidden parent with visible descendants, so export drops 
 ## USD
 
 MeshEditor loads and saves USD stages (`.usd`, `.usda`, `.usdc`, `.usdz`).
-It reads them with [USDKit](https://developer.apple.com/documentation/usdkit), Apple's interface to the OpenUSD library in macOS, and writes them with its own layer writer.
+It reads them with a private build of [OpenUSD](https://github.com/PixarAnimationStudios/OpenUSD) and writes them with its own layer writer.
+The build places the reader, oneTBB and the `usd/` schema directory beside the executable.
+The reader initializes on the first USD call.
 
 | Schema | Loads as |
 | - | - |
@@ -201,7 +203,7 @@ The manual covers the rest:
 - macOS Core Audio: HAL output and native audio-file I/O
 - [FastFEM](https://github.com/khiner/FastFEM): tetrahedralization, finite-element assembly, and modal eigensolves
 - [fastgltf](https://github.com/spnda/fastgltf): glTF 2.0 scene loading
-- [USDKit](https://developer.apple.com/documentation/usdkit) and the OpenUSD library in macOS: USD stage reading
+- [OpenUSD](https://github.com/PixarAnimationStudios/OpenUSD) and [oneTBB](https://github.com/uxlfoundation/oneTBB) for USD stage reading
 - [MaterialX](https://github.com/AcademySoftwareFoundation/MaterialX): the standard node definition libraries, loaded by MeshEditor's own reader (the MaterialX shader generator is a test-only reference)
 - [meshoptimizer](https://github.com/zeux/meshoptimizer): cluster LOD builds and `EXT_meshopt_compression` decoding
 - [RigidBodyPhysics](https://github.com/khiner/RigidBodyPhysics): rigid body physics
@@ -257,6 +259,10 @@ An object without recordings still loads its mesh, microphone positions, and imp
 - `MeshEditorAudioTest`, `MeshEditorPhysicsTest`, `MeshEditorUsdTest`, `MeshEditorMaterialXTest`
 - `MeshEditorMslCompileTest`, `MeshEditorTransparencyTest`, `MeshEditorPipelineCacheTest`
 - `MeshEditorProjectBench`, `MeshEditorEditBench`
+
+`MeshEditorUsdTest` compares imports against independent OpenUSD Python dumps.
+Set `MESHEDITOR_USD_ORACLE` to Blender's macOS library directory if it is outside `../blender/lib/macos_arm64`.
+This test target installs the matching `usd-core` wheel under the build directory and uses Blender's OpenUSD for stages that need its MaterialX plug-in.
 
 ### Render corpus
 

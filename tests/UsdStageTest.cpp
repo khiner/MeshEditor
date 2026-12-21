@@ -35,7 +35,7 @@ const std::filesystem::path SourceDir{MESHEDITOR_SOURCE_DIR};
 const std::filesystem::path OracleDir{MESHEDITOR_USD_ORACLE_DIR};
 
 // Skip metadata printed separately or represented by composition results.
-const std::set<std::string, std::less<>> PrimFields{
+constexpr std::string_view PrimFields[]{
     "specifier",
     "typeName",
     "apiSchemas",
@@ -50,7 +50,7 @@ const std::set<std::string, std::less<>> PrimFields{
     "subLayers",
     "subLayerOffsets",
 };
-const std::set<std::string, std::less<>> PropertyFields{"typeName", "custom", "variability", "default", "timeSamples", "connectionPaths", "targetPaths", "spline"};
+constexpr std::string_view PropertyFields[]{"typeName", "custom", "variability", "default", "timeSamples", "connectionPaths", "targetPaths", "spline"};
 // Print only the ends of arrays longer than FullCount.
 constexpr size_t FullCount{16}, EndCount{3};
 // Summarize longer sequences by count, hash and endpoint samples.
@@ -190,16 +190,14 @@ struct Dumper {
     }
 
     void Metadata(std::string_view indent, const auto &object, const auto &excluded) {
-        for (const auto &key : usd::MetadataKeys(object)) {
-            if (excluded.contains(key)) continue;
-            const auto value = usd::Metadata(object, key);
-            if (!value) {
+        for (const auto &[key, value] : usd::AuthoredMetadata(object, excluded)) {
+            if (value.Type == UsdStorageUnsupported) {
                 Line(std::format("{}meta {} = ?", indent, key));
-            } else if (value->Type == UsdStorageDictionary) {
-                if (value->Entries.empty()) Line(std::format("{}meta {} = {{}}", indent, key));
-                for (const auto &[path, entry] : value->Entries) Line(std::format("{}meta {}:{} = {}", indent, key, path, Loose(entry)));
+            } else if (value.Type == UsdStorageDictionary) {
+                if (value.Entries.empty()) Line(std::format("{}meta {} = {{}}", indent, key));
+                for (const auto &[path, entry] : value.Entries) Line(std::format("{}meta {}:{} = {}", indent, key, path, Loose(entry)));
             } else {
-                Line(std::format("{}meta {} = {}", indent, key, Loose(*value)));
+                Line(std::format("{}meta {} = {}", indent, key, Loose(value)));
             }
         }
     }
@@ -251,7 +249,7 @@ struct Dumper {
 
     void ComputedLines(usd::Prim prim) {
         if (usd::IsSchema(prim, "Gprim") || usd::IsSchema(prim, "GeomSubset")) {
-            const auto bound = usd::BoundMaterial(Chain, usd::MaterialPurpose::Full);
+            const auto bound = usd::BoundMaterial(prim, usd::MaterialPurpose::Full);
             Line(std::format("~ material full {}", bound ? MapPath(usd::Path(*bound)) : "-"));
         }
         if (usd::IsSchema(prim, "Gprim")) {
@@ -340,23 +338,25 @@ std::vector<std::string_view> Split(std::string_view text, char separator) {
 std::string WithoutComputed(std::string_view text) {
     std::string out;
     for (const auto view : Split(text, '\n')) {
-        if (!view.empty() && !view.starts_with('~')) (out += view) += '\n';
+        if (view.empty() || view.starts_with('~')) continue;
+        // The MaterialX reference build predates these three UsdMedia schema properties.
+        if (view.starts_with("  attr authorship:") && view.ends_with("authored=0") &&
+            (view.contains(":contact ") || view.contains(":copyrightOwner ") || view.contains(":instanceID "))) continue;
+        (out += view) += '\n';
     }
     return out;
 }
 
-// Append computed fields after each prim and omit lines for types defined only by USDKit.
+// Append computed fields after each prim.
 std::vector<std::string> SchemaLines(std::string_view dump) {
     constexpr std::array Computed{"~ material ", "~ primvar ", "~ skeleton ", "~ skinned "};
     std::vector<std::string> lines;
     std::string_view prim, attribute;
-    bool kit_only{false};
     // Unreadable primvars can be blocked or have an unexpected type.
     std::vector<std::string_view> unread;
     for (const auto line : Split(dump, '\n')) {
         if (line.starts_with("prim ")) {
             prim = line;
-            kit_only = line.contains(" Preliminary_");
             unread.clear();
         } else if (line.starts_with("  attr primvars:")) {
             attribute = line.substr(16, line.find(' ', 16u) - 16u);
@@ -365,7 +365,7 @@ std::vector<std::string> SchemaLines(std::string_view dump) {
             std::erase(unread, attribute);
         } else if (line.starts_with("~ primvar ") && std::ranges::contains(unread, line.substr(10, line.find(' ', 10u) - 10u))) {
             continue;
-        } else if (!kit_only && std::ranges::any_of(Computed, [&](std::string_view prefix) { return line.starts_with(prefix); })) {
+        } else if (std::ranges::any_of(Computed, [&](std::string_view prefix) { return line.starts_with(prefix); })) {
             lines.push_back(std::format("{}\n  {}", prim, line));
         }
     }
@@ -425,7 +425,7 @@ std::vector<std::string> StageShading(const usd::Stage &stage) {
 }
 
 // Compare dumps for ok and require an open failure for unopened.
-// Skip excluded stages and failed or crashed dumps without a reference.
+// Skip aggregate scenes. Exercise the importer even if the reference process crashed.
 struct Entry {
     std::string Path, Status;
 };
@@ -443,55 +443,6 @@ std::vector<Entry> Manifest() {
     }
     std::ranges::sort(entries, {}, &Entry::Path);
     return entries;
-}
-
-// Negative time rates have different layer time mappings.
-constexpr std::array<std::string_view, 1> VersionSkippedStages{
-    "external/usd-assets/test_assets/foundation/stage_configuration/timeCodesPerSecond/timeCodesPerSecond_-1.usda",
-};
-// Prim types only the oracle's schemas define.
-const std::set<std::string, std::less<>> OracleOnlyTypes{"IrFkController", "IrSwitchController"};
-
-// Omit version-specific unauthored properties, USDKit schema flags for custom and variability, and USDKit-generated MaterialX stage metadata.
-std::vector<std::string> Comparable(std::string_view dump, bool materialx) {
-    std::vector<std::string> lines;
-    std::string type;
-    bool skipping{false}, in_prims{false};
-    for (const auto view : Split(dump, '\n')) {
-        std::string line{view};
-        if (line.starts_with("prim ")) {
-            in_prims = true;
-            const auto type_start = line.find(' ', 5) + 1;
-            type = line.substr(type_start, line.find(' ', type_start) - type_start);
-        }
-        if (line.starts_with("  attr ") || line.starts_with("  rel ")) {
-            const auto name_start = line.find(' ', 2) + 1;
-            const std::string_view name{line.data() + name_start, line.find(' ', name_start) - name_start};
-            const bool unauthored = line.ends_with("authored=0");
-            // Schema properties only USDKit's schemas define.
-            const bool kit_only = type.starts_with("Preliminary_") || name.starts_with("preliminary:");
-            // Schema properties only the oracle's schemas define.
-            const bool oracle_only = name == "model:cardVisibility" || (name.starts_with("collection:") && name.ends_with(":mode") && std::ranges::count(name, ':') == 2);
-            skipping = OracleOnlyTypes.contains(type) || (unauthored && (oracle_only || kit_only));
-            if (kit_only) {
-                for (const auto *flag : {" uniform", " varying"}) {
-                    if (const auto at = line.find(std::string{flag} + " custom="); at != std::string::npos) line.erase(at, std::string_view{flag}.size());
-                }
-                line[line.find("custom=") + 7] = '?';
-            }
-        } else if (!line.starts_with("    ")) {
-            skipping = false;
-        }
-        if (materialx && !in_prims && (line.starts_with("  defaultPrim ") || line.starts_with("  meta "))) continue;
-        // Without a scale, both MaterialX normalmap overloads apply unit scale.
-        // USDKit can report the 1.38 scalar id where OpenUSD picks the vector overload.
-        if (line == R"(    default = "ND_normalmap_vector2")" && !lines.empty() && lines.back().starts_with("  attr info:id ")) {
-            const auto rest = dump.substr(view.data() - dump.data());
-            if (!rest.substr(0, rest.find("\nprim ")).contains("\n  attr inputs:scale ")) line = R"(    default = "ND_normalmap")";
-        }
-        if (!skipping && !line.empty()) lines.push_back(std::move(line));
-    }
-    return lines;
 }
 
 // Allow rounding in time-varying lines because OpenUSD versions apply layer offsets differently.
@@ -1254,16 +1205,21 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
 
 std::string ReadFailure(const Entry &entry) {
     if (entry.Status.empty()) return "has no dump";
-    if (entry.Status != "ok" && entry.Status != "unopened") return {};
+    if (entry.Status == "excluded") return {};
+    if (entry.Status == "error") return "reference dump failed";
     const auto path = SourceDir / entry.Path;
     const auto stage = usd::Open(path);
+    if (entry.Status == "crash") {
+        if (stage) (void)usd::ReadScene(*stage);
+        return {};
+    }
     const bool opens = entry.Status == "ok";
     if (stage.has_value() != opens) return opens ? "does not open" : "opens";
-    if (!stage || std::ranges::any_of(VersionSkippedStages, [&](std::string_view prefix) { return entry.Path.starts_with(prefix); })) return {};
+    if (!stage) return {};
     const auto expected = File::ReadAsString(OracleDir / (entry.Path + ".ok")).value_or("");
     const auto actual = Dumper{.RootDir = std::filesystem::absolute(path).parent_path().lexically_normal()}.Dump(*stage);
-    const bool materialx = entry.Path.ends_with(".mtlx");
-    if (auto difference = FirstDifference(Comparable(WithoutComputed(expected), materialx), Comparable(WithoutComputed(actual), materialx), SameRead); !difference.empty()) return difference;
+    const auto left = WithoutComputed(expected), right = WithoutComputed(actual);
+    if (auto difference = FirstDifference(Split(left, '\n'), Split(right, '\n'), SameRead); !difference.empty()) return difference;
     const auto same_schema = [](std::string_view x, std::string_view y) { return SameNumbers(x, y, 1e-6, 1.0, true); };
     if (auto difference = FirstDifference(SchemaLines(expected), SchemaLines(actual), same_schema); !difference.empty()) return "schema" + difference;
     if (auto difference = SceneDifference(expected, *stage); !difference.empty()) return "scene " + difference;

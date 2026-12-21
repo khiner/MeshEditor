@@ -3,32 +3,12 @@
 #include <algorithm>
 
 namespace usd {
-namespace {
-bool SplineValued(Attribute attribute) {
-    return usd_has_spline(attribute.Owner->Handle.get(), attribute.Index);
-}
-} // namespace
-
-StageTime TimeOf(const Stage &stage) {
-    double range[2]{};
-    const bool has_range = usd_time_bounds(stage.Handle.get(), range);
-    const auto tcps = TimeCodesPerSecond(stage);
-    double fps = 24;
-    if (const auto value = Metadata(Root(stage), "framesPerSecond"); value && value->Type == UsdStorageDouble && value->Bytes.size() == sizeof(double)) std::memcpy(&fps, value->Bytes.data(), sizeof fps);
-    // A stage with no time range starts at time code zero.
-    return {.Start = range[0], .End = range[1], .TimeCodesPerSecond = tcps > 0 ? tcps : 24, .FramesPerSecond = fps > 0 ? fps : 24, .HasRange = has_range};
-}
-
-bool HasTimeSamplesOrSpline(Attribute attribute) {
-    return !TimeSamples(attribute).empty() || SplineValued(attribute);
-}
-
 std::vector<double> SampleTimes(std::span<const std::optional<Attribute>> attributes, const StageTime &time, bool &resampled) {
     std::vector<double> times;
     for (const auto &attribute : attributes) {
         if (!attribute) continue;
         if (const auto samples = TimeSamples(*attribute); !samples.empty()) times.append_range(samples);
-        else if (SplineValued(*attribute)) {
+        else if (HasSpline(*attribute)) {
             resampled = true;
             const auto step = time.TimeCodesPerSecond / time.FramesPerSecond;
             for (double t = time.Start; t < time.End - step * 1e-6; t += step) times.push_back(t);
