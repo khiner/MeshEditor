@@ -218,7 +218,7 @@ void RecordTexels(mtl::ComputeChain &chain, Drivers &drivers, const MeshStore &m
     const auto &pipelines = drivers.Pipelines;
     const auto scratch = chain.Scratch.Buffer.Slot;
     const auto triangles = BlocksOf(meshes, id, MeshStore::ElementDomain::Triangle);
-    const auto slots = triangles.Count * MeshElementBlockSize, texels = grid.Width * grid.Height;
+    const auto slots = grid.Triangles.empty() ? triangles.Count * MeshElementBlockSize : uint32_t(grid.Triangles.size()), texels = grid.Width * grid.Height;
     BakeJob job{
         .Triangles = triangles,
         .TrianglesSlot = meshes.Arenas().Triangles.Buffer.Slot,
@@ -228,6 +228,9 @@ void RecordTexels(mtl::ComputeChain &chain, Drivers &drivers, const MeshStore &m
         .Jumped = {scratch, TakeScratch(chain, grid.Margin ? texels : 0u).Offset},
         .Width = grid.Width,
         .Height = grid.Height,
+        .Addresses = UploadTable(chain, grid.Triangles),
+        .Slots = slots,
+        .Tile = grid.Tile,
     };
     // Use the covering triangle or the nearest one within reach of the margin passes.
     FillScratch(chain, pipelines, std::array{ScratchFillRun{job.Texels.Offset, texels, 0u}});
@@ -254,6 +257,7 @@ void RecordTexels(mtl::ComputeChain &chain, Drivers &drivers, const MeshStore &m
         .UvSet = grid.UvSet,
         .Components = components,
         .Stride = TexelStride(components),
+        .Tile = grid.Tile,
     };
     GatherDriver(chain, Registered(drivers, drivers.Texels, MeshPass::OpTexels), call, attributes, images, texels);
 }
@@ -270,6 +274,7 @@ void RecordGrid(mtl::ComputeChain &chain, Drivers &drivers, const Compiled &comp
         .Apron = grid.Apron,
         .Components = components,
         .Stride = TexelStride(components),
+        .Tile = grid.Tile,
     };
     chain.Threads(Registered(drivers, drivers.Grid, MeshPass::OpGrid), pc, GridTexels(grid));
 }

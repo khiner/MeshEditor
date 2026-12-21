@@ -875,7 +875,7 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
                 FileDialog::ShowSave("gltf;glb", "scene.gltf", [](const fs::path &path) { action::Emit(action::io::SaveGltf{.Path = path}); });
             }
             const auto save_usd = [](uint32_t samples) {
-                FileDialog::ShowSave("usda;usdc;usdz", "scene.usdc", [samples](const fs::path &path) { action::Emit(action::io::SaveUsd{.Path = path, .SamplesPerFrame = samples}); });
+                FileDialog::ShowSaveUsd([samples](const fs::path &path, uint32_t preview_size) { action::Emit(action::io::SaveUsd{.Path = path, .SamplesPerFrame = samples, .PreviewSize = preview_size}); });
             };
             if (TimeDependentMeshes(r).empty()) {
                 if (MenuItem("Save USD", nullptr)) save_usd(1);

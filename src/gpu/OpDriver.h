@@ -60,7 +60,7 @@ struct OpTexelsJob {
     OpCall Call DEFAULT();
     SlotOffset Texels DEFAULT(), Output DEFAULT();
     uint32_t TrianglesSlot DEFAULT(InvalidSlot); // Triangle arena, by address
-    uint32_t Width DEFAULT(), Height DEFAULT(), Margin DEFAULT(), UvSet DEFAULT(), Components DEFAULT(), Stride DEFAULT();
+    uint32_t Width DEFAULT(), Height DEFAULT(), Margin DEFAULT(), UvSet DEFAULT(), Components DEFAULT(), Stride DEFAULT(), Tile DEFAULT();
 };
 
 // Write the first Components words of output zero in top-down rows of Stride floats per texel including the apron.
@@ -69,5 +69,5 @@ struct OpGridPushConstants {
     OpProgramRef Program DEFAULT();
     SlotOffset Output DEFAULT();
     float Frame DEFAULT(), Time DEFAULT();
-    uint32_t Width DEFAULT(), Height DEFAULT(), Apron DEFAULT(), Components DEFAULT(), Stride DEFAULT();
+    uint32_t Width DEFAULT(), Height DEFAULT(), Apron DEFAULT(), Components DEFAULT(), Stride DEFAULT(), Tile DEFAULT();
 };

@@ -1695,7 +1695,10 @@ void ReadModel(Builder &b, PBRMaterial &m) {
         if (input == PbrInput::Displacement) continue;
         const auto name = SurfaceInputName(input, m.Model);
         if (name.empty() || !b.IsSet(name)) continue;
-        if (input == PbrInput::Tangent || input == PbrInput::CoatTangent) b.Computed.emplace_back(input, name);
+        const auto &source = *b.Surface.at(std::string{name}).Source;
+        const auto *from = std::get_if<mx::NodeOutput>(&source);
+        const bool constant = from && b.Lib.Declarations[b.Net.Nodes[from->Node].Declaration].Node == "constant";
+        if (constant || input == PbrInput::Tangent || input == PbrInput::CoatTangent) b.Computed.emplace_back(input, name);
         else if (m.Anisotropy.Texture.Slot != InvalidSlot && (input == PbrInput::AnisotropyStrength || input == PbrInput::AnisotropyRotation)) continue;
         else VisitSurfaceValue(m, input, [&](auto &value, auto *texture) { b.ReadInput(name, input, value, texture); });
     }

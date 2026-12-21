@@ -354,13 +354,13 @@ BakedTarget BakedTargetOf(PbrInput input) {
 struct PackedImage {
     std::vector<uint8_t> Rgba;
     uint32_t Width, Height;
-    std::vector<const graph::BakedInput *> Inputs;
+    graph::BakedInputs Inputs;
 };
 // Replace computed factors and textures together and preserve other factors by setting shared channels to one.
 // Divide bounded inputs by maxima above one and thickness by its full range.
 std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const graph::BakedMaterial &baked, PBRMaterial &pbr, MaterialSourceMeta &meta) {
     std::vector<std::pair<uint32_t, PackedImage>> images;
-    const auto computes = [&](PbrInput input) { return std::ranges::contains(baked.Inputs, input, [](const auto &baked_input) { return baked_input->Input; }); };
+    const auto computes = [&](PbrInput input) { return std::ranges::contains(baked.Inputs, input, &graph::BakedInput::Input); };
     for (const auto &held : baked.Inputs) {
         const auto &input = *held;
         const auto target = BakedTargetOf(input.Input);
@@ -1201,12 +1201,16 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
     // Retain original materials for unbaked primitives and variant bindings.
     const auto &arenas = meshes.Arenas();
     std::vector<bool> exported(material_count, true);
-    for (const auto &baked : options.Baked) exported[r.get<const Material>(baked.Material).Index] = false;
+    std::map<std::pair<state::Entity, uint32_t>, size_t> baked_indices;
+    for (const auto &baked : options.Baked) {
+        const auto index = r.get<const Material>(baked.Material).Index;
+        exported[index] = false;
+        baked_indices.try_emplace({baked.Mesh, index});
+    }
     for (const auto &group : mesh_groups) {
         for (const auto entity : group.Triangles) {
-            const auto baked = [&](uint32_t index) { return std::ranges::any_of(options.Baked, [&](const graph::BakedMaterial &b) { return b.Mesh == entity && r.get<const Material>(b.Material).Index == index; }); };
             for (const auto index : arenas.PrimitiveMaterials.Get(meshes.Get(mesh_of(entity).GetStoreId()).PrimitiveMaterials)) {
-                if (index < material_count && !baked(index)) exported[index] = true;
+                if (index < material_count && !exported[index] && !baked_indices.contains({entity, index})) exported[index] = true;
             }
             if (const auto *variant_mappings = r.try_get<const MaterialVariantMappings>(entity)) {
                 for (const auto &mappings : variant_mappings->Mappings) {
@@ -1237,14 +1241,13 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         asset.materials.emplace_back(material_of(pbr, packed_meta, written, meta.NameWasEmpty ? std::string{} : r.get<const Material>(entity).Name));
     }
     // Deduplicate mesh-specific material copies and textures by baked inputs.
-    std::map<std::pair<state::Entity, uint32_t>, size_t> baked_indices;
-    std::map<std::vector<const graph::BakedInput *>, size_t> baked_materials;
-    std::map<std::vector<const graph::BakedInput *>, uint32_t> baked_textures;
+    std::map<graph::BakedInputs, size_t> baked_materials;
+    std::map<graph::BakedInputs, uint32_t> baked_textures;
     for (const auto &baked : options.Baked) {
         const auto index = r.get<const Material>(baked.Material).Index;
-        const auto inputs = baked.Inputs | std::views::transform([](const auto &input) { return input.get(); }) | std::ranges::to<std::vector>();
+        const auto &inputs = baked.Inputs;
         const auto [exported, added] = baked_materials.try_emplace(inputs, asset.materials.size());
-        baked_indices[{baked.Mesh, index}] = exported->second;
+        baked_indices.at({baked.Mesh, index}) = exported->second;
         if (!added) continue;
         auto pbr = rest_record(index, inputs);
         auto meta = meta_of(baked.Material);

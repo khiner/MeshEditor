@@ -140,6 +140,34 @@ uint64_t PrototypeMaterialHash(Prim material, const std::string &prototype) {
     return store::HashBytes(bytes).A;
 }
 
+// A mesh-specific preview can reference one listed material. Share it only while the composed
+// MaterialX connections, inputs, samples and metadata still agree with the source.
+bool SharesMaterialX(const Stage &stage, const std::string &path, const std::string &source) {
+    std::set<std::string> seen;
+    const auto read = [&](const std::string &root, const std::string &suffix) -> std::optional<KeptPrim> {
+        const auto prim = PrimAt(stage, root + suffix);
+        if (!prim) return {};
+        auto data = ComposedPrim(*prim);
+        if (suffix.empty()) {
+            if (!data.Properties.contains("outputs:mtlx:surface")) return {};
+            data.Properties.erase("outputs:surface");
+            data.Properties.erase("outputs:displacement");
+        }
+        data.MakeTargetsRelative(root + "/");
+        return data;
+    };
+    const auto same = [&](this auto &self, const std::string &suffix) -> bool {
+        if (!seen.insert(suffix).second) return true;
+        const auto data = read(path, suffix);
+        if (!data || data != read(source, suffix)) return false;
+        for (const auto &[_, property] : data->Properties)
+            for (const auto &target : property.Targets)
+                if (!target.starts_with('/') && !self("/" + target.substr(0, target.find('.')))) return false;
+        return true;
+    };
+    return same("");
+}
+
 struct Loader {
     state::Registry &R;
     const Stage &S;
@@ -154,6 +182,11 @@ struct Loader {
         std::array<std::optional<LoadedMaterial>, 2> Loaded;
     };
     std::map<std::string, MaterialPrim> Materials{};
+    std::map<std::string, std::string> PreviewSources{};
+    const std::string &MaterialPath(const std::string &path) const {
+        const auto ref = PreviewSources.find(path);
+        return ref == PreviewSources.end() ? path : ref->second;
+    }
     std::map<decltype(MaterialSlot{}.DisplayKey()), LoadedMaterial> DisplayMaterials{};
     std::vector<std::pair<state::Entity, AnimationChannel>> Channels{};
 
@@ -192,7 +225,11 @@ struct Loader {
             }
         }
         const auto note = [&](const std::string &path, bool double_sided) {
-            auto *material = find(path);
+            if (listed && !path.empty() && !Materials.contains(path) && !PreviewSources.contains(path)) {
+                const auto source = GeometrySource(S, path);
+                if (!source.empty() && Materials.contains(source) && SharesMaterialX(S, path, source)) PreviewSources.emplace(path, source);
+            }
+            auto *material = find(MaterialPath(path));
             if (material) material->Sides[double_sided] = true;
             return material != nullptr;
         };
@@ -260,9 +297,9 @@ struct Loader {
         for (size_t i = 0; i < In.Meshes.size(); ++i)
             for (const auto &slot : In.Meshes[i].Slots)
                 for (const auto &path : slot.Opinions)
-                    if (path) bindings[i].push_back(*path);
+                    if (path) bindings[i].push_back(MaterialPath(*path));
         for (const auto &use : uses)
-            if (use.Mesh != NoIndex) bindings[use.Mesh].push_back(use.Path);
+            if (use.Mesh != NoIndex) bindings[use.Mesh].push_back(MaterialPath(use.Path));
         graph::AssignTextureSets(Context, bindings);
         for (auto *entry : ordered) {
             auto &[path, material] = *entry;
@@ -299,7 +336,7 @@ struct Loader {
 
     const LoadedMaterial &MaterialOf(const MaterialSlot &slot, const std::string &path) {
         if (!path.empty()) {
-            if (const auto found = Materials.find(path); found != Materials.end()) {
+            if (const auto found = Materials.find(MaterialPath(path)); found != Materials.end()) {
                 if (const auto &material = found->second.Loaded[slot.DoubleSided]) return *material;
             }
         }

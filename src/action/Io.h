@@ -19,11 +19,11 @@ struct SaveGltf {
     std::filesystem::path Path;
     uint32_t BakeSize{1024};
 };
-// Choose USD format by extension, bake graph inputs as in SaveGltf and report approximated or omitted values.
+// Write MaterialX networks and add universal Preview Surface outputs only for a nonzero bake resolution.
 struct SaveUsd {
     std::filesystem::path Path;
     uint32_t SamplesPerFrame{1};
-    uint32_t BakeSize{1024};
+    uint32_t PreviewSize{};
 };
 struct SaveMaterialX {
     state::Entity Material;

@@ -443,14 +443,12 @@ void MarkRead(const state::Registry &r, const CookPlan &plan, const OpLayout &la
     }
 }
 
-bool ReadsOneCoordinateSet(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, uint32_t node, std::span<const uint32_t> unheld) {
+static std::optional<uint32_t> CoordinateSet(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, auto &&nodes) {
     const auto &lib = mx::Libraries();
-    std::vector<bool> input(plan.Nodes.size());
-    MarkRead(r, plan, layout, std::array{plan.Inputs[plan.InputFirst[node]].FromNode}, input, unheld);
     std::optional<uint32_t> set;
     bool defaults = false;
-    for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
-        if (!input[n] || !IsOp(plan, n)) continue;
+    for (const auto n : nodes) {
+        if (!IsOp(plan, n)) continue;
         const auto &op = OpOf(r, plan, n);
         const auto &definition = *DefinitionOf(op.Node);
         const auto unset = [&](std::string_view name) {
@@ -460,16 +458,27 @@ bool ReadsOneCoordinateSet(const state::Registry &r, const CookPlan &plan, const
         if (op.Node == "texcoord") {
             const auto &link = plan.Inputs[plan.InputFirst[n] + *InputSocket(definition, "index")];
             // Linked indices resolve at cook time.
-            if (link.FromNode != NoNode) return false;
+            if (link.FromNode != NoNode) return {};
             const auto index = link.Constant ? link.Constant->Words[0] : unset("index") ? 0u :
                                                                                           LiteralWords(Authored(r, plan.Nodes[n]), plan.Nodes[n].Entity, "index", mx::Type::Integer)[0];
-            if (set && *set != index) return false;
+            if (set && *set != index) return {};
             set = index;
         } else if (const auto declaration = layout.Nodes[n].Declaration) {
             for (const auto &port : lib.Declarations[*declaration].Inputs) defaults |= port.DefaultGeomProp && lib.Declarations[lib.GeomProps[*port.DefaultGeomProp].Declaration].Node == "texcoord" && unset(port.Name);
         }
     }
-    return !set || *set == 0u || !defaults;
+    if (defaults && set.value_or(0u)) return {};
+    return set.value_or(0u);
+}
+
+std::optional<uint32_t> GridSet(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, const OpGraph &graph) {
+    return CoordinateSet(r, plan, layout, graph.Nodes);
+}
+
+bool ReadsOneCoordinateSet(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, uint32_t node, std::span<const uint32_t> unheld) {
+    std::vector<bool> input(plan.Nodes.size());
+    MarkRead(r, plan, layout, std::array{plan.Inputs[plan.InputFirst[node]].FromNode}, input, unheld);
+    return CoordinateSet(r, plan, layout, plan.Order | std::views::filter([&](uint32_t n) { return input[n]; })).has_value();
 }
 
 OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, std::span<const std::pair<uint32_t, uint16_t>> outputs, std::span<const uint32_t> unheld) {

@@ -992,6 +992,29 @@ void TestMaterialGraphs() {
         f.Do(action::object::SetUdim{usd / "computed_opacity/opacity.1001.png", id});
         expect(f.Image() == original);
     };
+    boost::ut::test("material USD preview tiles") = [&] {
+        const Scratch scratch{f, "preview-tiles"}, reload{g, "preview-tiles-reload"};
+        expect(LoadReporting(f, std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/ray_features.usda").empty());
+        const auto material = ActiveMaterial(f);
+        SetField(f, material, Offset(&PBRMaterial::Model), SurfaceModel::UsdPreview);
+        for (const auto [object, geometry] : f.R.view<const ObjectGeometry>().each()) {
+            const auto &name = f.R.get<const Name>(object).Value;
+            if (name == "Masked" || name == "Blended") f.Do(action::object::SetMaterialAssignment{0u, material, geometry.Entity});
+        }
+        f.Do(AddMaterialGraph{material});
+        LinkInput(f, material, PositionColor(f, material), PbrInput::BaseColor);
+        LinkInput(f, material, f.Append(material, "separate2", {From("in", f.Append(material, "texcoord"))}), PbrInput::Roughness);
+        const auto tiles = [&] { return std::ranges::count_if(std::filesystem::directory_iterator{scratch.Dir.Path}, [](const auto &file) { return file.path().extension() == ".exr"; }); };
+        const auto path = scratch.Dir.Path / "tiles.usda";
+        f.Do(action::io::SaveUsd{.Path = path});
+        expect(tiles() == 0);
+        f.Do(action::io::SaveUsd{.Path = path, .PreviewSize = 32});
+        // Two tiles per mesh for position, two shared tiles for roughness.
+        expect(tiles() == 6);
+        expect(LoadReporting(g, path).empty());
+        MaterialView(g);
+        expect(g.R.view<const Material>().size() == f.R.view<const Material>().size() && f.Image() == g.Image());
+    };
     boost::ut::test("material USD preview opacity") = [&] {
         const Scratch scratch{f, "preview-opacity"}, reload{g, "preview-opacity-reload"};
         const auto m = MaterialCube(f);

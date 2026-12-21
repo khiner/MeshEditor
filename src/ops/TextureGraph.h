@@ -23,5 +23,5 @@ inline constexpr std::array<std::string_view, 2> TextureFilterNames{"nearest", "
 inline constexpr std::array<std::string_view, 3> MipFilterNames{"none", "nearest", "linear"};
 // Sample slot zero with the material texture's transform, UV set and wrapping, returning `type` or `channel` as a float.
 // Return offset, scale and rotation literal nodes in transform_nodes and retain identity transforms only when `keyed`.
-Graph TextureGraph(const mx::Library &, const TextureInfo &, mx::Type type, std::optional<uint32_t> channel, bool keyed, std::array<uint32_t, 3> *transform_nodes = nullptr);
+Graph TextureGraph(const mx::Library &, const TextureInfo &, mx::Type type, std::optional<uint32_t> channel, bool keyed, std::array<uint32_t, 3> *transform_nodes = nullptr, bool implicit_uv = false);
 } // namespace ops

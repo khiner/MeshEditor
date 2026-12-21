@@ -11,6 +11,8 @@ struct BakeJob {
     SlotOffset Uvs DEFAULT(); // The baked set's corner UVs, by corner handle
     SlotOffset Counts DEFAULT(), Texels DEFAULT(), Jumped DEFAULT();
     uint32_t Width DEFAULT(), Height DEFAULT();
+    SlotOffset Addresses DEFAULT(); // Optional subset of arena addresses covering this tile
+    uint32_t Slots DEFAULT(), Tile DEFAULT();
     uint32_t Step DEFAULT(); // The margin pass's jump in texels
 };
 

@@ -3,15 +3,17 @@
 #include "gpu/BakeJob.h"
 
 // The address of the live triangle in slot i of the record's triangle blocks, or InvalidOffset.
-inline uint BakeTriangleAddress(device const BindlessSet &b, DomainBlocks blocks, uint i) {
+inline uint BakeTriangleAddress(device const BindlessSet &b, thread const BakeJob &job, uint i) {
+    if (i >= job.Slots) return InvalidOffset;
+    if (job.Addresses.Slot != InvalidSlot) return BindlessBuffer(uint, b, job.Addresses.Slot)[job.Addresses.Offset + i];
+    const DomainBlocks blocks = job.Triangles;
     const uint k = i / MeshElementBlockSize, lane = i % MeshElementBlockSize;
-    if (k >= blocks.Count) return InvalidOffset;
     const uint block = BindlessBuffer(uint, b, blocks.Blocks.Slot)[blocks.Blocks.Offset + k];
     device const MeshElementBlock &membership = BindlessBuffer(MeshElementBlock, b, blocks.MembershipSlot)[block];
     return SlotLive(membership, lane) ? block * MeshElementBlockSize + lane : InvalidOffset;
 }
 inline BakeTriangle BakeTriangleAt(device const BindlessSet &b, thread const BakeJob &job, uint address) {
-    return BakeTriangleOf(b, job.Uvs, uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[address]), job.Width, job.Height);
+    return BakeTriangleOf(b, job.Uvs, uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[address]), job.Width, job.Height, job.Tile);
 }
 // Bound texel centers inclusively and encode an empty range with last < first.
 inline float4 BakeBounds(BakeTriangle t, uint width, uint height) {
@@ -42,8 +44,8 @@ inline float BakeDistance(device const BindlessSet &b, thread const BakeJob &job
 kernel void BakeTriangleCounts(JOB_TABLE_ARGS(BakeJob)) {
     JOB_TILE_THREAD(tiled, i, BakeTile);
     const BakeJob job = tiled;
-    if (i > job.Triangles.Count * MeshElementBlockSize) return;
-    const uint address = BakeTriangleAddress(b, job.Triangles, i);
+    if (i > job.Slots) return;
+    const uint address = BakeTriangleAddress(b, job, i);
     uint count = 0u;
     if (address != InvalidOffset) {
         const BakeTriangle t = BakeTriangleAt(b, job, address);
@@ -58,13 +60,13 @@ kernel void BakeTriangleCounts(JOB_TABLE_ARGS(BakeJob)) {
 kernel void BakeCoverTexels(JOB_TABLE_ARGS(BakeJob)) {
     JOB_TILE_THREAD(tiled, i, BakeTile);
     const BakeJob job = tiled;
-    const uint slots = job.Triangles.Count * MeshElementBlockSize, threads = max(job.Width * job.Height, slots);
+    const uint slots = job.Slots, threads = max(job.Width * job.Height, slots);
     if (i >= threads) return;
     device const uint *first = BakeWords(b, job.Counts);
     device atomic_uint *covered = reinterpret_cast<device atomic_uint *>(BakeWords(b, job.Texels));
     for (uint k = i; k < first[slots]; k += threads) {
         const uint slot = PartitionPoint(slots, [&](uint m) { return first[m + 1u] <= k; });
-        const uint address = BakeTriangleAddress(b, job.Triangles, slot);
+        const uint address = BakeTriangleAddress(b, job, slot);
         const BakeTriangle t = BakeTriangleAt(b, job, address);
         const float4 bounds = BakeBounds(t, job.Width, job.Height);
         const uint row = uint(bounds.y) + k - first[slot];

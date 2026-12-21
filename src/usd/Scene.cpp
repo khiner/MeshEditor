@@ -493,7 +493,9 @@ struct Reader {
         const auto surface = prim ? SurfaceOf(*prim) : std::nullopt;
         bool multiplies = false;
         if (surface) {
-            const auto source = SourceOf(surface->Owner, TokenOf(surface->Owner, "info:id") == "ND_surface_unlit" ? "inputs:emission_color" : "inputs:base_color");
+            const auto shader = TokenOf(surface->Owner, "info:id");
+            const auto source = SourceOf(surface->Owner, shader == "ND_surface_unlit" ? "inputs:emission_color" : shader == "ND_UsdPreviewSurface_surfaceshader" ? "inputs:diffuseColor" :
+                                                                                                                                                                   "inputs:base_color");
             const auto *product = std::get_if<ShaderOutput>(&source);
             const auto factor = product ? SourceOf(product->Owner, "inputs:in2") : InputSource{};
             const auto *reader = std::get_if<ShaderOutput>(&factor);
@@ -762,6 +764,9 @@ struct Reader {
             if (TokenOf(child, "elementType", "face") != (kind == MeshKind::Polygons ? "face" : kind == MeshKind::Points ? "point" :
                                                                                                                            "curve") ||
                 TokenOf(child, "familyName") != "materialBind") return;
+            // An ordinary unbound subset can have a binding in another variant.
+            if (Read<bool>(child, "mesheditor:inheritsMeshMaterial", false) &&
+                std::ranges::none_of(Names.at(child.Index), [](std::string_view name) { return name.starts_with("material:binding"); })) return;
             auto faces = GetArray<int32_t>(child, "indices", time);
             if (!faces) return;
             mesh.Slots.push_back(ReadSubsetSlot(child, double_sided));

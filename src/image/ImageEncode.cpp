@@ -1,4 +1,5 @@
 #include "image/ImageEncode.h"
+#include <AppleEXR.h>
 
 #include <cmath>
 #include <format>
@@ -96,4 +97,49 @@ EncodeImageJpegRgba8(std::span<const std::byte> rgba8, uint32_t width, uint32_t 
         return std::unexpected{std::format("Failed to JPEG-encode image '{}'.", name)};
     }
     return out;
+}
+
+// AppleEXR reads interleaved scanlines directly from the completed Metal output.
+// A single linear representation preserves signed normals, height and HDR values across all tiles.
+std::expected<std::vector<std::byte>, std::string> EncodeImageExr(std::span<const float> texels, uint32_t width, uint32_t height) {
+    const auto pixels = size_t(width) * height;
+    if (!pixels || (texels.size() != pixels && texels.size() != 4 * pixels)) return std::unexpected{"Invalid EXR texture size"};
+    const auto stride = texels.size() / pixels;
+    const axr_channel_type_t channels[]{axr_channel_type_red, axr_channel_type_green, axr_channel_type_blue, axr_channel_type_alpha}, gray[]{axr_channel_type_y};
+    const axr_box2i_t bounds{0, int32_t(width - 1), 0, int32_t(height - 1)};
+    auto encoder = axr_encoder_create(axr_flags_default);
+    auto part = axr_encoder_append_part(encoder, "", nullptr, axr_compression_zip, bounds, bounds, axr_line_order_increasing_y, 1, 0, 0, 1);
+    std::pair source{std::as_bytes(texels), stride};
+    const auto read = [](void *data, size_t bytes, unsigned long, axr_size_t, uintptr_t context) -> long {
+        auto &[in, channels] = *reinterpret_cast<decltype(source) *>(context);
+        if (bytes > in.size()) return -1;
+        std::memcpy(data, in.data(), bytes);
+        if (channels == 4u) {
+            auto *rgba = static_cast<float *>(data);
+            for (size_t i = 3; i < bytes / sizeof(float); i += 4) rgba[i] = 1.f;
+        }
+        in = in.subspan(bytes);
+        return long(bytes);
+    };
+    struct Buffer {
+        std::vector<std::byte> Data;
+        size_t Position{};
+    } output;
+    const auto seek = [](void *context, unsigned long at) -> long {
+        auto &b = *static_cast<Buffer *>(context);
+        b.Position = at == axr_encoder_seek_end ? b.Data.size() : at;
+        return 0;
+    };
+    const auto write = [](void *context, const uint8_t *data, size_t bytes) -> long {
+        auto &b = *static_cast<Buffer *>(context);
+        if (b.Position + bytes > b.Data.size()) b.Data.resize(b.Position + bytes);
+        std::memcpy(b.Data.data() + b.Position, data, bytes);
+        b.Position += bytes;
+        return long(bytes);
+    };
+    if (part) axr_part_append_channels(part, nullptr, axr_type_float, 1, 1, false, stride == 1 ? gray : channels, nullptr, stride, read, nullptr, uintptr_t(&source));
+    const bool ok = part && axr_encoder_compress(encoder, &output, write, seek, nullptr, axr_flags_default) == axr_error_success;
+    os_release(encoder);
+    if (!ok) return std::unexpected{"Failed to encode a baked OpenEXR texture"};
+    return std::move(output.Data);
 }

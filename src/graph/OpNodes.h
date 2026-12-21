@@ -150,6 +150,7 @@ struct OpGraph {
 OpGraph OpGraphOf(const state::Registry &, const CookPlan &, const OpLayout &, std::span<const std::pair<uint32_t, uint16_t>> outputs, std::span<const uint32_t> unheld);
 void KeepFaults(state::Registry &, const CookPlan &, const OpGraph &, std::span<const ops::NodeFault>);
 // Require one UV index across field reads with zero for implicit coordinates.
+std::optional<uint32_t> GridSet(const state::Registry &, const CookPlan &, const OpLayout &, const OpGraph &);
 // Inspect only a nested filter's own coordinates unless it is in `unheld`.
 bool ReadsOneCoordinateSet(const state::Registry &, const CookPlan &, const OpLayout &, uint32_t node, std::span<const uint32_t> unheld);
 // Rebase graph values for program sharing and return the first word offset.

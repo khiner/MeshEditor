@@ -31,7 +31,7 @@ std::tuple<TextureFilter, TextureFilter, MipFilter> FiltertypeFilters(std::strin
     return {TextureFilter::Linear, TextureFilter::Linear, MipFilter::Linear};
 }
 
-Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel, bool keyed, std::array<uint32_t, 3> *transform_nodes) {
+Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel, bool keyed, std::array<uint32_t, 3> *transform_nodes, bool implicit_uv) {
     Graph graph;
     std::vector<mx::Type> types;
     const auto type_of = [&](const Source &source) {
@@ -44,8 +44,11 @@ Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type 
         return Link{uint32_t(graph.Nodes.size() - 1u), 0u};
     };
     const auto words = [](auto... values) { return mx::Value{std::vector<uint32_t>{std::bit_cast<uint32_t>(values)...}}; };
-    auto coordinates = add("texcoord", {{"index", Literal{mx::Type::Integer, words(int32_t(texture.TexCoord))}}}, mx::Type::Vector2);
-    if (keyed || texture.UvOffset != vec2{0} || texture.UvScale != vec2{1} || texture.UvRotation != 0.f) {
+    const bool transform = keyed || texture.UvOffset != vec2{0} || texture.UvScale != vec2{1} || texture.UvRotation != 0.f;
+    const bool explicit_uv = !implicit_uv || texture.TexCoord || transform;
+    Source coordinates;
+    if (explicit_uv) coordinates = add("texcoord", {{"index", Literal{mx::Type::Integer, words(int32_t(texture.TexCoord))}}}, mx::Type::Vector2);
+    if (transform) {
         const auto literal = [&](vec2 v) { return Literal{mx::Type::Vector2, words(v.x, v.y)}; };
         const auto binary = [&](std::string_view op, Source from, Source value) {
             return add(op, {{"in1", std::move(from)}, {"in2", std::move(value)}}, mx::Type::Vector2);
@@ -64,7 +67,8 @@ Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type 
         coordinates = flip(binary("add", rotated, literal(texture.UvOffset)));
     }
     const auto sampling = UnpackSampling(texture.Sampling);
-    std::vector<Input> inputs{{"file", Image{0u}}, {"texcoord", coordinates}, {"uaddressmode", Literal{mx::Type::String, std::string{AddressMode(sampling.WrapS)}}}, {"vaddressmode", Literal{mx::Type::String, std::string{AddressMode(sampling.WrapT)}}}};
+    std::vector<Input> inputs{{"file", Image{0u}}, {"uaddressmode", Literal{mx::Type::String, std::string{AddressMode(sampling.WrapS)}}}, {"vaddressmode", Literal{mx::Type::String, std::string{AddressMode(sampling.WrapT)}}}};
+    if (explicit_uv) inputs.push_back({"texcoord", coordinates});
     // Select closest only when both filters use nearest sampling.
     if (sampling.MagFilter == TextureFilter::Nearest && sampling.MinFilter == TextureFilter::Nearest) inputs.push_back({"filtertype", Literal{mx::Type::String, std::string{"closest"}}});
     auto out = add("image", std::move(inputs), channel ? mx::Type::Color4 : type);

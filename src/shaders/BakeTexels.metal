@@ -4,9 +4,11 @@
 struct BakeTriangle {
     float2 Q[3];
 };
-inline BakeTriangle BakeTriangleOf(device const BindlessSet &b, SlotOffset uvs, uint3 corners, uint width, uint height) {
+inline float2 BakeOrigin(uint tile) { return float2(tile % 10u, tile / 10u); }
+inline BakeTriangle BakeTriangleOf(device const BindlessSet &b, SlotOffset uvs, uint3 corners, uint width, uint height, uint tile) {
     BakeTriangle t;
-    for (uint c = 0u; c < 3u; ++c) t.Q[c] = float2(BindlessBuffer(packed_float2, b, uvs.Slot)[uvs.Offset + corners[c]]) * float2(width, height);
+    const float2 origin = BakeOrigin(tile) * float2(1, -1);
+    for (uint c = 0u; c < 3u; ++c) t.Q[c] = (float2(BindlessBuffer(packed_float2, b, uvs.Slot)[uvs.Offset + corners[c]]) - origin) * float2(width, height);
     return t;
 }
 inline float BakeArea(BakeTriangle t) {

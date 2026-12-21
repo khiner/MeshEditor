@@ -59,6 +59,8 @@ Range RecordPoint(mtl::ComputeChain &, const Drivers &, const Compiled &, SlotOf
 
 struct TexelGrid {
     uint32_t UvSet, Width, Height, Margin;
+    uint32_t Tile{}; // Zero-based UDIM index
+    std::span<const uint32_t> Triangles{}; // Empty selects all live triangles
 };
 constexpr uint32_t TexelStride(uint32_t components) { return components <= 2u ? components : 4u; }
 // Require a layout in the specified UV set.
@@ -67,7 +69,7 @@ void RecordTexels(mtl::ComputeChain &, Drivers &, const MeshStore &, uint32_t id
 
 // Extend the unit UV square by Apron texels on all sides.
 struct UvGrid {
-    uint32_t Width, Height, Apron;
+    uint32_t Width, Height, Apron, Tile{};
 };
 constexpr uint32_t GridTexels(UvGrid grid) { return (grid.Width + 2u * grid.Apron) * (grid.Height + 2u * grid.Apron); }
 // Write the first output top row first at TexelStride floats per texel.

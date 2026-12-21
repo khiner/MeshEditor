@@ -52,7 +52,7 @@ kernel void OpTexelsDriver(JOB_TABLE_ARGS(OpTexelsJob), OpPrograms programs [[bu
     if (const uint held = OpWords(b, job.Texels)[i]) {
         const ConnectivityView conn{b, job.Call.Geometry.Connectivity};
         const uint3 corners = uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[held - 1u]);
-        const BakeTriangle t = BakeTriangleOf(b, job.Call.Geometry.Texcoords[job.UvSet], corners, job.Width, job.Height);
+        const BakeTriangle t = BakeTriangleOf(b, job.Call.Geometry.Texcoords[job.UvSet], corners, job.Width, job.Height, job.Tile);
         const bool inside = job.Margin == 0u || BakeCovers(t, center);
         const float3 w = inside ? BakeWeights(t, center) : BakeNearest(t, center);
         if (inside || distance(BakePosition(t, w), center) <= float(job.Margin)) {
@@ -62,12 +62,12 @@ kernel void OpTexelsDriver(JOB_TABLE_ARGS(OpTexelsJob), OpPrograms programs [[bu
                 neighbors[0] = OpTrianglePoint(b, job.Call, conn, corners, w + BakeWeightsX(t));
                 neighbors[1] = OpTrianglePoint(b, job.Call, conn, corners, w + BakeWeightsY(t));
                 if (inside) {
-                    neighbors[0].Texcoords[job.UvSet] = float2(center.x + 1.0f, size.y - center.y) / size;
-                    neighbors[1].Texcoords[job.UvSet] = float2(center.x, size.y - center.y - 1.0f) / size;
+                    neighbors[0].Texcoords[job.UvSet] = BakeOrigin(job.Tile) + float2(center.x + 1.0f, size.y - center.y) / size;
+                    neighbors[1].Texcoords[job.UvSet] = BakeOrigin(job.Tile) + float2(center.x, size.y - center.y - 1.0f) / size;
                 }
                 p.Neighbors = neighbors;
             }
-            if (inside) p.Texcoords[job.UvSet] = float2(center.x, size.y - center.y) / size;
+            if (inside) p.Texcoords[job.UvSet] = BakeOrigin(job.Tile) + float2(center.x, size.y - center.y) / size;
             OpRun(programs, b, job.Call.Program, p, out);
             components = job.Components;
         }
@@ -76,7 +76,7 @@ kernel void OpTexelsDriver(JOB_TABLE_ARGS(OpTexelsJob), OpPrograms programs [[bu
 }
 
 // The texture coordinates of a position on the grid, in texels from its top left.
-inline float2 OpGridCoordinates(constant OpGridPushConstants &pc, float2 at) { return float2(at.x / float(pc.Width), 1.0f - at.y / float(pc.Height)); }
+inline float2 OpGridCoordinates(constant OpGridPushConstants &pc, float2 at) { return BakeOrigin(pc.Tile) + float2(at.x / float(pc.Width), 1.0f - at.y / float(pc.Height)); }
 // Use center coordinates in every set and sample neighboring texels along each axis.
 kernel void OpGridDriver(
     uint i [[thread_position_in_grid]],

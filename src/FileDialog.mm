@@ -27,14 +27,40 @@ void ShowOpen(const char *extensions, OnPick callback, bool directories) {
     Show(panel, std::move(callback));
 }
 
-void ShowSave(const char *extensions, const std::filesystem::path &default_path, OnPick callback) {
+static NSSavePanel *SavePanel(const char *extensions, const std::filesystem::path &default_path) {
     auto *const panel = [NSSavePanel savePanel];
     if (extensions) panel.allowedContentTypes = Types(extensions);
     if (default_path.has_parent_path()) panel.directoryURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:default_path.parent_path().c_str()]];
     panel.nameFieldStringValue = [NSString stringWithUTF8String:default_path.filename().c_str()];
     panel.canCreateDirectories = YES;
     panel.extensionHidden = NO;
-    Show(panel, std::move(callback));
+    return panel;
+}
+
+void ShowSave(const char *extensions, const std::filesystem::path &default_path, OnPick callback) {
+    Show(SavePanel(extensions, default_path), std::move(callback));
+}
+
+void ShowSaveUsd(std::function<void(const std::filesystem::path &, uint32_t)> callback) {
+    auto *panel = SavePanel("usda;usdc;usdz", "scene.usdc");
+    auto *preview = [NSButton checkboxWithTitle:@"Include USD Preview Surface fallback" target:nil action:nil];
+    auto *size = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    for (int n = 256; n <= 4096; n *= 2) {
+        [size addItemWithTitle:[NSString stringWithFormat:@"%d × %d", n, n]];
+        size.lastItem.tag = n;
+    }
+    [size selectItemWithTag:1024];
+    auto *row = [NSStackView stackViewWithViews:@[ [NSTextField labelWithString:@"Bake resolution per tile"], size ]];
+    [size bind:NSEnabledBinding toObject:preview withKeyPath:@"state" options:nil];
+    auto *options = [NSStackView stackViewWithViews:@[ preview, row ]];
+    options.orientation = NSUserInterfaceLayoutOrientationVertical;
+    options.alignment = NSLayoutAttributeLeading;
+    options.edgeInsets = NSEdgeInsetsMake(8, 12, 8, 12);
+    [options setFrameSize:options.fittingSize];
+    panel.accessoryView = options;
+    Show(panel, [callback = std::move(callback), preview, size](const auto &path) {
+        callback(path, preview.state == NSControlStateValueOn ? uint32_t(size.selectedTag) : 0u);
+    });
 }
 
 void ShowPickFolder(OnPick callback) {

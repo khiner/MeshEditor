@@ -6,6 +6,7 @@
 #include "ops/Compile.h"
 #include "render/Image.h"
 
+#include <deque>
 #include <set>
 
 struct PBRMaterial;
@@ -53,10 +54,6 @@ bool HasPreviewValue(state::Registry &, state::Entity material, std::span<const 
 // Disable computation for an empty path, incompatible output or failed program.
 void ShowNodeValue(state::Registry &, state::Registry &borrower, state::Entity material, std::span<const state::Entity> path);
 
-struct MaterialXInputChannel {
-    uint32_t Node, Port;
-    ChannelTarget Target;
-};
 // Write an edited or embedded set once per export, with one filename pattern for all its tiles.
 // Clear Created on success. An abandoned export removes only the files it added.
 struct ImageExport {
@@ -67,32 +64,46 @@ struct ImageExport {
     std::map<std::string, state::Entity> ByFile;
     std::expected<std::string, std::string> WriteAsset(std::string_view name, std::span<const std::byte>, bool png = false);
     std::expected<std::string, std::string> WriteTiles(const state::Registry &, state::Entity);
+    std::string TilePattern(const std::string &name) const;
     ~ImageExport();
 };
+// Compare numeric shader defaults before allocating storage for an authored value.
+inline bool MatchesDefault(const mx::Port &port, const auto &value) {
+    const auto &words = std::get<std::vector<uint32_t>>(port.Default);
+    return words.size() * sizeof(uint32_t) == sizeof(value) && std::memcmp(words.data(), &value, sizeof(value)) == 0;
+}
 struct MaterialXAuthoring {
-    ImageExport *Images{};
-    std::vector<MaterialXInputChannel> Channels;
+    bool DisplayColor{};
+    // Map animated literals to their node and input name. InvalidOffset denotes a terminal input.
+    using Sample = std::function<mx::Value(const PBRMaterial &)>;
+    std::map<std::pair<uint32_t, std::string_view>, Sample> Samples;
     std::map<uint32_t, const usd::KeptPrim *> ShaderMetadata;
 };
 // Export a MaterialX graph using surface, surface_unlit, open_pbr_surface, gltf_pbr or UsdPreviewSurface.
 // Preserve linked inputs, texture transforms, UV sets, addressing and channels and use material values elsewhere.
 // Keep animated transforms at all values for stable graph structure.
 // Inline subgraphs and pass blur inputs through.
-std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &, state::Entity material, const PBRMaterial &record, MaterialXAuthoring *authoring = nullptr);
+std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &, state::Entity material, const PBRMaterial &record, ImageExport *images = nullptr, MaterialXAuthoring *authoring = nullptr);
 // Include definitions for MeshEditor nodes used in the document.
 std::expected<std::string, std::string> WriteMaterialX(const state::Registry &, state::Entity material, ImageExport * = nullptr);
-// A null Mesh denotes the unit UV square and other meshes supply their first UV set.
-// Store Components floats per texel in material units, top row first.
+// Mesh-independent inputs have a null Mesh. Write preview textures as each GPU batch completes.
+// Uniform values and glTF packing use tightly packed Texels, top row first.
 struct BakedInput {
     PbrInput Input;
     state::Entity Mesh;
     uint32_t Width, Height, Components;
     std::vector<float> Texels;
+    std::string File;
+    uint32_t UvSet{};
+    bool ApplyBaseFactor{};
 };
+using BakedInputs = std::vector<const BakedInput *>;
 // Share mesh-independent inputs across meshes and check texture overlap with BakeConflict.
 struct BakedMaterial {
     state::Entity Material, Mesh;
-    std::vector<std::shared_ptr<const BakedInput>> Inputs;
+    BakedInputs Inputs;
+    std::vector<uint32_t> Slots;
+    bool DisplayColor{};
 };
 // Report each fallback to material values by material, input or mesh.
 struct MaterialBake {
@@ -102,20 +113,23 @@ struct MaterialBake {
         mx::Value Fallback;
     };
     std::map<std::pair<state::Entity, PbrInput>, PrimvarReader> Primvars;
-    struct TiledRead {
-        state::Entity Image;
+    struct TextureRead {
+        std::string File;
         uint32_t Set, Sampling;
         std::string Channel;
         std::array<float, 4> Fallback, Scale, Bias;
     };
-    std::map<std::pair<state::Entity, PbrInput>, TiledRead> Tiles;
+    std::map<std::pair<state::Entity, PbrInput>, TextureRead> Textures;
+    std::deque<BakedInput> Inputs; // Own the results referenced by Materials.
     std::vector<BakedMaterial> Materials;
     std::vector<std::string> Unbaked;
+    std::string Error;
 };
-// Bake `size` by `size` textures over UV set zero, sharing mesh-independent bakes over the unit square.
+float PreviewScale(PbrInput, const PBRMaterial &);
+// For USD, bake only the requested bindings and share UV-only tiles across meshes.
 // Extend the nearest layout value beyond mesh boundaries for mip filtering.
 // Report missing UVs, unsupported texel evaluations, texture conflicts and inputs the target cannot represent.
-MaterialBake BakeMaterialInputs(state::Registry &, uint32_t size, SurfaceModel target);
+MaterialBake BakeMaterialInputs(state::Registry &, uint32_t size, ImageExport *preview = nullptr, std::vector<BakedMaterial> bindings = {});
 // Recompile changed graphs before cooking geometry and resolve named attributes after slot assignment.
 void SettleMaterialGraphs(state::Registry &);
 void SyncPatternAttributes(state::Registry &, bool slots_changed);
