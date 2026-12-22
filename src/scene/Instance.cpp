@@ -7,6 +7,7 @@
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
 #include "audio/RealImpactComponents.h"
+#include "graph/GeometryCache.h"
 #include "graph/Graph.h"
 #include "mesh/MeshClone.h"
 #include "mesh/Primitives.h"
@@ -595,6 +596,7 @@ void AppendGraphRecords(const state::Registry &r, std::span<const SourceCopy> co
 // Include object references in all nested subgraphs.
 bool MapsReference(const state::Registry &r, state::Entity graph, auto &&map) {
     for (const auto node : graph::NodesOf(r, graph)) {
+        if (auto *link = r.try_get<const graph::CacheLink>(node); link && std::ranges::any_of(link->ClipOwners, [&](auto owner) { return map(owner) != owner; })) return true;
         bool maps = false;
         graph::VisitKind(r.get<const graph::GraphNode>(node).Kind, [&]<typename K> {
             if constexpr (graph::ObjectInput<K> != nullptr) {
@@ -612,6 +614,10 @@ bool MapsReference(const state::Registry &r, state::Entity graph, auto &&map) {
 // Duplicate only subgraphs with remapped object references.
 void MapReferences(state::Registry &r, state::Entity graph, auto &&map) {
     for (const auto node : graph::NodesOf(r, graph)) {
+        if (const auto *link = r.try_get<const graph::CacheLink>(node); link && !link->ClipOwners.empty())
+            r.patch<graph::CacheLink>(node, [&](auto &l) {
+                for (auto &owner : l.ClipOwners) owner = map(owner);
+            });
         graph::VisitKind(r.get<const graph::GraphNode>(node).Kind, [&]<typename K> {
             if constexpr (graph::ObjectInput<K> != nullptr) {
                 if (const auto object = r.get<const K>(node).*graph::ObjectInput<K>; map(object) != object) r.patch<K>(node, [&](auto &p) { p.*graph::ObjectInput<K> = map(object); });
@@ -684,6 +690,7 @@ void OwnResources(state::Registry &r, std::span<const SourceCopy> copies, std::v
     std::vector<SourceCopy> geometries, armatures;
     for (const auto &pair : copies) {
         Copy<ObjectMaterialVariants>(r, pair.SourceEntity, pair.CopyEntity, map);
+        Copy<usd::ValueClips>(r, pair.SourceEntity, pair.CopyEntity, map);
         if (linked) continue;
         if (const auto *geometry = r.try_get<const ObjectGeometry>(pair.CopyEntity)) {
             const auto mesh = copy_resource(geometries, geometry->Entity, [&] { return GraphRecord(r, geometry->Entity) != InvalidOffset ? action::nodes::CopyGraph(r, geometry->Entity, *clone++) : geometry->Entity; });

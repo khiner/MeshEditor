@@ -244,6 +244,7 @@ mesheditor_library(MeshEditorEditor
     src/usd/SceneExport.cpp
     src/usd/SceneImport.cpp
     src/usd/AnimationImport.cpp
+    src/usd/ValueClips.cpp
     src/usd/PhysicsImport.cpp
     src/usd/AudioImport.cpp
     src/project/Sessions.cpp
@@ -292,6 +293,7 @@ mesheditor_library(MeshEditorUi
     src/project/HistoryUi.cpp
     src/WorkspaceState.cpp
     src/timeline/TimelineUi.cpp
+    src/timeline/ValueClipsUi.cpp
     src/audio/AudioDeviceUi.cpp
     src/audio/AudioUi.cpp
     src/gizmo/TransformGizmo.cpp

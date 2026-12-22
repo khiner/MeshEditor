@@ -44,6 +44,7 @@ struct Spec {
     std::optional<std::vector<std::string>> ApiSchemas{};
     std::vector<ArcTarget> References{};
     std::vector<int64_t> InactiveIds{};
+    std::vector<std::string> ClipSets{};
     std::map<std::string, std::string> VariantSelections{};
     std::optional<Datum> Default{};
     std::map<double, Datum> Samples{};

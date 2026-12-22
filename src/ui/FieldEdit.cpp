@@ -62,6 +62,7 @@ void KeyDecorator(const state::Registry &r, state::Entity entity, const ChannelT
                                                                                                                                                                  "Insert a keyframe and start animating this property.");
     if (interactive && d.HasChannel && target.Count == 1 && !target.Held() && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
         auto &panels = const_cast<state::Registry &>(r).Resources.get<PanelsState>();
+        panels.Clips = {};
         panels.Curve = {entity, target};
         panels.Timeline.Visible = true;
     }

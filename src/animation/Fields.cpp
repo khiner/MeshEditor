@@ -82,6 +82,9 @@ InputChoice ReadChoice(const state::Registry &r, state::Entity e, const ChannelT
     return std::string{};
 }
 std::string FieldLabel(const state::Registry &r, state::Entity e, const ChannelTarget &target) {
+    if (StackChannel(target)) {
+        if (const auto *op = r.get<const TransformStack>(e).Find(target.Offset)) return op->Name();
+    }
     if (target.Discrete()) return std::string{graph::ChoiceName(r.get<const graph::Op>(e), target.Offset)};
     if (target.Component == state::Key<graph::Op>()) return graph::SocketOf(r, e, target.Offset).Name;
     if (target.Component == state::Key<graph::SubgraphInterface>()) return graph::PortOf(r, e, target.Offset)->Name;

@@ -25,6 +25,7 @@
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionState.h"
+#include "timeline/TimelineUi.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/GoTo.h"
 #include "ui/ItemList.h"
@@ -1006,6 +1007,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             }
         }
     }
+    ui::ValueClipProperties(r, active_entity);
     RenderObjectVariants(r, active_entity, is_mesh_object || object_type == ObjectType::Empty);
     if (r.all_of<CameraOptics>(active_entity)) {
         if (CollapsingHeader("Camera")) {

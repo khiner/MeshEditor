@@ -2,6 +2,12 @@
 #include "usd/Scene.h"
 
 namespace usd {
+ValueClips ReadClips(Prim prim, ClipSets sets, const StageTime &time, bool converted) {
+    ValueClips clips{.Prim = Path(prim), .Origin = time.Start, .Rate = time.TimeCodesPerSecond, .Sets = std::move(sets), .Converted = converted};
+    for (auto &[path, type] : ClipFieldsOf(prim)) clips.Fields.try_emplace(std::move(path), std::move(type));
+    return clips;
+}
+
 namespace {
 constexpr std::string_view MappedPrimFields[]{"specifier", "typeName", "apiSchemas", "references", "payload", "inherits", "specializes", "variantSetNames", "variantSelection", "variants", "clips", "clipSets", "instanceable", "active", "displayName"};
 constexpr std::string_view PropertyFields[]{"typeName", "custom", "variability", "default", "timeSamples", "connectionPaths", "targetPaths", "spline"};

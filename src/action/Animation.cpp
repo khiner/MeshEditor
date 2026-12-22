@@ -126,6 +126,7 @@ void Apply(state::Registry &r, const Action &action) {
                 const double seconds = a.Seconds.value_or(::animation::CurrentSeconds(r));
                 ForEachKeyOwner(r, a.Keys.Target, [&](auto e) { ::animation::DeleteKeys(r, e, a.Keys.Channel, seconds); });
             },
+            [&](const EditValueClips &a) { Apply(r, a); },
             [&](const EditCurve &a) {
                 const auto &[owner, target, index, knot, settings] = *a.Edit;
                 auto *clips = r.try_edit<AnimationClips>(owner);

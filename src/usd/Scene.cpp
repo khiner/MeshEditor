@@ -208,6 +208,9 @@ GeometrySamples SamplesOf(Prim prim, std::span<const Primvar> primvars = {}) {
         result.Times.append_range(times);
         result.PointsOnly &= points;
         result.WidthsOnly &= widths;
+        const bool fromClips = !ClipProperty(*attr).empty();
+        result.ClipsOnly &= fromClips;
+        result.HasClips |= fromClips;
     };
     for (const auto &name : PropertyNames(prim)) {
         static constexpr std::string_view streams[]{"points", "curveVertexCounts", "tangents", "widths", "faceVertexCounts", "faceVertexIndices", "normals", "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "holeIndices", "creaseIndices", "creaseLengths", "creaseSharpnesses", "cornerIndices", "cornerSharpnesses", "velocities", "accelerations", "positions", "orientations", "orientationsf", "scales", "angularVelocities", "ids", "protoIndices", "invisibleIds"};
@@ -331,7 +334,8 @@ struct Reader {
     }
 
     // Read each ordered attribute once. A paired inverse shares the same value and schedule.
-    void ReadTransform(Prim prim, SceneNode &node) {
+    void ReadTransform(Prim prim, uint32_t index) {
+        auto &node = Out.Nodes[index];
         const auto order = GetArray<Token>(prim, "xformOpOrder");
         const auto ops = order ? EffectiveOrder(*order) : std::span<const Token>{};
         node.Local.Reset = order && ops.size() != order->size();
@@ -342,6 +346,7 @@ struct Reader {
             (std::holds_alternative<SceneCamera>(Out.Nodes[node.Parent].Content) || std::holds_alternative<Light>(Out.Nodes[node.Parent].Content));
         if (ops.empty() && frame == parent_frame) return;
         TransformStack stack;
+        std::vector<std::pair<std::string, size_t>> clips;
         std::vector<std::string_view> names;
         bool compact = !frame && !parent_frame && !ops.empty();
         Transform trs;
@@ -426,6 +431,7 @@ struct Reader {
             stack.Order.push_back({uint32_t(stack.Values.size()), inv});
             if (!ch.Times.empty()) {
                 ch.Target = OpTarget(op);
+                if (auto path = ClipProperty(*attr); !path.empty()) clips.emplace_back(std::move(path), node.Tracks.size());
                 node.Tracks.push_back(std::move(ch));
             }
             stack.Values.push_back(std::move(op));
@@ -439,10 +445,12 @@ struct Reader {
         if (compact) {
             node.Local.Base = trs;
             for (auto &ch : node.Tracks) {
-                ch.Target.Offset = CompactOffset(stack.Find(ch.Target.Offset)->Kind);
+                const auto &op = *stack.Find(ch.Target.Offset);
+                ch.Target.Offset = CompactOffset(op.Kind);
                 if (auto *wide = ch.Wide()) ch.Keys = std::vector<float>(wide->begin(), wide->end());
             }
         } else node.Local.Stack = std::move(stack);
+        for (auto &[path, i] : clips) Out.ClipTracks.emplace(std::move(path), Scene::ClipTrack{index, node.Tracks[i].Target});
     }
 
     // Defer node creation until a descendant requires it.
@@ -460,7 +468,7 @@ struct Reader {
     void AddNode(Pending &pending, uint32_t parent) {
         pending.Node = uint32_t(Out.Nodes.size());
         Out.Nodes.push_back({.Path = ProxyPath(Path(pending.P)), .Name = DisplayName(pending.P), .Parent = parent, .Prototype = CurrentPrototype, .Transform = ToMat4(C.Transform(pending.Local)), .Invisible = pending.Invisible});
-        ReadTransform(pending.P, Out.Nodes.back());
+        ReadTransform(pending.P, pending.Node);
     }
     uint32_t Ensure(size_t depth) {
         uint32_t parent = NoIndex;
@@ -852,7 +860,9 @@ struct Reader {
                 append(values, convert(v.value_or(fallback)));
             }
         }
-        if (!ch.Times.empty()) tracks.push_back(std::move(ch));
+        if (ch.Times.empty()) return;
+        if (auto path = ClipProperty(attr); !path.empty()) Out.ClipTracks.emplace(std::move(path), Scene::ClipTrack{Stack.back().Node, target});
+        tracks.push_back(std::move(ch));
     }
 
     template<class T>
@@ -894,7 +904,10 @@ struct Reader {
             auto times = TimeSamples(*a);
             CameraPlanes data{.Default = planes({})};
             for (double t : times) data.Keys.emplace(Timing.Seconds(t), planes(t));
-            if (!times.empty() || !data.Default.empty()) shot.Planes = std::move(data);
+            if (!times.empty() || !data.Default.empty()) {
+                if (auto path = ClipProperty(*a); !path.empty()) Out.ClipTracks.emplace(std::move(path), Scene::ClipTrack{Stack.back().Node, {state::Key<CameraPlanes>()}});
+                shot.Planes = std::move(data);
+            }
         }
     }
 
@@ -1104,6 +1117,10 @@ struct Reader {
     void HoldKept(Prim prim, const std::string &type, auto &&node_here, bool unread) {
         const auto &names = *NamesOf(std::span{&prim, 1u}).front();
         auto kept = Keep(prim, names, unread);
+        if (auto sets = ClipSetsOf(prim); !sets.empty()) {
+            node_here();
+            Out.Clips.emplace(Stack.back().Node, ReadClips(prim, std::move(sets), Timing, C.ZUp || C.Scale != 1));
+        }
         // Keep material order on the materials scope outside the object hierarchy.
         if (std::ranges::any_of(names, [](std::string_view name) { return name.starts_with(MeshEditorNamespace) && name != "mesheditor:materials"; })) SoundPrims.push_back({prim, (node_here(), Stack.back().Node)});
         const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "HermiteCurves" || type == "Points" || type == "Camera" || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
@@ -1787,8 +1804,10 @@ std::expected<SceneMesh, std::string> SampleMesh(const Stage &stage, std::string
     return std::move(mesh);
 }
 
-std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view root) {
+std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view root, std::optional<double> origin) {
     Reader reader{.S = stage, .C = {.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"}, .Timing = TimeOf(stage), .Root = std::string{root}};
+    // A clip edit may move the first sample in a stage with an inferred range.
+    if (origin) reader.Timing.Start = *origin;
     reader.Out.Animation.Time = reader.Timing;
     reader.VisitToward(Root(stage));
     if (!root.empty()) {

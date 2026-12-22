@@ -28,7 +28,7 @@ const UseCounts &UsesOf(const state::Registry &, NodesPanel &);
 void DrawPromotedField(const state::Registry &, const SubgraphPort &, state::Entity entity, bool interactive, state::Entity instance = state::Null);
 // Show built-in subgraph ports read-only.
 void DrawSubgraphInterface(state::Registry &, SubgraphRef, bool interactive);
-void DrawAnimationTargets(const state::Registry &, NodesPanel &, uint32_t animation);
+void Reveal(const state::Registry &, NodesPanel &, state::Entity target);
 void DrawNodesPanel(state::Registry &, NodesPanel &, bool interactive);
 // Report node boxes, lanes and wires from the last drawn page in cells relative to the canvas origin.
 struct CanvasGeometry {

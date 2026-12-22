@@ -3,6 +3,7 @@
 // Use borrowed handles only on the stage thread and fetched arrays on any thread.
 
 #include "animation/Curve.h"
+#include "usd/ClipSet.h"
 #include "usd/Storage.h"
 
 #include <filesystem>
@@ -154,6 +155,13 @@ struct VariantChoice {
     std::string Instance{}; // Compose descendant selections through this instance in the session layer.
     bool operator==(const VariantChoice &) const = default;
 };
+ClipSets ClipSetsOf(Prim);
+using ClipFields = std::vector<std::pair<std::string, std::string>>; // Relative attribute paths and type names
+ClipFields ClipFieldsOf(Prim);
+std::string ClipProperty(Attribute);
+Value ClipMetadata(const ClipSets &);
+bool SetClips(const Stage &, const std::string &path, const ClipSets &);
+std::optional<Stage> ClipStage(const ClipSets &, const std::string &prim, double rate);
 // Session-layer selections override all stage layers.
 std::optional<Stage> Open(const std::filesystem::path &, bool load_payloads = true, std::span<const VariantChoice> selections = {});
 // Open an in-memory root over the original layers with one over per supplied prim to limit each selection to one recomposition.

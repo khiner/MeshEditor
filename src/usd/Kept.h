@@ -23,10 +23,35 @@ struct LocalTransformData {
     std::vector<AnimationClip> Clips;
     bool operator==(const LocalTransformData &) const = default;
 };
+struct ValueClips {
+    std::string File, Prim;
+    std::vector<VariantChoice> Choices;
+    double Origin{1}, Rate{24};
+    ClipSets Sets;
+    uint32_t Animation{};
+    struct Track {
+        state::Entity Object;
+        ChannelTarget Target;
+        uint64_t Hash;
+        bool operator==(const Track &) const = default;
+    };
+    struct Field {
+        std::string Type;
+        std::vector<Track> Tracks{}; // One attribute can drive several channels, e.g. the two camera clip distances.
+        bool operator==(const Field &) const = default;
+    };
+    std::map<std::string, Field> Fields;
+    bool Converted{};
+    double Frame(double time, double fps) const { return 1 + (time - Origin) * fps / Rate; }
+    double Time(double frame, double fps) const { return Origin + (frame - 1) * Rate / fps; }
+    bool operator==(const ValueClips &) const = default;
+};
+ValueClips ReadClips(Prim, ClipSets, const StageTime &, bool converted);
 // Dormant branches keep document objects out of the active scene. Common paths retain only varying fields.
 struct VariantBranch {
     std::map<std::string, LocalTransformData> Transforms{};
     std::map<std::string, bool> Visibility{};
+    std::map<std::string, ValueClips> Clips{};
     std::map<std::string, state::Entity> Subgraphs{};
     state::Entity Prototype{state::Null};
     bool operator==(const VariantBranch &) const = default;

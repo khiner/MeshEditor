@@ -34,6 +34,10 @@ template<> inline constexpr field::SpecTable<TimelineNavigation> Specs<TimelineN
 struct TimelineView {
     float PixelsPerFrame{4.5f};
     float ViewCenterFrame{125.f};
+
+    float X(double frame, float center) const { return center + float((frame - ViewCenterFrame) * PixelsPerFrame); }
+    double Frame(float x, float center) const { return ViewCenterFrame + (x - center) / double(PixelsPerFrame); }
+    static float Zoom(float pixelsPerFrame) { return std::clamp(pixelsPerFrame, 1.f, 400.f); }
 };
 
 // Fractional playback position advanced by Render.

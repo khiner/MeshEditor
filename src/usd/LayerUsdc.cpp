@@ -426,21 +426,18 @@ struct Writer {
             if (!spec.ApiSchemas->empty()) TokenVector(*spec.ApiSchemas);
             Field("apiSchemas", Rep(Crate::TokenListOp, at));
         }
-        if (!spec.InactiveIds.empty()) {
+        const auto list = [&](const char *field, Crate type, bool explicit_items, const auto &items, auto encode) {
+            if (items.empty()) return;
             const auto at = Out.Tell();
-            ListHeader(true, true);
-            Out.Put(uint64_t(spec.InactiveIds.size()));
-            for (auto id : spec.InactiveIds) Out.Put(id);
-            Field("inactiveIds", Rep(Crate::Int64ListOp, at));
-        }
+            ListHeader(explicit_items, true);
+            Out.Put(uint64_t(items.size()));
+            for (const auto &item : items) Out.Put(encode(item));
+            Field(field, Rep(type, at));
+        };
+        list("inactiveIds", Crate::Int64ListOp, true, spec.InactiveIds, std::identity{});
         if (!spec.References.empty()) Field("references", ReferenceListOp(spec.References));
-        if (!spec.VariantSets.empty()) {
-            const auto at = Out.Tell();
-            ListHeader(false, true);
-            Out.Put(uint64_t(spec.VariantSets.size()));
-            for (const auto s : spec.VariantSets) Out.Put(String(L.Specs[s].Name));
-            Field("variantSetNames", Rep(Crate::StringListOp, at));
-        }
+        list("clipSets", Crate::StringListOp, true, spec.ClipSets, [&](const auto &name) { return String(name); });
+        list("variantSetNames", Crate::StringListOp, false, spec.VariantSets, [&](auto s) { return String(L.Specs[s].Name); });
         if (!spec.VariantSelections.empty()) {
             const auto at = Out.Tell();
             Out.Put(uint64_t(spec.VariantSelections.size()));

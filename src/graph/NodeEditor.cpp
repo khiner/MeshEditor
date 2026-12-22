@@ -18,6 +18,7 @@
 #include "metal/ImGuiTexture.h"
 #include "render/ObjectGeometry.h"
 #include "selection/SelectionComponents.h"
+#include "timeline/TimelineUi.h"
 #include "ui/InterfaceUi.h"
 #include "ui/MaterialEdit.h"
 #include "viewport/FrameState.h"
@@ -2796,7 +2797,7 @@ void DrawCache(state::Registry &r, NodesPanel &panel, state::Entity active, stat
         TextWrapped("%s", link->File.c_str());
         TextUnformatted(link->Prim.c_str());
     }
-    if (Button(link ? "Relink" : "Link USD mesh")) {
+    if ((!link || !link->File.empty()) && Button(link ? "Relink" : "Link USD mesh")) {
         draft = {.File = link ? link->File : "", .Prim = link ? link->Prim : ""};
         OpenPopup("USD source");
     }
@@ -2810,14 +2811,18 @@ void DrawCache(state::Registry &r, NodesPanel &panel, state::Entity active, stat
         EndPopup();
     }
     if (!link) return;
-    SameLine();
-    if (Button("Reload")) send({Op::Reload});
+    for (auto owner : link->ClipOwners)
+        if (r.valid(owner)) ui::ValueClipProperties(r, owner, interactive);
+    if (link->ClipOwners.empty()) {
+        SameLine();
+        if (Button("Reload")) send({Op::Reload});
+    }
     const auto &errors = r.Resources.get<const CacheReaders>().Errors;
-    if (const auto status = CheckCache(r, *link); !status) TextWrapped("%s Showing the last pose.", status.error().c_str());
-    else if (const auto it = errors.find(active); it != errors.end()) TextWrapped("%s", it->second.c_str());
     const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
-    const auto &p = r.get<const GeometryCache>(node);
     const double code = CodeAt(r, node, *link, frame);
+    if (const auto status = CheckCache(r, *link, code); !status) TextWrapped("%s Showing the last pose.", status.error().c_str());
+    else if (const auto it = errors.find(active); it != errors.end()) TextWrapped("%s", it->second.c_str());
+    const auto &p = r.get<const GeometryCache>(node);
     if (!link->Times.empty()) Text("%g to %g at %g codes/s", link->Times.front(), link->Times.back(), link->Rate);
     Text("Current code %.9g", code);
     if (!p.UseSourceTime && p.Speed != 0 && !link->Times.empty()) {

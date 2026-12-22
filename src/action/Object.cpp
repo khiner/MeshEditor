@@ -26,6 +26,7 @@
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
 #include "selection/SelectionState.h"
+#include "usd/Kept.h"
 #include "viewport/InteractionComponents.h"
 
 namespace {
@@ -171,7 +172,7 @@ void Apply(state::Registry &r, const Action &action) {
         const auto copied = [&](const std::vector<state::Entity> &group) {
             const auto root = group.front();
             if (has_instance(root)) return false;
-            if (group.size() > 1u) return true;
+            if (group.size() > 1u || r.all_of<usd::ValueClips>(root)) return true;
             if (linked && r.all_of<ArmatureObject>(root)) return false;
             return r.all_of<ObjectKind>(root) && r.get<const ObjectKind>(root).Value != ObjectType::Mesh;
         };

@@ -1184,21 +1184,26 @@ void AnimatedClip(Fixture &f, const std::filesystem::path &file) {
     expect(corner() == .5f && f.R.get<const EvaluatedMesh>(mesh()).StoreId == original);
     f.Do(action::timeline::SetFrame{3});
     expect(corner() == 2);
-    f.SelectVariant(flag(), "take", "still", "/Flag");
-    expect(corner() == 0);
-    f.SelectVariant(flag(), "take", "wind", "/Flag");
-    expect(corner() == 2);
     using Change = action::nodes::CacheChange;
     const auto node = graph::NodesOf(f.R, mesh()).front();
     f.Do(action::nodes::EditCache{node, std::make_unique<Change>(Change{Change::Operation::Link, (folder / "animated_geometry.usda").string(), "/Flag"})});
     expect(corner() == 1);
     f.Undo();
     expect(corner() == 2);
+    auto sets = f.R.get<const usd::ValueClips>(flag()).Sets;
+    sets.front().Active.back()[0] = 4;
+    f.Do(action::animation::EditValueClips{flag(), std::move(sets)});
+    expect(corner() == 1);
+    f.SelectVariant(flag(), "take", "still", "/Flag");
+    expect(corner() == 0);
+    f.SelectVariant(flag(), "take", "wind", "/Flag");
+    expect(corner() == 1);
     const auto saved = SaveAndOpenUsd(f, file);
     if (!expect(saved.has_value())) return;
     const auto prim = usd::PrimAt(*saved, "/Flag");
     if (!expect(prim.has_value())) return;
-    expect(usd::GetArray<usd::Float3>(*prim, "points", 3)->Elements[2][0] == 2);
+    expect(!usd::ClipSetsOf(*prim).empty());
+    expect(usd::GetArray<usd::Float3>(*prim, "points", 3)->Elements[2][0] == 1);
     expect(usd::GetArray<int32_t>(*prim, "primvars:st:indices", 4)->Elements[0] == 1);
 }
 

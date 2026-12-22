@@ -15,10 +15,13 @@
 #include <pxr/usd/ar/asset.h>
 #include <pxr/usd/ar/packageUtils.h>
 #include <pxr/usd/ar/resolver.h>
+#include <pxr/usd/ar/resolverContextBinder.h>
+#include <pxr/usd/ar/resolverScopedCache.h>
+#include <pxr/usd/pcp/layerStack.h>
 #include <pxr/usd/sdf/layerUtils.h>
 #include <pxr/usd/sdf/primSpec.h>
 #include <pxr/usd/usd/attributeQuery.h>
-#include <pxr/usd/usd/clipsAPI.h>
+#include <pxr/usd/usd/clipSetDefinition.h>
 #include <pxr/usd/usd/colorSpaceAPI.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/primTypeInfo.h>
@@ -889,29 +892,165 @@ bool Reload(Stage &stage) {
     data.Source->Reload();
     return errors.IsClean() && ValidRates(data.Source);
 }
-std::set<std::string> CacheLayers(const Stage &stage) {
-    auto &source = stage.Handle->Source;
-    std::set<std::string> files;
-    auto add = [&](const std::string &path) {
-        if (!path.empty()) files.insert(ArSplitPackageRelativePathOuter(path).first);
-    };
-    for (const auto &layer : source->GetUsedLayers()) add(layer->GetRealPath());
-    // Include unopened clips and template expansions in the revision before sampling.
-    auto visit = [&](const UsdPrim &root) {
-        for (auto prim : UsdPrimRange::AllPrims(root)) {
-            if (!prim.HasAuthoredMetadata(UsdTokens->clips)) continue;
-            UsdClipsAPI api(prim);
-            VtDictionary sets;
-            api.GetClips(&sets);
-            for (const auto &[name, _] : sets) {
-                for (const auto &asset : api.ComputeClipAssetPaths(name)) add(asset.GetResolvedPath());
-                SdfAssetPath manifest;
-                if (api.GetClipManifestAssetPath(&manifest, name)) add(manifest.GetResolvedPath());
-            }
+namespace {
+bool ValidSchedule(const ClipSet &set) {
+    if (set.Files.empty() || set.Active.empty()) return false;
+    for (const bool timing : {false, true}) {
+        const auto &points = set.Points(timing);
+        const size_t gap = timing ? 2 : 1; // Only a timing jump can repeat a stage time.
+        for (size_t i = 0; i < points.size(); ++i) {
+            const auto [t, v] = points[i];
+            if (!std::isfinite(t) || !std::isfinite(v) || (i && points[i - 1][0] > t) || (i >= gap && points[i - gap][0] == t)) return false;
+            if (!timing && (v != std::floor(v) || v < 0 || v >= set.Files.size())) return false;
         }
-    };
-    visit(source->GetPseudoRoot());
-    for (const auto &prototype : source->GetPrototypes()) visit(prototype);
+    }
+    return true;
+}
+
+bool PrimPathValid(const std::string &s) {
+    return SdfPath::IsValidPathString(s) && SdfPath(s).IsAbsoluteRootOrPrimPath() && s != "/";
+}
+
+VtDictionary ClipDictionary(const ClipSets &sets, const UsdPrim &base = {}) {
+    VtDictionary result;
+    for (const auto &set : sets) {
+        const auto points = [](const auto &items) {
+            VtVec2dArray values(items.size());
+            for (size_t i = 0; i < items.size(); ++i) values[i] = GfVec2d(items[i].data());
+            return VtValue(std::move(values));
+        };
+        VtArray<SdfAssetPath> paths(set.Files.size());
+        for (size_t i = 0; i < paths.size(); ++i) paths[i] = SdfAssetPath(set.Files[i]);
+        VtDictionary dict;
+        dict["primPath"] = set.Prim;
+        dict["assetPaths"] = std::move(paths);
+        dict["active"] = points(set.Active);
+        dict["times"] = points(set.Times);
+        dict["interpolateMissingClipValues"] = set.InterpolateMissing;
+        if (!set.Manifest.empty()) dict["manifestAssetPath"] = SdfAssetPath(set.Manifest);
+        // A relink regenerates the manifest. Mask any weaker dictionary entry in the session only.
+        else if (base && base.HasAuthoredMetadataDictKey(UsdTokens->clips, TfToken(set.Name + ":manifestAssetPath"))) dict["manifestAssetPath"] = SdfValueBlock{};
+        result[set.Name] = std::move(dict);
+    }
+    return result;
+}
+} // namespace
+
+Value ClipMetadata(const ClipSets &sets) { return *Convert(VtValue(ClipDictionary(sets))); }
+
+ClipSets ClipSetsOf(Prim prim) {
+    const auto &p = Native(prim);
+    if (!p.HasAuthoredMetadata(UsdTokens->clips)) return {};
+    // Use the same ordered definitions as UsdClipsAPI::ComputeClipAssetPaths, including
+    // template expansion, layer offsets, relocated prim paths and clipSets list editing.
+    std::vector<Usd_ClipSetDefinition> defs;
+    std::vector<std::string> names;
+    Usd_ComputeClipSetDefinitionsForPrimIndex(p.GetPrimIndex(), &defs, &names);
+    ArResolverScopedCache cache;
+    ClipSets result;
+    for (auto &&[d, name] : std::views::zip(defs, names)) {
+        if (!d.clipAssetPaths || !d.clipActive || !d.clipPrimPath) continue;
+        ClipSet set{.Name = std::move(name), .Prim = *d.clipPrimPath};
+        const ArResolverContextBinder binder(d.sourceLayerStack->GetIdentifier().pathResolverContext);
+        const auto &layer = d.sourceLayerStack->GetLayers()[d.indexOfLayerWhereAssetPathsFound];
+        const auto anchor = [&](const SdfAssetPath &asset) {
+            auto path = SdfComputeAssetPathRelativeToLayer(layer, asset.GetAssetPath());
+            auto resolved = ArGetResolver().Resolve(path);
+            return resolved.empty() ? path : resolved.GetPathString();
+        };
+        set.Files.reserve(d.clipAssetPaths->size());
+        for (const auto &asset : *d.clipAssetPaths) set.Files.push_back(anchor(asset));
+        if (d.clipManifestAssetPath) set.Manifest = anchor(*d.clipManifestAssetPath);
+        set.InterpolateMissing = d.interpolateMissingClipValues.value_or(false);
+        auto read = [&](const auto &entries, auto &dest) {
+            dest.reserve(entries.size());
+            for (const auto &v : entries) dest.push_back({d.toStageOffset * v[0], v[1]});
+            if (!std::ranges::is_sorted(dest, {}, PointTime) && std::ranges::all_of(dest, [](auto v) { return std::isfinite(v[0]); }))
+                std::ranges::stable_sort(dest, {}, PointTime);
+        };
+        read(*d.clipActive, set.Active);
+        if (d.clipTimes) read(*d.clipTimes, set.Times);
+        if (!ValidSchedule(set)) continue;
+        if (set.Times.empty() && !d.toStageOffset.IsIdentity()) {
+            const auto time = TimeOf(*prim.Owner);
+            for (double t : {time.Start, std::max(time.Start + 1, time.End)})
+                set.Times.push_back({t, d.toStageOffset.GetInverse() * t});
+        }
+        result.push_back(std::move(set));
+    }
+    return result;
+}
+
+std::string ClipProperty(Attribute attr) {
+    const auto &a = Native(attr);
+    return a.GetResolveInfo().GetSource() == UsdResolveInfoSourceValueClips ? a.GetPath().GetString() : std::string{};
+}
+ClipFields ClipFieldsOf(Prim prim) {
+    ClipFields fields;
+    const auto &root = Native(prim);
+    const auto prefix = root.GetPath().GetString().size();
+    for (auto p : UsdPrimRange(root))
+        for (const auto &a : p.GetAttributes())
+            if (a.GetResolveInfo().GetSource() == UsdResolveInfoSourceValueClips)
+                fields.emplace_back(a.GetPath().GetString().substr(prefix), a.GetTypeName().GetAsToken().GetString());
+    return fields;
+}
+
+bool SetClips(const Stage &stage, const std::string &path, const ClipSets &sets) {
+    auto &source = stage.Handle->Source;
+    auto prim = source->GetPrimAtPath(SdfPath(path));
+    if (!prim || prim.IsInstanceProxy()) return false;
+    std::vector<std::string> order;
+    for (const auto &s : sets) {
+        if (!ValidSchedule(s) || !SdfPath::IsValidIdentifier(s.Name) || !PrimPathValid(s.Prim)) return false;
+        order.push_back(s.Name);
+    }
+    auto session = source->GetSessionLayer();
+    auto metadata = ClipDictionary(sets, prim);
+    SdfChangeBlock change;
+    auto spec = SdfCreatePrimInLayer(session, prim.GetPath());
+    if (!spec) return false;
+    spec->SetInfo(UsdTokens->clipSets, VtValue(SdfStringListOp::CreateExplicit(order)));
+    spec->SetInfo(UsdTokens->clips, VtValue(std::move(metadata)));
+    return true;
+}
+
+// Each set may introduce different properties. Reference their declarations together
+// below the clip opinions, keeping the destination path stable when the order changes.
+std::optional<Stage> ClipStage(const ClipSets &sets, const std::string &prim, double rate) {
+    if (!PrimPathValid(prim)) return {};
+    auto stage = UsdStage::CreateInMemory();
+    stage->SetTimeCodesPerSecond(rate);
+    stage->SetFramesPerSecond(rate);
+    stage->SetStartTimeCode(1);
+    stage->SetEndTimeCode(1);
+    std::vector<SdfReference> refs;
+    TfToken type;
+    for (const auto &set : sets) {
+        if (set.Files.empty() || !PrimPathValid(set.Prim)) return {};
+        const SdfPath src(set.Prim);
+        SdfReference ref(set.Files.front(), src);
+        if (std::ranges::contains(refs, ref)) continue;
+        auto base = Open(set.Files.front());
+        if (!base) return {};
+        const auto &source = base->Handle->Source;
+        const auto root = source->GetPrimAtPath(src);
+        if (!root) return {};
+        if (refs.empty()) {
+            UsdGeomSetStageMetersPerUnit(stage, UsdGeomStageHasAuthoredMetersPerUnit(source) ? MetersPerUnit(*base) : 1);
+            UsdGeomSetStageUpAxis(stage, UsdGeomGetStageUpAxis(source));
+        }
+        if (type.IsEmpty() || type == TfToken("Xform")) type = root.GetTypeName();
+        refs.push_back(std::move(ref));
+    }
+    if (!stage->DefinePrim(SdfPath(prim), type).GetReferences().SetReferences(refs)) return {};
+    return Wrap(stage);
+}
+
+std::set<std::string> CacheLayers(const Stage &stage) {
+    std::set<std::string> files;
+    for (const auto &layer : stage.Handle->Source->GetUsedLayers())
+        if (const auto &path = layer->GetRealPath(); !path.empty()) files.insert(ArSplitPackageRelativePathOuter(path).first);
     return files;
 }
 

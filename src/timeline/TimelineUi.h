@@ -16,3 +16,14 @@ void DrawTimelineStyle(state::Registry &);
 // Up and Down select adjacent keys and Escape cancels playback.
 // Text input and keyboard widget navigation take priority.
 std::optional<action::timeline::Action> HandleTimelineShortcuts(const TimelinePlayback &);
+
+struct ImVec2;
+namespace usd {
+struct ValueClips;
+}
+namespace ui {
+double SnapFrame(double frame);
+void ValueClipProperties(state::Registry &, state::Entity, bool interactive = true);
+const usd::ValueClips *ClipToolbar(state::Registry &, const TimelineRange &, double frame, bool interactive);
+void ClipRows(state::Registry &, const usd::ValueClips &, double fps, const TimelineView &, ImVec2 min, ImVec2 max, bool interactive);
+} // namespace ui

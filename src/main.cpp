@@ -604,13 +604,7 @@ EditorPanelsFrame BeginEditorPanels(
     bool scrubbing = false;
     DrawPanel(panels.Timeline.Name, [&] {
         if (!panels.Timeline.Visible) return;
-        PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
         if (Begin(panels.Timeline.Name, &panels.Timeline.Visible, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-            PushStyleVar(ImGuiStyleVar_FramePadding, {6, 4});
-            Indent(6);
-            Spacing();
-            Unindent(6);
-            PopStyleVar();
             const auto &keyframes = r.get<const SelectedKeyframes>(state::Document).Frames;
             RenderTimeline(
                 r.get<const TimelineRange>(state::Document), r.get<const TimelinePlayback>(state::Document),
@@ -619,7 +613,6 @@ EditorPanelsFrame BeginEditorPanels(
             );
         }
         End();
-        PopStyleVar();
     });
     DrawPanel(panels.Nodes.Name, [&] { graph::DrawNodesPanel(r, panels.Nodes, interactive); });
     DrawPanel(panels.Properties.Name, [&] { graph::DrawPropertiesPanel(r, panels.Nodes, panels.Properties, interactive); });

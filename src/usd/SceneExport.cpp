@@ -3,6 +3,7 @@
 #include "usd/Package.h"
 #include "usd/SceneImport.h"
 #include "usd/TransformOps.h"
+#include "usd/ValueClips.h"
 
 #include "File.h"
 #include "Path.h"
@@ -162,6 +163,7 @@ struct Writer {
     const state::Registry &R;
     Layer &S;
     std::filesystem::path Dir;
+    const std::filesystem::path &Destination;
     bool Package;
     uint32_t PreviewSize;
     std::string Error;
@@ -1790,8 +1792,11 @@ struct Writer {
         const bool cage = Cages.contains(mesh_entity);
         const auto store_id = MeshRecordOf(mesh_entity);
         if (geometry) {
-            if (Timed.contains(mesh_entity)) Animated.Meshes.emplace(mesh_entity, *geometry);
-            else WriteMeshData(*geometry, mesh_entity, store_id, cage);
+            const auto *link = DirectClipSource(mesh_entity, path);
+            if (!R.view<const ValueClips>().empty()) ClipGeometry[path] = link != nullptr;
+            const bool clips_only = link && link->ClipsOnly && source.empty();
+            if (Timed.contains(mesh_entity) && !clips_only) Animated.Meshes.emplace(mesh_entity, *geometry);
+            else WriteMeshData(*geometry, mesh_entity, store_id, cage, clips_only);
         }
         const auto &store = R.Resources.get<const MeshStore>();
         const auto shape = store.Points(store_id);
@@ -1887,6 +1892,9 @@ struct Writer {
         const auto [node, slot] = CacheOf(R.get<const ObjectGeometry>(first).Entity);
         const auto source = slot == UINT32_MAX || Unmapped.contains(first) ? state::Null : graph::CacheController(R, node);
         const bool timed = std::ranges::any_of(job.Parts, [&](auto e) { return Timed.contains(R.get<const ObjectGeometry>(e).Entity); });
+        if (!R.view<const ValueClips>().empty()) {
+            ClipGeometry[job.Path] = timed && source != state::Null && DirectTiming(source, job.Path) && R.get<const graph::CacheLink>(source).Edits.empty();
+        }
         if (timed || source != state::Null) {
             (timed ? Animated : Frozen).Instancers.emplace_back(prim, job, source);
             return;
@@ -3089,6 +3097,85 @@ struct Writer {
         return value;
     }
 
+    // Declarations stay on the consuming prim. Local values would be stronger than the clips.
+    void WriteClips(PrimSpec prim, const ValueClips &binding, const std::string &path, bool live) {
+        auto sets = ResolveClips(R, binding.Sets);
+        auto &spec = S.Specs[prim.Index];
+        const auto &range = R.get<const TimelineRange>(state::Document);
+        std::error_code ec;
+        const bool replacing = std::filesystem::exists(Destination, ec);
+        const auto source = [&](const std::string &file) {
+            if (!replacing || file.empty()) return false;
+            const auto outer = file.ends_with(']') ? file.substr(0, file.find('[')) : file;
+            return std::filesystem::equivalent(Destination, outer, ec);
+        };
+        for (auto &set : sets) {
+            if (source(set.Manifest) || std::ranges::any_of(set.Files, source)) {
+                Error = "This file supplies a value clip. Save to another file or detach the clip set.";
+                return;
+            }
+            spec.ClipSets.push_back(set.Name);
+            if (set.Times.empty() && (binding.Origin != 1 || binding.Rate != CodesPerSecond)) {
+                for (double f : {double(range.StartFrame), double(std::max(range.EndFrame, range.StartFrame + 1))}) {
+                    const auto t = binding.Time(f, CodesPerSecond);
+                    set.Times.push_back({t, t});
+                }
+            }
+            for (auto *points : {&set.Active, &set.Times})
+                for (auto &v : *points) v[0] = binding.Frame(v[0], CodesPerSecond);
+        }
+        SetMetadata(prim, "clips", WrittenValue(ClipMetadata(sets)));
+        for (const auto &[property, field] : binding.Fields) {
+            const auto &[type, tracks] = field;
+            const auto split = property.find('.');
+            const auto suffix = property.substr(0, split);
+            const auto name = property.substr(split + 1);
+            // A renamed or moved descendant no longer maps to this path in the source.
+            const auto target = path + suffix;
+            if (live && !suffix.empty() && !PrimAt(S, target)) continue;
+            const auto cache = ClipGeometry.find(target);
+            if (live && tracks.empty() && cache != ClipGeometry.end() && !cache->second && GeometryProperty(name)) continue;
+            const auto dest = Below(prim, suffix);
+            auto attr = AttributeOf(dest, name);
+            const bool converted = binding.Converted && name != "visibility" && attr && (!tracks.empty() || cache != ClipGeometry.end() || name.starts_with("xformOp:"));
+            if (!attr) attr = MakeAttribute(dest, name, type, false, false);
+            auto &a = S.Specs[attr->Index];
+            if (live && !tracks.empty() && (binding.Animation != ActiveAnimation || !std::ranges::all_of(tracks, [&](const auto &t) { return UnchangedTrackOwner(R, binding.Animation, t) != state::Null; }))) {
+                // A bare declaration would resurrect a deleted channel from the clip.
+                if (!a.Default && a.Samples.empty() && !a.Spline) Block(*attr);
+                continue;
+            }
+            if (converted) {
+                Problem(std::format("Kept converted values local on {}.{}", target, name));
+                continue;
+            }
+            a.TypeName = type;
+            a.Default.reset();
+            a.Samples.clear();
+            a.Spline = {};
+        }
+    }
+
+    bool DirectTiming(state::Entity node, const std::string &path) const {
+        const auto &link = R.get<const graph::CacheLink>(node);
+        if (link.ClipOwners.empty()) return false;
+        const auto &p = R.get<const graph::GeometryCache>(node);
+        if (p.UseSourceTime || p.StartFrame != 1 || p.SourceOffset != 0 || p.Speed != 1 || p.Interpolation != graph::CacheInterpolation::Source) return false;
+        for (auto owner : link.ClipOwners) {
+            const auto *b = R.try_get<const ValueClips>(owner);
+            if (!b || b->Converted || !Paths.contains(owner) || !link.Prim.starts_with(b->Prim) || Paths.at(owner) + link.Prim.substr(b->Prim.size()) != path) return false;
+        }
+        return true;
+    }
+    const graph::CacheLink *DirectClipSource(state::Entity mesh, const std::string &path) const {
+        const auto node = CacheOf(mesh).Node;
+        if (node == state::Null || !DirectTiming(node, path)) return nullptr;
+        const auto &plan = R.get<const graph::CookPlan>(mesh);
+        const auto output = Cages.contains(mesh) ? graph::SurfaceInput(plan) : plan.ResultNode;
+        if (output == graph::NoNode || plan.Nodes[output].Entity != node) return nullptr;
+        return &R.get<const graph::CacheLink>(node);
+    }
+    std::map<std::string, bool> ClipGeometry;
     void WritePrimMetadata(PrimSpec prim, const KeptPrim *kept) {
         if (!kept) return;
         if (!kept->ApiSchemas.empty()) Apply(prim, kept->ApiSchemas);
@@ -3365,6 +3452,23 @@ struct Writer {
                         if (name.starts_with("material:binding")) Apply(site, "MaterialBindingAPI");
                         write(site, name, property, *stage, proxy ? branch_path : target_path);
                     }
+                    const auto branchPrim = PrimAt(*stage, child_path);
+                    if (!branchPrim) continue;
+                    auto sets = ClipSetsOf(*branchPrim);
+                    const auto common = PrimAt(*source, child_path);
+                    if (sets.empty() || (common && ClipSetsOf(*common) == sets)) continue;
+                    const auto site = dest();
+                    if (selected) {
+                        const auto live = PrimAt(S, target_path + suffix);
+                        if (!live) continue;
+                        auto &from = S.Specs[live->Index], &to = S.Specs[site.Index];
+                        if (auto clips = from.Metadata.extract("clips")) {
+                            to.Metadata.insert(std::move(clips));
+                            to.ClipSets = std::move(from.ClipSets);
+                        }
+                    } else if (auto it = edits.Clips.find(child_path); it != edits.Clips.end()) {
+                        WriteClips(site, it->second, target_path + suffix, false);
+                    } else WriteClips(site, ReadClips(*branchPrim, std::move(sets), TimeOf(*stage), UpAxis(*stage) == "Z" || MetersPerUnit(*stage) != 1), target_path + suffix, false);
                 }
             }
             // Reauthor the composed order when variant opinions would bring children ahead of their siblings.
@@ -3708,7 +3812,7 @@ struct Writer {
         }
     }
 
-    void WriteMeshData(PrimSpec prim, state::Entity mesh_entity, uint32_t store_id, bool cage) {
+    void WriteMeshData(PrimSpec prim, state::Entity mesh_entity, uint32_t store_id, bool cage, bool clips_only = false) {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &arenas = meshes.Arenas();
         const auto &record = meshes.Get(store_id);
@@ -3745,8 +3849,10 @@ struct Writer {
         });
         const auto shape = meshes.Points(store_id);
         if (shape) WritePointData(prim, shape, [&](uint32_t i) { return vertices[point_vertices[i]].Position; }, lo, hi);
-        if (vertex_count) PutArray<Float3>(prim, "extent", "float3[]", {ToFloat3(lo), ToFloat3(hi)});
-        else if (shape) PutArray<Float3>(prim, "extent", "float3[]", {});
+        if (!clips_only) {
+            if (vertex_count) PutArray<Float3>(prim, "extent", "float3[]", {ToFloat3(lo), ToFloat3(hi)});
+            else if (shape) PutArray<Float3>(prim, "extent", "float3[]", {});
+        }
         if (face_count || (!shape && Caches.contains(mesh_entity))) {
             WriteArray(Attr(prim, "faceVertexCounts", "int[]"), faces, [&](uint32_t f) {
                 const auto range = c.FaceRange(f);
@@ -4363,6 +4469,7 @@ std::expected<void, std::string> Writer::WriteGeometrySamples(state::Registry &r
                     for (auto &row : rows) row.Slot = uint32_t(row.Slot) < slots.size() ? slots[row.Slot] : -1;
                     std::erase_if(rows, [](const InstanceRow &row) { return row.Slot < 0; });
                 }
+                if (!preserve && !ClipGeometry.empty()) ClipGeometry[job.Path] = false;
                 WritePlacements(timed ? arrays.At(destination) : destination, rows, parts, source);
             }
             arrays.FinishFrame(frame); });
@@ -4391,7 +4498,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     if (package && staging.emplace(std::filesystem::temp_directory_path()).Path.empty()) return std::unexpected{"Cannot create USDZ staging directory"};
     const auto dir = package ? staging->Path : path.parent_path();
     Layer stage;
-    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Package = package, .PreviewSize = preview_size, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Unmapped = unmapped};
+    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Destination = path, .Package = package, .PreviewSize = preview_size, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Unmapped = unmapped};
     for (const auto [e, image] : r.view<const Image>().each())
         if (!image.Tile) w.Images.ByFile.try_emplace(ImageFile(r, e), e);
     for (const auto part : unmapped) w.Problem(std::format("Baked placements for {} because its point edits removed source row keys", GetName(r, part)));
@@ -4476,6 +4583,9 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     if (preview_size) w.WritePreviews(r);
     w.WriteKept();
     w.WriteOutputs();
+    for (const auto &[owner, clips] : r.view<const ValueClips>().each())
+        if (const auto path = w.Paths.find(owner); path != w.Paths.end())
+            if (auto site = PrimAt(stage, path->second)) w.WriteClips(*site, clips, path->second, true);
     if (const auto result = w.WriteSourceVariants(); !result) return std::unexpected{result.error()};
     if (!w.Error.empty()) return std::unexpected{w.Error};
     if (!roots.empty()) {

@@ -3,7 +3,9 @@
 #include "action/Animation.h"
 #include "action/View.h"
 #include "animation/Clips.h"
+#include "graph/ItemGraph.h"
 #include "graph/NodeEditor.h"
+#include "scene/Entity.h"
 #include "viewport/ViewportIcons.h"
 
 #include "timeline/TimelineTheme.h"
@@ -16,11 +18,89 @@
 
 #include <format>
 #include <imgui_stdlib.h>
+#include <numeric>
 
 using namespace ImGui;
 
+double ui::SnapFrame(double frame) { return GetIO().KeyShift ? frame : std::round(frame); }
+
 namespace {
-constexpr float MinPixelsPerFrame{1}, MaxPixelsPerFrame{400};
+void DrawAnimationTargets(const state::Registry &r, PanelsState &panels, uint32_t animation, float width, bool interactive) {
+    struct Row {
+        state::Entity Owner;
+        const AnimationChannel *Channel;
+    };
+    const auto owners = SortedEntities(r.view<const AnimationClips>(state::Stored));
+    std::vector<Row> rows;
+    rows.reserve(owners.size());
+    for (const auto owner : owners)
+        for (const auto &channel : ChannelsOf(r.get<const AnimationClips>(owner).Find(animation)))
+            rows.emplace_back(owner, &channel);
+    if (rows.empty()) return TextDisabled("No animated targets");
+
+    const auto visible = std::min<size_t>(rows.size(), 16);
+    if (rows.size() > visible) {
+        auto &filter = panels.TargetFilter;
+        if (IsWindowAppearing()) filter.clear();
+        SetNextItemWidth(width);
+        if (InputTextWithHint("##filter", "Filter targets or channels", &filter, ImGuiInputTextFlags_EscapeClearsAll)) SetNextWindowScroll({0, 0});
+        const auto matches = [&](const std::string &text) { return ImStristr(text.c_str(), nullptr, filter.c_str(), nullptr); };
+        if (!filter.empty()) std::erase_if(rows, [&](const Row &row) {
+            return !matches(graph::ItemName(r, row.Owner)) && !matches(animation::FieldLabel(r, row.Owner, row.Channel->Target));
+        });
+    }
+
+    const float row_height = GetTextLineHeight() + 2 * GetStyle().CellPadding.y;
+    constexpr auto flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_RowBg | ImGuiTableFlags_PadOuterX | ImGuiTableFlags_Resizable | ImGuiTableFlags_NoSavedSettings;
+    if (!BeginTable("##targets", 3, flags, {width, (visible + 1) * row_height})) return;
+    TableSetupScrollFreeze(0, 1);
+    TableSetupColumn("Target");
+    TableSetupColumn("Channel");
+    TableSetupColumn("Keys", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize, GetFontSize() * 4);
+    const auto cell = [](std::string_view label, bool right = false) {
+        TableNextColumn();
+        auto pos = GetCursorScreenPos();
+        const auto end = pos + ImVec2{GetContentRegionAvail().x, GetTextLineHeight()};
+        if (right) pos.x = std::max(pos.x, end.x - CalcTextSize(label.data(), label.data() + label.size()).x);
+        RenderTextEllipsis(GetWindowDrawList(), pos, end, end.x, label.data(), label.data() + label.size(), nullptr);
+    };
+    TableNextRow(ImGuiTableRowFlags_Headers, row_height);
+    cell("Target");
+    cell("Channel");
+    cell("Keys", true);
+    if (rows.empty()) {
+        TableNextRow();
+        TableNextColumn();
+        TextDisabled("No matches");
+    }
+    const auto active = FindActiveNode(r);
+    ImGuiListClipper list;
+    list.Begin(int(rows.size()));
+    while (list.Step())
+        for (int i = list.DisplayStart; i < list.DisplayEnd; ++i) {
+            const auto [owner, channel] = rows[i];
+            TableNextRow(0, row_height);
+            const auto name = graph::ItemName(r, owner);
+            const auto label = animation::FieldLabel(r, owner, channel->Target);
+            cell(name);
+            if (owner != state::Document) {
+                PushID(i);
+                if (Selectable("##target", owner == active, ImGuiSelectableFlags_SpanAllColumns, {0, GetTextLineHeight()}) && interactive) {
+                    graph::Reveal(r, panels.Nodes, owner);
+                    CloseCurrentPopup();
+                }
+                if (IsItemHovered()) {
+                    static std::string info;
+                    info = std::format("{} · {}", name, label);
+                    ui::Hovered = {.Label = "Animation target", .Help = info.c_str(), .Status = "Click to reveal in the node editor."};
+                }
+                PopID();
+            }
+            cell(label);
+            cell(std::to_string(channel->Times.size()), true);
+        }
+    EndTable();
+}
 
 // The curve selection belongs to the panel. Edits still go through the field's original channel.
 bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
@@ -42,8 +122,7 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
         return false;
     }
     SameLine();
-    const auto *op = StackChannel(view.Target) ? r.get<const TransformStack>(view.Owner).Find(view.Target.Offset) : nullptr;
-    TextUnformatted((op ? op->Name() : animation::FieldLabel(r, view.Owner, view.Target)).c_str());
+    TextUnformatted(animation::FieldLabel(r, view.Owner, view.Target).c_str());
     SameLine();
     if (!spline) {
         if (ch->Interp == AnimationInterpolation::CubicSpline) TextDisabled("Cubic sampler");
@@ -208,11 +287,10 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
     dl->PopClipRect();
     if (IsItemActive() && IsMouseDragging(0) && view.Handle == 2 && view.Selected < ch->Times.size()) {
         knot.Value = v;
-        knot.Time = GetIO().KeyShift ? t : std::round(t * fps) / fps;
+        knot.Time = ui::SnapFrame(t * fps) / fps;
         changed = true;
     } else if (click && !view.Handle && interactive) {
-        double at = 1 + t * fps;
-        action::Emit(action::timeline::SetFrame{GetIO().KeyShift ? at : std::round(at)});
+        action::Emit(action::timeline::SetFrame{ui::SnapFrame(1 + t * fps)});
     }
     if (changed) {
         const auto i = view.Selected;
@@ -308,13 +386,12 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
         SetNextItemWidth(GetFontSize() * 9);
         ui::ChoiceCombo("##animation", animations.Active, std::views::iota(0u, uint32_t(animations.Names.size())), [&](uint32_t i) { return animations.Names[i].empty() ? "(unnamed)" : animations.Names[i].c_str(); }, [&](uint32_t i) { emit(action::animation::SelectAnimation{i}); });
         SameLine(0, GetStyle().ItemInnerSpacing.x);
-        if (ui::BeginEditPopup(r, "Edit animation", "Rename the active animation and inspect its targets.")) {
+        if (ui::BeginEditPopup(r, "Edit animation", "Rename the active animation or select an animated target.")) {
+            const float width = 22 * GetFontSize();
             auto name = animations.Names[animations.Active];
+            SetNextItemWidth(width - CalcTextSize("Name").x - GetStyle().ItemInnerSpacing.x);
             ui::Gesture(InputText("Name", &name, ImGuiInputTextFlags_AutoSelectAll) && interactive, [&] { return action::animation::RenameAnimation{animations.Active, name}; });
-            if (auto *panels = r.Resources.find<PanelsState>()) {
-                SeparatorText("Targets");
-                graph::DrawAnimationTargets(r, panels->Nodes, animations.Active);
-            }
+            if (auto *panels = r.Resources.find<PanelsState>()) DrawAnimationTargets(r, *panels, animations.Active, width, interactive);
             EndPopup();
         }
         SameLine(0, GetStyle().ItemInnerSpacing.x);
@@ -328,10 +405,8 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
         draw->AddLine({plus_center.x, plus_center.y - arm}, {plus_center.x, plus_center.y + arm}, GetColorU32(ImGuiCol_Text), 1.5f);
         ui::EndIconButtonGroup();
     }
-    SetCursorScreenPos(bar_origin);
-    Dummy({h, h});
     const float frame_width = GetFontSize() * 4, range_width = GetFontSize() * 11;
-    SameLine(w - frame_width - range_width - spacing.x * 3);
+    SetCursorScreenPos({bar_origin.x + w - frame_width - range_width - spacing.x, bar_origin.y});
     SetNextItemWidth(frame_width);
     double frame = playback.CurrentFrame;
     ui::Gesture(DragScalar("##frame", ImGuiDataType_Double, &frame, 1.f, nullptr, nullptr, "%.9g"), [&] { return action::timeline::SetFrame{frame}; });
@@ -345,19 +420,22 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
     Dummy({0, 0});
 
     if (DrawCurve(r, range.Fps, frame, interactive)) return;
-    const auto area = GetContentRegionAvail();
+    const auto *clips = ui::ClipToolbar(r, range, frame, interactive);
+    // Only the ruler and tracks extend to the edges of the panel.
+    const float top = GetCursorPosY() - spacing.y + GetStyle().WindowPadding.y;
+    const ImVec2 area{GetWindowWidth(), GetWindowHeight() - top};
     if (area.x <= 0 || area.y <= 0) return;
 
+    SetCursorPos({0, top});
     const auto p0 = GetCursorScreenPos(), p1 = p0 + area;
     InvisibleButton("##timeline", area);
 
     auto *dl = GetWindowDrawList();
     dl->AddRectFilled(p0, p1, ui::U32(colors.Background));
 
-    const auto frame_to_x = [&](float frame) -> float { return p0.x + area.x * 0.5f + (frame - view.ViewCenterFrame) * view.PixelsPerFrame; };
-    const auto x_to_frame = [&](float x) -> float { return (x - p0.x - area.x * 0.5f) / view.PixelsPerFrame + view.ViewCenterFrame; };
+    const float center = std::midpoint(p0.x, p1.x);
 
-    if (const float sx = std::max(frame_to_x(range.StartFrame), p0.x), ex = std::min(frame_to_x(range.EndFrame), p1.x); ex > sx) {
+    if (const float sx = std::max(view.X(range.StartFrame, center), p0.x), ex = std::min(view.X(range.EndFrame, center), p1.x); ex > sx) {
         dl->AddRectFilled({sx, p0.y}, {ex, p1.y}, ui::U32(colors.FrameRange));
     }
 
@@ -365,19 +443,18 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
     const float major_px = major_step * view.PixelsPerFrame;
     const bool show_minor = major_step >= 2 && major_px >= theme.Sizes.MinorTickSpacing;
 
-    const float half_width_frames = (area.x * 0.5f) / view.PixelsPerFrame;
-    const auto vis_start = int(std::floor(view.ViewCenterFrame - half_width_frames));
-    const auto vis_end = int(std::ceil(view.ViewCenterFrame + half_width_frames));
+    const auto vis_start = int(std::floor(view.Frame(p0.x, center)));
+    const auto vis_end = int(std::ceil(view.Frame(p1.x, center)));
     const int first_major = (vis_start / major_step - 1) * major_step;
     for (int f = first_major; f <= vis_end + major_step; f += major_step) {
-        if (const float fx = frame_to_x(f); fx >= p0.x && fx <= p1.x) {
+        if (const float fx = view.X(f, center); fx >= p0.x && fx <= p1.x) {
             dl->AddLine({fx, p0.y + ruler_h}, {fx, p1.y}, ui::U32(colors.MajorTick));
             const auto label = std::format("{}", f);
             const auto text_size = CalcTextSize(label.c_str());
             dl->AddText({fx - text_size.x * 0.5f, p0.y + (ruler_h - text_size.y) * 0.5f}, ui::U32(colors.TickLabel), label.c_str());
         }
         if (show_minor) {
-            if (const float mfx = frame_to_x(f + major_step * 0.5f); mfx >= p0.x && mfx <= p1.x) {
+            if (const float mfx = view.X(f + major_step * 0.5f, center); mfx >= p0.x && mfx <= p1.x) {
                 dl->AddLine({mfx, p0.y + ruler_h}, {mfx, p1.y}, ui::U32(colors.MinorTick));
             }
         }
@@ -385,12 +462,13 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
 
     dl->AddLineH(p0.x, p1.x, p0.y + ruler_h, ui::U32(colors.RulerLine));
 
-    if (!keyframes.empty()) {
+    if (clips) ui::ClipRows(r, *clips, range.Fps, view, {p0.x, p0.y + ruler_h}, p1, interactive);
+    else if (!keyframes.empty()) {
         const float kr = theme.Sizes.KeyframeRadius;
         const float ky = p0.y + ruler_h + kr + theme.Sizes.KeyframePadding;
-        const auto first = std::ranges::lower_bound(keyframes, x_to_frame(p0.x - kr));
+        const auto first = std::ranges::lower_bound(keyframes, view.Frame(p0.x - kr, center));
         for (auto it = first; it != keyframes.end(); ++it) {
-            const float kx = frame_to_x(*it);
+            const float kx = view.X(*it, center);
             if (kx > p1.x + kr) break;
             const ImVec2 top{kx, ky - kr}, right{kx + kr, ky}, bottom{kx, ky + kr}, left{kx - kr, ky};
             dl->AddQuadFilled(top, right, bottom, left, ui::U32(colors.Keyframe));
@@ -398,7 +476,7 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
         }
     }
 
-    if (const float cfx = frame_to_x(float(playback.CurrentFrame)); cfx >= p0.x && cfx <= p1.x) {
+    if (const float cfx = view.X(playback.CurrentFrame, center); cfx >= p0.x && cfx <= p1.x) {
         dl->AddLine({cfx, p0.y}, {cfx, p1.y}, ui::U32(colors.Playhead), theme.Sizes.PlayheadWidth);
         const auto label = std::format("{:.7g}", playback.CurrentFrame);
         const auto text_size = CalcTextSize(label.c_str());
@@ -409,21 +487,20 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
         dl->AddText({lx, ly}, ui::U32(colors.PlayheadLabel), label.c_str());
     }
 
-    if (const bool timeline_hovered = IsItemHovered(), timeline_active = IsItemActive(); timeline_hovered || timeline_active) {
-        const auto &io = GetIO();
-        const bool in_header = io.MousePos.y >= p0.y && io.MousePos.y < p0.y + ruler_h;
-        // Preserve scrubbing until pointer release.
-        scrubbing = timeline_active && io.MouseClickedPos[0].y < p0.y + ruler_h;
-        if ((in_header && IsMouseClicked(ImGuiMouseButton_Left)) || (scrubbing && IsMouseDragging(ImGuiMouseButton_Left))) {
-            if (const double frame = io.KeyShift ? x_to_frame(io.MousePos.x) : std::round(x_to_frame(io.MousePos.x)); frame != playback.CurrentFrame) {
-                emit(action::timeline::SetFrame{frame});
-            }
-        }
+    const auto &io = GetIO();
+    const double mouse_frame = view.Frame(io.MousePos.x, center);
+    const bool ruler = io.MouseClickedPos[0].y < p0.y + ruler_h;
+    scrubbing = IsItemActive() && ruler;
+    if (interactive && ruler && (IsItemActive() || IsItemDeactivated())) {
+        const double target = ui::SnapFrame(mouse_frame);
+        if ((IsItemActivated() || IsMouseDragPastThreshold(0)) && target != playback.CurrentFrame)
+            action::Emit(action::timeline::SetFrame{target}, action::Phase::Stage);
+        if (IsItemDeactivated()) action::Commit();
+    }
+    if (IsItemHovered() || IsItemActive()) {
         if (io.MouseWheel != 0.0f) {
-            const float mouse_frame = x_to_frame(io.MousePos.x);
-            const float mouse_frac = (io.MousePos.x - p0.x) / area.x - 0.5f;
-            const float new_ppf = std::clamp(view.PixelsPerFrame * std::pow(1.1f, io.MouseWheel), MinPixelsPerFrame, MaxPixelsPerFrame);
-            emit(action::timeline::SetView{new_ppf, mouse_frame - mouse_frac * area.x / new_ppf});
+            const float new_ppf = TimelineView::Zoom(view.PixelsPerFrame * std::pow(1.1f, io.MouseWheel));
+            emit(action::timeline::SetView{new_ppf, float(mouse_frame - (io.MousePos.x - center) / new_ppf)});
         }
         if (io.MouseWheelH != 0.0f) {
             emit(action::timeline::SetView{view.PixelsPerFrame, view.ViewCenterFrame - io.MouseWheelH * 20.0f / view.PixelsPerFrame});

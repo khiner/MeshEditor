@@ -6,6 +6,20 @@
 #include "usd/Scene.h"
 
 namespace graph {
+struct CacheSource {
+    const std::string &Path;
+    const usd::GeometrySamples &Samples;
+    const usd::SceneMesh *Mesh{};
+    const usd::PointInstancer *Instancer{};
+};
+inline void ForEachCacheSource(const usd::Scene &scene, auto visit) {
+    for (const auto &[i, node] : std::views::enumerate(scene.Nodes)) {
+        if (auto m = std::get_if<uint32_t>(&node.Content)) {
+            const auto &mesh = scene.Meshes[*m];
+            visit(i, CacheSource{mesh.Path, mesh.Samples, &mesh});
+        } else if (auto pi = std::get_if<usd::PointInstancer>(&node.Content)) visit(i, CacheSource{node.Path, pi->Samples, nullptr, pi});
+    }
+}
 struct CacheLink {
     std::string File, Prim;
     std::vector<usd::VariantChoice> Choices;
@@ -16,8 +30,10 @@ struct CacheLink {
     std::string PrototypePath;
     state::Entity Controller{state::Null};
     std::vector<PlacementEdit> Edits;
-    bool PointsOnly{}, WidthsOnly{}, Deformed{};
+    bool PointsOnly{}, WidthsOnly{}, ClipsOnly{}, Deformed{};
     std::map<std::string, store::Hash128> Revision;
+    std::vector<state::Entity> ClipOwners;
+    void Refresh(const CacheSource &, const usd::StageTime &);
     double FrameAt(const GeometryCache &p, double t, double fps) const {
         return p.StartFrame + (t - Origin - p.SourceOffset) * fps / (Rate * p.Speed);
     }
@@ -33,6 +49,7 @@ struct CacheReaders {
         std::vector<usd::VariantChoice> Choices;
         std::map<std::string, store::Hash128> Revision;
         usd::Stage Stage;
+        std::vector<state::Entity> ClipOwners;
         struct Binding {
             size_t Count{};
             std::optional<ArmatureDeformData> Deform;
@@ -73,11 +90,12 @@ struct CacheReadBatch {
         for (auto &reader : Readers.Open) reader.Held.reset();
     }
 };
+std::expected<void, std::string> MakeCachesStatic(state::Registry &, std::span<const state::Entity>);
 inline void Reset(CacheReaders &readers, state::Registry &) { readers = {}; }
-std::expected<void, std::string> CheckCache(state::Registry &, const CacheLink &);
-std::expected<CacheReaders::Reader *, std::string> OpenReader(state::Registry &, const CacheLink &, CacheInterpolation);
+std::expected<void, std::string> CheckCache(state::Registry &, const CacheLink &, usd::Time time = {});
+std::expected<CacheReaders::Reader *, std::string> OpenReader(state::Registry &, const CacheLink &, CacheInterpolation, usd::Time time = {});
 std::expected<const usd::PointInstancer *, std::string> ReadInstances(state::Registry &, state::Entity node, double frame, std::optional<double> baseFrame = {});
-std::map<std::string, store::Hash128> CacheRevision(state::Registry &, const usd::Stage &, const std::filesystem::path &);
+std::map<std::string, store::Hash128> CacheRevision(state::Registry &, const usd::Stage &, const usd::Scene &);
 state::Entity CacheController(const state::Registry &, state::Entity node);
 bool CacheReadsTime(const state::Registry &, state::Entity node);
 state::Entity SurfaceCache(const CookPlan &, uint32_t node);

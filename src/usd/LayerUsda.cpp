@@ -196,6 +196,7 @@ struct Printer {
         }
     }
     void PrimMetadata(const Layer &layer, const Spec &spec) {
+        if (!spec.ClipSets.empty()) Line("clipSets", [&] { Strings(spec.ClipSets); });
         if (spec.ApiSchemas && !spec.ApiSchemas->empty()) Line("prepend apiSchemas", [&] { Strings(*spec.ApiSchemas); });
         if (!spec.InactiveIds.empty()) Line("inactiveIds", [&] {
             List('[', ']', spec.InactiveIds.size(), [&](size_t i) { Number(spec.InactiveIds[i]); });

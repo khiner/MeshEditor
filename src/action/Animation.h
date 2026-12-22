@@ -2,6 +2,7 @@
 
 #include "action/Core.h"
 #include "animation/AnimationData.h"
+#include "usd/ClipSet.h"
 
 namespace action::animation {
 // Target bones in Pose mode and objects otherwise.
@@ -43,6 +44,12 @@ struct CurveEdit {
 struct EditCurve {
     std::unique_ptr<CurveEdit> Edit;
 };
+struct EditValueClips {
+    state::Entity Owner;
+    usd::ClipSets Sets;
+    bool Reload{};
+};
+void Apply(state::Registry &, const EditValueClips &);
 struct RecordChanged {};
 struct AddAnimation {
     std::string Name;
@@ -56,7 +63,7 @@ struct SelectAnimation {
     uint32_t Index;
 };
 
-using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve>;
+using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve, EditValueClips>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::animation

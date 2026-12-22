@@ -190,6 +190,8 @@ state::Entity ItemGraph(const state::Registry &r, state::Entity target) {
     }
     return graph;
 }
+} // namespace
+
 void Reveal(const state::Registry &r, NodesPanel &panel, state::Entity target) {
     if (r.all_of<GeometryGraph>(target)) return EnterGraph(panel, target);
     const bool bone = r.all_of<BoneIndex>(target);
@@ -197,7 +199,6 @@ void Reveal(const state::Registry &r, NodesPanel &panel, state::Entity target) {
     if (bone) action::Emit(action::selection::SelectBone{target});
     else action::Emit(action::selection::Select{target});
 }
-} // namespace
 
 void FollowActiveNode(const state::Registry &r, NodesPanel &panel) {
     const auto active = FindActiveNode(r);
@@ -283,24 +284,6 @@ uint32_t UseCount(const UseCounts &uses, SubgraphId id) {
     const auto subgraph = std::get<state::Entity>(id);
     const auto at = std::ranges::lower_bound(uses.User, subgraph, {}, &std::pair<state::Entity, uint32_t>::first);
     return at != uses.User.end() && at->first == subgraph ? at->second : 0u;
-}
-
-void DrawAnimationTargets(const state::Registry &r, NodesPanel &panel, uint32_t animation) {
-    for (const auto entity : SortedEntities(r.view<const AnimationClips>(state::Stored))) {
-        const auto *clip = r.get<const AnimationClips>(entity).Find(animation);
-        if (!clip) continue;
-        PushID(int(state::Integral(entity)));
-        if (entity != state::Document && Button(ItemName(r, entity).c_str())) Reveal(r, panel, entity);
-        for (size_t i = 0; i < clip->Channels.size(); ++i) {
-            const auto &channel = clip->Channels[i];
-            PushID(int(i));
-            const auto *stack = channel.Target.Component == state::Key<PosedLocal>() ? r.try_get<const TransformStack>(entity) : nullptr;
-            const auto *op = stack ? stack->Find(channel.Target.Offset) : nullptr;
-            Text("%s (%zu keys)", (op ? op->Name() : animation::FieldLabel(r, entity, channel.Target)).c_str(), channel.Times.size());
-            PopID();
-        }
-        PopID();
-    }
 }
 
 namespace {

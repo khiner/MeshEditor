@@ -138,6 +138,7 @@ struct PanelsState {
         Debug{"Debug", &PanelVisibility::Debug, false};
     HistoryPanel History{{"History", &PanelVisibility::History}};
     NodesPanel Nodes{{"Nodes", &PanelVisibility::Nodes}};
+    std::string TargetFilter;
     struct CurveView {
         state::Entity Owner{state::Null};
         ChannelTarget Target{};
@@ -148,6 +149,19 @@ struct PanelsState {
         std::vector<usd::Knot> Knots;
         std::vector<double> Samples;
     } Curve;
+    struct ClipView {
+        state::Entity Owner{state::Null};
+        size_t Set{}, Index{};
+        bool Timing{}, Fit{};
+        std::optional<std::array<double, 2>> Drag;
+        double Low{}, High{};
+    } Clips;
+    struct ClipSource {
+        std::string Name, Prim, File, Pattern;
+        std::vector<int> Frames;
+        int First{}, Last{}, Stride{1};
+        bool Sequence{};
+    } ClipDraft;
     std::string PendingIni;
     std::vector<TabSelection> PendingTabs;
     std::vector<PendingPanelState> PendingPanels;

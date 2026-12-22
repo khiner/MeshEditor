@@ -4,12 +4,14 @@
 
 #include <expected>
 #include <filesystem>
+#include <map>
 #include <span>
 #include <vector>
 
 struct MeshSource;
 
 namespace usd {
+struct Scene;
 struct SceneMesh;
 struct PointInstancer;
 struct InstancerPoints;
@@ -32,6 +34,8 @@ inline constexpr std::array<std::string_view, 4> StageExtensions{".usd", ".usda"
 std::expected<state::Entity, std::string> LoadStage(state::Registry &, const std::filesystem::path &);
 // Prefer retained prim paths over names derived from the parent path and object name.
 std::string PrimPathOf(const state::Registry &, state::Entity object);
+// Match a recomposed subtree to existing objects. Clip sources can use a different root path.
+std::pair<std::map<std::string, state::Entity>, std::vector<state::Entity>> MatchObjects(const state::Registry &, const Scene &, state::Entity root, const std::string &clipRoot = {});
 enum class VariantKind { Subgraph,
                          Material,
                          Composed };

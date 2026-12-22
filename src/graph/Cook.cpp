@@ -5003,6 +5003,12 @@ void RegisterGraphHandlers(state::Registry &r) {
     using namespace graph;
     r.Resources.emplace<CookCount>();
     r.Resources.emplace<CacheReaders>();
+    // Composed readers follow the binding through edits, variant changes and history restores.
+    constexpr auto invalidate = [](state::Registry &r, state::Entity owner) {
+        std::erase_if(r.Resources.get<CacheReaders>().Open, [&](const auto &reader) { return std::ranges::contains(reader.ClipOwners, owner); });
+    };
+    r.on_update<usd::ValueClips, invalidate>();
+    r.on_destroy<usd::ValueClips, invalidate>();
     auto &changes = r.Resources.emplace<CookChanges>();
     changes.Graph.bind(r).on<InstanceOnPoints>(On::Update).on<Op>(On::Update).on<GeometryGraph>(On::Create | On::Update | On::Destroy).on<GraphNode>(On::Create | On::Update).on<NodeInputs>(On::Update).on<NodeBypassed>(On::Create | On::Destroy).on<SubgraphInterface>(On::Create | On::Update | On::Destroy).on<SubgraphNode>(On::Create | On::Update | On::Destroy).on<GraphNodes>(On::Create | On::Update);
     changes.HandleInputs.bind(r).on<InlineSelection>(On::Create | On::Update | On::Destroy);

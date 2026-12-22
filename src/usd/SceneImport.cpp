@@ -3,6 +3,7 @@
 #include "usd/AudioImport.h"
 #include "usd/LightFields.h"
 #include "usd/PhysicsImport.h"
+#include "usd/ValueClips.h"
 
 #include "Path.h"
 #include "Profile.h"
@@ -414,12 +415,29 @@ LinkCollection ToLinkCollection(const Link &link, std::span<const state::Entity>
 }
 } // namespace
 
-std::string PrimPathOf(const state::Registry &r, state::Entity object) {
+static std::string ObjectPath(const state::Registry &r, state::Entity object, const std::string &prefix = {}, bool rebase = false) {
     const auto *path = r.try_get<const PrimPath>(object);
-    if (path && path->Value.starts_with('/')) return path->Value;
+    if (path && path->Value.starts_with('/')) return rebase ? prefix + path->Value.substr(path->Value.rfind('/')) : path->Value;
+    const auto name = PrimName(path ? path->Value.substr(path->Value.rfind('/') + 1u) : GetName(r, object));
+    if (!prefix.empty()) return prefix + "/" + name;
     const auto parent = ParentOrNull(r, object);
-    const auto name = path ? path->Value.substr(path->Value.rfind('/') + 1u) : GetName(r, object);
-    return std::format("{}/{}", parent == state::Null ? std::string{} : PrimPathOf(r, parent), PrimName(name));
+    return parent == state::Null ? "/" + name : ObjectPath(r, parent) + "/" + name;
+}
+std::string PrimPathOf(const state::Registry &r, state::Entity object) { return ObjectPath(r, object); }
+
+std::pair<std::map<std::string, state::Entity>, std::vector<state::Entity>> MatchObjects(const state::Registry &r, const Scene &scene, state::Entity root, const std::string &clipRoot) {
+    std::map<std::string, state::Entity> placed;
+    const auto collect = [&](this const auto &self, state::Entity e, const std::string &path) -> void {
+        placed.emplace(path, e);
+        for (auto child : ::Children{&r, e})
+            if (!r.any_of<SubElementOf>(child)) self(child, ObjectPath(r, child, path, !clipRoot.empty()));
+    };
+    collect(root, clipRoot.empty() ? PrimPathOf(r, root) : clipRoot);
+    std::vector<state::Entity> objects(scene.Nodes.size(), state::Null);
+    for (auto [object, node] : std::views::zip(objects, scene.Nodes))
+        if (!node.Dropped && node.Prototype == NoIndex)
+            if (auto at = placed.find(node.Path); at != placed.end()) object = at->second;
+    return {std::move(placed), std::move(objects)};
 }
 
 std::vector<ObjectVariantSet> ObjectVariantSets(const state::Registry &r, state::Entity owner) {
@@ -644,25 +662,23 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         const bool instancing = i >= mesh_of_source.size();
         const auto part = instancing ? instancer_parts[i - mesh_of_source.size()] : InstancerPart{};
         const auto *instancer = instancing ? &std::get<PointInstancer>(scene.Nodes[part.Node].Content) : nullptr;
-        const auto &samples = instancer ? instancer->Samples : scene.Meshes[mesh_of_source[i]].Samples;
+        const auto *mesh = instancer ? nullptr : &scene.Meshes[mesh_of_source[i]];
+        const auto &samples = instancer ? instancer->Samples : mesh->Samples;
         if (samples.Prim.empty()) return AddMeshData(r, created[i].StoreId);
         const auto node = graph::CreateNode(r, graph::KindOf<graph::GeometryCache>);
         const auto e = r.create();
         graph::RootGraph(r, e, node, graph::KindOf<graph::GeometryCache>);
         r.emplace<EvaluatedMesh>(e, created[i].StoreId, std::vector{node});
-        if (revision.empty()) revision = graph::CacheRevision(r, stage, path);
-        graph::CacheLink link{.File = project::AssetReference(r, path).string(), .Prim = samples.Prim, .Choices = {choices.begin(), choices.end()}, .Origin = scene.Animation.Time.Start, .Rate = scene.Animation.Time.TimeCodesPerSecond, .Times = samples.Times, .PointsOnly = samples.PointsOnly, .WidthsOnly = samples.WidthsOnly, .Revision = revision};
+        if (revision.empty()) revision = graph::CacheRevision(r, stage, scene);
+        graph::CacheLink link{.File = project::AssetReference(r, path).string(), .Prim = samples.Prim, .Choices = {choices.begin(), choices.end()}, .Revision = revision};
         if (instancer) {
             if (samples.Times.empty()) r.patch<graph::GeometryCache>(node, [](auto &p) { p.Speed = 0; });
             link.Slot = instancer->Points[part.Points].Slot;
             link.PrototypePath = scene.Prototypes[instancer->Points[part.Points].Prototype].Path;
             const auto [it, first] = controllers.try_emplace(part.Node, node);
             if (!first) link.Controller = it->second;
-        } else {
-            const auto &mesh = scene.Meshes[mesh_of_source[i]];
-            link.Deformed = mesh.Skin != NoIndex || mesh.BlendShapes != NoIndex;
-            link.Texcoords = std::move(uv_names[mesh_of_source[i]]);
-        }
+        } else link.Texcoords = std::move(uv_names[mesh_of_source[i]]);
+        link.Refresh({samples.Prim, samples, mesh, instancer}, scene.Animation.Time);
         r.emplace<graph::CacheLink>(node, std::move(link));
         return e;
     };
@@ -699,7 +715,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             r.replace<KeptPrims>(e, node.Kept);
             if (const auto *instance = std::get_if<Instance>(&node.Content))
                 r.patch<::Instance>(e, [&](auto &held) { held.Primary().Subgraph = subgraphs[instance->Prototype]; });
-            r.remove<TransformStack, StackPose, PosedLocal, UnkeyedPose, ResetTransform, AnimationClips>(e);
+            r.remove<TransformStack, StackPose, PosedLocal, UnkeyedPose, ResetTransform, AnimationClips, ValueClips>(e);
             r.emplace_or_replace<Transform>(e, node.Local.Base);
             return;
         }
@@ -1006,6 +1022,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         r.emplace_or_replace<KeptPrims>(acting, KeptPrims{std::move(scene_kept)});
     }
     KeyChannels(r, scene, objects, std::move(loader.Channels), HeldName(stage, "mesheditor:animation").value_or(path.stem().string()), splice != nullptr);
+    if (!scene.Clips.empty()) ImportValueClips(r, scene, objects, path, choices);
     // Resolve source choices at the owning instance or object path.
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         if (objects[n] == state::Null || native(scene.Nodes[n]) || (splice && n == splice->Root)) continue;
@@ -1081,6 +1098,10 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     const auto stage = Open(resolved, true, selections);
     if (!stage) return std::unexpected{std::string{"the stage does not open"}};
 
+    if (auto it = kept->Inactive.find(kept->Source(variant)); it != kept->Inactive.end())
+        for (const auto &[path, clips] : it->second.Clips)
+            if (!SetClips(*stage, path, ResolveClips(r, clips.Sets))) return std::unexpected{std::format("Cannot restore clips on {}", path)};
+
     // Reread the outermost enclosing SkelRoot to preserve skin bindings.
     auto root = owner;
     for (auto e = owner; e != state::Null; e = ParentOrNull(r, e)) {
@@ -1090,21 +1111,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     auto read = ReadScene(*stage, root_path);
     if (!read) return std::unexpected{std::move(read.error())};
     auto &scene = *read;
-    std::map<std::string, state::Entity> placed;
-    const auto collect = [&](this const auto &self, state::Entity e) -> void {
-        if (r.any_of<SubElementOf>(e)) return;
-        placed.emplace(PrimPathOf(r, e), e);
-        for (const auto child : ::Children{&r, e}) self(child);
-    };
-    collect(root);
-
-    // Match document objects once. Prototype nodes belong to a separate subgraph.
-    std::vector<state::Entity> existing(scene.Nodes.size(), state::Null);
-    for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
-        const auto &node = scene.Nodes[n];
-        if (node.Dropped || node.Prototype != NoIndex) continue;
-        if (const auto found = placed.find(node.Path); found != placed.end()) existing[n] = found->second;
-    }
+    auto [placed, existing] = MatchObjects(r, scene, root);
 
     // Update binding-only variants in place except on instances that require rereading shared prototype prims.
     const auto owner_node = std::ranges::find_if(scene.Nodes, [&](const SceneNode &node) { return node.Kept.FindSet(prim, set); });
@@ -1157,6 +1164,8 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         if (r.all_of<::Instance>(owner) || !before || !after || Prototype(*before) || Prototype(*after)) return false;
         const auto same = [&](Prim a, Prim b) {
             if (Path(a) != Path(b) || IsActive(a) != IsActive(b) || Prototype(a) || Prototype(b) || VariantSets(a) != VariantSets(b)) return false;
+            // Equal composed samples can still come from different clip sources.
+            if (ClipSetsOf(a) != ClipSetsOf(b)) return false;
             auto left = ComposedPrim(a), right = ComposedPrim(b);
             const auto pose = [](const auto &entry) { return entry.second.Samples.empty() && (entry.first.starts_with("xformOp") || entry.first == "visibility"); };
             if (placed.contains(Path(a))) {
@@ -1195,6 +1204,8 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         auto &node = scene.Nodes[n];
         const auto e = existing[n];
         if (e == state::Null) continue;
+        if (!in_place)
+            if (auto *clips = r.try_get<const ValueClips>(e)) outgoing.Clips.emplace(node.Path, *clips);
         if (in_place) existing[n] = state::Null; // Only reinstall animation on nodes whose transform changed.
         if (const auto *data = r.try_get<const KeptPrims>(e); !in_place && data) {
             for (auto &[path, held] : node.Kept.Prims)
@@ -1268,7 +1279,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         if (mesh && (scene.Meshes[*mesh].Skin != NoIndex || scene.Meshes[*mesh].BlendShapes != NoIndex)) continue;
         if (!Children(*old).empty() || !Children(*next).empty()) continue;
         auto source = geometry->Entity;
-        if (geometry_of(*old) != geometry_of(*next)) {
+        if (geometry_of(*old) != geometry_of(*next) || ClipSetsOf(*old) != ClipSetsOf(*next)) {
             varying.emplace(node.Path, source);
             const auto saved = incoming.Subgraphs.find(node.Path);
             if (saved == incoming.Subgraphs.end()) continue;

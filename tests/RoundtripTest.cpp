@@ -30,6 +30,8 @@
 #include "scene/SceneGraph.h"
 #include "snapshot/SnapshotRegistration.h"
 #include "usd/Geom.h"
+#include "usd/Kept.h"
+#include "usd/Package.h"
 
 #include "numeric/FastGltf.h"
 #include <simdjson.h>
@@ -1126,6 +1128,27 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Regis
                 return;
             }
             const bool same = [&] {
+                if (name == "usd::ValueClips") {
+                    // The stage and package paths change. Compare source contents and the two schedules in seconds.
+                    const auto normalized = [](const state::Registry &r, state::Entity e) {
+                        const auto &binding = r.get<const usd::ValueClips>(e);
+                        auto sets = binding.Sets;
+                        const auto content = [&](std::string &asset) {
+                            const auto path = project::ResolveAsset(r, asset);
+                            if (auto member = usd::MapPackageMember(path.string())) asset.assign(reinterpret_cast<const char *>(member->Bytes.data()), member->Bytes.size());
+                            else asset = File::ReadAsString(path).value();
+                        };
+                        for (auto &set : sets) {
+                            set.ForEachAsset(content);
+                            for (auto *points : {&set.Active, &set.Times})
+                                for (auto &p : *points) p[0] = (p[0] - binding.Origin) / binding.Rate;
+                        }
+                        std::map<std::string, std::string> fields;
+                        for (const auto &[path, field] : binding.Fields) fields.emplace(path, field.Type);
+                        return std::pair{std::move(sets), std::move(fields)};
+                    };
+                    return normalized(a, ea) == normalized(b, eb);
+                }
                 if (name == "Udim") {
                     auto set = a.get<const Udim>(ea);
                     const auto &other = b.get<const Udim>(eb);

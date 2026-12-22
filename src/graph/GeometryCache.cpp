@@ -8,6 +8,7 @@
 #include "timeline/Timeline.h"
 #include "usd/AnimationImport.h"
 #include "usd/SceneImport.h"
+#include "usd/ValueClips.h"
 
 #include <numeric>
 #include <sys/stat.h>
@@ -32,15 +33,30 @@ std::optional<store::Hash128> Identity(state::Registry &r, const std::filesystem
     return f.Hash;
 }
 } // namespace
-std::map<std::string, store::Hash128> CacheRevision(state::Registry &r, const usd::Stage &stage, const std::filesystem::path &path) {
+std::map<std::string, store::Hash128> CacheRevision(state::Registry &r, const usd::Stage &stage, const usd::Scene &scene) {
     auto files = usd::CacheLayers(stage);
-    files.insert(path.string());
+    // The reader already expanded the schedules. Include unopened files as well as sampled layers.
+    for (const auto &[_, clips] : scene.Clips)
+        for (const auto &set : clips.Sets)
+            set.ForEachAsset([&](const auto &file) { files.insert(file.substr(0, file.find('['))); });
     std::map<std::string, store::Hash128> result;
     for (const auto &file : files) {
         const auto asset = project::AssetReference(r, file);
-        result.emplace(asset.string(), Identity(r, project::ResolveAsset(r, asset)).value_or(store::Hash128{}));
+        result.emplace(asset.string(), Identity(r, file).value_or(store::Hash128{}));
     }
     return result;
+}
+void CacheLink::Refresh(const CacheSource &source, const usd::StageTime &time) {
+    Times = source.Samples.Times;
+    PointsOnly = source.Samples.PointsOnly;
+    WidthsOnly = source.Samples.WidthsOnly;
+    ClipsOnly = source.Samples.ClipsOnly;
+    Origin = time.Start;
+    Rate = time.TimeCodesPerSecond;
+    if (auto *mesh = source.Mesh) {
+        Deformed = mesh->Skin != usd::NoIndex || mesh->BlendShapes != usd::NoIndex;
+        usd::AssignUVs(*mesh, Texcoords);
+    }
 }
 state::Entity CacheController(const state::Registry &r, state::Entity node) {
     if (const auto *link = r.try_get<const CacheLink>(node); link && r.valid(link->Controller) && r.all_of<CacheLink, GeometryCache>(link->Controller))
@@ -90,31 +106,56 @@ double CodeAt(const state::Registry &r, state::Entity node, const CacheLink &lin
     return code;
 }
 
-std::expected<void, std::string> CheckCache(state::Registry &r, const CacheLink &link) {
-    for (const auto &[asset, hash] : link.Revision) {
+std::expected<void, std::string> CheckCache(state::Registry &r, const CacheLink &link, usd::Time time) {
+    const auto check = [&](const std::string &asset, store::Hash128 hash) -> std::expected<void, std::string> {
         const auto current = Identity(r, project::ResolveAsset(r, asset));
         if (!current) return std::unexpected{std::format("Missing cache {}", asset)};
         if (*current != hash) return std::unexpected{std::format("{} has changed. Reload to use this revision.", asset)};
+        return {};
+    };
+    // Check the full revision at open, reload and export. During playback only the
+    // current clip and its neighbors contribute to interpolation across a switch.
+    if (!time || link.ClipOwners.empty()) {
+        for (const auto &[asset, hash] : link.Revision)
+            if (auto status = check(asset, hash); !status) return status;
+        return {};
+    }
+    const auto verify = [&](const std::string &file) -> std::expected<void, std::string> {
+        auto it = link.Revision.find(file.ends_with(']') ? file.substr(0, file.find('[')) : file);
+        if (it == link.Revision.end()) return {};
+        return check(it->first, it->second);
+    };
+    if (auto status = verify(link.File); !status) return status;
+    for (auto owner : link.ClipOwners) {
+        const auto *binding = r.try_get<const usd::ValueClips>(owner);
+        if (!binding) return std::unexpected{"Missing value clip owner"};
+        for (const auto &set : binding->Sets) {
+            if (auto status = verify(set.Manifest); !status) return status;
+            const auto index = usd::ClipIndex(set.Active, *time);
+            for (size_t i = index ? index - 1 : 0; i < std::min(index + 2, set.Active.size()); ++i)
+                if (auto status = verify(set.Files[size_t(set.Active[i][1])]); !status) return status;
+        }
     }
     return {};
 }
 
-std::expected<CacheReaders::Reader *, std::string> OpenReader(state::Registry &r, const CacheLink &link, CacheInterpolation mode) {
+std::expected<CacheReaders::Reader *, std::string> OpenReader(state::Registry &r, const CacheLink &link, CacheInterpolation mode, usd::Time time) {
     auto &cache = r.Resources.get<CacheReaders>();
     auto &readers = cache.Open;
-    const auto matches = [&](const auto &item) { return item.Choices == link.Choices && item.Revision == link.Revision; };
+    const auto matches = [&](const auto &item) { return item.ClipOwners == link.ClipOwners && item.Choices == link.Choices && (!link.ClipOwners.empty() || item.Revision == link.Revision); };
     auto it = std::ranges::find_if(readers, [&](const auto &item) { return item.Held && item.Asset == link.File && matches(item); });
     if (it == readers.end()) {
-        if (auto status = CheckCache(r, link); !status) return std::unexpected{status.error()};
         const auto file = project::ResolveAsset(r, link.File);
         it = std::ranges::find_if(readers, [&](const auto &item) { return item.Path == file && matches(item); });
+        if (auto status = CheckCache(r, link, it == readers.end() ? usd::Time{} : time); !status) return std::unexpected{status.error()};
         if (it == readers.end()) {
-            std::erase_if(readers, [&](const auto &item) { return item.Path == file && item.Revision != link.Revision; });
+            std::erase_if(readers, [&](const auto &item) { return item.Path == file && item.ClipOwners.empty() && item.Revision != link.Revision; });
             if (readers.size() >= 8) readers.erase(readers.begin());
-            auto stage = usd::Open(file, true, link.Choices);
+            auto stage = usd::OpenClips(r, file, link.Choices, link.ClipOwners);
             if (!stage) return std::unexpected{std::format("Cannot open {}", file.string())};
-            readers.push_back({file.string(), link.Choices, link.Revision, std::move(*stage)});
+            readers.push_back({.Path = file.string(), .Choices = link.Choices, .Stage = std::move(*stage), .ClipOwners = link.ClipOwners});
             it = std::prev(readers.end());
+            if (link.ClipOwners.empty()) it->Revision = link.Revision;
         }
         it->Asset = link.File;
     }
@@ -130,10 +171,10 @@ std::expected<const usd::PointInstancer *, std::string> ReadInstances(state::Reg
     node = CacheController(r, node);
     const auto &link = r.get<const CacheLink>(node);
     const auto mode = r.get<const GeometryCache>(node).Interpolation;
-    auto opened = OpenReader(r, link, mode);
+    const auto t = CodeAt(r, node, link, frame);
+    auto opened = OpenReader(r, link, mode, t);
     if (!opened) return std::unexpected{opened.error()};
     auto &reader = **opened;
-    const auto t = CodeAt(r, node, link, frame);
     const auto base = baseFrame.transform([&](double f) { return CodeAt(r, node, link, f); });
     auto &cached = reader.Instances;
     if (cached && cached->Prim == link.Prim && cached->Time == t && cached->Base == base && cached->Mode == mode && cached->Edits == link.Edits) return &cached->Data;
@@ -204,9 +245,9 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
         return sample;
     }
     const auto mode = r.get<const GeometryCache>(node).Interpolation;
-    const auto reader = OpenReader(r, link, mode);
-    if (!reader) return std::unexpected{reader.error()};
     const auto time = CodeAt(r, node, link, frame);
+    const auto reader = OpenReader(r, link, mode, time);
+    if (!reader) return std::unexpected{reader.error()};
     const auto motion = mode == CacheInterpolation::Source;
     auto &store = r.Resources.get<MeshStore>();
     const auto &arena = store.Arenas().Vertices;
@@ -276,6 +317,45 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
     source.Morph = binding->second.Morph;
     return sample;
 }
+
+std::expected<void, std::string> MakeCachesStatic(state::Registry &r, std::span<const state::Entity> group) {
+    if (group.empty()) return {};
+    CacheReadBatch batch{r.Resources.get<CacheReaders>()};
+    const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    std::vector<MeshSource> sources;
+    for (auto e : group) {
+        auto sample = ReadCache(r, e, frame);
+        if (!sample) return std::unexpected{sample.error()};
+        sources.push_back(std::move(sample->Source));
+    }
+    // Bake the sampled rules along with the control points before disconnecting the cache.
+    if (!batch.Readers.Rules.empty()) {
+        for (const auto [_, plan] : r.view<const CookPlan>().each()) {
+            for (const auto &[i, n] : std::views::enumerate(plan.Nodes)) {
+                if (n.Kind != KindOf<SubdivisionSurface> || n.InBuiltinSubgraph) continue;
+                auto surface = r.get<const SubdivisionSurface>(n.Entity);
+                if (!ApplyCacheRules(r, plan, uint32_t(i), surface)) continue;
+                surface.CacheRules = false;
+                r.replace<SubdivisionSurface>(n.Entity, surface);
+            }
+        }
+    }
+    const auto created = CreateMeshes(r, sources);
+    ShadeNewMeshes(r);
+    auto &store = r.Resources.get<MeshStore>();
+    for (size_t i = 0; i < group.size(); ++i) {
+        const auto e = group[i];
+        const auto record = created[i].StoreId;
+        ApplyCornerNormals(store, Mesh{store, record}, created[i].AuthoredCornerNormals, created[i].HeldCornerNormals);
+        r.remove<GeometryCache, CacheLink, AnimationClips>(e);
+        r.emplace<Source>(e);
+        r.emplace<SourceState>(e, store::Hash128{}, record);
+        r.patch<GraphNode>(e, [](auto &n) { n.Kind = KindOf<Source>; });
+    }
+    FinishSourceStates(r);
+    for (const auto &mesh : created) store.Release(mesh.StoreId);
+    return {};
+}
 } // namespace graph
 
 namespace action::nodes {
@@ -320,38 +400,7 @@ void Apply(state::Registry &r, const EditCache &action) {
     for (const auto [other, link] : r.view<const CacheLink>().each())
         if (link.Controller == node || (edit.Op == Op::Reload && other != node && link.File == old->File)) group.push_back(other);
     if (edit.Op == Op::MakeStatic) {
-        std::vector<MeshSource> sources;
-        for (auto e : group) {
-            auto sample = ReadCache(r, e, frame);
-            if (!sample) return Fail(r, sample.error());
-            sources.push_back(std::move(sample->Source));
-        }
-        // Bake the sampled rules along with the control points before disconnecting the cache.
-        if (!batch.Readers.Rules.empty()) {
-            for (const auto [_, plan] : r.view<const CookPlan>().each()) {
-                for (const auto &[i, n] : std::views::enumerate(plan.Nodes)) {
-                    if (n.Kind != KindOf<SubdivisionSurface> || n.InBuiltinSubgraph) continue;
-                    auto surface = r.get<const SubdivisionSurface>(n.Entity);
-                    if (!ApplyCacheRules(r, plan, uint32_t(i), surface)) continue;
-                    surface.CacheRules = false;
-                    r.replace<SubdivisionSurface>(n.Entity, surface);
-                }
-            }
-        }
-        const auto created = CreateMeshes(r, sources);
-        ShadeNewMeshes(r);
-        auto &store = r.Resources.get<MeshStore>();
-        for (size_t i = 0; i < group.size(); ++i) {
-            const auto e = group[i];
-            const auto record = created[i].StoreId;
-            ApplyCornerNormals(store, Mesh{store, record}, created[i].AuthoredCornerNormals, created[i].HeldCornerNormals);
-            r.remove<GeometryCache, CacheLink, AnimationClips>(e);
-            r.emplace<Source>(e);
-            r.emplace<SourceState>(e, store::Hash128{}, record);
-            r.patch<GraphNode>(e, [](auto &n) { n.Kind = KindOf<Source>; });
-            FinishSourceStates(r);
-            store.Release(record);
-        }
+        if (auto result = MakeCachesStatic(r, group); !result) Fail(r, result.error());
         return;
     }
     const auto path = project::ResolveAsset(r, edit.Op == Op::Reload ? old->File : edit.File);
@@ -359,8 +408,7 @@ void Apply(state::Registry &r, const EditCache &action) {
     std::erase_if(r.Resources.get<CacheReaders>().Open, [&](const auto &item) { return item.Path == path; });
     std::vector<CacheLink> links;
     std::optional<usd::Scene> scene;
-    std::vector<usd::VariantChoice> choices;
-    std::map<std::string, store::Hash128> revision;
+    std::unordered_map<std::string_view, CacheSource> meshes, instancers;
     std::map<state::Entity, std::map<uint32_t, uint32_t>> slots;
     for (auto e : group) {
         CacheLink link;
@@ -368,54 +416,43 @@ void Apply(state::Registry &r, const EditCache &action) {
         if (edit.Op == Op::Link) {
             const auto file = project::AssetReference(r, path).string();
             if (link.File != file) link.Choices.clear();
+            link.ClipOwners.clear();
             link.File = file;
             link.Prim = edit.Prim;
         }
-        if (!scene || choices != link.Choices) {
-            choices = link.Choices;
-            auto stage = usd::Open(path, true, choices);
-            if (!stage || !usd::Reload(*stage)) return Fail(r, std::format("Cannot load {}", path.string()));
-            revision = CacheRevision(r, *stage, path);
+        if (!scene || links.back().Choices != link.Choices || links.back().ClipOwners != link.ClipOwners) {
+            auto stage = usd::OpenClips(r, path, link.Choices, link.ClipOwners, true);
+            if (!stage) return Fail(r, std::format("Cannot load {}", path.string()));
             auto loaded = usd::ReadScene(*stage);
             if (!loaded) return Fail(r, loaded.error());
+            meshes.clear();
+            instancers.clear();
             scene = std::move(*loaded);
+            ForEachCacheSource(*scene, [&](size_t, const CacheSource &source) {
+                auto &index = source.Mesh ? meshes : instancers;
+                if (index.empty()) index.emplace("", source);
+                index.try_emplace(source.Path, source);
+                if (!source.Samples.Prim.empty()) index.try_emplace(source.Samples.Prim, source);
+            });
+            link.Revision = CacheRevision(r, *stage, *scene);
+            if (auto status = CheckCache(r, link); !status) return Fail(r, status.error());
+        } else link.Revision = links.back().Revision;
+        const auto &index = link.Slot == UINT32_MAX ? meshes : instancers;
+        const auto at = index.find(link.Prim);
+        if (at == index.end()) return Fail(r, std::format("No compatible geometry at {} in {}", link.Prim, link.File));
+        const auto &source = at->second;
+        if (link.Prim.empty()) link.Prim = source.Samples.Prim.empty() ? source.Path : source.Samples.Prim;
+        if (edit.Op == Op::Link) link.Texcoords = {};
+        if (const auto *pi = source.Instancer) {
+            const auto &prior = r.get<const CacheLink>(e);
+            auto &target = link.PrototypePath;
+            if (target.starts_with(prior.Prim + "/")) target.replace(0, prior.Prim.size(), link.Prim);
+            const auto part = std::ranges::find(pi->Points, target, [&](const auto &item) { return scene->Prototypes[item.Prototype].Path; });
+            if (part == pi->Points.end()) return Fail(r, std::format("No prototype {} on {}", target, link.Prim));
+            link.Slot = part->Slot;
+            slots[CacheController(r, e)][prior.Slot] = link.Slot;
         }
-        link.Revision = revision;
-        const usd::GeometrySamples *samples = nullptr;
-        if (link.Slot == UINT32_MAX) {
-            for (const auto &mesh : scene->Meshes) {
-                if (!link.Prim.empty() && mesh.Path != link.Prim && mesh.Samples.Prim != link.Prim) continue;
-                if (link.Prim.empty()) link.Prim = mesh.Samples.Prim.empty() ? mesh.Path : mesh.Samples.Prim;
-                samples = &mesh.Samples;
-                link.Deformed = mesh.Skin != usd::NoIndex || mesh.BlendShapes != usd::NoIndex;
-                if (edit.Op == Op::Link) link.Texcoords = {};
-                usd::AssignUVs(mesh, link.Texcoords);
-                break;
-            }
-        } else {
-            for (const auto &n : scene->Nodes) {
-                const auto *pi = std::get_if<usd::PointInstancer>(&n.Content);
-                if (!pi || (!link.Prim.empty() && n.Path != link.Prim)) continue;
-                const auto &prior = r.get<const CacheLink>(e);
-                link.Prim = n.Path;
-                auto target = prior.PrototypePath;
-                if (target.starts_with(prior.Prim + "/")) target.replace(0, prior.Prim.size(), link.Prim);
-                const auto part = std::ranges::find(pi->Points, target, [&](const auto &item) { return scene->Prototypes[item.Prototype].Path; });
-                if (part == pi->Points.end()) return Fail(r, std::format("No prototype {} on {}", target, link.Prim));
-                link.Slot = part->Slot;
-                link.PrototypePath = target;
-                slots[CacheController(r, e)][prior.Slot] = part->Slot;
-                samples = &pi->Samples;
-                break;
-            }
-        }
-        if (!samples) return Fail(r, std::format("No compatible geometry at {} in {}", link.Prim, link.File));
-        link.Times = samples->Times;
-        link.PointsOnly = samples->PointsOnly;
-        link.WidthsOnly = samples->WidthsOnly;
-        link.Origin = scene->Animation.Time.Start;
-        link.Rate = scene->Animation.Time.TimeCodesPerSecond;
-        if (auto status = CheckCache(r, link); !status) return Fail(r, status.error());
+        link.Refresh(source, scene->Animation.Time);
         links.push_back(std::move(link));
     }
     // Prototype overrides address the same target after a relationship reorder.

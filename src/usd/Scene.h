@@ -63,7 +63,7 @@ struct Subdivision {
 struct GeometrySamples {
     std::string Prim;
     std::vector<double> Times;
-    bool PointsOnly{true}, WidthsOnly{true};
+    bool PointsOnly{true}, WidthsOnly{true}, ClipsOnly{true}, HasClips{};
 };
 struct SceneMesh {
     GeometrySamples Samples{};
@@ -174,6 +174,12 @@ struct Scene {
     std::vector<ScenePrototype> Prototypes;
     std::optional<Dome> DomeLight;
     SceneAnimation Animation;
+    std::map<uint32_t, ValueClips> Clips;
+    struct ClipTrack {
+        uint32_t Node;
+        ChannelTarget Target;
+    };
+    std::multimap<std::string, ClipTrack> ClipTracks;
     ScenePhysics Physics;
     std::vector<SceneSound> Sounds;
     SceneVariants Variants;
@@ -194,5 +200,5 @@ void PartitionInstances(PointInstancer &);
 std::expected<PointInstancer, std::string> SampleInstances(const Stage &, std::string_view path, double time, bool motion, Time base = {});
 // Call on the stage thread to import a subtree with ancestor nodes marked dropped.
 // Fail if the stage contains nothing to import.
-std::expected<Scene, std::string> ReadScene(const Stage &, std::string_view root = {});
+std::expected<Scene, std::string> ReadScene(const Stage &, std::string_view root = {}, std::optional<double> origin = {});
 } // namespace usd

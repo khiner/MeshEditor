@@ -142,6 +142,7 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
             if (index == 0) animations.Active = 0;
             animations.Names.emplace_back(std::move(name));
         }
+        for (auto &[_, clips] : scene.Clips) clips.Animation = index;
         animation::InstallImportedChannels(r, index, resolved);
     }
     if (splice) return;
