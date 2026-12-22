@@ -3,10 +3,14 @@
 #include "action/Emit.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
+#include "action/Object.h"
 #include "graph/AudioGraphs.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
 #include "graph/OpNodes.h"
+#include "mesh/Mesh.h"
+#include "mesh/MeshStore.h"
+#include "mesh/Neighborhood.h"
 #include "project/Assets.h"
 #include "state/Registry.h"
 #include "timeline/Timeline.h"
@@ -64,6 +68,40 @@ fs::path HeldResultFile(const state::Registry &r, ResultHolder holder) {
     const auto found = held ? held->Paths.find(holder.Inner) : decltype(held->Paths.end()){};
     return held && found != held->Paths.end() ? project::ResolveAsset(r, found->second) : fs::path{};
 }
+
+std::vector<float> PositionsOf(const Mesh &mesh) {
+    const auto points = VertexPositions(mesh.GetStore(), mesh.GetStoreId(), HandleList(mesh.vertices()));
+    const std::span floats{reinterpret_cast<const float *>(points.data()), points.size() * 3u}; // A vec3 is three packed floats.
+    return {floats.begin(), floats.end()};
+}
+ml::FacedMesh FacedMeshOf(const Mesh &mesh, bool uvs) {
+    const auto &connectivity = mesh.GetConnectivity();
+    const auto &arenas = mesh.GetStore().Arenas();
+    const auto corners = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
+    const auto &uv_layer = mesh.GetStore().Get(mesh.GetStoreId()).CornerUvs[0];
+    ml::FacedMesh faced{.Positions = PositionsOf(mesh)};
+    for (const auto f : mesh.faces()) {
+        const auto range = connectivity.FaceRange(*f);
+        faced.Sizes.push_back(range.y - range.x);
+        for (uint32_t h = range.x; h < range.y; ++h) {
+            faced.Corners.push_back(mesh.VertexOrdinal(Mesh::VH{corners[connectivity.HalfedgeAddress(h).Value()]}));
+            if (!uvs) continue;
+            const auto uv = arenas.CornerUvs[0].Get(uv_layer, h);
+            faced.Uvs.insert(faced.Uvs.end(), {uv.x, uv.y});
+        }
+    }
+    return faced;
+}
+
+namespace {
+std::optional<Mesh> FacedMeshObject(const state::Registry &r, state::Entity object) {
+    const auto mesh = action::object::GraphMeshOf(r, object);
+    const auto drawn = mesh != state::Null ? TryGetMesh(r, mesh) : std::nullopt;
+    return drawn && drawn->FaceCount() > 0u ? drawn : std::nullopt;
+}
+} // namespace
+
+bool CanPaint(const state::Registry &r, state::Entity object) { return FacedMeshObject(r, object) && ml::Installed("image2mesh"); }
 
 bool TakesModelResult(const state::Registry &r, state::Entity node) {
     // The model of Distort runs on the audio thread.

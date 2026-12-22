@@ -1765,6 +1765,13 @@ void MeshStore::SetCustomCornerNormals(uint32_t id, std::span<const CustomNormal
     }
 }
 
+void MeshStore::ReleaseCornerColors(uint32_t id) {
+    if (!(Records.at(id).CornerAttributes & MeshAttributeBit_Color0)) return;
+    auto &record = WriteRecord(id);
+    Buffers.CornerColors.Release(record.CornerColors);
+    record.CornerAttributes &= ~MeshAttributeBit_Color0;
+}
+
 ElementLayers MeshStore::Layers(uint32_t id) const {
     const auto &r = Records.at(id);
     const auto &b = Buffers;

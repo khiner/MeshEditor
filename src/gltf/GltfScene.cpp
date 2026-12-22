@@ -21,6 +21,7 @@
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
 #include "mesh/Neighborhood.h"
+#include "ml/Models.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBuffers.h"
 #include "render/Image.h"
@@ -2279,5 +2280,30 @@ std::vector<state::Entity> OrderedScenes(const state::Registry &r) {
 std::optional<std::string_view> GetExtras(const SourceAssets &sa, uint32_t category, uint32_t source_index) {
     if (const auto it = sa.ExtrasByEntity.find(ExtrasKey(category, source_index)); it != sa.ExtrasByEntity.end()) return std::string_view{it->second};
     return std::nullopt;
+}
+
+namespace {
+// Validate because the model-file readers index accessors unchecked.
+std::optional<fastgltf::Asset> ValidAsset(const std::filesystem::path &file) {
+    auto asset = ParseAsset(file);
+    if (!asset || fastgltf::validate(*asset) != fastgltf::Error::None) return {};
+    return std::move(*asset);
+}
+} // namespace
+
+std::optional<ml::MaterialImages> ReadMaterialImages(const std::filesystem::path &file) {
+    const auto asset = ValidAsset(file);
+    if (!asset || asset->materials.empty()) return {};
+    const auto encoded = [&](const auto &slot) -> std::vector<std::byte> {
+        if (!slot || !asset->textures[slot->textureIndex].imageIndex) return {};
+        const auto *view = std::get_if<fastgltf::sources::BufferView>(&asset->images[*asset->textures[slot->textureIndex].imageIndex].data);
+        if (!view) return {};
+        const auto bytes = fastgltf::DefaultBufferDataAdapter{}(*asset, view->bufferViewIndex);
+        return {bytes.begin(), bytes.end()};
+    };
+    const auto &surface = asset->materials[0].pbrData;
+    ml::MaterialImages found{encoded(surface.baseColorTexture), encoded(surface.metallicRoughnessTexture)};
+    if (found.BaseColor.empty() || found.MetallicRoughness.empty()) return {};
+    return found;
 }
 } // namespace gltf

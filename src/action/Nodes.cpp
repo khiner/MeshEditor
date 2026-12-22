@@ -2,6 +2,7 @@
 #include "TransformMath.h"
 #include "action/Dispatch.h"
 #include "action/Errors.h"
+#include "action/Object.h"
 #include "graph/AudioGraphs.h"
 #include "graph/Cook.h"
 #include "graph/GeometryCache.h"
@@ -799,9 +800,11 @@ void Apply(state::Registry &r, const Action &action) {
                 if (a.Inner == 0u && (!node || !TakesModelResult(r, a.Node))) return Fail(r, "The node does not store a model result");
                 auto held = r.get_or_emplace<HeldResults>(a.Node);
                 held.Failed.erase(a.Inner);
-                held.Paths.insert_or_assign(a.Inner, a.Path);
+                const auto before = std::exchange(held.Paths[a.Inner], a.Path);
                 r.replace<HeldResults>(a.Node, std::move(held));
-                InvalidateNode(r, a.Node);
+                // Paint outputs the same mesh with or without a result.
+                if (a.Path.filename().string().contains(".mesh2texture.")) object::GivePaintedTextures(r, MeshesUsing(r, r.get<const GraphNode>(a.Node).Graph), a.Path, before);
+                else InvalidateNode(r, a.Node);
             },
             [&](const FailModelResult &a) {
                 if (!r.valid(a.Node) || !r.all_of<GraphNode>(a.Node)) return Fail(r, "The node is not a graph node");
@@ -948,6 +951,8 @@ void Apply(state::Registry &r, const AppendSubgraphNode &a) {
         r.remove<MeshActiveElement>(mesh_entity);
     }
 }
+
+state::Entity DisplayedGraph(state::Registry &r, state::Entity mesh_entity) { return DisplayedGeometry(r, mesh_entity).Graph; }
 
 state::Entity AppendNode(state::Registry &r, state::Entity mesh_entity, uint16_t kind) {
     const auto displayed = DisplayedGeometry(r, mesh_entity, kind == KindOf<DefineShape>);

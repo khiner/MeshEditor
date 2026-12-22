@@ -257,6 +257,11 @@
     <output name="out" type="boolean" />
   </nodedef>
 
+  <nodedef name="ND_documentimage_filename" node="documentimage" nodegroup="texture2d" doc="The document image the input reads, or the image linked to it.">
+    <input name="in" type="filename" value="" />
+    <output name="out" type="filename" />
+  </nodedef>
+
   <nodedef name="ND_blur_filename" node="blur" nodegroup="convolution2d" doc="Blur the image or the field of texture coordinates with a kernel size wide in texture coordinates: a box, or a Gaussian whose deviation is a sixth of size. The blur reads its input on a grid of 32 texels across the kernel and at most the image's texels, and an image repeats its edge texels past its edges. A size of zero gives the input, and the node takes sizes up to 32.">
     <input name="in" type="filename" value="" />
     <input name="size" type="float" value="0.0" />

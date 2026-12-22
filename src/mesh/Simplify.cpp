@@ -105,7 +105,7 @@ void Round(const Run &s, float max_cost, float floor, uint32_t budget) {
 // Raise costs from `floor` until reaching the triangle target.
 void Reduce(const Run &s, float floor) {
     s->Reducing = true;
-    if (s->Ratio < 1.f && s->Triangles > s->Target) Round(s, std::numeric_limits<float>::infinity(), floor, s->Triangles - s->Target);
+    if (s->Triangles > s->Target) Round(s, std::numeric_limits<float>::infinity(), floor, s->Triangles - s->Target);
     else s->Done(s->Changed);
 }
 
@@ -140,9 +140,9 @@ void Read(const Run &s) {
 }
 } // namespace
 
-bool RecordSimplify(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, const GeometrySelection &selection, float tolerance, float ratio, std::function<void(const MeshTopologyTask &, std::function<void()>)> decimate, std::function<void(bool)> done) {
+bool RecordSimplify(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, const GeometrySelection &selection, float tolerance, float ratio, uint32_t triangles, std::function<void(const MeshTopologyTask &, std::function<void()>)> decimate, std::function<void(bool)> done) {
     const auto &meshes = r.Resources.get<const MeshStore>();
-    if (!std::isfinite(tolerance) || !std::isfinite(ratio) || (tolerance <= 0.f && ratio >= 1.f) || !Mesh{meshes, id}.FaceCount()) return false;
+    if (!std::isfinite(tolerance) || !std::isfinite(ratio) || (tolerance <= 0.f && ratio >= 1.f && !triangles) || !Mesh{meshes, id}.FaceCount()) return false;
     const auto s = std::make_shared<Simplification>(Simplification{.R = r, .Chain = chain, .Id = id, .Tolerance = tolerance, .Ratio = ratio, .Decimate = std::move(decimate), .Done = std::move(done), .Live = {.Vertices = selection.Vertices}});
     const auto &record = meshes.Get(id);
     const auto vertices = meshes.Arenas().Vertices.HandleBound(record.Vertices);
@@ -170,9 +170,10 @@ bool RecordSimplify(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, c
         Record(*s, MeshPass::SimplifyEdgeLocks, s->Job.Edges.Count, 0u);
         Record(*s, MeshPass::SimplifyFaceTriangles, s->Job.Faces.Count, 0u);
     });
-    chain.AfterSubmit([s] {
+    chain.AfterSubmit([s, triangles] {
         s->Triangles = s->Chain.Scratch.Get({s->Job.Counts + 2u, 1u})[0];
         s->Target = uint32_t(std::ceil(double(s->Triangles) * std::max(0.f, s->Ratio)));
+        if (triangles) s->Target = std::min(s->Target, triangles);
         if (s->Tolerance > 0.f) Round(s, s->Tolerance * s->Tolerance, 0.f, UINT32_MAX);
         else Reduce(s, 0.f);
     });
@@ -187,7 +188,7 @@ bool SimplifyGeometry(state::Registry &r, uint32_t id, const GeometrySelection &
         run(task);
         next();
     };
-    if (!RecordSimplify(r, chain, id, selection, tolerance, ratio, decimate, [&changed](bool simplified) { changed = simplified; })) return false;
+    if (!RecordSimplify(r, chain, id, selection, tolerance, ratio, 0u, decimate, [&changed](bool simplified) { changed = simplified; })) return false;
     chain.Drain();
     return changed;
 }

@@ -519,6 +519,7 @@ struct MeshStore {
     std::span<uint8_t> EditEdgeSharpness(uint32_t id);
     // Supply offsets in corner handle order and omit the layer for all-empty offsets.
     void SetCustomCornerNormals(uint32_t id, std::span<const CustomNormal> offsets);
+    void ReleaseCornerColors(uint32_t id);
     ElementLayers Layers(uint32_t id) const;
     void SetMorphShadingAuthored(uint32_t id, bool);
 

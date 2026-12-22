@@ -152,6 +152,45 @@ void Symmetrize(state::Registry &r, state::Entity subgraph) {
     action::nodes::Apply(r, Action{Link{subgraph, subgraph, Expose(r, subgraph, bisect, ParameterSocket<&Bisect::Normal>, "Normal"), mirror, ParameterSocket<&TransformElements::Mirror>}});
     Expose(r, subgraph, weld, Out(r, weld), "Mesh");
 }
+// The model's mesh has several times the triangles an object needs and no texture coordinates.
+void ObjectFromImage(state::Registry &r, state::Entity subgraph) {
+    const auto made = Inner(r, subgraph, KindOf<MeshFromImage>);
+    const auto boundary = InnerOp(r, subgraph, "boundary");
+    const auto fill = Inner(r, subgraph, KindOf<action::mesh::Fill>);
+    r.replace<action::mesh::Fill>(fill, action::mesh::Fill{.Sides = 16u});
+    const auto simplify = Inner(r, subgraph, KindOf<action::mesh::Simplify>);
+    r.replace<action::mesh::Simplify>(simplify, action::mesh::Simplify{.Triangles = 100'000u});
+    r.emplace<InlineSelection>(simplify, InlineSelection{.Domain = Element::Edge, .All = true});
+    // A part that collapses entirely leaves vertices and edges without a face.
+    const auto loose = Inner(r, subgraph, KindOf<action::mesh::Delete>);
+    r.replace<action::mesh::Delete>(loose, action::mesh::Delete{.Mode = action::mesh::DeleteMode::Loose});
+    r.emplace<InlineSelection>(loose, InlineSelection{.Domain = Element::Vertex, .All = true});
+    const auto unwrap = Inner(r, subgraph, KindOf<Unwrap>);
+    // The model's per-vertex values are too coarse for textures.
+    const auto paint = Inner(r, subgraph, KindOf<Paint>);
+    auto from = made;
+    for (const auto to : {fill, simplify, loose, unwrap, paint}) Wire(r, subgraph, std::exchange(from, to), to, 0u);
+    Wire(r, subgraph, boundary, fill, 1u);
+    const auto image = Expose(r, subgraph, made, 0u, "Image");
+    const auto seed = Expose(r, subgraph, made, ParameterSocket<&MeshFromImage::Seed>, "Seed");
+    action::nodes::Apply(r, Action{Link{subgraph, subgraph, image, paint, 1u}});
+    action::nodes::Apply(r, Action{Link{subgraph, subgraph, seed, paint, ParameterSocket<&Paint::Seed>}});
+    Expose(r, subgraph, simplify, ParameterSocket<&action::mesh::Simplify::Triangles>, "Triangles");
+    Expose(r, subgraph, paint, Out(r, paint), "Mesh");
+}
+// The texture model's authors cut the subject out first.
+void PaintFromText(state::Registry &r, state::Entity subgraph) {
+    const auto image = InnerOp(r, subgraph, "text2image");
+    const auto subject = InnerOp(r, subgraph, "cutout");
+    const auto paint = Inner(r, subgraph, KindOf<Paint>);
+    const auto &makes = *DefinitionOf("text2image");
+    Wire(r, subgraph, image, subject, *InputSocket(*DefinitionOf("cutout"), "in"));
+    Wire(r, subgraph, subject, paint, 1u);
+    Expose(r, subgraph, paint, 0u, "Mesh");
+    Expose(r, subgraph, image, *InputSocket(makes, "prompt"), "Prompt");
+    Expose(r, subgraph, image, *InputSocket(makes, "seed"), "Seed");
+    Expose(r, subgraph, paint, Out(r, paint), "Mesh");
+}
 } // namespace
 
 const std::array<BuiltinSubgraphSpec, BuiltinSubgraphCount> BuiltinSubgraphs{{
@@ -163,6 +202,8 @@ const std::array<BuiltinSubgraphSpec, BuiltinSubgraphCount> BuiltinSubgraphs{{
     {"Bisect Fill", KindGroup::Operators, "Cuts the mesh along a plane, deletes the vertices on the cleared sides and fills the cut on the plane", BisectFill},
     {"Cross Section", KindGroup::Operators, "Leaves the region where a plane crosses the mesh", CrossSection},
     {"Symmetrize", KindGroup::Operators, "Replaces the side behind a plane with the reflection of the side in front, welded where the halves meet", Symmetrize},
+    {"Object From Image", KindGroup::Generators, "Makes a mesh of the object an image shows, with a model, fills its small holes, simplifies it to Triangles triangles, deletes loose vertices and edges, unwraps it, and paints its textures from the image", ObjectFromImage, true},
+    {"Paint From Text", KindGroup::Attributes, "Makes an image from a prompt, with a model, cuts out its subject, and gives the mesh a material with textures painted from it. The mesh needs texture coordinates, such as an Unwrap node's. Describe the object as seen from the front for the closest textures. Each seed makes another image.", PaintFromText, true},
 }};
 
 namespace {

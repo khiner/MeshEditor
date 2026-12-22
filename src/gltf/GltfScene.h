@@ -15,6 +15,9 @@
 namespace fastgltf {
 class Asset;
 } // namespace fastgltf
+namespace ml {
+struct MaterialImages;
+} // namespace ml
 namespace graph {
 struct BakedMaterial;
 } // namespace graph
@@ -85,6 +88,9 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &, state::
 
 // Parses with import extensions, loads external buffers, and decodes meshopt buffer views.
 std::expected<fastgltf::Asset, LoadError> ParseGltfAsset(const std::filesystem::path &);
+
+// None when the first material lacks an embedded base color or metallic-roughness image.
+std::optional<ml::MaterialImages> ReadMaterialImages(const std::filesystem::path &);
 
 // Return source scenes first in source order with ties by entity index.
 std::vector<state::Entity> OrderedScenes(const state::Registry &);

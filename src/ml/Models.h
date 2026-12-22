@@ -76,9 +76,24 @@ inline constexpr Estimator Estimators[]{
 // Four linear floats per texel
 MODEL_FUNCTION(bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2D grid, std::span<float> estimate));
 
+struct FacedMesh {
+    std::vector<float> Positions; // Three per vertex
+    std::vector<uint32_t> Sizes, Corners; // Corner count per face, and the faces' vertex indices, concatenated
+    std::vector<float> Uvs; // Two per corner, read only by WritePaintedMesh
+};
+
 inline constexpr uint32_t MaskImageSide{1008}, MaskSide{288};
 // MaskSide by MaskSide floats from 0 to 1: the maximum over the detections that score above 0.5. The image is MaskImageSide texels a side.
 MODEL_FUNCTION(bool ImageMask(std::string_view prompt, std::span<const std::byte> image, std::span<float> mask));
+
+// Encoded image files. MetallicRoughness has metallic in blue and roughness in green.
+struct MaterialImages {
+    std::vector<std::byte> BaseColor, MetallicRoughness;
+};
+
+// Write a binary glTF file of a material and its two PNG images, 2,048 texels a side.
+// The mesh has +Y up, and the side the image shows faces +Z. The object is cut out by transparency, or else by the system's subject mask.
+MODEL_FUNCTION(bool WritePaintedMesh(const FacedMesh &mesh, std::span<const std::byte> rgba, Extent2D extent, uint64_t seed, const std::filesystem::path &file));
 
 // Seed zero selects the most likely answer, and any other seed samples one.
 MODEL_FUNCTION(std::optional<std::string> Answer(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::byte> rgba = {}, Extent2D extent = {}));
@@ -110,6 +125,40 @@ MODEL_FUNCTION(std::vector<float> TextMusic(std::string_view description, uint32
 inline constexpr uint32_t SpeechRate{24000};
 // Call `spoken` with each sentence or two, one channel at SpeechRate, as the model finishes it. A voice whose name starts with b is British, and any other American.
 MODEL_FUNCTION(bool Speak(std::string_view text, std::string_view voice, const std::function<void(std::span<const float>)> &spoken));
+
+// Positions and linear Colors hold three floats per vertex, Metallic and Roughness one. Triangles wind counterclockwise seen from outside.
+struct ColoredMesh {
+    std::vector<float> Positions, Colors;
+    std::vector<uint32_t> Indices;
+    std::vector<float> Metallic{}, Roughness{};
+};
+inline constexpr uint32_t ObjectGrid{512};
+// The mesh is in a cube of side 1 centered at the origin with +Y up. The object is cut out as in WritePaintedMesh.
+MODEL_FUNCTION(std::optional<ColoredMesh> ObjectMesh(std::span<const std::byte> rgba, Extent2D extent, uint64_t seed));
+inline constexpr uint32_t SurfaceValues{6}; // sRGB-encoded color, metallic, roughness and opacity
+// A voxel is three coordinates: z, y, x.
+// Each voxel's 27 neighbors as rows, in the order of a 3 by 3 by 3 kernel with z outermost. The entry for a missing neighbor is the voxel count.
+std::vector<int32_t> VoxelNeighbors(std::span<const int32_t> coords);
+// Each voxel has eight logits, and the children with positive ones are kept. Append each one's row among all the voxels' eight children, and its coordinates on the grid of twice the side.
+void KeptChildren(std::span<const int32_t> coords, std::span<const float> logits, std::vector<int32_t> &rows, std::vector<int32_t> &children);
+// `features` holds seven floats per voxel: three position its vertex, three flag which of its edges the surface crosses, and the last weights how a crossed edge's quad splits into triangles.
+// `colors` holds SurfaceValues floats per voxel. Each sheet is oriented outward and has its own vertices (see Voxels.cpp).
+ColoredMesh DualGridMesh(std::span<const float> features, std::span<const int32_t> coords, std::span<const float> colors);
+// Six features per voxel: the position of its vertex within it, three floats from 0 to 1, and whether the surface crosses each of its three edges at its far corner, 0 or 1.
+// The mesh is in a cube of side 1 centered at the origin with +Y up. Adjacent triangles share their vertices: an edge of only one triangle is an open edge.
+void MeshVoxels(std::span<const float> positions, std::span<const uint32_t> triangles, std::vector<int32_t> &coords, std::vector<float> &features);
+// The containing voxels of the grid of half the side, in coordinate order, and each voxel's row among their eight children, as in KeptChildren
+void VoxelParents(std::span<const int32_t> coords, std::vector<int32_t> &above, std::vector<int32_t> &rows);
+// `table` holds `width` neighbors per row, and an entry equal to the row count means no row. `rows` and the result are in increasing order.
+std::vector<int32_t> RowsWithin(std::span<const int32_t> rows, std::span<const int32_t> table, uint32_t width, uint32_t rings);
+// Each entry becomes its index in `among`, or the size of `among` if it is not in it. The table's entries range from 0 to `count`, which means none.
+std::vector<int32_t> TableAmong(std::span<const int32_t> rows, std::span<const int32_t> among, std::span<const int32_t> table, uint32_t width, size_t count);
+// SurfaceValues floats per position: the trilinear blend of the eight voxels whose centers surround it, normalized over those that exist, or zeros if none does
+std::vector<float> VoxelValues(std::span<const float> values, std::span<const int32_t> coords, std::span<const float> positions);
+// Write the runs one after another.
+bool WriteRuns(const std::filesystem::path &file, std::span<const std::span<const std::byte>> runs);
+// A binary glTF file with one buffer view per run. `members` is the rest of its JSON, without the outer braces.
+bool WriteGlb(const std::filesystem::path &file, std::string_view members, std::span<const std::span<const std::byte>> runs);
 
 // `color`, and `albedo` and `normal` where given, hold four linear floats per texel, of which the denoiser reads the first three. The result keeps the color's fourth.
 MODEL_FUNCTION(bool DenoiseImage(std::span<const float> color, Extent2D extent, std::span<const float> albedo, std::span<const float> normal, std::span<float> denoised));

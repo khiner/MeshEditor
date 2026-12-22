@@ -17,7 +17,10 @@
 #include "gizmo/TransformGizmo.h"
 #include "gltf/GltfScene.h"
 #include "graph/Graph.h"
+#include "graph/ModelResults.h"
+#include "image/ImageDecode.h"
 #include "materialx/Library.h"
+#include "ml/Models.h"
 #include "physics/PhysicsUi.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
@@ -1234,6 +1237,14 @@ void DrawObjectMenu(state::Registry &r) {
     if (item("Shade Smooth", meshes)) action::Emit(action::object::ShadeSelected{graph::ShadeMode::Smooth});
     if (item("Shade Auto Smooth", meshes)) action::Emit(action::object::ShadeSelected{graph::ShadeMode::ByAngle, graph::Shade{}.Angle});
     if (item("Shade Flat", meshes)) action::Emit(action::object::ShadeSelected{graph::ShadeMode::Flat});
+    if (ml::ModelNodesBuilt) {
+        Separator();
+        const auto active = FindActiveEntity(r);
+        if (item("Texture from Image...", graph::CanPaint(r, active))) {
+            FileDialog::ShowOpen(ImageFileExtensions, [active](const std::filesystem::path &path) { action::Emit(action::object::PaintFromImage{active, path}); });
+        }
+        ui::Describe("Texture from Image...", "Add a Paint node to the active mesh's graph, which gives the mesh a material with base color, metallic and roughness textures painted from an image of the object. A mesh without texture coordinates gets an Unwrap node first. A model computes the textures in a few seconds, and the material is added as its own history step once it ends.");
+    }
     Separator();
     if (BeginMenu("Show/Hide", selected)) {
         if (MenuItem("Show Selected")) action::Emit(action::object::SetVisible{true});

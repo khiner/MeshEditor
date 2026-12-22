@@ -4,6 +4,9 @@
 #include "gpu/MeshAttributeBit.h"
 #include "mesh/NamedAttribute.h"
 
+#include <cstring>
+#include <span>
+
 using numeric::vec2, numeric::vec3, numeric::vec4;
 
 // Edge channels index incoming edges by face corner in loop order and append one custom value per wire edge.
@@ -20,6 +23,11 @@ struct CustomAttribute {
     AttributeDomain Domain{AttributeDomain::Vertex};
     SurfaceInterpolation Interpolation{};
 };
+inline CustomAttribute CustomAttributeOf(std::string_view name, AttributeType type, std::span<const std::byte> values, AttributeDomain domain = AttributeDomain::Vertex, SurfaceInterpolation interpolation = {}) {
+    CustomAttribute a{.Name = AttributeNameOf(name), .Type = type, .Words = std::vector<uint32_t>(values.size() / sizeof(uint32_t)), .Domain = domain, .Interpolation = interpolation};
+    if (!values.empty()) std::memcpy(a.Words.data(), values.data(), values.size());
+    return a;
+}
 
 // Face sources may supply shading directly instead of authored normals.
 struct HeldShading {

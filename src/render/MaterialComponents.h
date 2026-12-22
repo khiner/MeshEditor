@@ -61,7 +61,7 @@ uint32_t MaterialIndexOf(const state::Registry &, state::Entity material);
 // Creates a material whose record takes the lowest free index.
 state::Entity AddMaterial(state::Registry &, const PBRMaterial &, std::string name);
 
-// Apply pending assignments in the next event pass using the default record for missing materials.
+// Apply pending assignments in the first event pass in which the mesh draws the primitive, using the default record for missing materials.
 struct MeshMaterialAssignment {
     uint32_t PrimitiveIndex;
     state::Entity Material;

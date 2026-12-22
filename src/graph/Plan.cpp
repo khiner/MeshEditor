@@ -80,6 +80,7 @@ CookPlan Plan(const state::Registry &r, state::Entity graph, bool bypass, const 
                 .FromNode = resolved.Source.FromNode == state::Null ? NoNode : index_of(resolved.Path, resolved.Source.FromNode),
                 .FromSocket = resolved.Source.FromSocket,
                 .Constant = resolved.Constant,
+                .Text = resolved.Text,
                 .SelectionUse = resolved.SelectionUse == state::Null ? NoNode : index_of(resolved.Path, resolved.SelectionUse),
                 .SelectionPort = resolved.SelectionPort,
             });
@@ -192,7 +193,7 @@ SubgraphShape ShapeOf(const state::Registry &r, state::Entity use) {
     const auto &node = r.get<const GraphNode>(use);
     const auto &held = r.get<const SubgraphNode>(use);
     SubgraphShape shape{.Graph = node.Graph, .Next = node.Next, .SubgraphId = held.SubgraphId, .Bypassed = r.all_of<NodeBypassed>(use)};
-    for (const auto &port : held.Ports) shape.Ports.emplace_back(port.PortId, port.Source, port.Value.has_value(), port.Selection.has_value());
+    for (const auto &port : held.Ports) shape.Ports.emplace_back(port.PortId, port.Source, port.Value.has_value(), port.Selection.has_value(), port.Text);
     return shape;
 }
 } // namespace

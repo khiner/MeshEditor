@@ -9,6 +9,7 @@
 #include "project/store/Pages.h"
 
 #include <format>
+#include <ranges>
 
 namespace mtl {
 namespace {
@@ -34,6 +35,7 @@ ResidentBuffer BufferContext::AcquireWorkspace(uint64_t bytes, std::span<const s
     if (bytes > std::bit_floor(uint64_t(Ctx.Device->maxBufferLength()))) throw std::length_error("Metal workspace address space exhausted.");
     const auto capacity = std::bit_ceil(std::max(bytes, uint64_t{16u << 10}));
     if (!capacity || capacity > Ctx.Device->maxBufferLength()) throw std::length_error("Metal workspace address space exhausted.");
+    LastWorkspace = std::chrono::steady_clock::now();
     UsedWorkspace workspace;
     // A cached workspace of up to eight times the capacity serves the request, so a small chain does not hold the largest one.
     auto bin = size_t(std::countr_zero(capacity));
@@ -54,9 +56,8 @@ ResidentBuffer BufferContext::AcquireWorkspace(uint64_t bytes, std::span<const s
 }
 
 void BufferContext::RecycleWorkspace(UsedWorkspace workspace) {
-    constexpr uint64_t cache_limit = 128u << 20;
     const auto bytes = workspace.Buffer.Length();
-    if (bytes > cache_limit - CachedWorkspaceBytes) return;
+    if (bytes > WorkspaceCacheBytes - CachedWorkspaceBytes) return;
     WorkspaceCache[std::countr_zero(bytes)].push_back(std::move(workspace));
     CachedWorkspaceBytes += bytes;
 }
@@ -81,6 +82,15 @@ void BufferContext::ReclaimRetiredBuffers(bool wait) {
         if (!Ctx.Completed(batch.Serial)) break;
         Release(batch.Buffers);
         Retirements.pop_front();
+        released = true;
+    }
+    if (CachedWorkspaceBytes > IdleWorkspaceCacheBytes && std::chrono::steady_clock::now() - LastWorkspace >= WorkspaceIdleTime) {
+        for (auto &bin : WorkspaceCache | std::views::reverse) {
+            while (!bin.empty() && CachedWorkspaceBytes > IdleWorkspaceCacheBytes) {
+                CachedWorkspaceBytes -= bin.back().Buffer.Length();
+                bin.pop_back();
+            }
+        }
         released = true;
     }
     if (released) Ctx.CommitResidency();

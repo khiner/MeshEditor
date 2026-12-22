@@ -54,6 +54,10 @@ struct LevelSet {
     float Level{};
 };
 
+struct MeshFromImage {
+    uint32_t Seed{};
+};
+
 using Generators = TypeList<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve>;
 template<typename K>
 concept Generator = InTypeList<K, Generators>;
@@ -228,6 +232,10 @@ struct Unwrap {
     float Angle{.78539816f};
 };
 
+struct Paint {
+    uint32_t Seed{};
+};
+
 // Instances use face-less point records with per-point rotation and scale attributes.
 inline constexpr std::string_view InstanceRotation = ".instance.rotation", InstanceScale = ".instance.scale";
 
@@ -375,6 +383,7 @@ struct SubgraphNodePort {
     std::optional<NumericValue> Value{};
     // An unlinked selection port overrides each reader's inline selection.
     std::optional<InlineSelection> Selection{};
+    std::optional<std::string> Text{};
 };
 // Persist only ports with local state, sorted by ID.
 struct SubgraphNode {
@@ -402,7 +411,7 @@ struct Op {
 // A node's kind is its parameter component's index in this list.
 using NodeKinds = TypeList<
     Source, GeometryCache, Join, Boolean, Minkowski,
-    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet,
+    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet, MeshFromImage,
     action::mesh::Delete, action::mesh::Merge, Extrude, action::mesh::Duplicate, action::mesh::Split, action::mesh::Dissolve,
     action::mesh::Subdivide, SubdivisionSurface, SmoothSurface, action::mesh::SplitFaces, action::mesh::TrisToQuads, action::mesh::Poke, action::mesh::FlipNormals, action::mesh::EdgeSplit,
     action::mesh::Inset, action::mesh::Solidify, action::mesh::Wireframe, action::mesh::Bevel, action::mesh::SmoothVertices, action::mesh::ShrinkFatten,
@@ -410,7 +419,7 @@ using NodeKinds = TypeList<
     action::mesh::MakePlanarFaces, Flatten, ToSphere, PushPull, Shear, Warp, Bend, VertexSlide, EdgeSlide, action::mesh::SnapSymmetry,
     Bisect, Project,
     action::mesh::ConvexHull, action::mesh::Simplify, action::mesh::RecalculateNormals, action::mesh::ConnectVertices, action::mesh::Fill, action::mesh::BridgeEdgeLoops, action::mesh::GridFill,
-    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Unwrap,
+    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Unwrap, Paint,
     StoreNamedAttribute, Capture, StoreSelection, Bake, SetPosition,
     SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface, DefineShape,
     Tone, Noise, Clip, Distort, AudioOutput, Speech, Answer, Music, Transcript, Sound, SeparateStems, IsolateVoice>;
@@ -478,6 +487,7 @@ inline constexpr Socket HullSockets[]{{Geometry, In}, SelectionSocket, {Geometry
 inline constexpr Socket DuplicateSockets[]{{Geometry, In}, SelectionSocket, {Geometry, Out}, Created("Copies")};
 inline constexpr Socket SolidifySockets[]{{Geometry, In}, SelectionSocket, {Geometry, Out}, Created("Shell"), Created("Rim")};
 inline constexpr Socket LevelSetSockets[]{{Float, In, Varying, false, "Value"}, {Geometry, Out}};
+inline constexpr Socket MeshFromImageSockets[]{{Image, In}, {Geometry, Out}};
 inline constexpr Socket StoreSockets[]{{Geometry, In}, {NumericTypes, In, Varying, false, "Value"}, {Geometry, Out}};
 inline constexpr Socket CaptureSockets[]{{Geometry, In}, {NumericTypes, In, Varying, false, "Value"}, {Geometry, Out}, {NumericTypes, Out, Varying, false, "Value"}};
 inline constexpr Socket BakeSockets[]{{Geometry, In, Single, true}, {ImageValues, In, Varying, false, "Value"}, {Image, Out}};
@@ -485,6 +495,7 @@ inline constexpr Socket SetPositionSockets[]{{Geometry, In}, {.Types = Vec3, .Di
 inline constexpr Socket StrandSockets[]{{Geometry, In}, {Int, In, Varying, false, "Group ID"}, {Float, In, Varying, false, "Weight"}, {Geometry, Out}};
 inline constexpr Socket PointsSockets[]{{Geometry, In}, {Geometry, Out, Single, false, "Points"}};
 inline constexpr Socket WholeSockets[]{{Geometry, In}, {Geometry, Out}};
+inline constexpr Socket PaintSockets[]{{Geometry, In}, {Image, In}, {Geometry, Out}};
 inline constexpr Socket InstanceSockets[]{{Geometry, In, Single, false, "Points"}, {Geometry, In, Single, true, "Instance"}, {Instances, Out}};
 inline constexpr Socket RealizeSockets[]{{Instances, In, Single, true}, {Geometry, Out}};
 // Broadcast a scalar to all color components and copy color components to normals.
@@ -544,6 +555,7 @@ template<> inline constexpr KindSpec Kind<primitive::Torus>{.Sockets = detail::S
 template<> inline constexpr KindSpec Kind<primitive::Cylinder>{.Sockets = detail::CylinderSockets, .Group = KindGroup::Generators, .Help = "Generates a cylinder, frustum or cone along the Y axis, centered on the origin"};
 template<> inline constexpr KindSpec Kind<primitive::Capsule>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a cylinder capped by hemispheres along the Y axis, centered on the origin"};
 template<> inline constexpr KindSpec Kind<LevelSet>{.Sockets = detail::LevelSetSockets, .Group = KindGroup::Generators, .Help = "Marches the surface where a field crosses a level over a box"};
+template<> inline constexpr KindSpec Kind<MeshFromImage>{.Sockets = detail::MeshFromImageSockets, .Group = KindGroup::Generators, .Model = true, .Help = "Makes a mesh of the object an image shows, with a model"};
 template<> inline constexpr KindSpec Kind<action::mesh::Delete>{.Help = "Deletes the selected vertices, edges, or faces"};
 template<> inline constexpr KindSpec Kind<action::mesh::Merge>{.Help = "Merges the selected vertices into one, or merges nearby pairs"};
 template<> inline constexpr KindSpec Kind<Extrude>{.Sockets = detail::ExtrudeSockets, .Help = "Extrudes the selected elements in steps, rotating about an axis and moving by the offset, joined to the geometry they came from"};
@@ -597,6 +609,7 @@ template<> inline constexpr KindSpec Kind<MarkSharp>{.Natural = Element::Edge, .
 template<> inline constexpr KindSpec Kind<DefineShape>{.Sockets = detail::WholeSockets, .Added = false, .Help = "Adds, changes or removes a blend shape or inbetween on the control mesh"};
 template<> inline constexpr KindSpec Kind<Shade>{.Sockets = detail::WholeSockets, .Help = "Shades every face flat, smooth, or smooth with sharp edges where adjacent faces meet at more than Angle"};
 template<> inline constexpr KindSpec Kind<Unwrap>{.Sockets = detail::WholeSockets, .Group = KindGroup::Attributes, .Help = "Lays the faces out flat in a unit square, as texture coordinate set 0"};
+template<> inline constexpr KindSpec Kind<Paint>{.Sockets = detail::PaintSockets, .Group = KindGroup::Attributes, .Model = true, .Help = "Paints the geometry's base color, metallic and roughness as textures from an image of the object, with a model"};
 template<> inline constexpr KindSpec Kind<TransformElements>{.Help = "Moves, rotates, and scales the selected vertices, all by default, around a pivot, after reflecting them across a mirror plane through it"};
 template<> inline constexpr KindSpec Kind<StoreNamedAttribute>{.Sockets = detail::StoreSockets, .Group = KindGroup::Attributes, .Help = "Writes the Value input to the named attribute of the geometry"};
 template<> inline constexpr KindSpec Kind<Capture>{.Sockets = detail::CaptureSockets, .Group = KindGroup::Attributes, .Help = "Holds the Value input as the geometry has it here, which the Value output gives to the nodes after it"};
@@ -894,6 +907,7 @@ struct SubgraphPort {
     const SocketLink &Source() const { return std::get<SocketLink>(Binding); }
 };
 inline bool ReadsDefault(const SubgraphPort &port) { return port.Direction == SocketDirection::In && (port.Types & NumericTypes) && !port.Selection; }
+inline bool ReadsText(const SubgraphPort &port) { return port.Direction == SocketDirection::In && port.Types == TypeBit(DataType::String); }
 struct SubgraphInterface {
     uint32_t NextId{};
     std::vector<SubgraphPort> Ports;
@@ -909,7 +923,7 @@ struct Subgraph {};
 struct MaterialGraph {};
 struct AudioGraph {};
 // A model node's results: project assets, and the names of failed ones. A name holds the hash of the inputs.
-// Key zero is the node's own result.
+// Key zero is the node's own result. A subgraph node keys those of a built-in subgraph's nodes by their entities.
 struct HeldResults {
     std::map<uint32_t, std::filesystem::path> Paths;
     std::map<uint32_t, std::string> Failed;
@@ -964,12 +978,13 @@ struct SocketEdit {
     SocketLink Source;
 };
 // Resolve links to the producing socket and occurrence.
-// Unlinked numeric ports supply constants and selection overrides identify their subgraph node and port.
+// Unlinked numeric ports supply constants, unlinked string ports the subgraph node's own text, and selection overrides identify their subgraph node and port.
 struct ResolvedSocket {
     NodePath Path;
     const state::Registry *Registry{};
     SocketLink Source;
     std::optional<NumericValue> Constant;
+    std::optional<std::string> Text;
     state::Entity SelectionUse{state::Null};
     uint16_t SelectionPort{};
     bool Cycle{};
@@ -1046,16 +1061,17 @@ struct PlanLink {
     uint32_t FromNode{NoNode};
     uint16_t FromSocket{};
     std::optional<NumericValue> Constant;
+    std::optional<std::string> Text;
     uint32_t SelectionUse{NoNode};
     uint16_t SelectionPort{};
     bool operator==(const PlanLink &) const = default;
 };
-// Plan reuse requires unchanged position, bypass, subgraph, links and presence of port values and selections.
+// Plan reuse requires unchanged position, bypass, subgraph, links, presence of port values and selections, and port texts.
 struct SubgraphShape {
     state::Entity Graph, Next;
     SubgraphId SubgraphId;
     bool Bypassed;
-    std::vector<std::tuple<uint16_t, SocketLink, bool, bool>> Ports;
+    std::vector<std::tuple<uint16_t, SocketLink, bool, bool, std::optional<std::string>>> Ports;
     bool operator==(const SubgraphShape &) const = default;
 };
 // Use identifies the occurrence supplying an unlinked port's override or default.
@@ -1377,6 +1393,8 @@ template<> inline constexpr field::SpecTable<graph::Unwrap> Specs<graph::Unwrap>
     {&graph::Unwrap::Padding, {.Max = 64, .Help = "Texels between charts in an atlas of 1024 a side, so a filtered texture reads no other chart at a chart's edge"}},
     {&graph::Unwrap::Angle, {.Min = 0, .Max = 1.5, .Unit = FieldUnit::Radians, .Help = "Widest angle between a face's normal and its chart's. A wider angle makes fewer, more stretched charts."}},
 };
+template<> inline constexpr field::SpecTable<graph::Paint> Specs<graph::Paint>{{&graph::Paint::Seed, {.Help = "Each seed makes other textures"}}};
+template<> inline constexpr field::SpecTable<graph::MeshFromImage> Specs<graph::MeshFromImage>{{&graph::MeshFromImage::Seed, {.Help = "Each seed makes another mesh"}}};
 template<> inline constexpr field::SpecTable<graph::LevelSet> Specs<graph::LevelSet>{
     {&graph::LevelSet::Min, {.Speed = 0.01f, .Help = "Lower corner of the box the surface is marched over, in local space"}},
     {&graph::LevelSet::Max, {.Speed = 0.01f, .Help = "Upper corner of the box, in local space"}},

@@ -20,6 +20,7 @@ constexpr struct {
     {"audio-distort", {".mlmodelc"}},
     {"image-edit", {".mlx", ".prompt", ".vocab.gguf"}},
     {"image2mask", {".mlx", ".vocab"}},
+    {"image2mesh", {".trellis"}},
     {"image2text", {".gguf", ".prompt"}},
     {"speech2text", {".ggml"}},
     {"text2audio", {".mlx", ".prompt", ".vocab.gguf"}},

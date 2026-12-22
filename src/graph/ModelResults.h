@@ -11,6 +11,8 @@
 #include <set>
 #include <variant>
 
+struct Mesh;
+
 namespace graph {
 // Inner is a key of HeldResults.
 struct ResultHolder {
@@ -63,6 +65,7 @@ std::string IdentityOf(const auto &...parts) {
     std::string identity;
     const auto append = [&](const auto &part) {
         if constexpr (std::convertible_to<decltype(part), std::string_view>) identity += std::string_view{part};
+        else if constexpr (std::same_as<std::remove_cvref_t<decltype(part)>, ml::FacedMesh>) identity += IdentityOf(part.Positions, part.Sizes, part.Corners, part.Uvs);
         else identity.append(reinterpret_cast<const char *>(std::data(part)), std::size(part) * sizeof(*std::data(part)));
     };
     (append(parts), ...);
@@ -77,6 +80,12 @@ ModelResults::Request AnswerRequest(std::string node, std::string prompt, int32_
 std::optional<std::filesystem::path> HeldModelResult(state::Registry &, ResultHolder, ModelResults::Request, std::string_view model);
 void DropModelRequest(state::Registry &, ResultHolder);
 std::filesystem::path HeldResultFile(const state::Registry &, ResultHolder);
+
+std::vector<float> PositionsOf(const Mesh &);
+// Each face starts at its first halfedge.
+ml::FacedMesh FacedMeshOf(const Mesh &, bool uvs = false);
+
+bool CanPaint(const state::Registry &, state::Entity object);
 
 bool TakesModelResult(const state::Registry &, state::Entity node);
 // An edit may delete or change the node after its result is requested or posted.

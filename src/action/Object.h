@@ -11,6 +11,7 @@
 #include "viewport/ViewportInteractionState.h"
 
 #include <filesystem>
+#include <span>
 
 namespace graph {
 enum class ShadeMode : uint8_t;
@@ -75,6 +76,11 @@ struct ClearParent {
 struct SetParent {
     state::Entity Entity, Parent;
 };
+// Append a Paint node that reads the image, after an Unwrap node when the mesh lacks texture coordinates.
+struct PaintFromImage {
+    state::Entity Object;
+    std::filesystem::path Path;
+};
 struct AddEmpty {
     std::unique_ptr<ObjectCreateInfo> Info;
 };
@@ -136,7 +142,7 @@ struct SetUdim {
 using Action = std::variant<
     Delete, Duplicate, DuplicateLinked, Instantiate, ToggleHidden, SetVisible, ShadeSelected,
     SetSelectedSharp,
-    ParentToActive, ClearParent, SetParent,
+    ParentToActive, ClearParent, SetParent, PaintFromImage,
     AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, ImportMesh,
     SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage, SetUdim,
@@ -146,6 +152,10 @@ using Action = std::variant<
 void Apply(state::Registry &, const Action &);
 // Copy both geometry graph and drawn record.
 state::Entity CopyGeometry(state::Registry &, state::Entity geometry);
+// Null for placed entities, sub-elements and bones.
+state::Entity GraphMeshOf(const state::Registry &, state::Entity object);
+// Assign a material made from the file `painted`, and delete the one made from the node's previous file `before`, if any.
+void GivePaintedTextures(state::Registry &, std::span<const state::Entity> meshes, const std::filesystem::path &painted, const std::filesystem::path &before);
 } // namespace action::object
 namespace action {
 void Append(Destination, object::Action);

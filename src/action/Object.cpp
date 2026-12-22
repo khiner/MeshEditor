@@ -6,12 +6,14 @@
 #include "animation/Keying.h"
 #include "animation/MorphWeights.h"
 #include "armature/Armature.h"
+#include "gltf/GltfScene.h"
 #include "graph/Graph.h"
 #include "graph/MaterialImport.h"
 #include "mesh/MeshClone.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
 #include "mesh/MeshStores.h"
+#include "ml/Models.h"
 #include "object/ObjectOps.h"
 #include "physics/PhysicsTypes.h"
 #include "project/Assets.h"
@@ -144,6 +146,57 @@ state::Entity CopyGeometry(state::Registry &r, state::Entity geometry) {
     FinishClones(r, copies, clones);
     return copy;
 }
+state::Entity GraphMeshOf(const state::Registry &r, state::Entity object) {
+    const auto *geometry = r.valid(object) && !state::IsDerived(object) ? r.try_get<const ObjectGeometry>(object) : nullptr;
+    return geometry && !r.any_of<SubElementOf, BoneIndex>(object) && HasMesh(r, geometry->Entity) ? geometry->Entity : state::Null;
+}
+
+void GivePaintedTextures(state::Registry &r, std::span<const state::Entity> meshes, const std::filesystem::path &painted, const std::filesystem::path &before) {
+    if (meshes.empty()) return;
+    auto images = gltf::ReadMaterialImages(project::ResolveAsset(r, painted));
+    if (!images) return Fail(r, "The painted mesh does not read");
+    if (const auto last = before.empty() ? std::nullopt : gltf::ReadMaterialImages(project::ResolveAsset(r, before))) {
+        std::vector<state::Entity> gone;
+        uint32_t color = InvalidSlot, surface = InvalidSlot;
+        for (const auto e : SortedEntities(r.view<const Image>())) {
+            const auto &image = r.get<const Image>(e);
+            const auto *bytes = std::get_if<std::vector<std::byte>>(&image.Source);
+            if (!bytes) continue;
+            if (*bytes == last->BaseColor) color = image.Slot, gone.push_back(e);
+            else if (*bytes == last->MetallicRoughness) surface = image.Slot, gone.push_back(e);
+        }
+        const auto materials = GetMaterials(r);
+        for (const auto e : SortedEntities(r.view<const Material>())) {
+            const auto &value = materials[r.get<const Material>(e).Index];
+            if (color != InvalidSlot && value.BaseColorTexture.Slot == color && value.MetallicTexture.Texture.Slot == surface) gone.push_back(e);
+        }
+        if (!gone.empty()) nodes::Apply(r, nodes::DeleteItems{std::move(gone)});
+    }
+    const auto drawing = ObjectsDrawing(r, std::array{meshes.front()});
+    const auto named = std::ranges::find_if(drawing, [&](state::Entity object) { return !r.all_of<SubElementOf>(object); });
+    const std::string stem{named != drawing.end() ? NameStem(GetName(r, *named)) : "Painted"};
+    const auto add = [&](std::vector<std::byte> bytes, std::string_view name) { return r.get<const Image>(::AddImage(r, std::move(bytes), MimeType::PNG, std::format("{} {}", stem, name))).Slot; };
+    PBRMaterial value{GetMaterials(r)[0]};
+    value.BaseColorTexture = {.Slot = add(std::move(images->BaseColor), "Base Color"), .TexCoord = 0u, .Sampling = DefaultColorSampling};
+    const TextureInfo surface{.Slot = add(std::move(images->MetallicRoughness), "Metallic Roughness"), .TexCoord = 0u};
+    value.MetallicTexture = {.Texture = surface, .Channel = ColorChannel::Blue};
+    value.RoughnessTexture = {.Texture = surface, .Channel = ColorChannel::Green};
+    value.MetallicFactor = value.RoughnessFactor = 1.f;
+    // Draw both sides because a model's mesh has some inward-facing faces.
+    value.DoubleSided = 1u;
+    const auto material = ::AddMaterial(r, value, stem + " Material");
+    r.Resources.get<RenderChanges>().Materials.emplace(material);
+    for (const auto mesh : meshes) {
+        r.emplace_or_replace<MeshMaterialAssignment>(mesh, 0u, material);
+        // A mesh loaded from a file is saved with its source attributes, so add the UV set the textures sample.
+        if (r.all_of<MeshSourceLayout>(mesh)) {
+            r.patch<MeshSourceLayout>(mesh, [](MeshSourceLayout &layout) {
+                for (auto &flags : layout.AttributeFlags) flags |= MeshAttributeBit_TexCoord0;
+            });
+        }
+    }
+}
+
 void Apply(state::Registry &r, const Action &action) {
     auto &meshes = r.Resources.get<MeshStore>();
     auto begin_translate = [&] { r.emplace_or_replace<StartScreenTransform>(state::Document, TransformGizmo::TransformType::Translate); };
@@ -316,6 +369,22 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!r.all_of<ObjectKind>(a.Entity) || !r.all_of<ObjectKind>(a.Parent) || r.any_of<SubElementOf, BoneIndex>(a.Entity) || r.any_of<SubElementOf, BoneIndex>(a.Parent)) return action::Fail(r, "Parenting requires two scene objects");
                 if (ParentCycle(r, a.Entity, a.Parent)) return Fail(r, "Loop in parents");
                 if (SetParentKeepWorld(r, std::array{a.Entity}, a.Parent, r.view<const BodyPoseCache>() | std::ranges::to<std::vector>())) return Fail(r, "Cannot preserve world transform under a collapsed parent");
+            },
+            [&](const PaintFromImage &a) {
+                const auto mesh = GraphMeshOf(r, a.Object);
+                if (mesh == state::Null) return Fail(r, "A mesh object is painted");
+                const auto added = AddImageFile(r, a.Path);
+                if (!added) return Fail(r, added.error());
+                const auto owner = nodes::DisplayedGraph(r, mesh);
+                if (owner == state::Null) return;
+                nodes::Apply(r, nodes::AddNode{owner, nodes::OpNode{"documentimage"}});
+                const auto image = r.get<const graph::GraphNodes>(owner).Last;
+                nodes::Apply(r, nodes::SetOpInput{image, "in", std::make_unique<nodes::OpInputValue>(ImageRead{*added, true})});
+                const auto drawn = DrawnStoreId(r, mesh);
+                if (drawn && !(r.Resources.get<const MeshStore>().Get(*drawn).CornerAttributes & MeshAttributeBit_TexCoord0)) nodes::AppendNode(r, mesh, graph::KindOf<graph::Unwrap>);
+                const auto paint = nodes::AppendNode(r, mesh, graph::KindOf<graph::Paint>);
+                if (paint == state::Null) return;
+                nodes::Apply(r, nodes::Link{owner, image, graph::InputCountOf(r, image), paint, 1u});
             },
             [&](const AddEmpty &a) { ::AddEmpty(r, *a.Info); if (a.Info->BeginTranslate) begin_translate(); },
             [&](const AddArmature &a) {

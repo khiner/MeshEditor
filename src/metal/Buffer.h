@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 #include "metal/Bindless.h"
 
 namespace store {
@@ -68,10 +70,15 @@ struct BufferContext {
     std::deque<RetirementBatch> Retirements;
 
 private:
+    // Workspace cache limits while in use and after WorkspaceIdleTime without an acquire
+    // Operations on large meshes acquire hundreds of megabytes per round, and a new workspace pays for each page's first write.
+    static constexpr uint64_t WorkspaceCacheBytes{uint64_t{1u} << 30u}, IdleWorkspaceCacheBytes{uint64_t{128u} << 20u};
+    static constexpr std::chrono::seconds WorkspaceIdleTime{2};
     void RecycleWorkspace(UsedWorkspace);
     void Release(std::span<RetiredBuffer>);
     std::array<std::vector<UsedWorkspace>, 64> WorkspaceCache;
     uint64_t CachedWorkspaceBytes{};
+    std::chrono::steady_clock::time_point LastWorkspace{};
 };
 
 struct Buffer;

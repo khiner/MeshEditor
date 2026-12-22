@@ -1566,7 +1566,7 @@ Outcome Run(state::Registry &r, const Simplify &p, uint32_t id, const Masks &m) 
         const auto done = [id, planned = m.Planned](bool changed) {
             if (planned) *planned = changed ? Outcome{id} : Outcome{std::unexpected(NodeFault::Selection)};
         };
-        if (!RecordSimplify(r, ReadsOf(m.Step), id, selection, p.Tolerance, p.Ratio, decimate, done)) return std::unexpected(NodeFault::Selection);
+        if (!RecordSimplify(r, ReadsOf(m.Step), id, selection, p.Tolerance, p.Ratio, p.Triangles, decimate, done)) return std::unexpected(NodeFault::Selection);
         return id;
     });
 }
@@ -1669,6 +1669,24 @@ Outcome Run(state::Registry &r, const DefineShape &p, uint32_t id, const Masks &
         if (!r.Resources.get<MeshStore>().DefineShape(id, p.Id, p.Parent, p.Name.data(), p.Weight, p.Remove)) return std::unexpected(NodeFault::Parameter);
         return id;
     });
+}
+void AddValues(MeshSource &source, std::string_view name, AttributeType type, const auto &values) { source.Attrs.Custom.push_back(CustomAttributeOf(name, type, std::as_bytes(std::span{values}))); }
+MeshSource ColoredSource(const ml::ColoredMesh &mesh) {
+    MeshSource source;
+    auto &positions = source.Data.Positions;
+    positions.resize(mesh.Positions.size() / 3u);
+    std::memcpy(positions.data(), mesh.Positions.data(), positions.size() * sizeof(vec3));
+    source.Attrs.Colors0.emplace(std::vector<vec4>{}, AttributeDomain::Vertex);
+    source.Attrs.Colors0ComponentCount = 3u;
+    for (size_t at = 0u; at < mesh.Colors.size(); at += 3u) source.Attrs.Colors0->Values.push_back({mesh.Colors[at], mesh.Colors[at + 1u], mesh.Colors[at + 2u], 1.f});
+    std::ranges::copy(mesh.Indices, source.Data.AddTriangleCorners(uint32_t(mesh.Indices.size())).begin());
+    return source;
+}
+template<typename T> std::vector<T> TakeValues(std::span<const std::byte> &bytes, size_t count) {
+    std::vector<T> values(count);
+    std::memcpy(values.data(), bytes.data(), count * sizeof(T));
+    bytes = bytes.subspan(count * sizeof(T));
+    return values;
 }
 Outcome Run(state::Registry &r, const Unwrap &p, uint32_t id, const Masks &m) {
     if (r.Resources.get<const MeshStore>().Get(id).PointData.Count) return std::unexpected(NodeFault::NeedsMesh);
@@ -1957,6 +1975,7 @@ uint64_t HashOf(const PlanShape &shape) {
             mix(uint64_t(link.Constant->Type));
             for (const auto word : link.Constant->Words) mix(word);
         }
+        if (link.Text) mix(std::hash<std::string>{}(*link.Text));
     }
     for (const auto &socket : shape.Sockets) mix(uint64_t(socket.Types) << 8 | socket.Varies);
     for (const auto *values : {&shape.Order, &shape.InputFirst, &shape.SocketFirst})
@@ -3132,6 +3151,12 @@ Outcome RunKind(state::Registry &r, state::Entity mesh, const CookPlan &plan, st
         } else if constexpr (std::same_as<K, Capture>) {
             // Use the same storage as Store Named Attribute for linked Capture outputs.
             if (const auto output = FieldOutput(kind); Linked(plan, node, output)) edited = PlanAfterRound(masks, id, [&meshes, p, id, name = OutputName(path, output), value = OperandOf(plan, values, evaluation.Attributes, node, 1u), &temporaries = masks.Step.Temporaries] { return Store(meshes, name, p.Domain, id, value, temporaries); });
+        } else if constexpr (std::same_as<K, Paint>) {
+            // Mesh colors multiply the material's, so remove them from the mesh being painted.
+            edited = PlanAfterRound(masks, id, [&meshes, id] -> Outcome {
+                meshes.ReleaseCornerColors(id);
+                return id;
+            });
         } else if constexpr (std::same_as<K, StoreSelection>) {
             edited = PlanAfterRound(masks, id, [&meshes, p, id, masks] { return Store(meshes, p, id, masks); });
         } else if constexpr (std::same_as<K, LevelSet>) {
@@ -3461,8 +3486,9 @@ bool MakesRoot(const CookPlan &plan, uint32_t node) {
 // Each successor must edit its predecessor's geometry without instancing or external geometry readers.
 // Additional links may carry only fields, values or images.
 std::optional<std::vector<uint32_t>> ChainImages(const state::Registry &r, const CookPlan &plan, std::span<const uint32_t> path, size_t root) {
+    // The graph cook runs Paint, which reads corners and an image for a model.
     for (const auto node : path.subspan(root)) {
-        if (plan.Nodes[node].Kind == KindOf<InstanceOnPoints>) return {};
+        if (std::ranges::contains(std::array{KindOf<InstanceOnPoints>, KindOf<Paint>}, plan.Nodes[node].Kind)) return {};
     }
     for (const auto node : path.subspan(root + 1u)) {
         if (plan.Nodes[node].Kind == KindOf<RealizeInstances>) return {};
@@ -4406,7 +4432,7 @@ struct GeneratedNode {
     MeshSource Source;
 };
 
-ImageValue InputImage(const state::Registry &r, const GraphCook &cook, uint32_t node, uint32_t slot, const ImageRead &read) {
+ImageValue InputImage(const state::Registry &r, const GraphCook &cook, uint32_t node, uint32_t slot, const ImageRead &read = {}) {
     const auto &link = cook.Plan->Inputs[cook.Plan->InputFirst[node] + slot];
     return ImageOf(r, *cook.Plan, cook.Values, {link.FromNode, link.FromSocket, read});
 }
@@ -4434,9 +4460,9 @@ std::span<const float> FloatsOf(const mtl::Buffer &texels, uint32_t components =
     return floats;
 }
 
-std::vector<std::byte> ShownBytes(std::span<const float> linear) {
+std::vector<std::byte> ShownBytes(std::span<const float> linear, bool opaque = true) {
     std::vector<std::byte> shown(linear.size());
-    for (size_t i = 0u; i < shown.size(); ++i) shown[i] = std::byte(ChannelByte(i % 4u == 3u ? 1.f : linear[i], i % 4u != 3u));
+    for (size_t i = 0u; i < shown.size(); ++i) shown[i] = std::byte(ChannelByte(opaque && i % 4u == 3u ? 1.f : linear[i], i % 4u != 3u));
     return shown;
 }
 mtl::Extent2D PictureExtent(const ImageValue &image) {
@@ -4444,10 +4470,10 @@ mtl::Extent2D PictureExtent(const ImageValue &image) {
     const float scale = std::min(1.f, float(LongestSide) / float(std::max(image.Width, image.Height)));
     return {std::max(1u, uint32_t(std::round(float(image.Width) * scale))), std::max(1u, uint32_t(std::round(float(image.Height) * scale)))};
 }
-std::vector<std::byte> PictureOf(state::Registry &r, const GraphCook &cook, CookRound &round, const ImageValue &image, mtl::Extent2D grid) {
+std::vector<std::byte> PictureOf(state::Registry &r, const GraphCook &cook, CookRound &round, const ImageValue &image, mtl::Extent2D grid, bool opaque = true) {
     const auto read = RecordTexels(r, cook, round, image, grid);
     SubmitRound(r, round);
-    return ShownBytes(FloatsOf(read, image.Components));
+    return ShownBytes(FloatsOf(read, image.Components), opaque || image.Components < 4u);
 }
 
 // Empty while the op lacks an input or the result is pending
@@ -4461,7 +4487,7 @@ std::expected<std::filesystem::path, NodeFault> OpResultFile(state::Registry &r,
     std::string prompt;
     const auto &link = plan.Inputs[plan.InputFirst[node] + *InputSocket(definition, "prompt")];
     if (link.FromNode == NoNode) {
-        const auto *own = TextInputOf(r, op, "prompt");
+        const auto *own = link.Text ? &*link.Text : TextInputOf(r, op, "prompt");
         prompt = own ? std::string_view{*own} : TextOf(op, "prompt", *declaration);
     } else if (const auto &value = cook.Values[plan.SocketFirst[link.FromNode] + link.FromSocket]; value.Type == DataType::String) prompt = cook.Ops.Texts[value.Text];
     const auto seed_socket = InputSocket(definition, "seed");
@@ -4520,6 +4546,7 @@ std::expected<SocketValue, NodeFault> ModelOpNode(state::Registry &r, GraphCook 
         return SocketValueOf(StoreImage(r, round, holder, size.Width, size.Height, components, cook.Transient, record_texels, gray));
     };
     const auto input = InputImage(r, cook, node, op, "in");
+    if (op.Node == "documentimage") return SocketValueOf(input);
     std::vector<float> mask;
     if (TakesModelResult(op.Node)) {
         const auto file = OpResultFile(r, cook, node, round, op, input);
@@ -4738,6 +4765,37 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         step.Generated.push_back({&cook, node, std::move(*source)});
         return;
     }
+    const auto requester = HolderOf(plan, node);
+    if (KindSpecs[kind].Model) DropModelRequest(r, requester);
+    if (kind == KindOf<MeshFromImage>) {
+        const auto image = InputImage(r, cook, node, 0u);
+        if (!image.Texture.Texture) return;
+        // Keep a fourth component as opacity, which cuts out the object.
+        const auto size = PictureExtent(image);
+        auto picture = PictureOf(r, cook, round, image, size, false);
+        const auto seed = Parameters<MeshFromImage>(r, plan, values, node).Seed;
+        // File layout: the counts of vertices, indices and vertices with metallic and roughness, then positions, colors, indices, metallic and roughness.
+        ModelResults::Request request{ModelResultName("image2mesh", IdentityOf(picture, std::format("\n{}x{}\n{}", size.Width, size.Height, seed)), ".mesh"), [picture = std::move(picture), size, seed](const std::filesystem::path &file) {
+            const auto mesh = ml::ObjectMesh(picture, size, seed);
+            if (!mesh) return false;
+            const uint32_t counts[]{uint32_t(mesh->Positions.size() / 3u), uint32_t(mesh->Indices.size()), uint32_t(mesh->Metallic.size())};
+            return WriteValues(file, IdentityOf(counts, mesh->Positions, mesh->Colors, mesh->Indices, mesh->Metallic, mesh->Roughness));
+        }};
+        const auto held = HeldModelResult(r, requester, std::move(request), "image2mesh");
+        if (held && held->empty()) return;
+        const auto bytes = held ? ::File::Read(*held).value_or({}) : std::vector<std::byte>{};
+        std::array<uint32_t, 3> counts{};
+        std::memcpy(counts.data(), bytes.data(), std::min(bytes.size(), sizeof counts));
+        const auto [vertices, indices, surfaces] = counts;
+        if (bytes.size() != sizeof counts + (6u * size_t(vertices) + indices + 2u * size_t(surfaces)) * sizeof(float) || (surfaces && surfaces != vertices)) return fail(NodeFault::Model);
+        auto rest = std::span{bytes}.subspan(sizeof counts);
+        auto source = ColoredSource({TakeValues<float>(rest, 3u * vertices), TakeValues<float>(rest, 3u * vertices), TakeValues<uint32_t>(rest, indices)});
+        for (const auto *name : {"metallic", "roughness"}) {
+            if (surfaces) AddValues(source, name, AttributeType::Float, TakeValues<float>(rest, surfaces));
+        }
+        step.Generated.push_back({&cook, node, std::move(source)});
+        return;
+    }
     const auto node_mode = publish || cook.Mode == RunMode::RebuildSurface ? cook.Mode : RunMode::Transient;
     if (kind == KindOf<LevelSet>) {
         const auto p = Parameters<LevelSet>(r, plan, values, node);
@@ -4754,6 +4812,28 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         return;
     }
     values[first + InputCount[kind]].Object = in.Object;
+    if (kind == KindOf<Paint>) {
+        auto &output = values[first + InputCount[kind]];
+        output = in;
+        const auto image = InputImage(r, cook, node, 1u);
+        if (input == InvalidOffset || !image.Texture.Texture) return;
+        if (meshes.Get(input).PointData.Count) return fail(NodeFault::NeedsMesh);
+        SubmitRound(r, round);
+        if (!(meshes.Get(input).CornerAttributes & MeshAttributeBit_TexCoord0)) return fail(NodeFault::Attribute);
+        auto faced = FacedMeshOf(Mesh{meshes, input}, true);
+        if (faced.Sizes.empty()) return;
+        const auto size = PictureExtent(image);
+        auto picture = PictureOf(r, cook, round, image, size, false);
+        const auto seed = Parameters<Paint>(r, plan, values, node).Seed;
+        const auto identity = IdentityOf(faced, picture, std::format("\n{}x{}", size.Width, size.Height), std::format("\n{}", seed));
+        // The action that stores a Paint result assigns the material.
+        ModelResults::Request request{ModelResultName("mesh2texture", identity, ".glb"), [faced = std::move(faced), picture = std::move(picture), size, seed](const std::filesystem::path &file) {
+            return ml::WritePaintedMesh(faced, picture, size, seed, file);
+        }};
+        const auto held = HeldModelResult(r, requester, std::move(request), "image2mesh");
+        if (!held) return fail(NodeFault::Model);
+        output = {.Object = in.Object};
+    }
     if (kind == KindOf<Join>) {
         std::vector<SocketValue> sources;
         if (input != InvalidOffset) sources.push_back(in);
@@ -5193,7 +5273,7 @@ state::Entity CreateNode(state::Registry &r, uint16_t kind) {
 
 void RootGraph(state::Registry &r, state::Entity mesh_entity, state::Entity root, uint16_t kind) {
     r.emplace<GraphNode>(root, mesh_entity, state::Null, kind);
-    r.emplace<NodeInputs>(root, std::vector<SocketLink>(InputCount[kind]));
+    r.emplace<NodeInputs>(root, std::vector<SocketLink>(InputCountOf(r, root)));
     r.emplace_or_replace<GeometryGraph>(mesh_entity, root);
     r.emplace_or_replace<GraphNodes>(mesh_entity, root, root);
     r.emplace_or_replace<GraphActive>(mesh_entity, root, std::vector{root});
@@ -5724,8 +5804,9 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
         if (demanded) authored.push_back(owner);
         for (const auto n : plan.Order) {
             const auto &node = plan.Nodes[n];
-            const bool input = !node.InBuiltinSubgraph && changes.Inputs.contains(node.Entity);
-            const bool edit = (nodes && (*nodes)[n]) || (input && !changes.Created.contains(node.Entity));
+            // A node in a built-in subgraph changes with the enclosing document subgraph node, which stores its model results.
+            const auto source = node.InBuiltinSubgraph ? HolderOf(plan, n).Node : node.Entity;
+            const bool edit = (nodes && (*nodes)[n]) || (changes.Inputs.contains(source) && !changes.Created.contains(source));
             const bool own_change = edit || (times && (*times)[n]);
             if (edit) authored.push_back(owner);
             if (own_change) {

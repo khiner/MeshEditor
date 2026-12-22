@@ -7,16 +7,20 @@
 #include "Profile.h"
 #include "Variant.h"
 #include "action/Errors.h"
+#include "action/Nodes.h"
 #include "animation/Fields.h"
 #include "audio/AcousticMaterial.h"
 #include "audio/RealImpact.h"
 #include "audio/RealImpactComponents.h"
 #include "gltf/GltfScene.h"
+#include "graph/BuiltinSubgraphs.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/MaterialImport.h"
+#include "image/ImageDecode.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/Primitives.h"
+#include "ml/Models.h"
 #include "numeric/Angles.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBuffers.h"
@@ -63,6 +67,20 @@ void LoadUsdFile(state::Registry &r, const std::filesystem::path &path) {
     if (!camera) return Fail(r, std::format("Error loading USD file '{}': {}", path.string(), camera.error()));
     if (*camera != state::Null) r.get_or_emplace<PendingViewSetup>(state::Document).LookThroughEntity = *camera;
 }
+void LoadImageFile(state::Registry &r, const std::filesystem::path &path) {
+    using namespace graph;
+    if (!ml::Installed("image2mesh")) return Fail(r, "No model that makes a mesh of an image is installed");
+    const auto added = AddImageFile(r, path);
+    if (!added) return Fail(r, added.error());
+    const auto mesh = r.create(), image = r.create();
+    r.emplace<Op>(image, Op{.Node = "documentimage", .Images = {{"in", ImageRead{*added, true}}}});
+    RootGraph(r, mesh, image, KindOf<Op>);
+    const auto made = CreateSubgraphNode(r, mesh, BuiltinSubgraphId::ObjectFromImage);
+    const auto &ports = InterfaceOf(r, made)->Ports;
+    action::nodes::Apply(r, action::nodes::Link{mesh, image, InputCountOf(r, image), made, ports.front().Id});
+    action::nodes::Apply(r, action::nodes::SetDisplay{mesh, made, ports.back().Id});
+    AddMeshObject(r, mesh, MeshObjectCreateInfo{.Name = path.stem().string()});
+}
 } // namespace
 
 void Apply(state::Registry &r, const Action &action) {
@@ -84,6 +102,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (ext == ".gltf" || ext == ".glb") LoadGltfFile(r, a.Path);
                 else if (std::ranges::contains(usd::StageExtensions, ext)) LoadUsdFile(r, a.Path);
                 else if (ext == ".obj" || ext == ".ply") RequestImportMesh(r, path, MeshObjectCreateInfo{.Name = path.stem().string()});
+                else if (ext.size() > 1 && std::format(";{};", ImageFileExtensions).contains(std::format(";{};", ext.substr(1)))) LoadImageFile(r, path);
                 else if (ext == ".mtlx") {
                     if (const auto imported = graph::ImportMaterialX(r, path); !imported) Fail(r, std::format("Error loading MaterialX file '{}': {}", path.string(), imported.error()));
                 } else Fail(r, std::format("Unsupported file format: '{}'", ext));

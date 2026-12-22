@@ -86,7 +86,7 @@ std::optional<OpDefinition> Define(std::string_view node) {
         found->Types |= TypeBit(type);
         return *found;
     };
-    const bool stored = StoredOpOf(node), filter = IsModelOp(node) || node == "blur";
+    const bool stored = StoredOpOf(node), filter = IsModelOp(node) || node == "blur" || node == "documentimage";
     OpDefinition definition{.Stored = stored, .Filter = filter};
     for (const auto d : declarations) {
         const auto &declaration = lib.Declarations[d];
@@ -226,7 +226,7 @@ std::optional<DataType> DataTypeOf(mx::Type type) {
     const auto found = std::ranges::find(ValueTypes, type, &TypePair::second);
     return found == std::ranges::end(ValueTypes) ? std::nullopt : std::optional{found->first};
 }
-mx::Type ValueTypeOf(DataType type) { return std::ranges::find(ValueTypes, type, &TypePair::first)->second; }
+mx::Type ValueTypeOf(DataType type) { return type == DataType::String ? mx::Type::String : std::ranges::find(ValueTypes, type, &TypePair::first)->second; }
 
 const OpDefinition *DefinitionOf(std::string_view node) {
     static std::unordered_map<std::string, std::optional<OpDefinition>, NameHash, std::equal_to<>> definitions;

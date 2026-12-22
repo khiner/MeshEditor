@@ -496,7 +496,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (!rendering) last = {playback.CurrentFrame, active};
     // Geometry evaluation reads drawn materials, including pending assignments and active variants.
     // Defer assignments for new meshes until their first evaluation creates the draw records.
-    std::vector<state::Entity> uncooked_assignments;
+    // Write an assignment after the cook that first draws its primitive, so no step holds both a pending assignment and its primitive.
+    std::vector<state::Entity> uncooked_assignments, assigned;
     const auto assign_materials = [&](auto &&mesh_entities) {
         for (const auto mesh_entity : mesh_entities) {
             const auto *assignment = r.valid(mesh_entity) ? r.try_get<const MeshMaterialAssignment>(mesh_entity) : nullptr;
@@ -506,11 +507,16 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                 continue;
             }
             const auto stored = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(*DrawnStoreId(r, mesh_entity)).PrimitiveMaterials);
+            if (assignment->PrimitiveIndex >= stored.size()) {
+                uncooked_assignments.push_back(mesh_entity);
+                continue;
+            }
             const auto material = MaterialIndexOf(r, assignment->Material);
-            if (assignment->PrimitiveIndex < stored.size() && stored[assignment->PrimitiveIndex] != material) meshes.EditPrimitiveMaterials(*DrawnStoreId(r, mesh_entity))[assignment->PrimitiveIndex] = material;
+            if (stored[assignment->PrimitiveIndex] != material) meshes.EditPrimitiveMaterials(*DrawnStoreId(r, mesh_entity))[assignment->PrimitiveIndex] = material;
+            assigned.push_back(mesh_entity);
         }
     };
-    assign_materials(mesh_changes.Material);
+    assign_materials(SortedEntities(r.view<const MeshMaterialAssignment>()));
     std::vector<state::Entity> uncooked_variants;
     const auto select_variants = [&](auto &&mesh_entities) {
         const auto *mv = r.try_get<const MaterialVariants>(state::Document);
@@ -924,8 +930,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             else if (display.ShowOverlays && display.Overlays.Extras) r.edit<Viewport>(viewport).RenderRequested = true;
         }
     }
-    std::vector<state::Entity> material_meshes;
-    // Check pending assignments and slots referencing deleted materials.
+    // Check meshes whose assignment this pass wrote, pending assignments and slots referencing deleted materials.
+    auto material_meshes = assigned;
     for (const auto mesh_entity : mesh_changes.Material) {
         if (r.valid(mesh_entity) && r.all_of<EvaluatedMesh>(mesh_entity)) material_meshes.push_back(mesh_entity);
     }
@@ -1355,7 +1361,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     RecordWorldTransformChanges(r);
     graph::SettleItemGraphs(r, pass == EventPass::Restore);
     r.ClearChanges();
-    r.clear<MeshGeometryDirty, MeshPositionsChanged, MeshMaterialAssignment, MeshDisplayDirty>();
+    r.clear<MeshGeometryDirty, MeshPositionsChanged, MeshDisplayDirty>();
+    for (const auto mesh_entity : assigned) r.remove<MeshMaterialAssignment>(mesh_entity);
     FinishCookPass(r);
 }
 

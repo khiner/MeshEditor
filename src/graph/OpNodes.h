@@ -21,6 +21,7 @@ const AnimationChannel *InputChannel(const state::Registry &, SocketLink);
 std::span<const uint32_t> SocketWords(const state::Registry &, state::Entity, uint16_t, const ChannelTarget *expected = nullptr);
 const NumericValue *PortLiteral(const state::Registry &, state::Entity, uint16_t port);
 void SetParameterDefault(state::Registry &, state::Entity, uint16_t socket, NumericValue);
+void SetInputText(state::Registry &, state::Entity, uint16_t socket, const std::string &);
 void RemoveInputKeys(state::Registry &, state::Entity, uint16_t input);
 
 // Derive domains from one or two inputs, the selection or a fixed domain.

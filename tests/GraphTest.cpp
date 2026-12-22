@@ -1519,6 +1519,56 @@ void NestedPlacements(GraphFixture &f) {
     expect(r.get<const ObjectGeometry>(own_plane).Entity != mesh && PlacementsOf(r, own_plane)->Subgraph == subgraph);
 }
 
+// A subgraph node's string port overrides the text of the input that reads it, and expanding the node writes that text and its keys to the input.
+void PortText(GraphFixture &f) {
+    auto &r = f.R;
+    const auto mesh = f.AddMesh(primitive::Cube{});
+    const auto source = f.Node(mesh, 0u);
+    f.Do(AddNode{mesh, action::nodes::BuiltinSubgraphNode{BuiltinSubgraphId::PaintFromText}});
+    const auto use = ActiveNodeOf(r, mesh);
+    const auto ports = PortIds(r, use);
+    expect(fatal(ports.size() == 4u));
+    f.Do(Link{mesh, source, f.Out(source), use, ports[0]});
+    f.Do(SetDisplay{mesh, use, ports[3]});
+    const auto planned = [&] {
+        for (const auto &link : r.get<const CookPlan>(mesh).Inputs)
+            if (link.Text) return *link.Text;
+        return std::string{};
+    };
+    expect(planned().empty());
+    f.Do(action::nodes::SetPortText{use, ports[1], "a red brick wall"});
+    expect(NodePortOf(r, use, ports[1])->Text == "a red brick wall" && planned() == "a red brick wall");
+    f.Do(action::nodes::SetPortText{use, ports[1], "moss"});
+    expect(planned() == "moss");
+    f.Do(action::nodes::ClearPortValue{use, ports[1]});
+    expect(!NodePortOf(r, use, ports[1]) && planned().empty());
+    f.Fails(action::nodes::SetPortText{use, ports[2], "moss"});
+    f.Do(action::nodes::SetPortText{use, ports[1], "moss"});
+    const auto key = [&] { f.Do(action::animation::InsertKey{{use, PortTarget(ports[1], DataType::String)}}); };
+    key();
+    f.Do(action::timeline::SetFrame{25});
+    f.Do(action::nodes::SetPortText{use, ports[1], "brick"});
+    key();
+    const auto at_frame = [&](double frame) {
+        f.Do(action::timeline::SetFrame{frame});
+        return planned();
+    };
+    expect(at_frame(1) == "moss" && at_frame(25) == "brick");
+    f.Do(action::nodes::Expand{use});
+    const auto expanded = NodesOf(r, mesh);
+    const auto prompted = std::ranges::find_if(expanded, [&](state::Entity node) { return r.all_of<graph::Op>(node) && r.get<const graph::Op>(node).Node == "text2image"; });
+    expect(fatal(prompted != expanded.end()));
+    const auto prompt_at = [&](double frame) {
+        f.Do(action::timeline::SetFrame{frame});
+        const auto &texts = r.get<const graph::Op>(*prompted).Texts;
+        return texts.contains("prompt") ? texts.at("prompt") : std::string{};
+    };
+    expect(prompt_at(1) == "moss" && prompt_at(25) == "brick");
+    // Changing the op keeps the keys of a text input that both ops have.
+    f.Do(action::nodes::ChangeOp{*prompted, "edit"});
+    expect(prompt_at(1) == "moss" && prompt_at(25) == "brick");
+}
+
 // Instances use source geometry and original references.
 // Make Unique and hierarchy duplication must remap graph and subgraph operands to the new objects without changing the result.
 void ContextualSubgraph(GraphFixture &f) {
@@ -3165,6 +3215,7 @@ template<auto M> NodeUpdate SetText(field::Type<M> value) {
 
 // Read the installed models folder before the tests hide it.
 const std::string InstalledModels{ml::ModelsFolder().string()};
+const auto HumanFixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/Human";
 
 // Run frames until done, or until no model has run for three seconds.
 bool Await(GraphFixture &f, auto &&done) {
@@ -3209,6 +3260,17 @@ void RestoredRequests(GraphFixture &f) {
     };
     for (const auto *name : {"text2text.gguf", "text2text.prompt", "text2image.mlx", "text2image.prompt", "text2image.vocab.gguf"}) write(files.Path / name);
     setenv("MESHML_NODES", files.Path.c_str(), 1);
+    const auto mesh = f.AddMesh(primitive::Cube{});
+    const auto add_paint = [&] {
+        f.Do(AddNode{mesh, action::nodes::BuiltinSubgraphNode{BuiltinSubgraphId::PaintFromText}});
+        const auto node = ActiveNodeOf(r, mesh);
+        const auto ports = PortIds(r, node);
+        f.Do(Link{mesh, f.Node(mesh, 0u), f.Out(f.Node(mesh, 0u)), node, ports[0]});
+        f.Do(SetDisplay{mesh, node, ports[3]});
+        return node;
+    };
+    const auto paint = add_paint();
+    const auto ports = PortIds(r, paint);
     const auto page = AddAudioPage(f).first;
     const auto answer = f.Append(page, KindOf<Answer>);
     const auto holds = [&](state::Entity node, const std::filesystem::path &result) {
@@ -3219,9 +3281,10 @@ void RestoredRequests(GraphFixture &f) {
     // The later prompts replace ones that have a result.
     for (const uint32_t seed : {0u, 1u, 2u, 3u}) {
         const auto prompt = std::to_string(seed);
-        const auto text = AnswerRequest("text2text", prompt, 0).Result;
+        const auto text = AnswerRequest("text2text", prompt, 0).Result, image = ModelResultName("text2image", "0\n" + prompt, ".png");
         for (const auto &[node, result, set] : std::to_array<std::tuple<state::Entity, std::filesystem::path, std::function<void()>>>({
                  {answer, text, [&] { f.Do(action::nodes::TextParameterOf<&Answer::Prompt>(answer, prompt)); }},
+                 {paint, image, [&] { f.Do(action::nodes::SetPortText{paint, ports[1], prompt}); }},
              })) {
             // The result is there when the step requests it, so no model starts, and undo discards the posted step that sets it.
             write(result);
@@ -3259,6 +3322,11 @@ void RestoredRequests(GraphFixture &f) {
                   f.Do(action::nodes::TextParameterOf<&Answer::Prompt>(node, "kept"));
                   return node;
               }},
+             {image, [&] {
+                  const auto node = add_paint();
+                  f.Do(action::nodes::SetPortText{node, PortIds(r, node)[1], "kept"});
+                  return node;
+              }},
          })) {
         for (const bool fails : {false, true}) {
             if (fails) {
@@ -3279,6 +3347,23 @@ void RestoredRequests(GraphFixture &f) {
         }
         results.Failed.clear();
     }
+    // The copied nodes of a built-in subgraph keep the results its node held, so they request none.
+    write(image);
+    const auto used = add_paint();
+    f.Do(action::nodes::SetPortText{used, PortIds(r, used)[1], "kept"});
+    expect(Await(f, [&] { return holds(used, image); }));
+    const auto keeps = [&](auto action) {
+        const auto held = [&] { return std::ranges::count_if(r.view<const HeldResults>(), [&](state::Entity node) { return holds(node, image); }); };
+        const auto before = held();
+        f.Do(std::move(action));
+        const auto steps = f.P->History.Nodes.size();
+        for (uint32_t frame = 0u; frame < 3u; ++frame) f.P->Frame();
+        f.Audit();
+        expect(held() == before && f.P->History.Nodes.size() == steps && results.Requests.empty() && results.Jobs.empty());
+        f.Undo();
+    };
+    keeps(action::nodes::MakeUnique{used});
+    keeps(action::nodes::Expand{used});
 }
 
 void ModelAudioNodes(GraphFixture &f) {
@@ -3314,6 +3399,24 @@ void ModelAudioNodes(GraphFixture &f) {
     runs(KindOf<Speech>, {reads(answer, ParameterSocket<&Speech::Text>)});
     expect(!f.Fault(heard) && !f.Fault(answer));
 }
+
+void ModelImports(GraphFixture &f) {
+    f.Do(action::io::Load{HumanFixtures / "Human.png"});
+    expect(Await(f, [&] { return std::ranges::any_of(f.R.view<const HeldResults>().each(), [](const auto &entry) { return std::get<1>(entry).Paths.size() == 2u; }); }));
+}
+
+void ModelCommands(GraphFixture &f) {
+    auto &r = f.R;
+    f.Do(action::io::LoadGltf{HumanFixtures / "Human.glb"});
+    const auto objects = SortedEntities(r.view<const ObjectGeometry>());
+    const auto found = std::ranges::find_if(objects, [&](state::Entity e) { return CanPaint(r, e); });
+    expect(fatal(found != objects.end()));
+    f.Do(action::object::PaintFromImage{*found, HumanFixtures / "Human.png"});
+    // The image is a document texture, which loads over several frames before the node reads it.
+    const auto painted = SortedEntities(r.view<const Paint, const GraphNode>());
+    expect(fatal(painted.size() == 1u));
+    expect(AwaitResult(f, painted.front()));
+}
 #endif
 
 } // namespace
@@ -3336,6 +3439,8 @@ void TestGraphs() {
     smoke("ModelNodes", ModelNodes);
     smoke("RestoredRequests", RestoredRequests);
     smoke("ModelAudioNodes", ModelAudioNodes);
+    smoke("ModelImports", ModelImports);
+    smoke("ModelCommands", ModelCommands);
 #endif
     OperatorKinds(f, other);
     for (const auto &row : DataGraphs) {
@@ -3384,5 +3489,6 @@ void TestGraphs() {
     Scenario(f, other, "GestureOnNewRecord", GestureOnNewRecord);
     Scenario(f, other, "LinkedSkinPoses", LinkedSkinPoses);
     Scenario(f, other, "ContextualSubgraph", ContextualSubgraph);
+    Scenario(f, other, "PortText", PortText);
     Scenario(f, other, "DuplicateSkipsParts", DuplicateSkipsParts);
 }

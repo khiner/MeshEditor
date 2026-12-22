@@ -30,6 +30,7 @@ auto Run(auto &&task, size_t cache = CacheBytes, bool often = true) {
 // Return an installed function by its name, such as `image2depth.mlx`. It is freed after IdleTime without use.
 // Its results are bit-identical to the exported function's for 32-bit chains of element-wise operations, and differ by rounding, about 0.1% per pass, for 16-bit chains.
 const Function &FunctionOf(std::string_view name);
+void FreeFunction(const Function &);
 
 template<typename Arrays> Arrays Evaluated(Arrays arrays) {
     mx::eval(arrays);

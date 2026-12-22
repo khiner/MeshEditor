@@ -62,6 +62,10 @@ bool IsChannelStore(state::TypeKey key) {
 }
 
 InputChoice ReadChoice(const state::Registry &r, state::Entity e, const ChannelTarget &target) {
+    if (target.Component == state::Key<graph::SubgraphInterface>()) {
+        const auto *port = graph::NodePortOf(r, e, target.Offset);
+        return port && port->Text ? *port->Text : std::string{};
+    }
     const auto &op = r.get<const graph::Op>(e);
     const auto name = graph::ChoiceName(op, target.Offset);
     if (target.Kind == ValueKind::Image) {
@@ -85,9 +89,9 @@ std::string FieldLabel(const state::Registry &r, state::Entity e, const ChannelT
     if (StackChannel(target)) {
         if (const auto *op = r.get<const TransformStack>(e).Find(target.Offset)) return op->Name();
     }
+    if (target.Component == state::Key<graph::SubgraphInterface>()) return graph::PortOf(r, e, target.Offset)->Name;
     if (target.Discrete()) return std::string{graph::ChoiceName(r.get<const graph::Op>(e), target.Offset)};
     if (target.Component == state::Key<graph::Op>()) return graph::SocketOf(r, e, target.Offset).Name;
-    if (target.Component == state::Key<graph::SubgraphInterface>()) return graph::PortOf(r, e, target.Offset)->Name;
     if (target.Component == state::Key<Material>()) {
         if (target.Offset == offsetof(PBRMaterial, BaseColorFactor) + sizeof(vec3)) return "Material: Opacity";
         return "Material: " + action::FieldAt<PBRMaterial>(target.Offset).Path;
@@ -177,6 +181,7 @@ void WriteField(state::Registry &r, state::Entity e, const AnimationChannel &ch,
     if (target.Discrete()) {
         const auto &choice = ch.Choice(seconds);
         if (ReadChoice(r, e, target) == choice) return;
+        if (target.Component == state::Key<graph::SubgraphInterface>()) return graph::SetInputText(r, e, target.Offset, std::get<std::string>(choice));
         auto &op = r.edit<graph::Op>(e);
         const std::string name{graph::ChoiceName(op, target.Offset)};
         if (const auto *read = std::get_if<ImageRead>(&choice)) op.Images.insert_or_assign(name, *read);

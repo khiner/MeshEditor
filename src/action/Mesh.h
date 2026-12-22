@@ -91,9 +91,11 @@ struct Unsubdivide {
     uint32_t Iterations{2};
 };
 // Collapse edges within Tolerance of every incident face plane before raising tolerance toward the target triangle Ratio.
+// Stop at Triangles triangles when nonzero.
 struct Simplify {
     float Tolerance{};
     float Ratio{1.f};
+    uint32_t Triangles{};
 };
 struct BeautifyFaces {};
 struct TrisToQuads {};
@@ -341,7 +343,7 @@ template<> inline constexpr field::SpecTable<action::mesh::SnapSymmetry> Specs<a
     {&action::mesh::SnapSymmetry::Factor, {.Min = 0, .Max = 1}},
 };
 template<> inline constexpr field::SpecTable<action::mesh::Unsubdivide> Specs<action::mesh::Unsubdivide>{{&action::mesh::Unsubdivide::Iterations, {.Min = 1, .Max = 1000}}};
-template<> inline constexpr field::SpecTable<action::mesh::Simplify> Specs<action::mesh::Simplify>{{&action::mesh::Simplify::Tolerance, {.Min = 0, .Help = "Largest distance a collapsed vertex may move from each of its face planes"}}, {&action::mesh::Simplify::Ratio, {.Min = 0, .Max = 1, .Help = "Fraction of the selected region's triangles to keep after the tolerance pass"}}};
+template<> inline constexpr field::SpecTable<action::mesh::Simplify> Specs<action::mesh::Simplify>{{&action::mesh::Simplify::Tolerance, {.Min = 0, .Help = "Largest distance a collapsed vertex may move from each of its face planes"}}, {&action::mesh::Simplify::Ratio, {.Min = 0, .Max = 1, .Help = "Fraction of the selected region's triangles to keep after the tolerance pass"}}, {&action::mesh::Simplify::Triangles, {.Help = "Most triangles of the selected region to keep, where above zero. The lower of this and Ratio applies."}}};
 template<> inline constexpr field::SpecTable<action::mesh::Poke> Specs<action::mesh::Poke>{{&action::mesh::Poke::Offset, {.Min = -100, .Max = 100, .Speed = 0.01f, .Help = "Distance each center vertex moves along its face normal, in local units"}}};
 template<> inline constexpr field::SpecTable<action::mesh::EdgeSplit> Specs<action::mesh::EdgeSplit>{{&action::mesh::EdgeSplit::SelectCopies, {.Help = "Select only the first copy at each split vertex, the side a rip moves"}}};
 template<> inline constexpr field::SpecTable<action::mesh::Inset> Specs<action::mesh::Inset>{

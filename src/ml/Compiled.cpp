@@ -121,6 +121,10 @@ const Function &FunctionOf(std::string_view name) {
     found->second.Used = Clock::now();
     return found->second.Function;
 }
+void FreeFunction(const Function &function) {
+    std::erase_if(Functions, [&](const auto &entry) { return &entry.second.Function == &function; });
+    mx::clear_cache();
+}
 
 void OnModelThread(const std::function<void()> &task, size_t cache, bool often) {
     static auto &worker = *new Worker;

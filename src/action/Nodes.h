@@ -102,7 +102,13 @@ struct SetPortValue {
     uint16_t Port;
     std::array<uint32_t, 4> Words;
 };
-// Clear node overrides to restore subgraph defaults or inline selections.
+// Override the text of each reader of a string input port.
+struct SetPortText {
+    state::Entity Node;
+    uint16_t Port;
+    std::string Text;
+};
+// Clear node overrides to restore subgraph defaults, readers' own texts or inline selections.
 // Clear definition defaults to use the exposed socket's value.
 struct ClearPortValue {
     state::Entity Owner;
@@ -129,6 +135,7 @@ void Apply(state::Registry &, const MakeUnique &);
 void Apply(state::Registry &, const DeleteSubgraph &);
 void Apply(state::Registry &, const ExposeSocket &);
 void Apply(state::Registry &, const SetPortValue &);
+void Apply(state::Registry &, const SetPortText &);
 void Apply(state::Registry &, const ClearPortValue &);
 void Apply(state::Registry &, const RenamePort &);
 void Apply(state::Registry &, const RemovePort &);
@@ -324,7 +331,7 @@ struct FailModelResult {
 struct RetryModelResults {
     state::Entity Node;
 };
-using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetAttributeName, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, EditCache, ApplyModelResult, FailModelResult, RetryModelResults, AddAudioGraph, SetTextParameter>;
+using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetAttributeName, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, EditCache, ApplyModelResult, FailModelResult, RetryModelResults, AddAudioGraph, SetTextParameter, SetPortText>;
 
 void Apply(state::Registry &, const Action &);
 
@@ -334,6 +341,8 @@ state::Entity CopyGraph(state::Registry &, state::Entity from, uint32_t drawn);
 // Append after the displayed result, capture applicable selection and publish the displayed output's selection.
 // Return the new entity or null on failure.
 state::Entity AppendNode(state::Registry &, state::Entity mesh_entity, uint16_t kind);
+// Return the graph AppendNode adds to.
+state::Entity DisplayedGraph(state::Registry &, state::Entity mesh_entity);
 // Return the displayed node only if this preview stage appended it with the specified kind.
 state::Entity StagedResultNode(const state::Registry &, state::Entity mesh_entity, uint16_t kind);
 // Visit displayed nodes with a selection in the current edit domain.

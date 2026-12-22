@@ -25,11 +25,13 @@
 #include "graph/Cook.h"
 #include "graph/ModelResults.h"
 #include "graph/NodeEditor.h"
+#include "image/ImageDecode.h"
 #include "image/ImageEncode.h"
 #include "mesh/MeshStore.h"
 #include "metal/ImGuiRenderer.h"
 #include "metal/MetalCpp.h"
 #include "metal/RenderTarget.h"
+#include "ml/Models.h"
 #include "physics/PhysicsTypes.h"
 #include "project/HistoryUi.h"
 #include "project/Sessions.h"
@@ -796,6 +798,9 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
                 if (MenuItem("Wavefront (.obj)")) import_dialog("obj");
                 if (MenuItem("Stanford PLY (.ply)")) import_dialog("ply");
                 if (MenuItem("MaterialX (.mtlx)")) import_dialog("mtlx");
+                if (ml::ModelNodesBuilt && MenuItem("Mesh from image", nullptr, false, ml::Installed("image2mesh"))) {
+                    import_dialog(ImageFileExtensions);
+                }
                 if (MenuItem("RealImpact")) {
                     FileDialog::ShowPickFolder([](const fs::path &path) { action::Emit(action::io::LoadRealImpact{.Path = path}); });
                 }

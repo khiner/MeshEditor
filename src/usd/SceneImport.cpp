@@ -71,9 +71,7 @@ MeshSource TakeMeshSource(SceneMesh &mesh, std::span<std::string, 4> names) {
         const auto set = std::ranges::find(names, texcoords.Name);
         if (!texcoords.Indices.empty()) source.Attrs.Custom.emplace_back(AttributeNameOf(CornerIndexName(set == names.end() ? texcoords.Name : UvChannel(uint32_t(set - names.begin())))), AttributeType::Int, std::move(texcoords.Indices), AttributeDomain::Corner, SurfaceInterpolation::FaceVarying);
         if (set == names.end()) {
-            const auto bytes = std::as_bytes(std::span{texcoords.Values.Values});
-            auto &attr = source.Attrs.Custom.emplace_back(AttributeNameOf(texcoords.Name), AttributeType::Vec2, std::vector<uint32_t>(bytes.size() / 4), texcoords.Values.Domain, texcoords.Interpolation);
-            if (!bytes.empty()) std::memcpy(attr.Words.data(), bytes.data(), bytes.size());
+            source.Attrs.Custom.push_back(CustomAttributeOf(texcoords.Name, AttributeType::Vec2, std::as_bytes(std::span{texcoords.Values.Values}), texcoords.Values.Domain, texcoords.Interpolation));
             continue;
         }
         for (size_t i = 0; i < texcoords.Values.Values.size(); ++i) texcoords.Values.Values[i].y = texcoords.FlippedV[i];

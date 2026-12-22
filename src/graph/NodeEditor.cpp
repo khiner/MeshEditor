@@ -146,6 +146,7 @@ constexpr std::pair<std::string_view, std::string_view> OpTitles[]{
     {"crossproduct", "Cross Product"},
     {"degrees", "To Degrees"},
     {"disjointover", "Disjoint Over"},
+    {"documentimage", "Document Image"},
     {"dotproduct", "Dot Product"},
     {"edgeloop", "Edge Loop"},
     {"edgering", "Edge Ring"},
@@ -1719,7 +1720,7 @@ const std::vector<AddEntry> &FixedEntries() {
                 }
             });
             for (uint16_t builtin = 0u; builtin < BuiltinSubgraphs.size(); ++builtin) {
-                if (BuiltinSubgraphs[builtin].Group == KindGroup(group)) add(action::nodes::BuiltinSubgraphNode{BuiltinSubgraphId(builtin)}, BuiltinSubgraphs[builtin].Name, GroupNames[group]);
+                if (BuiltinSubgraphs[builtin].Group == KindGroup(group) && (ml::ModelNodesBuilt || !BuiltinSubgraphs[builtin].Model)) add(action::nodes::BuiltinSubgraphNode{BuiltinSubgraphId(builtin)}, BuiltinSubgraphs[builtin].Name, GroupNames[group]);
             }
             if (const auto ops = std::ranges::find(Ops().Groups, std::string_view{GroupNames[group]}, &OpGroup::Title); ops != Ops().Groups.end()) add_ops(*ops);
         }
@@ -2735,24 +2736,23 @@ bool DrawPortValue(const char *label, NumericValue &value) {
     }
     return InputScalarN(label, value.Type == DataType::Int ? ImGuiDataType_U32 : ImGuiDataType_Float, value.Words.data(), int(AttributeComponents(StorageOf(value.Type))));
 }
-// Default to the first reader's parameter or zero for unlinked ports without defaults.
-NumericValue ExposedValue(const state::Registry &a, state::Entity subgraph, const SubgraphPort &port) {
-    const SocketLink read{subgraph, port.Id};
+// `value_of` returns an optional value of a node's input socket, and the first reader of the port with one supplies it.
+auto ExposedOf(const state::Registry &a, state::Entity subgraph, const SubgraphPort &port, auto &&value_of) {
+    decltype(value_of(a, state::Null, uint16_t{})) value;
     for (const auto node : NodesOf(a, subgraph)) {
-        if (const auto *use = a.try_get<const SubgraphNode>(node)) {
-            for (const auto &own : use->Ports) {
-                if (own.Source != read) continue;
-                if (const auto value = ParameterDefault(a, node, own.PortId)) return *value;
-            }
-            continue;
-        }
-        const auto &links = a.get<const NodeInputs>(node).Links;
-        for (uint16_t slot = 0; slot < links.size(); ++slot) {
-            if (links[slot] != read) continue;
-            if (const auto value = ParameterDefault(a, node, SlotSocketOf(a, node, slot))) return *value;
-        }
+        ForEachInput(a, node, [&](uint16_t slot, SocketLink link) {
+            if (!value && link == SocketLink{subgraph, port.Id}) value = value_of(a, node, SlotSocketOf(a, node, slot));
+        });
     }
-    return {{}, DataType(std::countr_zero(DataTypes(port.Types & NumericTypes)))};
+    return value;
+}
+NumericValue ExposedValue(const state::Registry &a, state::Entity subgraph, const SubgraphPort &port) {
+    return ExposedOf(a, subgraph, port, ParameterDefault).value_or(NumericValue{{}, DataType(std::countr_zero(DataTypes(port.Types & NumericTypes)))});
+}
+std::optional<std::string> OpInputText(const state::Registry &a, state::Entity node, uint16_t socket) {
+    const auto *op = a.try_get<const Op>(node);
+    if (!op) return {};
+    return std::string{TextOf(*op, SocketOf(a, node, socket).Name, mx::NodeDeclarations(mx::Libraries(), op->Node).front())};
 }
 void DrawSubgraphNode(state::Registry &r, NodesPanel &panel, const NodePage &page, state::Entity use, bool interactive) {
     using namespace action::nodes;
@@ -2775,6 +2775,12 @@ void DrawSubgraphNode(state::Registry &r, NodesPanel &panel, const NodePage &pag
     for (const auto &port : InterfaceOf(r, use)->Ports) {
         PushID(int(port.Id));
         const auto *own = NodePortOf(r, use, port.Id);
+        const auto clear = [&](const char *label, bool owned, const char *help) {
+            BeginDisabled(!owned);
+            if (Button(label) && interactive) action::Emit(ClearPortValue{use, port.Id});
+            EndDisabled();
+            ui::Describe(label, help);
+        };
         if (port.Direction == SocketDirection::Out) {
             if (page.Mesh != state::Null && (port.Types & ResultTypes)) {
                 SeparatorText(port.Name.c_str());
@@ -2789,22 +2795,32 @@ void DrawSubgraphNode(state::Registry &r, NodesPanel &panel, const NodePage &pag
         } else if (port.Selection) {
             TextUnformatted(own && own->Selection ? SelectionText(&*own->Selection).c_str() : "Each reader's own selection");
             if (DrawSelectionTask(r, {use, object, page.Path, port.Id}, [] { return true; }, interactive)) {
-                BeginDisabled(!own || !own->Selection);
-                if (Button("Clear") && interactive) action::Emit(ClearPortValue{use, port.Id});
-                EndDisabled();
-                ui::Describe("Clear", "Pass each reader's own selection in place of this node's selection.");
+                clear("Clear", own && own->Selection, "Pass each reader's own selection in place of this node's selection.");
             }
         } else if (ReadsDefault(port)) {
             auto value = own && own->Value ? *own->Value : port.Default ? *port.Default :
                                                                           ExposedValue(*subgraph.Registry, subgraph.Entity, port);
             DrawKeyedInput(r, use, PortTarget(port.Id, value.Type), interactive, own && own->Value, [&] { return DrawPortValue("Value", value); }, [&] { return SetPortValue{use, port.Id, value.Words}; });
             SameLine();
-            BeginDisabled(!own || !own->Value);
-            if (Button("Reset") && interactive) action::Emit(ClearPortValue{use, port.Id});
-            EndDisabled();
-            ui::Describe("Reset", "Read the subgraph's default in place of this node's own value.");
+            clear("Reset", own && own->Value, "Read the subgraph's default in place of this node's own value.");
             TextDisabled("%s", own && own->Value ? "Own value" : port.Default ? "Subgraph default" :
                                                                                 "Value of the exposed socket");
+        } else if (ReadsText(port)) {
+            const auto text = own && own->Text ? *own->Text : ExposedOf(*subgraph.Registry, subgraph.Entity, port, OpInputText).value_or("");
+            const auto target = PortTarget(port.Id, DataType::String);
+            const auto key = animation::QueryChannel(r, {use, target}, animation::CurrentSeconds(r));
+            {
+                const ui::KeyTint tint{key};
+                TextField(panel, "Text", text, [&](std::string edited) {
+                    if (interactive) action::Emit(SetPortText{use, port.Id, std::move(edited)});
+                });
+            }
+            ui::KeyDecorator(r, use, target, key, interactive, [&] {
+                if (!own || !own->Text) action::AddToGesture(SetPortText{use, port.Id, text});
+            });
+            SameLine();
+            clear("Reset", own && own->Text, "Read the text of the exposed socket in place of this node's own text.");
+            TextDisabled("%s", own && own->Text ? "Own text" : "Text of the exposed socket");
         }
         PopID();
     }
