@@ -53,7 +53,7 @@ using UpdatableComponents = TypeList<
     mesh::Fill, mesh::GridFill, mesh::Unsubdivide,
     mesh::CycleCornerAttribute, graph::MarkSharp, graph::Knife, graph::Shade,
     graph::ToSphere, graph::PushPull, graph::Shear, graph::Warp, graph::Bend, graph::VertexSlide, graph::EdgeSlide, graph::Flatten,
-    graph::TransformElements, graph::Boolean, graph::Minkowski, graph::LevelSet, graph::MeshFromImage, graph::Unwrap, graph::Paint,
+    graph::TransformElements, graph::Boolean, graph::Minkowski, graph::LevelSet, graph::MeshFromImage, graph::QuadLayout, graph::Unwrap, graph::Paint, graph::Parts,
     graph::StoreNamedAttribute, graph::Capture, graph::StoreSelection, graph::Bake, graph::SetPosition, action::mesh::SetRadius, action::mesh::SubdivideCurve, graph::CurveToPoints, graph::CurveToMesh, graph::PointsToCurves, action::mesh::SetCurveTangent, graph::GeometryCache, graph::InstanceOnPoints, graph::ObjectInfo,
     primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve,
     graph::Tone, graph::Noise, graph::Clip, graph::Distort, graph::IsolateVoice, graph::AudioOutput, graph::Speech, graph::Answer, graph::Music, graph::Sound>;

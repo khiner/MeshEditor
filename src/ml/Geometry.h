@@ -59,4 +59,13 @@ inline std::vector<vec3> Fitted(std::span<const vec3> points, float side) {
     std::ranges::transform(points, fitted.begin(), [&](vec3 point) { return (point - .5f * (low + high)) * (side / extent); });
     return fitted;
 }
+// Entry t sums the areas of the triangles before t, and the last entry is the total.
+inline std::vector<double> AreasBefore(std::span<const vec3> points, std::span<const uint32_t> triangles) {
+    std::vector<double> before{0.};
+    for (size_t t = 0u; t < triangles.size(); t += 3u) {
+        const numeric::dvec3 a{points[triangles[t]]}, b{points[triangles[t + 1u]]}, c{points[triangles[t + 2u]]};
+        before.push_back(before.back() + .5 * Length(Cross(b - a, c - a)));
+    }
+    return before;
+}
 } // namespace ml

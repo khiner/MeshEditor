@@ -26,3 +26,8 @@ inline std::vector<uint32_t> TriangulatedFaces(std::span<const float> positions,
     }
     return triangles;
 }
+inline std::vector<uint32_t> TriangulatedVertices(std::span<const float> positions, std::span<const uint32_t> sizes, std::span<const uint32_t> corners) {
+    auto triangles = TriangulatedFaces(positions, sizes, corners);
+    for (auto &at : triangles) at = corners[at];
+    return triangles;
+}

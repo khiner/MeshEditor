@@ -81,10 +81,17 @@ struct FacedMesh {
     std::vector<uint32_t> Sizes, Corners; // Corner count per face, and the faces' vertex indices, concatenated
     std::vector<float> Uvs; // Two per corner, read only by WritePaintedMesh
 };
+// Write a binary PLY, which also has a color per face. A face that repeats a directed edge of an earlier face is omitted.
+MODEL_FUNCTION(bool WriteMeshQuads(const FacedMesh &mesh, uint32_t seed, const std::filesystem::path &file));
 
 inline constexpr uint32_t MaskImageSide{1008}, MaskSide{288};
 // MaskSide by MaskSide floats from 0 to 1: the maximum over the detections that score above 0.5. The image is MaskImageSide texels a side.
 MODEL_FUNCTION(bool ImageMask(std::string_view prompt, std::span<const std::byte> image, std::span<float> mask));
+
+// The two groups of each join, in join order: each face is a group, and each join creates the next. The mesh has +Y up.
+MODEL_FUNCTION(std::optional<std::vector<uint32_t>> MeshParts(const FacedMesh &mesh));
+// Parts are numbered in the order of their first faces. `count` is clamped to the face count.
+std::vector<uint32_t> PartLabels(std::span<const uint32_t> joins, uint32_t count);
 
 // Encoded image files. MetallicRoughness has metallic in blue and roughness in green.
 struct MaterialImages {

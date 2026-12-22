@@ -85,7 +85,7 @@ constexpr std::string_view get_value_from_map(std::string_view mapstr) {
 }
 
 // Parse a Python dictionary with known keys that do not occur in its values.
-std::unordered_map<std::string_view, std::string_view> parse_dict(std::string_view in, std::span<const std::string_view> keys) {
+inline std::unordered_map<std::string_view, std::string_view> parse_dict(std::string_view in, std::span<const std::string_view> keys) {
     if (keys.empty()) return {};
 
     in = trim(in);
@@ -222,5 +222,13 @@ template<typename Scalar> inline npy_data<Scalar> read_npy(const std::filesystem
     if (!in) throw std::runtime_error(std::format("IO error: failed to open file: {}", path.string()));
 
     return read_npy<Scalar>(in, offset, size);
+}
+
+// Version 1.0 preamble and header, 128 bytes, for little-endian 32-bit floats in C order.
+inline std::string encode_header(std::span<const uint32_t> shape) {
+    std::string dims;
+    for (const auto extent : shape) dims += std::format("{}, ", extent);
+    const auto header = std::format("{{'descr': '<f4', 'fortran_order': False, 'shape': ({}), }}", dims);
+    return std::string{"\x93NUMPY\1\0\x76\0", 10} + std::format("{:117}\n", header);
 }
 } // namespace npy

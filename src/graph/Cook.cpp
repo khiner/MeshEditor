@@ -16,6 +16,7 @@
 #include "File.h"
 #include "TransformMath.h"
 #include "Variant.h"
+#include "assets/MeshImport.h"
 #include "gpu/ElementRepairJob.h"
 #include "gpu/InstanceJob.h"
 #include "graph/ModelResults.h"
@@ -1698,6 +1699,28 @@ Outcome Run(state::Registry &r, const Unwrap &p, uint32_t id, const Masks &m) {
         });
     });
 }
+// Joins follow face order, so skip stale joins of another face count.
+Outcome RunParts(state::Registry &r, const std::filesystem::path &file, uint32_t count, uint32_t id, const Masks &m) {
+    if (file.empty()) return id;
+    const auto bytes = File::Read(file);
+    if (!bytes || bytes->size() % (2u * sizeof(uint32_t)) != 0u) return std::unexpected(NodeFault::Model);
+    std::span<const std::byte> rest{*bytes};
+    return PlanAfterRound(m, id, [&r, id, count, joins = TakeValues<uint32_t>(rest, rest.size() / sizeof(uint32_t))] -> Outcome {
+        auto &meshes = r.Resources.get<MeshStore>();
+        const Mesh mesh{meshes, id};
+        if (size_t(mesh.FaceCount()) != joins.size() / 2u + 1u) return id;
+        const auto parts = ml::PartLabels(joins, count);
+        static constexpr std::string_view Name{"part"};
+        if (const auto existing = meshes.FindAttribute(id, Name); existing != InvalidOffset) meshes.ReleaseAttribute(existing);
+        const auto attribute = meshes.AddAttribute(id, AttributeDomain::Face, AttributeType::Int, Name);
+        if (!attribute) return std::unexpected(NodeFault::Attribute);
+        const auto faces = HandleList(mesh.faces());
+        std::vector<int32_t> values(size_t(std::ranges::max(faces)) + 1u);
+        for (size_t f = 0u; f < faces.size(); ++f) values[faces[f]] = int32_t(parts[f]);
+        meshes.SetAttribute<int32_t>(*attribute, 0u, std::span<const int32_t>{values});
+        return id;
+    });
+}
 Outcome Run(state::Registry &r, const TransformElements &p, uint32_t id, const Masks &m) {
     const bool mirrors = Dot(p.Mirror, p.Mirror) > 0.f;
     if (p.Delta == Transform{} && !mirrors) return id;
@@ -3157,6 +3180,8 @@ Outcome RunKind(state::Registry &r, state::Entity mesh, const CookPlan &plan, st
                 meshes.ReleaseCornerColors(id);
                 return id;
             });
+        } else if constexpr (std::same_as<K, Parts>) {
+            edited = RunParts(r, HeldResultFile(r, HolderOf(plan, node)), p.Count, id, masks);
         } else if constexpr (std::same_as<K, StoreSelection>) {
             edited = PlanAfterRound(masks, id, [&meshes, p, id, masks] { return Store(meshes, p, id, masks); });
         } else if constexpr (std::same_as<K, LevelSet>) {
@@ -3486,9 +3511,9 @@ bool MakesRoot(const CookPlan &plan, uint32_t node) {
 // Each successor must edit its predecessor's geometry without instancing or external geometry readers.
 // Additional links may carry only fields, values or images.
 std::optional<std::vector<uint32_t>> ChainImages(const state::Registry &r, const CookPlan &plan, std::span<const uint32_t> path, size_t root) {
-    // The graph cook runs Paint, which reads corners and an image for a model.
+    // The graph cook runs Quad Layout, which replaces its record with a model's, and Paint and Parts, which read a mesh for a model.
     for (const auto node : path.subspan(root)) {
-        if (std::ranges::contains(std::array{KindOf<InstanceOnPoints>, KindOf<Paint>}, plan.Nodes[node].Kind)) return {};
+        if (std::ranges::contains(std::array{KindOf<InstanceOnPoints>, KindOf<QuadLayout>, KindOf<Paint>, KindOf<Parts>}, plan.Nodes[node].Kind)) return {};
     }
     for (const auto node : path.subspan(root + 1u)) {
         if (plan.Nodes[node].Kind == KindOf<RealizeInstances>) return {};
@@ -4812,26 +4837,39 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         return;
     }
     values[first + InputCount[kind]].Object = in.Object;
-    if (kind == KindOf<Paint>) {
+    if (KindSpecs[kind].Model) {
+        const bool paints = kind == KindOf<Paint>, divides = kind == KindOf<Parts>;
         auto &output = values[first + InputCount[kind]];
         output = in;
-        const auto image = InputImage(r, cook, node, 1u);
-        if (input == InvalidOffset || !image.Texture.Texture) return;
+        const auto image = paints ? InputImage(r, cook, node, 1u) : NoImage;
+        if (input == InvalidOffset || (paints && !image.Texture.Texture)) return;
         if (meshes.Get(input).PointData.Count) return fail(NodeFault::NeedsMesh);
         SubmitRound(r, round);
-        if (!(meshes.Get(input).CornerAttributes & MeshAttributeBit_TexCoord0)) return fail(NodeFault::Attribute);
-        auto faced = FacedMeshOf(Mesh{meshes, input}, true);
+        if (paints && !(meshes.Get(input).CornerAttributes & MeshAttributeBit_TexCoord0)) return fail(NodeFault::Attribute);
+        auto faced = FacedMeshOf(Mesh{meshes, input}, paints);
         if (faced.Sizes.empty()) return;
         const auto size = PictureExtent(image);
-        auto picture = PictureOf(r, cook, round, image, size, false);
-        const auto seed = Parameters<Paint>(r, plan, values, node).Seed;
-        const auto identity = IdentityOf(faced, picture, std::format("\n{}x{}", size.Width, size.Height), std::format("\n{}", seed));
-        // The action that stores a Paint result assigns the material.
-        ModelResults::Request request{ModelResultName("mesh2texture", identity, ".glb"), [faced = std::move(faced), picture = std::move(picture), size, seed](const std::filesystem::path &file) {
-            return ml::WritePaintedMesh(faced, picture, size, seed, file);
+        auto picture = paints ? PictureOf(r, cook, round, image, size, false) : std::vector<std::byte>{};
+        const auto seed = paints ? Parameters<Paint>(r, plan, values, node).Seed : divides ? 0u : Parameters<QuadLayout>(r, plan, values, node).Seed;
+        const auto identity = IdentityOf(faced, picture, paints ? std::format("\n{}x{}", size.Width, size.Height) : "", divides ? "" : std::format("\n{}", seed));
+        // The edit of Parts reads its stored joins, and the action that stores a Paint result assigns the material.
+        ModelResults::Request request{paints ? ModelResultName("mesh2texture", identity, ".glb") : divides ? ModelResultName("mesh2parts", identity, ".joins") : ModelResultName("mesh2quads", identity, ".ply"), [faced = std::move(faced), picture = std::move(picture), size, seed, paints, divides](const std::filesystem::path &file) {
+            if (paints) return ml::WritePaintedMesh(faced, picture, size, seed, file);
+            if (!divides) return ml::WriteMeshQuads(faced, seed, file);
+            const auto joins = ml::MeshParts(faced);
+            return joins && WriteValues(file, *joins);
         }};
-        const auto held = HeldModelResult(r, requester, std::move(request), "image2mesh");
+        const auto held = HeldModelResult(r, requester, std::move(request), paints ? "image2mesh" : divides ? "mesh2parts" : "mesh2quads");
         if (!held) return fail(NodeFault::Model);
+        if (kind == KindOf<QuadLayout>) {
+            if (held->empty()) return;
+            auto made = ReadMeshFile(*held);
+            if (!made) return fail(NodeFault::Model);
+            Consume(meshes, cook, in);
+            output = {.Object = in.Object};
+            step.Generated.push_back({&cook, node, {.Data = std::move(made->Mesh)}});
+            return;
+        }
         output = {.Object = in.Object};
     }
     if (kind == KindOf<Join>) {

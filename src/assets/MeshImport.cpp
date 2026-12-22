@@ -233,6 +233,7 @@ MeshDataWithMaterials ReadPly(const std::filesystem::path &path) {
             uint32_t vi = 0;
             std::memcpy(&vi, &face_buf[offset], idx_size);
             offset += idx_size;
+            if (vi >= vertices->count) throw std::runtime_error{std::format("PLY '{}' references invalid vertex index {}.", path.string(), vi)};
             face_verts.emplace_back(vi);
         }
         data.AddFace(face_verts);

@@ -22,6 +22,7 @@ constexpr struct {
     {"image2mask", {".mlx", ".vocab"}},
     {"image2mesh", {".trellis"}},
     {"image2text", {".gguf", ".prompt"}},
+    {"mesh2quads", {".mlx", ".extraction"}},
     {"speech2text", {".ggml"}},
     {"text2audio", {".mlx", ".prompt", ".vocab.gguf"}},
     {"text2image", {".mlx", ".prompt", ".vocab.gguf"}},

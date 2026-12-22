@@ -3248,6 +3248,20 @@ void ModelNodes(GraphFixture &f) {
         if (!op.starts_with("text")) f.Do(OpInputOf(node, "in", texture));
         expect(Await(f, [&] { return holds(node) || f.Fault(node); }) && !f.Fault(node)) << op;
     }
+    for (const auto kind : {KindOf<QuadLayout>, KindOf<Parts>}) {
+        const auto shape = f.AddMesh(primitive::IcoSphere{});
+        const auto node = f.Append(shape, kind);
+        f.Route(shape, {f.Node(shape, 0u), node});
+        expect(AwaitResult(f, node));
+    }
+    // Quad Layout fails on a zero-area face: the node records the failed result and faults.
+    const auto flat = f.AddSourced(MeshSource{.Data = MeshData{{{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {2.f, 0.f, 0.f}}, {{0u, 1u, 2u}}}}).first;
+    const auto layout = f.Append(flat, KindOf<QuadLayout>);
+    f.Route(flat, {f.Node(flat, 0u), layout});
+    const auto fails = [&] { return Await(f, [&] { return f.Fault(layout) == NodeFault::Model; }); };
+    expect(fails() && r.all_of<HeldResults>(layout) && r.get<const HeldResults>(layout).Paths.empty());
+    f.Do(action::nodes::RetryModelResults{layout});
+    expect(!f.Fault(layout) && !r.all_of<HeldResults>(layout) && fails());
 }
 
 // Stored results stand in for the models, whose installed files are empty.
@@ -3258,7 +3272,7 @@ void RestoredRequests(GraphFixture &f) {
         std::filesystem::create_directories(path.parent_path());
         expect(File::WriteAtomic(path, std::as_bytes(std::span{"result"})).has_value());
     };
-    for (const auto *name : {"text2text.gguf", "text2text.prompt", "text2image.mlx", "text2image.prompt", "text2image.vocab.gguf"}) write(files.Path / name);
+    for (const auto *name : {"mesh2quads.mlx", "mesh2quads.extraction", "text2text.gguf", "text2text.prompt", "text2image.mlx", "text2image.prompt", "text2image.vocab.gguf"}) write(files.Path / name);
     setenv("MESHML_NODES", files.Path.c_str(), 1);
     const auto mesh = f.AddMesh(primitive::Cube{});
     const auto add_paint = [&] {
@@ -3271,6 +3285,9 @@ void RestoredRequests(GraphFixture &f) {
     };
     const auto paint = add_paint();
     const auto ports = PortIds(r, paint);
+    const auto shape = f.AddMesh(primitive::Cube{});
+    const auto quads = f.Append(shape, KindOf<QuadLayout>);
+    const auto layout = [identity = IdentityOf(FacedMeshOf(Mesh{f.Store(), f.Output(shape)}))](uint32_t seed) { return ModelResultName("mesh2quads", identity + std::format("\n{}", seed), ".ply"); };
     const auto page = AddAudioPage(f).first;
     const auto answer = f.Append(page, KindOf<Answer>);
     const auto holds = [&](state::Entity node, const std::filesystem::path &result) {
@@ -3278,11 +3295,12 @@ void RestoredRequests(GraphFixture &f) {
         return held && std::ranges::contains(held->Paths | std::views::values, result.filename(), &std::filesystem::path::filename);
     };
     auto &results = r.Resources.get<ModelResults>();
-    // The later prompts replace ones that have a result.
+    // The later seeds and prompts replace ones that have a result.
     for (const uint32_t seed : {0u, 1u, 2u, 3u}) {
         const auto prompt = std::to_string(seed);
         const auto text = AnswerRequest("text2text", prompt, 0).Result, image = ModelResultName("text2image", "0\n" + prompt, ".png");
         for (const auto &[node, result, set] : std::to_array<std::tuple<state::Entity, std::filesystem::path, std::function<void()>>>({
+                 {quads, layout(seed), [&] { seed == 0u ? f.Route(shape, {f.Node(shape, 0u), quads}) : Set<&QuadLayout::Seed>(seed)(f, quads); }},
                  {answer, text, [&] { f.Do(action::nodes::TextParameterOf<&Answer::Prompt>(answer, prompt)); }},
                  {paint, image, [&] { f.Do(action::nodes::SetPortText{paint, ports[1], prompt}); }},
              })) {
@@ -3315,6 +3333,12 @@ void RestoredRequests(GraphFixture &f) {
                   const auto node = f.Append(picture, "text2image", {Text("prompt", "kept")});
                   // No display reads the image, so evaluate it as the Nodes page does.
                   OccurrenceImageOf(r, picture, std::array{node});
+                  return node;
+              }},
+             {layout(9u), [&] {
+                  const auto node = f.Append(shape, KindOf<QuadLayout>, {Set<&QuadLayout::Seed>(9u)});
+                  f.Do(SetDisplay{shape, node});
+                  f.Do(Link{shape, f.Node(shape, 0u), f.Out(f.Node(shape, 0u)), node, 0u});
                   return node;
               }},
              {AnswerRequest("text2text", "kept", 0).Result, [&] {
