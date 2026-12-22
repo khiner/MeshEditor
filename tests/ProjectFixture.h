@@ -749,7 +749,14 @@ template<typename F> void Scenario(F &f, Fixture &other, std::string name, auto 
             pages = std::move(shown);
             revision = revised;
             last = f.P->History.Present.value();
-            nodes.insert_or_assign(last, Live{f});
+            // Compare repeat visits before replacing the snapshot. Navigation preserves the live workspace.
+            Live now{f};
+            if (const auto old = nodes.find(last); old != nodes.end() && old->second.Document == now.Document && old->second.Workspace == now.Workspace) {
+                boost::ut::expect(old->second.Outputs == now.Outputs) << name << "changed geometry on return to" << last;
+                if (Render && !RayTracingActive(f.R.template get<const Viewport>(FirstViewport(f.R))))
+                    boost::ut::expect(old->second.Image == now.Image) << name << "changed raster on return to" << last;
+            }
+            nodes.insert_or_assign(last, std::move(now));
             // Direct commits prevent full replay of subsequent nodes because they lack reproducing actions.
             if (!replays) direct.insert(last);
         };

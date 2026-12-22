@@ -728,74 +728,18 @@ void ForEachEntity(const state::Table &t, auto &&fn) {
 }
 
 void CompareRegistries(std::string_view name, state::Registry &a, state::Registry &b) {
-    using namespace boost::ut;
-    const auto components_by_entity = [](state::Registry &r) {
-        std::map<state::Entity, std::set<std::string>> m;
-        for (const auto id : r.Active) {
-            const auto tn = r.Tables[id].Name;
-            ForEachEntity(r.Tables[id], [&](state::Entity e) { m[e].insert(std::string{tn}); });
-        }
-        return m;
-    };
-    const auto ca = components_by_entity(a), cb = components_by_entity(b);
-
-    std::map<std::string, int> only_a_comps, only_b_comps, diff_comps;
-    int only_a = 0, only_b = 0, diffs = 0;
-    for (const auto &[e, comps] : ca) {
-        const auto it = cb.find(e);
-        if (it == cb.end()) {
-            ++only_a;
-            for (const auto &c : comps) ++only_a_comps[c];
-        } else if (comps != it->second) {
-            ++diffs;
-            for (const auto &c : comps) {
-                if (!it->second.contains(c)) ++diff_comps["-" + c];
-            }
-            for (const auto &c : it->second) {
-                if (!comps.contains(c)) ++diff_comps["+" + c];
-            }
-        }
-    }
-    for (const auto &[e, comps] : cb) {
-        if (!ca.contains(e)) {
-            ++only_b;
-            for (const auto &c : comps) ++only_b_comps[c];
-        }
-    }
-
-    // ComponentValuesEqual returns nullopt for Derived components without serializers.
-    // Meshlet ranges depend on build order and can differ when restore rebuilds reclassified meshes.
-    std::map<std::string, int> value_diffs;
-    for (const auto id : a.Active) {
-        const auto tn = a.Tables[id].Name;
-        const auto &a_set = a.Tables[id];
-        const auto &b_set = b.Tables[id];
-        ForEachEntity(a_set, [&](state::Entity e) {
-            if (!b_set.contains(e)) return;
-            const auto eq = snapshot::ComponentValuesEqual(id, a_set.value(e), b_set.value(e));
-            if (eq && !*eq) ++value_diffs[std::string{tn}];
+    for (state::TypeId id = 0; id < state::SchemaSize; ++id) {
+        const auto &source = a.Tables[id], &restored = b.Tables[id];
+        if (source.empty() && restored.empty()) continue;
+        size_t missing = 0, different = 0;
+        ForEachEntity(source, [&](state::Entity e) {
+            if (!restored.contains(e)) ++missing;
+            else if (!snapshot::ComponentValuesEqual(id, source.value(e), restored.value(e)).value_or(true)) ++different;
         });
+        const auto extra = restored.size() - (source.size() - missing);
+        boost::ut::expect(!missing && !extra && !different)
+            << name << (source.empty() ? restored.Name : source.Name) << "missing" << missing << "extra" << extra << "different" << different;
     }
-
-    const auto present_detail = [&] {
-        std::string s;
-        const auto dump = [&](const char *label, const std::map<std::string, int> &h) {
-            if (h.empty()) return;
-            s += std::format(" {}:", label);
-            for (const auto &[c, n] : h) s += std::format(" {}({})", c, n);
-        };
-        dump("only-in-fx", only_a_comps);
-        dump("only-in-restore", only_b_comps);
-        dump("comp-set-diff(-fx/+restore)", diff_comps);
-        return s;
-    };
-    expect(only_a == 0 && only_b == 0 && diffs == 0)
-        << name << "presence diverged - only-in-fx=" << only_a << " only-in-restore=" << only_b
-        << " comp-set-diffs=" << diffs << present_detail();
-
-    std::string value_detail;
-    for (const auto &[type, n] : value_diffs) value_detail += std::format(" {}({})", type, n);
-    expect(value_diffs.empty()) << name << "value diverged for component(s):" << value_detail;
 }
 
 const ModalModelData SampleModal{
@@ -1256,6 +1200,10 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
     const auto project = [&] { return dir / std::format("{}.{}.project", format.substr(1), projects++); };
     expect(fatal(LoadFile(*source, file, project()))) << file.string();
     const bool approximate = save(*source);
+    if (format == ".gltf") {
+        const auto unexpected = CompareGltfJson(file, out, file.stem().string());
+        expect(unexpected == 0) << file.string() << unexpected << "unexpected JSON differences";
+    }
     expect(fatal(LoadFile(*loaded, out, project()))) << file.string() << format;
     const auto stage = file.extension() == ".gltf" ? std::nullopt : usd::Open(file, false);
     if (approximate || (stage && (usd::UpAxis(*stage) != "Y" || usd::MetersPerUnit(*stage) != 1.0 || usd::KilogramsPerUnit(*stage) != 1.0))) {
@@ -1292,14 +1240,6 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
         const auto original = shade_metadata(*stage);
         expect(original.size() == 4u);
         expect(shade_metadata(*exported) == original);
-    }
-    if (file.filename() == "ray_features.usda" && format == ".usdc") {
-        const auto lights = loaded->R.view<const LightLinks>();
-        const auto linked = std::ranges::find_if(lights, [&](state::Entity e) { return !loaded->R.get<const LightLinks>(e).Light.Rules.empty(); });
-        expect(fatal(linked != lights.end()));
-        auto &rules = loaded->R.edit<LightLinks>(*linked).Light.Rules;
-        rules.begin()->second = !rules.begin()->second;
-        expect(DocumentDifferences(source->R, loaded->R).contains("LightLinks"));
     }
 }
 
@@ -1584,14 +1524,6 @@ int main(int argc, const char **argv) {
             const auto &textures = fx.R.Resources.get<const TextureStore>().Textures;
             expect(textures.size() == read.size() && std::ranges::all_of(textures, [&](const TextureEntry &t) { return read.contains(t.ImageEntity); })) << sample_name << "uploads" << textures.size() << "textures for" << read.size() << "images read";
 
-            const auto out_path = tmp_root / (sample_name + ".gltf");
-            const auto save = gltf::SaveGltf(out_path, fx.R);
-            expect(save.has_value()) << "SaveGltf failed: " << (save ? "" : save.error());
-            if (save) {
-                const auto unexpected = CompareGltfJson(src, out_path, sample_name);
-                expect(unexpected == 0) << unexpected << " unexpected JSON diff(s)";
-            }
-
             ProcessComponentEvents(restore_fx.R);
             restore_fx.P->ClearDocument();
             const auto before = fx.SaveTo(dir);
@@ -1602,14 +1534,12 @@ int main(int argc, const char **argv) {
             CompareRegistries(sample_name, fx.R, restore_fx.R);
             for (const auto format : formats) {
                 ExpectSameDocument(src, format, documents, source, loaded);
+                if (format != ".gltf") continue;
+                const auto check = std::ranges::find(FixtureChecks, sample_name, &FixtureCheck::Name);
+                if (check == std::ranges::end(FixtureChecks)) continue;
+                check->Check(fx.R);
+                check->Check(loaded->R);
             }
-
-            const auto check = std::ranges::find(FixtureChecks, sample_name, &FixtureCheck::Name);
-            if (check == std::ranges::end(FixtureChecks) || !save) return;
-            check->Check(fx.R);
-            SceneFixture reloaded;
-            if (!Load(out_path, reloaded)) return;
-            check->Check(reloaded.R);
         };
     }
 

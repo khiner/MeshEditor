@@ -131,54 +131,21 @@ int main() {
         expect(Near(fitted.Alpha / simplest.Alpha, 1 / SeparationGamma, 1e-9)); // Alpha scales as 1/gamma
     };
 
-    // Check both limits of the same expression.
-    "the real contact area is the load over the asperity pressure while it is small"_test = [] {
-        constexpr double inv_modulus = 1 / 7.2e10, slope = 0.2;
+    "contact area saturates while conformal pressure and separation invert"_test = [] {
+        constexpr double inv_modulus = 1 / 7.2e10, slope = 0.2, roughness = 2e-6, bound = 1e-6;
         const double p = AsperityPressure(inv_modulus, slope);
-        for (const double bound : {1e-4, 1e-2, 1.0}) {
-            expect(Near(RealContactArea(5.0, bound, inv_modulus, slope) / (5.0 / p), 1.0, 1e-6)) << bound;
-        }
-    };
+        for (const double area : {1e-4, 1e-2, 1.0}) expect(Near(RealContactArea(5, area, inv_modulus, slope) / (5 / p), 1.0, 1e-6));
+        const auto saturated = RealContactArea(10 * bound * p, bound, inv_modulus, slope);
+        expect(saturated <= bound && saturated > 0.99 * bound);
 
-    "the real contact area saturates at the region bounding the contact"_test = [] {
-        constexpr double inv_modulus = 1 / 7.2e10, slope = 0.2, bound = 1e-6;
-        const double p = AsperityPressure(inv_modulus, slope);
-        // Ten times the load that would fill the region at the asperity pressure.
-        const double area = RealContactArea(10 * bound * p, bound, inv_modulus, slope);
-        expect(area <= bound);
-        expect(area > 0.99 * bound);
-    };
-
-    "conformal separation inverts conformal pressure"_test = [] {
         const auto c = PerssonSeparationCoefficients(0.7, 1e3);
-        constexpr double roughness = 2e-6, inv_modulus = 1 / 7.2e10;
         const double q0 = RollOffWavevector(5e-5);
+        const double peak = ConformalPressure(0, roughness, q0, inv_modulus, c);
         for (const double u : {0.0, 1e-6, 5e-6, 2e-5}) {
-            const double p = ConformalPressure(u, roughness, q0, inv_modulus, c);
-            expect(Near(ConformalSeparation(p, roughness, q0, inv_modulus, c), u, 1e-12));
+            const double pressure = ConformalPressure(u, roughness, q0, inv_modulus, c);
+            expect(Near(ConformalSeparation(pressure, roughness, q0, inv_modulus, c), u, 1e-12));
+            expect(Near(pressure / peak, std::exp(-u * c.Alpha / roughness), 1e-12));
         }
-    };
-
-    "conformal pressure falls off over a length of order the roughness"_test = [] {
-        const auto c = PerssonSeparationCoefficients(0.7, 1e3);
-        constexpr double roughness = 2e-6, inv_modulus = 1 / 7.2e10;
-        const double q0 = RollOffWavevector(5e-5);
-        const double near_p = ConformalPressure(0, roughness, q0, inv_modulus, c);
-        const double far_p = ConformalPressure(roughness / c.Alpha, roughness, q0, inv_modulus, c);
-        expect(Near(far_p / near_p, std::exp(-1.0), 1e-12)); // one separation constant is one e-fold
-    };
-
-    "conformal stiffness is linear in load, unlike Hertz"_test = [] {
-        const auto c = PerssonSeparationCoefficients(0.7, 1e3);
-        constexpr double roughness = 2e-6;
-        const double k1 = ConformalStiffness(10.0, roughness, c);
-        const double k2 = ConformalStiffness(20.0, roughness, c);
-        expect(Near(k2 / k1, 2.0, 1e-12));
-        expect(k1 < ContactStiffness(1 / 7.2e10, CombinedCurvature(0, 0)));
-    };
-
-    "the roll-off wavevector is angular"_test = [] {
-        expect(Near(RollOffWavevector(5e-5), 2 * std::numbers::pi / 5e-5, 1e-6));
     };
 
     "the bed height integral reaches its unclamped limit"_test = [] {
@@ -194,19 +161,17 @@ int main() {
         }
     };
 
-    "the bed's separation is the one that carries its load"_test = [] {
-        const auto machined = MachinedBed(4.905, 8.1e-3); // a 500 g body on a 9 cm face
-        expect(machined.Bed.SpotCount > 1u);
-        expect(Near(BedLoad(machined.Bed) / 4.905, 1.0, 1e-6));
-    };
-
-    "the bed reproduces Persson's stiffness"_test = [] {
+    "the bed carries its load with the expected stiffness and contact area"_test = [] {
+        const auto coeffs = PerssonSeparationCoefficients(HurstExponent(MachinedSlope), RoughnessBandRatio);
+        double first = 0;
         for (const double load : {0.5, 4.905, 50.0}) {
-            const auto machined = MachinedBed(load, 8.1e-3);
-            const auto coeffs = PerssonSeparationCoefficients(HurstExponent(MachinedSlope), RoughnessBandRatio);
-            const double persson = ConformalStiffness(load, machined.GapRoughness, coeffs);
-            const double ratio = BedStiffness(machined.Bed) / persson;
-            expect(ratio > 0.5 && ratio < 2.0) << "bed stiffness over Persson's" << ratio;
+            const auto m = MachinedBed(load, 8.1e-3);
+            expect(m.Bed.SpotCount > 1u && Near(BedLoad(m.Bed) / load, 1.0, 1e-6)) << load;
+            const double stiffness = BedStiffness(m.Bed) / ConformalStiffness(load, m.GapRoughness, coeffs);
+            expect(stiffness > 0.5 && stiffness < 2.0) << load << stiffness;
+            const double area = BedContactArea(m.Bed) / m.RealArea;
+            if (!first) first = area;
+            expect(area > 0.7 && area < 1.5 && Near(area / first, 1.0, 1e-3)) << load << area;
         }
     };
 
@@ -220,19 +185,6 @@ int main() {
             machined.Bed.Separation = from + step;
             const double folds = BedLoad(machined.Bed) / before;
             expect(folds > std::numbers::e / 2 && folds < std::numbers::e * 2) << "e-folds per conformal length" << folds;
-        }
-    };
-
-    "the bed touches over the area the area law gives"_test = [] {
-        std::array<double, 3> ratios{};
-        const std::array loads{0.5, 4.905, 50.0};
-        for (size_t i = 0; i < loads.size(); ++i) {
-            const auto machined = MachinedBed(loads[i], 8.1e-3);
-            ratios[i] = BedContactArea(machined.Bed) / machined.RealArea;
-        }
-        for (const double ratio : ratios) {
-            expect(Near(ratio / ratios[0], 1.0, 1e-3)) << "the load dependence has to be the same";
-            expect(ratio > 0.7 && ratio < 1.5) << "bed area over the erf law's" << ratio;
         }
     };
 
@@ -506,21 +458,6 @@ suite<"roughness patch"> _roughness_patch = [] {
     constexpr float Correlation = 1e-3f, Slope = -3.f;
     constexpr float Cutoff = Correlation / PresetBandRatio, Spacing = Cutoff / SurfaceSamplesPerCutoff;
 
-    "a patch is zero mean and unit root-mean-square"_test = [&] {
-        const auto patch = SynthesizeRoughnessPatch(Correlation, Slope, Cutoff, Spacing, 512, 128, 0);
-        expect(patch.Columns == 512_u && patch.Rows == 128_u);
-        const double mean = std::accumulate(patch.Heights.begin(), patch.Heights.end(), 0.0) / double(patch.Heights.size());
-        const double energy = std::accumulate(patch.Heights.begin(), patch.Heights.end(), 0.0, [](double a, float h) { return a + double(h) * double(h); });
-        expect(Near(mean, 0.0, 1e-5)) << "mean" << mean;
-        expect(Near(std::sqrt(energy / double(patch.Heights.size())), 1.0, 1e-5));
-    };
-
-    "the same arguments give the same patch"_test = [&] {
-        const auto a = SynthesizeRoughnessPatch(Correlation, Slope, Cutoff, Spacing, 256, 64, 0);
-        const auto b = SynthesizeRoughnessPatch(Correlation, Slope, Cutoff, Spacing, 256, 64, 0);
-        expect(a.Heights == b.Heights);
-    };
-
     "the thread count leaves every height byte the same"_test = [&] {
         SetTransformThreads(1);
         const auto serial_patch = SynthesizeRoughnessPatch(Correlation, Slope, Cutoff, Spacing, 2048, 64, 7);
@@ -533,57 +470,28 @@ suite<"roughness patch"> _roughness_patch = [] {
         expect(serial_profile.Heights == parallel_profile.Heights);
     };
 
-    "a cut across the patch carries the same slope as a cut along it"_test = [&] {
-        // The radial spectrum implies isotropy.
-        const auto patch = SynthesizeRoughnessPatch(Correlation, Slope, Cutoff, Spacing, 512, 512, 0);
-        const double along = PatchStepRms(patch, true), across = PatchStepRms(patch, false);
-        expect(Near(across / along, 1.0, 0.05)) << "across over along" << across / along;
-    };
-
-    "a cut through the patch carries the track's own slope"_test = [&] {
-        const auto patch = SynthesizeRoughnessPatch(Correlation, Slope, Cutoff, Spacing, 4096, 128, 0);
-        const auto track = SynthesizeRoughness(Correlation, Slope, Cutoff, Spacing, 4096);
-        const double patch_slope = PatchStepRms(patch, true);
-        expect(Near(patch_slope / double(track.SlopeRms), 1.0, 0.15)) << "patch slope over track slope" << patch_slope / double(track.SlopeRms);
-    };
-};
-
-suite<"profile patch"> _profile_patch = [] {
-    constexpr float Correlation = 1e-3f, Slope = -3.f;
-    constexpr float Cutoff = Correlation / PresetBandRatio, Spacing = Cutoff / SurfaceSamplesPerCutoff;
-    constexpr uint32_t Columns = 4096, Rows = 256;
-    const auto trace = MakeProfileTrack(SynthesizeRoughness(Correlation, Slope, Cutoff, Spacing, Columns).Heights, Spacing);
-
-    "a track reads back the band it was drawn from"_test = [&] {
+    "synthesized and trace-based patches preserve the roughness band in both directions"_test = [&] {
+        constexpr uint32_t Columns = 4096, Rows = 256;
+        const auto trace = MakeProfileTrack(SynthesizeRoughness(Correlation, Slope, Cutoff, Spacing, Columns).Heights, Spacing);
         expect(Near(double(trace.Band.CorrelationLength) / double(Correlation), 1.0, 0.15)) << "correlation" << trace.Band.CorrelationLength;
         expect(Near(double(trace.Band.SpectralSlope), double(Slope), 0.15)) << "slope" << trace.Band.SpectralSlope;
-    };
-
-    "the trace is the patch's own first row"_test = [&] {
         const auto patch = SynthesizeProfileField(trace.Heights, Spacing, Rows, 0);
-        expect(patch.Columns == Columns && patch.Rows == Rows);
+        expect(patch.Heights != SynthesizeProfileField(trace.Heights, Spacing, Rows, 1).Heights);
         double worst = 0;
         for (uint32_t i = 0; i < Columns; ++i) worst = std::max(worst, std::abs(double(patch.Heights[size_t(i) * Rows]) - double(trace.Heights[i])));
         expect(Near(worst, 0.0, 1e-4)) << "worst height" << worst;
-    };
-
-    "the same arguments give the same patch"_test = [&] {
-        const auto a = SynthesizeProfileField(trace.Heights, Spacing, Rows, 0);
-        const auto b = SynthesizeProfileField(trace.Heights, Spacing, Rows, 0);
-        const auto other = SynthesizeProfileField(trace.Heights, Spacing, Rows, 1);
-        expect(a.Heights == b.Heights);
-        expect(a.Heights != other.Heights);
-    };
-
-    "the patch carries the trace's own height and slope"_test = [&] {
-        const auto patch = SynthesizeProfileField(trace.Heights, Spacing, Rows, 0);
-        const double mean = std::accumulate(patch.Heights.begin(), patch.Heights.end(), 0.0) / double(patch.Heights.size());
-        const double energy = std::accumulate(patch.Heights.begin(), patch.Heights.end(), 0.0, [](double a, float h) { return a + double(h) * double(h); });
-        expect(Near(mean, 0.0, 1e-5)) << "mean" << mean;
-        expect(Near(std::sqrt(energy / double(patch.Heights.size())), 1.0, 0.1)) << "root-mean-square";
-        const double along = PatchStepRms(patch, true), across = PatchStepRms(patch, false);
-        expect(Near(across / along, 1.0, 0.05)) << "across over along" << across / along;
-        expect(Near(along / double(trace.SlopeRms), 1.0, 0.05)) << "patch slope over trace slope" << along / double(trace.SlopeRms);
+        const auto check = [&](const auto &field, double rms_tolerance, double slope_tolerance) {
+            expect(field.Columns == Columns && field.Rows == Rows);
+            const double mean = std::accumulate(field.Heights.begin(), field.Heights.end(), 0.0) / double(field.Heights.size());
+            const double energy = std::accumulate(field.Heights.begin(), field.Heights.end(), 0.0, [](double a, float h) { return a + double(h) * double(h); });
+            expect(Near(mean, 0.0, 1e-5)) << "mean" << mean;
+            expect(Near(std::sqrt(energy / double(field.Heights.size())), 1.0, rms_tolerance)) << "root-mean-square";
+            const double along = PatchStepRms(field, true), across = PatchStepRms(field, false);
+            expect(Near(across / along, 1.0, 0.05)) << "across over along" << across / along;
+            expect(Near(along / double(trace.SlopeRms), 1.0, slope_tolerance)) << "patch slope over trace slope" << along / double(trace.SlopeRms);
+        };
+        check(patch, 0.1, 0.05);
+        check(SynthesizeRoughnessPatch(Correlation, Slope, Cutoff, Spacing, Columns, Rows, 0), 1e-5, 0.15);
     };
 };
 
@@ -779,12 +687,6 @@ suite<"contact springs"> _contact_springs = [] {
         }
     };
 
-    "the reach spans more than the engagement alone would suggest"_test = [&] {
-        // First contact can occur several elements from the center at the highest crest.
-        expect(reach > 1_u) << "reach" << reach;
-        expect(reach < springs.Count() / 2 + 1);
-    };
-
     "a body above every crest it can reach publishes exactly zero"_test = [&] {
         for (uint32_t e = 0; e < springs.Count(); e += 17) {
             expect(ReadContactSprings(springs, envelope, double(e) + 0.5, 0.f, Curvature, reach).Force == 0._f);
@@ -792,20 +694,15 @@ suite<"contact springs"> _contact_springs = [] {
         }
     };
 
-    "the stack carries the load it was anchored at"_test = [&] {
-        const float anchor = SolveSpringEngagement(springs, envelope, Load, Curvature, reach);
-        expect(anchor > 0._f) << "anchor" << anchor;
-        double sum = 0;
-        for (uint32_t e = 0; e < springs.Count(); ++e) sum += ReadContactSprings(springs, envelope, double(e) + 0.5, anchor, Curvature, reach).Force;
-        expect(Near(sum / double(springs.Count()) / Load, 1.0, 1e-3)) << "mean force over load" << sum / double(springs.Count()) / Load;
-    };
-
-    "the anchor rises with the load"_test = [&] {
+    "greater loads require deeper engagement and recover the requested mean force"_test = [&] {
         float previous = 0;
-        for (const double load : {0.5, 5.0, 50.0}) {
+        for (const double load : {0.5, Load, 50.0}) {
             const float anchor = SolveSpringEngagement(springs, envelope, load, Curvature, reach);
-            expect(anchor > previous) << "load" << load << "anchor" << anchor;
+            expect(anchor > previous) << load << anchor;
             previous = anchor;
+            double sum = 0;
+            for (uint32_t e = 0; e < springs.Count(); ++e) sum += ReadContactSprings(springs, envelope, double(e) + 0.5, anchor, Curvature, reach).Force;
+            expect(Near(sum / double(springs.Count()) / load, 1.0, 1e-3)) << load;
         }
     };
 

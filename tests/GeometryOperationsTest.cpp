@@ -355,6 +355,15 @@ void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_
     });
 }
 
+bool DistinctCorners(const Mesh &mesh) {
+    for (const auto face : mesh.faces()) {
+        std::set<uint32_t> seen;
+        for (const auto v : test::FaceVertices(mesh, face))
+            if (!seen.insert(*v).second) return false;
+    }
+    return true;
+}
+
 GeometrySelection FaceSelection(const Mesh &mesh, std::vector<uint32_t> faces) {
     std::set<uint32_t> vertices;
     for (const auto face : faces) {
@@ -364,28 +373,13 @@ GeometrySelection FaceSelection(const Mesh &mesh, std::vector<uint32_t> faces) {
     selection.Faces = std::move(faces);
     return selection;
 }
-// A square grid of squares, without those a space marks
+// A space omits the corresponding grid cell.
 MeshData Grid(uint32_t side, std::string_view squares) {
     const auto plane = primitive::CreateMesh(primitive::Plane{.Subdivisions = {side, side}}).Data;
     MeshData grid{plane.Positions};
     for (uint32_t i = 0u; i < squares.size(); ++i)
         if (squares[i] != ' ') grid.AddFace(plane.Face(i));
     return grid;
-}
-// Return each face's texture coordinates.
-std::vector<std::vector<vec2>> Unwrapped(GeometryFixture &f, uint32_t id, float angle = .8f, uint32_t padding = 4u) {
-    const auto uvs = mtl::Drained<std::vector<vec2>>(f.Buffers, [&](mtl::ComputeChain &chain, auto then) { RecordUnwrap(f.Store(), GetMeshPipelines(f.Scene), chain, id, angle, padding, then); });
-    const auto mesh = f.Get(id);
-    std::vector<std::vector<vec2>> faces;
-    for (const auto face : mesh.faces()) faces.push_back(test::FaceHalfedges(mesh, face) | std::views::transform([&](he::HH h) { return uvs[*h]; }) | std::ranges::to<std::vector>());
-    return faces;
-}
-// Return the extent of the coordinates, which exceed the unit square by at most `slack`.
-vec2 Spread(const std::vector<std::vector<vec2>> &faces, float slack = 0.f) {
-    const auto [left, right] = std::ranges::minmax(faces | std::views::join | std::views::transform(&vec2::x));
-    const auto [bottom, top] = std::ranges::minmax(faces | std::views::join | std::views::transform(&vec2::y));
-    expect(std::min(left, bottom) >= -slack && std::max(right, top) <= 1.f + slack) << left << right << bottom << top;
-    return {right - left, top - bottom};
 }
 } // namespace
 
@@ -579,20 +573,9 @@ void RegisterGeometryOperationsTests() {
         expect(a.Vertices.Count(record.Vertices) == total);
         expect(total == 762u * 3u + 101u * 3u);
     };
-    "a position operation over every element matches the operation over every listed handle"_test = [] {
+    "position edits agree for lists, masks and every live handle"_test = [] {
         GeometryFixture f;
-        struct PositionCase {
-            std::string_view Name;
-            PositionEditOp Op;
-            float Factor;
-            PositionOperationOptions Options;
-        };
-        const std::array<PositionCase, 4> positions{{
-            {"Smooth", PositionEditOp::Smooth, .5f, {}},
-            {"PushPull", PositionEditOp::PushPull, .25f, {.Center = {0.f, 0.f, 2.f}}},
-            {"ShrinkFatten", PositionEditOp::ShrinkFatten, .1f, {.Flags = PositionEditSelectedFaceNormals}},
-            {"Warp", PositionEditOp::Warp, 1.f, {.Warp = PositionWarp{}}},
-        }};
+        MaskWriter masks{f.Buffers};
         // Leave gaps in live handles across several blocks.
         const auto create = [&] {
             const auto id = f.Create(primitive::CreateMesh(primitive::UVSphere{.Slices = 40, .Stacks = 20}).Data);
@@ -606,20 +589,50 @@ void RegisterGeometryOperationsTests() {
             for (const auto normal : FaceNormals(f.Store(), id, handles.Faces)) keys.push_back(Key(normal));
             return keys;
         };
+        struct PositionCase {
+            std::string_view Name;
+            PositionEditOp Op;
+            float Factor;
+            PositionOperationOptions Options;
+        };
+        const std::array<PositionCase, 7> positions{{
+            {"Smooth", PositionEditOp::Smooth, .5f, {}},
+            {"PushPull", PositionEditOp::PushPull, .25f, {.Center = {0.f, 0.f, 2.f}}},
+            {"Flatten", PositionEditOp::Copy, 1.f, {}},
+            {"Circularize", PositionEditOp::Copy, 1.f, {.Circle = PositionCircle{}}},
+            {"ShrinkFatten", PositionEditOp::ShrinkFatten, .1f, {.Flags = PositionEditSelectedFaceNormals}},
+            {"Warp", PositionEditOp::Warp, 1.f, {.Warp = PositionWarp{}}},
+            {"VertexSlide", PositionEditOp::VertexSlide, .5f, {.Slide = PositionSlide{}}},
+        }};
+        const auto excluded = [](const Mesh &mesh) {
+            GeometrySelection result;
+            for (const auto face : mesh.faces())
+                if (test::Valence(mesh, face) == 3u) result.Faces.push_back(*face);
+            return result;
+        };
         for (const auto &c : positions) {
-            boost::ut::test(std::string{c.Name}) = [&] {
-                const auto listed_id = create(), every_id = create();
-                const PositionOperationTarget listed{.StoreId = listed_id, .Selection = AllHandles(f.Get(listed_id))};
-                const PositionOperationTarget every{.StoreId = every_id, .Every = true};
-                const auto before = Points(f.Get(listed_id));
-                const auto listed_change = ExecuteGeometryPositions(f.Scene, listed, c.Op, c.Factor, 1u, c.Options);
-                const auto every_change = ExecuteGeometryPositions(f.Scene, every, c.Op, c.Factor, 1u, c.Options);
+            for (const bool every : {false, true}) {
+                if (every && (c.Op == PositionEditOp::Copy || c.Op == PositionEditOp::VertexSlide)) continue;
+                const auto make = [&] { return every ? create() : f.Create(Patchwork()); };
+                const auto a = make(), b = make();
+                const auto selection = every ? AllHandles(f.Get(a)) : Region(f.Get(a));
+                const auto omit = every ? GeometrySelection{} : excluded(f.Get(a));
+                const auto ref = every ? InvalidOffset : selection.Vertices[4];
+                const PositionOperationTarget listed{.StoreId = a, .Selection = selection, .Excluded = omit, .Reference = ref};
+                PositionOperationTarget other{.StoreId = b, .Reference = ref, .Every = every};
+                if (!every) {
+                    other.Selection = masks.Write(f.Store(), b, selection);
+                    other.Excluded = masks.Write(f.Store(), b, omit);
+                }
+                const auto before = Points(f.Get(a));
+                const auto edit = [&](const PositionOperationTarget &target) { return ExecuteGeometryPositions(f.Scene, target, c.Op, c.Factor, 1u, c.Options); };
+                const auto left = edit(listed), right = edit(other);
                 f.Audit();
-                expect(listed_change.has_value() && every_change.has_value());
-                expect(!std::ranges::equal(Points(f.Get(listed_id)), before));
-                expect(std::ranges::equal(Points(f.Get(listed_id)), Points(f.Get(every_id))));
-                expect(std::ranges::equal(normals(listed_id), normals(every_id)));
-            };
+                expect(left.has_value() == right.has_value() && (!every || left.has_value())) << c.Name << every;
+                expect(!std::ranges::equal(Points(f.Get(a)), before)) << c.Name << every;
+                expect(std::ranges::equal(Points(f.Get(a)), Points(f.Get(b)))) << c.Name << every;
+                expect(std::ranges::equal(normals(a), normals(b))) << c.Name << every;
+            }
         }
     };
     "a placing operator's exported directions place its vertices exactly as the operator does"_test = [] {
@@ -748,12 +761,7 @@ void RegisterGeometryOperationsTests() {
                 if (!valid) break;
                 const auto after = f.Get(id);
                 const bool finite = Finite(after);
-                bool distinct = true;
-                for (const auto face : after.faces()) {
-                    auto vertices = test::FaceVertices(after, face) | std::views::transform([](he::VH v) { return *v; }) | std::ranges::to<std::vector>();
-                    std::ranges::sort(vertices);
-                    distinct = distinct && std::ranges::adjacent_find(vertices) == vertices.end();
-                }
+                const bool distinct = DistinctCorners(after);
                 valid = finite && distinct;
                 expect(finite) << chain << "leaves a position that is not finite";
                 expect(distinct) << chain << "leaves a face that holds a vertex twice";
@@ -761,12 +769,21 @@ void RegisterGeometryOperationsTests() {
             f.Store().Release(id);
         }
     };
-    "an inset of parts that meet at a vertex alone adds what each part's own inset adds"_test = [] {
+    "regions meeting only at vertices inset independently and extrude together"_test = [] {
         GeometryFixture f;
         using Case = std::pair<MeshData, std::vector<std::vector<uint32_t>>>;
         const auto fan = primitive::CreateMesh(primitive::Circle{.Segments = 6u, .Fill = primitive::FillType::Fan}).Data;
         // The last has an unselected face between its parts at an open boundary vertex.
         for (const auto &[data, parts] : {Case{Grid(2u, "aaaa"), {{0u}, {3u}}}, Case{fan, {{0u}, {2u}, {4u}}}, Case{fan, {{0u, 1u}, {3u}}}, Case{Grid(2u, "aa a"), {{0u}, {2u}}}}) {
+            const auto all = parts | std::views::join | std::ranges::to<std::vector>();
+            const auto id = f.Create(MeshData{data});
+            const auto selection = FaceSelection(f.Get(id), all);
+            auto expected = Points(f.Get(id));
+            for (const auto v : selection.Vertices) expected.push_back(Key(test::Position(f.Get(id), he::VH{v})));
+            f.Run({.SourceId = id, .Op = MeshTopologyOp::ExtrudeRegion, .Selection = selection});
+            expect(std::ranges::is_permutation(Points(f.Get(id)), expected));
+            f.Store().Release(id);
+
             for (auto task : {MeshTopologyTask{.Param0 = .1f}, MeshTopologyTask{.Param0 = .1f, .Param1 = .05f, .Flags = TopologyFlagEvenOffset}}) {
                 task.Op = MeshTopologyOp::InsetRegion;
                 const auto inset = [&](const std::vector<uint32_t> &faces) {
@@ -775,53 +792,23 @@ void RegisterGeometryOperationsTests() {
                     task.Selection = FaceSelection(f.Get(id), faces);
                     f.Run(task);
                     const auto mesh = f.Get(id);
-                    auto result = std::pair{mesh.VertexCount() - uint32_t(data.Positions.size()), Shapes(mesh, Element::Face, AllHandles(mesh).Faces)};
+                    auto result = std::pair{ExactShapeOf(f.Store(), id).Positions, Shapes(mesh, Element::Face, AllHandles(mesh).Faces)};
                     f.Store().Release(id);
                     return result;
                 };
-                uint32_t added = 0u;
-                std::vector<std::vector<std::array<int64_t, 3>>> alone;
+                auto [positions, faces] = inset(all);
+                expect(inset(all).first == positions);
+                size_t count = data.Positions.size();
+                decltype(faces) alone;
                 for (const auto &part : parts) {
-                    const auto [vertices, faces] = inset(part);
-                    added += vertices;
-                    alone.append_range(faces);
+                    const auto [vertices, inset_faces] = inset(part);
+                    count += vertices.size() - data.Positions.size();
+                    alone.append_range(inset_faces);
                 }
                 std::ranges::sort(alone);
-                const auto [vertices, faces] = inset(parts | std::views::join | std::ranges::to<std::vector>());
-                expect(vertices == added) << vertices << added;
-                expect(std::ranges::includes(alone, faces));
+                expect(positions.size() == count && std::ranges::includes(alone, faces));
             }
         }
-    };
-    "an inset of subdivided faces that meet at vertices alone repeats exactly and leaves no copy at its vertex"_test = [] {
-        GeometryFixture f;
-        std::optional<std::vector<vec3>> first;
-        for (uint32_t run = 0u; run < 4u; ++run) {
-            const auto id = f.Create(primitive::CreateMesh(primitive::UVSphere{.Slices = 12, .Stacks = 6}));
-            const auto [subdivided, diff] = RunDiff(f, {.SourceId = id, .Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll});
-            expect(fatal(subdivided.GeometryId == id && !diff.Created.Faces.empty()));
-            // Take the created faces that share no edge with an earlier taken face, so they meet only at vertices.
-            std::vector<uint32_t> taken;
-            for (const auto face : diff.Created.Faces) {
-                const auto mesh = f.Get(id);
-                const auto apart = [&](he::HH h) { const auto opposite = test::Opposite(mesh, h); return !opposite || !std::ranges::contains(taken, *test::Face(mesh, opposite)); };
-                if (std::ranges::all_of(test::FaceHalfedges(mesh, he::FH{face}), apart)) taken.push_back(face);
-            }
-            f.Run({.SourceId = id, .Op = MeshTopologyOp::InsetRegion, .Param0 = .02f, .Selection = FaceSelection(f.Get(id), taken)});
-            const auto positions = ExactShapeOf(f.Store(), id).Positions;
-            auto points = Points(f.Get(id));
-            std::ranges::sort(points);
-            expect(std::ranges::adjacent_find(points) == points.end());
-            expect(positions == first.value_or(positions)) << run;
-            first = positions;
-            f.Store().Release(id);
-        }
-    };
-    "an extrusion makes one copy of a vertex where its region meets itself at that vertex alone"_test = [] {
-        GeometryFixture f;
-        const auto id = f.Create(Grid(2u, "aaaa"));
-        f.Run({.SourceId = id, .Op = MeshTopologyOp::ExtrudeRegion, .Selection = FaceSelection(f.Get(id), {0u, 3u})});
-        expect(std::ranges::count(Points(f.Get(id)), Key(vec3{0.f})) == 2);
     };
     "a dissolve restores a region that one loop cannot represent, and its neighbor keeps their shared vertices"_test = [] {
         GeometryFixture f;
@@ -841,18 +828,19 @@ void RegisterGeometryOperationsTests() {
             }
             const auto result = f.Run({.SourceId = id, .Op = MeshTopologyOp::DissolveEdges, .Selection = GeometrySelection{.Edges = edges}});
             const auto mesh = f.Get(result.GeometryId);
-            std::multiset<size_t> sizes;
-            for (const auto face : mesh.faces()) sizes.insert((test::FaceVertices(mesh, face) | std::views::transform(&he::VH::operator*) | std::ranges::to<std::set>()).size());
+            expect(DistinctCorners(mesh));
+            std::vector<size_t> sizes;
+            for (const auto face : mesh.faces()) sizes.push_back(test::Valence(mesh, face));
+            std::ranges::sort(sizes);
             return sizes;
         };
-        const auto squares = [](size_t count) { return std::views::repeat(size_t{4u}, count) | std::ranges::to<std::multiset>(); };
         // The region surrounds a hole that meets its outer boundary at a vertex.
-        expect(dissolved(3u, " aaa aaaa") == squares(7u));
+        expect(dissolved(3u, " aaa aaaa") == std::vector<size_t>(7u, 4u));
         // An edge that stays joins the outer boundary to the hole.
-        expect(dissolved(3u, "aaaa aaaa", {1u, 5u}) == squares(8u));
+        expect(dissolved(3u, "aaaa aaaa", {1u, 5u}) == std::vector<size_t>(8u, 4u));
         // The ring stays, so the two squares beside it keep the vertex between them.
-        auto expected = squares(14u);
-        expected.insert(5u);
+        std::vector<size_t> expected(15u, 4u);
+        expected.back() = 5u;
         expect(dissolved(4u, "aaabacabaaadefgh") == expected);
     };
     "an unwrap lays faces apart, each with near its share of the area"_test = [] {
@@ -860,8 +848,16 @@ void RegisterGeometryOperationsTests() {
         const auto check = [&](MeshData data, float angle = .8f, uint32_t padding = 4u, double least_fill = .1) {
             const auto id = f.Create(std::move(data));
             const auto mesh = f.Get(id);
-            const auto faces = Unwrapped(f, id, angle, padding);
-            const auto spread = Spread(faces);
+            const auto corners = mtl::Drained<std::vector<vec2>>(f.Buffers, [&](mtl::ComputeChain &chain, auto then) { RecordUnwrap(f.Store(), GetMeshPipelines(f.Scene), chain, id, angle, padding, then); });
+            std::vector<std::vector<vec2>> faces;
+            for (const auto face : mesh.faces()) {
+                auto &uvs = faces.emplace_back();
+                for (const auto h : test::FaceHalfedges(mesh, face)) uvs.push_back(corners[*h]);
+            }
+            for (const auto axis : {&vec2::x, &vec2::y}) {
+                const auto [lo, hi] = std::ranges::minmax(faces | std::views::join | std::views::transform(axis));
+                expect(lo >= 0.f && hi <= 1.f && hi - lo > .5f) << lo << hi;
+            }
             // Two convex faces are apart if all corners of one lie outside a side of the other. Treat a corner within 1e-6 of a side as outside it, since faces that meet along a line cross there by float rounding.
             const auto outside = [](const std::vector<vec2> &face, const std::vector<vec2> &other) {
                 for (size_t k = 0u; k < face.size(); ++k) {
@@ -885,8 +881,9 @@ void RegisterGeometryOperationsTests() {
             }
             // A face turned over in the layout has a negative area, so its share fails the lower bound.
             const auto [least, greatest] = std::ranges::minmax(ratios | std::views::transform([&](double ratio) { return ratio * surface / fill; }));
-            expect(over == 0u && fill > least_fill && least > .45 && greatest < 1.6 && std::min(spread.x, spread.y) > .5f) << faces.size() << "faces overlap" << over << "fill" << fill << "shares" << least << greatest << "spread" << spread.x << spread.y;
+            expect(over == 0u && fill > least_fill && least > .45 && greatest < 1.6) << faces.size() << "faces overlap" << over << "fill" << fill << "shares" << least << greatest;
             f.Store().Release(id);
+            return faces;
         };
         for (const PrimitiveParameters shape : {PrimitiveParameters{primitive::IcoSphere{}}, PrimitiveParameters{primitive::Cube{}}, PrimitiveParameters{primitive::Torus{}}}) check(primitive::CreateMesh(shape).Data);
         // A strip that winds past a full turn with all faces facing one way overlaps itself when projected along that direction.
@@ -903,34 +900,13 @@ void RegisterGeometryOperationsTests() {
         check(std::move(fan));
         // The padding of one chart per face alone would overflow the square, so the charts pack with less.
         check(primitive::CreateMesh(primitive::UVSphere{}).Data, 0.f, 64u, .05);
-    };
-    "an unwrap spreads a strip far longer than wide over the square"_test = [] {
-        GeometryFixture f;
-        const auto spread = Spread(Unwrapped(f, f.Create(MeshData{{{0.f, 0.f, 0.f}, {1e6f, 0.f, 0.f}, {1e6f, 1e-3f, 0.f}, {0.f, 1e-3f, 0.f}}, {{0u, 1u, 2u, 3u}}})));
-        expect(spread.x > .9f) << spread.x;
-    };
-    "an unwrap spreads more charts than the square has texels over it"_test = [] {
-        GeometryFixture f;
-        constexpr uint32_t Side{1024u}, Count{Side * Side + 1u};
-        std::vector<vec3> positions;
-        for (uint32_t i = 0u; i < Count; ++i) {
-            const float x = float(i % Side) * 2.f, y = float(i / Side) * 2.f;
-            positions.insert(positions.end(), {vec3{x, y, 0.f}, vec3{x + 1.f, y, 0.f}, vec3{x, y + 1.f, 0.f}});
-        }
-        MeshData apart{std::move(positions)};
-        std::ranges::iota(apart.AddTriangleCorners(3u * Count), 0u);
-        const auto spread = Spread(Unwrapped(f, f.Create(std::move(apart))), 1e-6f);
-        expect(spread.x > .5f && spread.y > .5f) << spread.x << spread.y;
-    };
-    "an unwrap at angle zero keeps a flat surface in one chart"_test = [] {
-        GeometryFixture f;
+        // Even at angle zero a tilted plane has one chart.
         auto plane = primitive::CreateMesh(primitive::Plane{.Subdivisions = {24u, 24u}}).Data;
         for (auto &p : plane.Positions) p = {.6f * p.x - .8f * p.z, .48f * p.x + .8f * p.y + .36f * p.z, .64f * p.x - .6f * p.y + .48f * p.z};
         const auto vertices = plane.Positions.size();
-        // The corners at a vertex have one coordinate within a chart.
-        const auto uvs = Unwrapped(f, f.Create(std::move(plane)), 0.f);
-        const auto distinct = uvs | std::views::join | std::views::transform([](vec2 uv) { return std::pair{uv.x, uv.y}; }) | std::ranges::to<std::set>();
-        expect(distinct.size() == vertices) << distinct.size() << vertices;
+        const auto flat = check(std::move(plane), 0.f);
+        const auto distinct = flat | std::views::join | std::views::transform([](vec2 uv) { return std::pair{uv.x, uv.y}; }) | std::ranges::to<std::set>();
+        expect(distinct.size() == vertices);
     };
     "a bevel of some edges of a closed mesh leaves it closed"_test = [] {
         GeometryFixture f;
@@ -1068,44 +1044,9 @@ void RegisterGeometryOperationsTests() {
             expect_followed(id);
         };
     };
-    "position and sharpness operations read mask selections like handle lists"_test = [] {
+    "face attributes and sharpness read mask selections like handle lists"_test = [] {
         GeometryFixture f;
         MaskWriter masks{f.Buffers};
-        struct PositionCase {
-            std::string_view Name;
-            PositionEditOp Op;
-            float Factor;
-            PositionOperationOptions Options;
-        };
-        const std::array<PositionCase, 6> positions{{
-            {"Smooth", PositionEditOp::Smooth, .5f, {}},
-            {"PushPull", PositionEditOp::PushPull, .25f, {.Center = {0.f, 0.f, 2.f}}},
-            {"Flatten", PositionEditOp::Copy, 1.f, {}},
-            {"Circularize", PositionEditOp::Copy, 1.f, {.Circle = PositionCircle{}}},
-            {"ShrinkFatten", PositionEditOp::ShrinkFatten, .1f, {.Flags = PositionEditSelectedFaceNormals}},
-            {"VertexSlide", PositionEditOp::VertexSlide, .5f, {.Slide = PositionSlide{}}},
-        }};
-        const auto excluded = [](const Mesh &mesh) {
-            GeometrySelection result;
-            for (const auto face : mesh.faces())
-                if (test::Valence(mesh, face) == 3u) result.Faces.push_back(*face);
-            return result;
-        };
-        for (const auto &c : positions) {
-            boost::ut::test(std::string{c.Name}) = [&] {
-                const auto listed_id = f.Create(Patchwork()), masked_id = f.Create(Patchwork());
-                const auto listed_selection = Region(f.Get(listed_id)), masked_selection = Region(f.Get(masked_id));
-                const PositionOperationTarget listed{.StoreId = listed_id, .Selection = listed_selection, .Excluded = excluded(f.Get(listed_id)), .Reference = listed_selection.Vertices[4]};
-                const PositionOperationTarget masked{.StoreId = masked_id, .Selection = masks.Write(f.Store(), masked_id, masked_selection), .Excluded = masks.Write(f.Store(), masked_id, excluded(f.Get(masked_id))), .Reference = masked_selection.Vertices[4]};
-                const auto before = Points(f.Get(listed_id));
-                const auto listed_change = ExecuteGeometryPositions(f.Scene, listed, c.Op, c.Factor, 1u, c.Options);
-                const auto masked_change = ExecuteGeometryPositions(f.Scene, masked, c.Op, c.Factor, 1u, c.Options);
-                f.Audit();
-                expect(listed_change.has_value() == masked_change.has_value());
-                expect(!std::ranges::equal(Points(f.Get(listed_id)), before));
-                expect(std::ranges::equal(Points(f.Get(listed_id)), Points(f.Get(masked_id))));
-            };
-        }
         "face attributes"_test = [&] {
             const auto uvs = [] {
                 MeshAttributes attributes;

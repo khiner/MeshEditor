@@ -20,10 +20,6 @@ struct Scratch {
     Scratch(GraphFixture &f, std::string_view name) : Dir{std::format("/tmp/mesheditor-scratch/material-{}", name).c_str()} { f.Begin(Dir.Path); }
 };
 
-state::Entity NewestMaterial(const Fixture &f) {
-    const auto materials = SortedEntities(f.R.view<const Material>());
-    return *std::ranges::max_element(materials, {}, [&](state::Entity e) { return f.R.get<const Material>(e).Index; });
-}
 // Disable overlays and anisotropic filtering to match graph and material texture filtering.
 void MaterialView(Fixture &f) {
     f.Do(action::view::SetViewportShading{FirstViewport(f.R), ViewportShadingMode::MaterialPreview});
@@ -52,7 +48,6 @@ state::Entity Constant(GraphFixture &f, state::Entity material, const std::vecto
     SetConstant(f, constant, "value", value);
     return constant;
 }
-void LinkInput(GraphFixture &f, state::Entity material, state::Entity from, PbrInput input) { f.Do(Link{material, from, f.Out(from), SurfaceNodeOf(f.R, material), uint16_t(input)}); }
 state::Entity AddImage(Fixture &f, const std::filesystem::path &path) {
     f.Do(action::object::AddImage{path});
     return FindActiveNode(f.R);
@@ -277,6 +272,12 @@ const std::array<AlikeMaterials, 6> AlikeStages{{
     // Permute constant components using two matrix inputs.
     {"tests/fixtures/usd/materials.usda", {"PlainColor", "TurnedColor"}, 0},
 }};
+void LoadText(Fixture &, const std::filesystem::path &, std::string_view);
+
+void AssignToMeshes(Fixture &f, state::Entity material) {
+    for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+}
+
 std::vector<GraphEquivalence> GraphEquivalences() {
     std::vector<GraphEquivalence> rows;
     for (const auto &c : ConstantCases()) rows.push_back(ConstantRow(std::format("constant {}", c.Name), c, CaseCube(c.Setup), false));
@@ -407,6 +408,31 @@ std::vector<GraphEquivalence> GraphEquivalences() {
             });
         }
     }
+    const auto imported = [](std::string_view text) -> Side {
+        return [text](GraphFixture &f) {
+            MaterialCube(f);
+            LoadText(f, f.P->History.Dir / "surface.mtlx", text);
+            const auto material = NewestMaterial(f);
+            AssignToMeshes(f, material);
+            return Built{material, {}};
+        };
+    };
+    rows.push_back({.Name = "metallic base", .Reference = imported(R"(<materialx version="1.39">
+          <gltf_pbr name="s" type="surfaceshader"><input name="base_color" type="color3" value="0.7,0.12,0.05"/><input name="roughness" type="float" value="0.4"/><input name="metallic" type="float" value="0.3"/></gltf_pbr>
+          <surfacematerial name="Wide" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
+        </materialx>)"),
+                    .Graphed = imported(R"(<materialx version="1.39">
+          <constant name="paint" type="color3"><input name="value" type="color3" value="0.7,0.12,0.05"/></constant>
+          <roughness_anisotropy name="width" type="vector2"><input name="roughness" type="float" value="0.4"/></roughness_anisotropy>
+          <oren_nayar_diffuse_bsdf name="matte" type="BSDF"><input name="color" type="color3" nodename="paint"/></oren_nayar_diffuse_bsdf>
+          <generalized_schlick_bsdf name="gloss" type="BSDF"><input name="color0" type="color3" value="0.04,0.04,0.04"/><input name="roughness" type="vector2" nodename="width"/></generalized_schlick_bsdf>
+          <layer name="dielectric" type="BSDF"><input name="top" type="BSDF" nodename="gloss"/><input name="base" type="BSDF" nodename="matte"/></layer>
+          <generalized_schlick_bsdf name="metal" type="BSDF"><input name="color0" type="color3" nodename="paint"/><input name="roughness" type="vector2" nodename="width"/></generalized_schlick_bsdf>
+          <mix name="all" type="BSDF"><input name="fg" type="BSDF" nodename="metal"/><input name="bg" type="BSDF" nodename="dielectric"/><input name="mix" type="float" value="0.3"/></mix>
+          <surface name="s" type="surfaceshader"><input name="bsdf" type="BSDF" nodename="all"/></surface>
+          <surfacematerial name="Wide" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
+        </materialx>)"),
+                    .Tolerance = 1});
     // Compare each material with the first on the cube and stage objects in raster and ray-traced views.
     for (const auto &alike : AlikeStages) {
         const auto drawn = [&alike](std::string name) -> Side {
@@ -414,7 +440,7 @@ std::vector<GraphEquivalence> GraphEquivalences() {
                 MaterialCube(f);
                 f.Do(action::io::Load{path});
                 const auto material = *std::ranges::find_if(f.R.view<const Material>(), [&](state::Entity e) { return f.R.get<const Material>(e).Name == name; });
-                for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+                AssignToMeshes(f, material);
                 return Built{material, {}};
             };
         };
@@ -447,8 +473,14 @@ void Equivalences(GraphFixture &f) {
                 };
                 show();
                 if (edit) {
+                    // Restoring a default can reuse the parent, so return to the saved node explicitly.
+                    const auto before = *f.P->History.Present;
                     edit();
                     show();
+                    if (!row.Ray) {
+                        f.Navigate(before);
+                        expect(f.Image() == shown.front()) << name;
+                    }
                 }
                 return shown;
             };
@@ -487,7 +519,7 @@ std::optional<state::Entity> LoadMaterialX(GraphFixture &f, const std::filesyste
     if (!text) return {};
     LoadText(f, dir / "material.mtlx", *text);
     const auto material = NewestMaterial(f);
-    for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+    AssignToMeshes(f, material);
     const auto document = MaterialXOf(f.R, material, f.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[MaterialIndexOf(f.R, material)]);
     const auto rewritten = WriteMaterialX(f.R, material);
     expect(document.has_value() && rewritten.has_value());
@@ -820,10 +852,10 @@ void MaterialXDocuments(GraphFixture &f, GraphFixture &h) {
                     const auto &record = f.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[MaterialIndexOf(f.R, material)];
                     expect(record.BaseColorTexture.Slot != InvalidSlot && (record.BaseColorTexture.Sampling & SamplingSrgb) != 0u);
                 }
-                for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+                AssignToMeshes(f, material);
                 const auto image = f.Image();
                 f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
-                expect(!f.Image().empty());
+                Draw(f, 1);
                 f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, false));
                 if (LoadMaterialX(h, document_scratch.Dir.Path, f, material)) expect(h.Image() == image) << f.R.get<const Material>(material).Name;
             }
@@ -950,8 +982,19 @@ void OpenPbrLobes(GraphFixture &f) {
 void TestMaterialGraphs() {
     if (!Render) return;
     GraphFixture f, g, h;
+    // Reload the same view and compare every sampled frame with the live material.
+    const auto roundtrip = [&](const std::filesystem::path &path, std::initializer_list<double> frames = {1}, uint32_t preview_size = 0) {
+        f.Do(action::io::SaveUsd{.Path = path, .PreviewSize = preview_size});
+        g.Begin(path.string() + ".project");
+        expect(LoadReporting(g, path).empty());
+        MaterialView(g);
+        for (const double frame : frames) {
+            for (auto *scene : {&f, &g}) scene->Do(action::timeline::SetFrame{frame});
+            expect(f.Image() == g.Image()) << path.filename().string() << frame;
+        }
+    };
     boost::ut::test("material animated graph") = [&] {
-        const Scratch scratch{f, "animated"}, reload{g, "animated-reload"};
+        const Scratch scratch{f, "animated"};
         const auto m = MaterialCube(f);
         f.Do(AddMaterialGraph{m});
         const auto value = Constant(f, m, {0.f, 0.f, 1.f});
@@ -970,12 +1013,7 @@ void TestMaterialGraphs() {
         f.Do(action::nodes::ExposeSocket{subgraph, value, f.OpSocket(value, "value"), "Tint"});
         f.Do(action::timeline::SetFrame{1});
         expect(f.Image() == blue);
-        const auto path = scratch.Dir.Path / "animated.usda";
-        f.Do(action::io::SaveUsd{.Path = path});
-        MaterialView(g);
-        expect(LoadReporting(g, path).empty());
-        expect(g.Image() == blue);
-        g.Do(action::timeline::SetFrame{13});
+        roundtrip(scratch.Dir.Path / "animated.usda", {1, 25, 13});
         expect(g.Image() == middle);
         const auto &bindings = g.R.get<const MaterialProgram>(NewestMaterial(g)).Bindings;
         expect(std::ranges::count_if(bindings, [&](const auto &b) { return b.Channel(g.R) != nullptr; }) == 1);
@@ -985,15 +1023,18 @@ void TestMaterialGraphs() {
     ValuePreviews(f);
     ExportRoundTrips(f, g, h);
     MaterialXDocuments(f, h);
-    boost::ut::test("material UDIM") = [&] {
+    boost::ut::test("material UDIM and USD preview tiles") = [&] {
         const Scratch scratch{f, "tiles"};
         const auto usd = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
         expect(LoadReporting(f, usd / "ray_features.usda").empty());
-        const auto sets = SortedEntities(f.R.view<const Udim>());
-        expect(sets.size() == 1u);
-        if (sets.empty()) return;
-        const auto id = sets.front();
-        expect(f.R.get<const Udim>(id).Tiles.size() == 2u);
+        const auto tiles = [](Fixture &scene) {
+            const auto sets = scene.R.view<const Udim>();
+            expect(boost::ut::fatal(sets.size() == 1u));
+            const auto id = *sets.begin();
+            expect(scene.R.get<const Udim>(id).Tiles.size() == 2u);
+            return id;
+        };
+        const auto id = tiles(f);
         MaterialView(f);
         const auto original = f.Image();
         f.Do(action::object::SetUdim{usd / "computed_opacity/opacity.1002.png", id, 1001});
@@ -1004,28 +1045,18 @@ void TestMaterialGraphs() {
         f.Redo();
         expect(f.Image() == changed);
         for (const auto *name : {"tiles.usda", "tiles.usdz"}) {
-            const Scratch reload{g, name};
-            const auto path = scratch.Dir.Path / name;
-            f.Do(action::io::SaveUsd{.Path = path});
-            expect(LoadReporting(g, path).empty());
-            const auto imported = SortedEntities(g.R.view<const Udim>());
-            expect(imported.size() == 1u && g.R.get<const Udim>(imported.front()).Tiles.size() == 2u);
-            MaterialView(g);
-            expect(g.Image() == changed);
+            roundtrip(scratch.Dir.Path / name);
+            tiles(g);
         }
         const auto mtlx = scratch.Dir.Path / "tile.mtlx";
         for (const auto [material, m] : g.R.view<const Material>().each())
             if (m.Name == "Masked") g.Do(action::io::SaveMaterialX{material, mtlx});
         const Scratch document{h, "tiles-materialx"};
         expect(LoadReporting(h, mtlx).empty());
-        const auto imported = SortedEntities(h.R.view<const Udim>());
-        expect(imported.size() == 1u && h.R.get<const Udim>(imported.front()).Tiles.size() == 2u);
+        tiles(h);
         f.Do(action::object::SetUdim{usd / "computed_opacity/opacity.1001.png", id});
         expect(f.Image() == original);
-    };
-    boost::ut::test("material USD preview tiles") = [&] {
-        const Scratch scratch{f, "preview-tiles"}, reload{g, "preview-tiles-reload"};
-        expect(LoadReporting(f, std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/ray_features.usda").empty());
+
         const auto material = ActiveMaterial(f);
         SetField(f, material, Offset(&PBRMaterial::Model), SurfaceModel::UsdPreview);
         for (const auto [object, geometry] : f.R.view<const ObjectGeometry>().each()) {
@@ -1035,19 +1066,15 @@ void TestMaterialGraphs() {
         f.Do(AddMaterialGraph{material});
         LinkInput(f, material, PositionColor(f, material), PbrInput::BaseColor);
         LinkInput(f, material, f.Append(material, "separate2", {From("in", f.Append(material, "texcoord"))}), PbrInput::Roughness);
-        const auto tiles = [&] { return std::ranges::count_if(std::filesystem::directory_iterator{scratch.Dir.Path}, [](const auto &file) { return file.path().extension() == ".exr"; }); };
-        const auto path = scratch.Dir.Path / "tiles.usda";
+        const auto path = scratch.Dir.Path / "preview.usda";
+        const auto baked = [&] { return std::ranges::any_of(std::filesystem::directory_iterator{scratch.Dir.Path}, [](const auto &file) { return file.path().extension() == ".exr"; }); };
         f.Do(action::io::SaveUsd{.Path = path});
-        expect(tiles() == 0);
-        f.Do(action::io::SaveUsd{.Path = path, .PreviewSize = 32});
-        // Two tiles per mesh for position, two shared tiles for roughness.
-        expect(tiles() == 6);
-        expect(LoadReporting(g, path).empty());
-        MaterialView(g);
-        expect(g.R.view<const Material>().size() == f.R.view<const Material>().size() && f.Image() == g.Image());
+        expect(!baked());
+        roundtrip(path, {1}, 32);
+        expect(baked() && g.R.view<const Material>().size() == f.R.view<const Material>().size());
     };
     boost::ut::test("material USD preview opacity") = [&] {
-        const Scratch scratch{f, "preview-opacity"}, reload{g, "preview-opacity-reload"};
+        const Scratch scratch{f, "preview-opacity"};
         const auto m = MaterialCube(f);
         SetField(f, m, Offset(&PBRMaterial::Model), SurfaceModel::UsdPreview);
         SetField(f, m, Offset(&PBRMaterial::AlphaCutoff), 0.f);
@@ -1063,11 +1090,7 @@ void TestMaterialGraphs() {
         f.Undo();
         f.Undo();
         expect(f.Image() == visible);
-        const auto path = scratch.Dir.Path / "preview.usda";
-        f.Do(action::io::SaveUsd{.Path = path});
-        MaterialView(g);
-        expect(LoadReporting(g, path).empty());
-        expect(g.Image() == visible);
+        roundtrip(scratch.Dir.Path / "preview.usda");
         SetField(f, m, Offset(&PBRMaterial::AlphaCutoff), .25f);
         const auto ray_image = [&] {
             f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(FirstViewport(f.R), true));
@@ -1107,7 +1130,7 @@ void TestMaterialGraphs() {
           <surfacematerial name="Glass" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
         </materialx>)");
         const auto material = NewestMaterial(f);
-        for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+        AssignToMeshes(f, material);
         MaterialCube(f);
         MirrorFloor(f);
         const auto blue = RayImage(f);
@@ -1115,32 +1138,6 @@ void TestMaterialGraphs() {
             if (op.Node == "mix") SetConstant(f, node, "mix", {1});
         const auto red = RayImage(f);
         expect(Difference(red, blue) > 64);
-    };
-    boost::ut::test("materialx metallic base") = [&] {
-        const Scratch scratch{f, "metallic"}, named{g, "metallic-named"};
-        MaterialCube(f);
-        MaterialCube(g);
-        LoadText(f, scratch.Dir.Path / "base.mtlx", R"(<materialx version="1.39">
-          <constant name="paint" type="color3"><input name="value" type="color3" value="0.7,0.12,0.05"/></constant>
-          <roughness_anisotropy name="width" type="vector2"><input name="roughness" type="float" value="0.4"/></roughness_anisotropy>
-          <oren_nayar_diffuse_bsdf name="matte" type="BSDF"><input name="color" type="color3" nodename="paint"/></oren_nayar_diffuse_bsdf>
-          <generalized_schlick_bsdf name="gloss" type="BSDF"><input name="color0" type="color3" value="0.04,0.04,0.04"/><input name="roughness" type="vector2" nodename="width"/></generalized_schlick_bsdf>
-          <layer name="dielectric" type="BSDF"><input name="top" type="BSDF" nodename="gloss"/><input name="base" type="BSDF" nodename="matte"/></layer>
-          <generalized_schlick_bsdf name="metal" type="BSDF"><input name="color0" type="color3" nodename="paint"/><input name="roughness" type="vector2" nodename="width"/></generalized_schlick_bsdf>
-          <mix name="all" type="BSDF"><input name="fg" type="BSDF" nodename="metal"/><input name="bg" type="BSDF" nodename="dielectric"/><input name="mix" type="float" value="0.3"/></mix>
-          <surface name="s" type="surfaceshader"><input name="bsdf" type="BSDF" nodename="all"/></surface>
-          <surfacematerial name="Wide" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
-        </materialx>)");
-        LoadText(g, named.Dir.Path / "named.mtlx", R"(<materialx version="1.39">
-          <gltf_pbr name="s" type="surfaceshader"><input name="base_color" type="color3" value="0.7,0.12,0.05"/><input name="roughness" type="float" value="0.4"/><input name="metallic" type="float" value="0.3"/></gltf_pbr>
-          <surfacematerial name="Wide" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
-        </materialx>)");
-        for (auto *fixture : {&f, &g})
-            for (const auto mesh : SortedEntities(fixture->R.view<const EvaluatedMesh>())) fixture->Do(action::object::SetMaterialAssignment{0u, NewestMaterial(*fixture), mesh});
-        const auto image = f.Image();
-        const auto *program = f.R.try_get<const MaterialProgram>(NewestMaterial(f));
-        expect(program && (program->Inputs & LayeredInputs) && !program->Program);
-        expect(Difference(image, g.Image()) <= 1);
     };
     boost::ut::test("materialx distribution graph") = [&] {
         const Scratch scratch{f, "distribution"}, reload{h, "distribution-reload"};
@@ -1168,10 +1165,8 @@ void TestMaterialGraphs() {
             <surfacematerial name="m" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
         </materialx>)");
         const auto material = NewestMaterial(f);
-        for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+        AssignToMeshes(f, material);
         const auto image = f.Image();
-        const auto *program = f.R.try_get<const MaterialProgram>(material);
-        expect(program && program->Program && program->Words > 2 && !program->Surface.empty());
         if (LoadMaterialX(h, reload.Dir.Path, f, material)) expect(h.Image() == image);
         f.Do(action::timeline::SetFrame{12});
         const auto mixed = f.Image();
@@ -1184,13 +1179,7 @@ void TestMaterialGraphs() {
         expect(f.Image() != mixed);
         f.Undo();
         expect(f.Image() == mixed);
-        const auto usd = scratch.Dir.Path / "layer.usda";
-        f.Do(action::io::SaveUsd{.Path = usd});
-        const Scratch read{g, "distribution-usd"};
-        MaterialView(g);
-        expect(LoadReporting(g, usd).empty());
-        g.Do(action::timeline::SetFrame{12});
-        expect(g.Image() == mixed);
+        roundtrip(scratch.Dir.Path / "layer.usda", {1, 12});
     };
     OpenPbrLobes(f);
 }

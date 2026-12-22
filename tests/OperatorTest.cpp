@@ -621,30 +621,22 @@ WorldRecord WorldRecordOf(GraphFixture &f, state::Entity mesh) {
 }
 const Transform Rigid{.P = {1.5f, -2.f, .75f}, .R = numeric::AngleAxis(1.1f, Normalize(vec3{-2.f, 1.f, 3.f}))};
 // Move the camera and object together to compare gesture results under rigid transforms.
-void FrameEquivalence(GraphFixture &f, std::span<const OperatorRow> rows) {
-    for (const auto &row : rows) {
-        boost::ut::test(std::format("{}Frame", row.Name)) = [&f, &row] {
-            std::vector<WorldRecord> records;
-            for (const auto &frame : {Transform{}, Rigid}) {
-                const TestDir dir{std::format("/tmp/mesheditor-scratch/{}Frame{}", row.Name, records.size()).c_str()};
-                f.Begin(dir.Path);
-                const auto mesh = SetUpRow(f, row, frame);
-                row.Gesture(f, frame);
-                records.push_back(WorldRecordOf(f, mesh));
-            }
-            const auto &placed = records[0], &moved = records[1];
-            expect(moved.Faces == placed.Faces && moved.Edges == placed.Edges);
-            expect(fatal(moved.Positions.size() == placed.Positions.size()));
-            for (uint32_t i = 0u; i < placed.Positions.size(); ++i) {
-                const auto p = moved.Positions[i], expected = TransformPoint(Rigid, placed.Positions[i]);
-                expect(Near(p, expected)) << "vertex" << i << p.x << p.y << p.z << "expected" << expected.x << expected.y << expected.z;
-            }
-        };
+void FrameEquivalence(GraphFixture &f, const OperatorRow &row, const WorldRecord &placed) {
+    const TestDir dir{std::format("/tmp/mesheditor-scratch/{}Frame", row.Name).c_str()};
+    f.Begin(dir.Path);
+    const auto mesh = SetUpRow(f, row, Rigid);
+    row.Gesture(f, Rigid);
+    const auto moved = WorldRecordOf(f, mesh);
+    expect(moved.Faces == placed.Faces && moved.Edges == placed.Edges);
+    expect(fatal(moved.Positions.size() == placed.Positions.size()));
+    for (uint32_t i = 0u; i < placed.Positions.size(); ++i) {
+        const auto p = moved.Positions[i], expected = TransformPoint(Rigid, placed.Positions[i]);
+        expect(Near(p, expected)) << "vertex" << i << p.x << p.y << p.z << "expected" << expected.x << expected.y << expected.z;
     }
 }
 // Compare each appended node against its independent reference at the same selection.
 // Exercise world-space edits with rotation and nonuniform scale.
-void RecordedOperators(GraphFixture &f, Fixture &other) {
+void RecordedOperators(GraphFixture &f, GraphFixture &other) {
     using namespace action::mesh;
     static const Transform Placed{.P = {.5f, .25f, -.5f}, .R = numeric::AngleAxis(.4f, Normalize(vec3{1.f, 2.f, 3.f})), .S = {1.f, 1.5f, .75f}};
     static const std::vector<OperatorRow> rows{
@@ -832,16 +824,13 @@ void RecordedOperators(GraphFixture &f, Fixture &other) {
     Scenario(f, other, "BooleanObject", [&](GraphFixture &f) {
         auto &r = f.R;
         const auto [active, mesh, tool] = add_cubes(f);
-        const auto node_count = uint32_t(r.get<const CookPlan>(mesh).Nodes.size());
+        f.Do(action::nodes::FreezeGraph{mesh});
+        const auto tool_mesh = r.get<const ObjectGeometry>(tool).Entity;
+        const auto uncut = f.Shaped(tool_mesh);
         f.Do(action::mesh::Boolean{BooleanOperation::Difference});
-        const auto &graph = r.get<const CookPlan>(mesh);
-        expect(fatal(graph.Nodes.size() == node_count + 2u));
-        const auto [boolean, boolean_kind, boolean_parent, boolean_in_builtin_subgraph] = graph.Nodes[node_count];
-        const auto [info, info_kind, info_parent, info_in_builtin_subgraph] = graph.Nodes[node_count + 1u];
-        expect(boolean_kind == KindOf<graph::Boolean> && info_kind == KindOf<graph::ObjectInfo> && r.get<const graph::ObjectInfo>(info).Object == tool);
-        expect(graph.Inputs[graph.InputFirst[node_count] + 1u].FromNode == node_count + 1u && IndexOf(graph, ActiveNodeOf(r, mesh)) == node_count);
-        expect(!f.Fault(boolean) && !f.Fault(info));
-        expect(r.get<const graph::Boolean>(boolean).Space == active);
+        const auto boolean = ActiveNodeOf(r, mesh);
+        expect(fatal(r.all_of<graph::Boolean>(boolean)));
+        expect(!f.Fault(boolean) && r.get<const graph::Boolean>(boolean).Space == active);
         const auto cut = f.Shaped(mesh);
         const auto volume = OutputVolume(f, mesh);
         expect(volume > 0.0 && volume < 8.0 - 1e-3) << volume;
@@ -852,6 +841,12 @@ void RecordedOperators(GraphFixture &f, Fixture &other) {
             f.Do(UpdateOf<&Transform::P>(moved, placed));
             expect(f.Shaped(mesh) == cut);
         }
+        // Align the tool with the active cube and remove one unit of volume.
+        f.Do(UpdateOf<&Transform::R>(tool, Placed.R));
+        f.Do(UpdateOf<&Transform::S>(tool, Placed.S));
+        f.Do(UpdateOf<&Transform::P>(tool, TransformPoint(Placed, vec3{1.f})));
+        expect(std::abs(OutputVolume(f, mesh) - 7.0) < 1e-4);
+        expect(f.Shaped(tool_mesh) == uncut);
         // Generated Mesh 2 remains in Mesh 1's coordinates as Space moves, preserving a 1 × 1 × 2 tunnel.
         const auto bar = f.Append(mesh, KindOf<primitive::Cube>);
         f.Do(UpdateOf<&primitive::Cube::HalfExtents>(bar, vec3{.5f, .5f, 2.f}));
@@ -895,7 +890,7 @@ void RecordedOperators(GraphFixture &f, Fixture &other) {
         expect(f.Shaped(mesh) == cut);
     });
     for (const auto &row : rows) {
-        Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) {
+        Scenario(f, other, std::string{row.Name}, [&row, &other](GraphFixture &f) {
             auto &r = f.R;
             const auto &meshes = f.Store();
             const auto mesh = SetUpRow(f, row, {});
@@ -906,6 +901,7 @@ void RecordedOperators(GraphFixture &f, Fixture &other) {
             const auto displayed = r.get<const GeometryGraph>(mesh).DisplayNode;
             const auto present = f.P->History.Present.value();
             row.Gesture(f, {});
+            FrameEquivalence(other, row, WorldRecordOf(f, mesh));
             const auto &graph = r.get<const CookPlan>(mesh);
             if (row.Kind == NoKind) {
                 expect(graph.Nodes.size() == node_count && f.P->History.Present == present);
@@ -944,7 +940,6 @@ void RecordedOperators(GraphFixture &f, Fixture &other) {
             if (expected.Relates) expect(f.WithSource(mesh, [&](uint32_t id) { return expected.Relates(Mesh{meshes, f.Output(mesh)}, Mesh{meshes, id}); }));
         });
     }
-    FrameEquivalence(f, rows);
 }
 
 std::string_view DomainName(Element domain) { return domain == Element::Vertex ? "Vertices" : domain == Element::Edge ? "Edges" :
@@ -1226,7 +1221,7 @@ void Separations(GraphFixture &f, Fixture &other) {
 }
 } // namespace
 
-void TestOperators(GraphFixture &f, Fixture &other) {
+void TestOperators(GraphFixture &f, GraphFixture &other) {
     ViewportOperators(f, other);
     RecordedOperators(f, other);
     EditVisibility(f, other);

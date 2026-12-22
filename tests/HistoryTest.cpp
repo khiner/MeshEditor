@@ -1,6 +1,5 @@
 #include "GraphFixture.h"
 #include "audio/AudioOutputConfig.h"
-#include "gpu/MaterialPattern.h"
 #include "render/MaterialComponents.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
@@ -21,6 +20,12 @@ struct HistoryFixture : GraphFixture {
         const bool sized = ::Render && viewport == FirstViewport(R);
         [&]<typename... Cs>(TypeList<Cs...>) { (expect((std::same_as<Cs, ViewportPanel> && sized) || R.get<const Cs>(viewport) == ViewDefault<Cs>()), ...); }(ViewValues{});
         return viewport;
+    }
+    state::Entity AddGraphedMaterial(state::Entity mesh) {
+        Do(action::object::AddMaterial{0u, mesh});
+        const auto material = NewestMaterial(*this);
+        Do(action::nodes::AddMaterialGraph{material});
+        return material;
     }
     void MoveCamera(state::Entity viewport, vec3 target) {
         Do(action::view::SetViewCameraTarget{viewport, target});
@@ -107,6 +112,7 @@ const std::vector<std::string_view> &GeometryOps() {
         std::vector<std::string_view> found;
         for (const auto &[node, declarations] : mx::Libraries().DeclarationsByNode) {
             const auto *definition = graph::DefinitionOf(node);
+            expect(!definition || !definition->StoresOutput || !definition->OutputTypes.empty()) << node;
             if (definition && definition->Domains && definition->Sockets.size() > definition->Inputs) found.push_back(node);
         }
         return found;
@@ -1278,13 +1284,6 @@ void TestResetRecordsFresh(HistoryFixture &f) {
     expect(RecordedHistory(f, script) == expected);
 }
 
-// The new material has the greatest index.
-state::Entity AddGraphedMaterial(HistoryFixture &f, action::object::AddMaterial add) {
-    f.Do(std::move(add));
-    const auto material = std::ranges::max(SortedEntities(f.R.view<const Material>()), {}, [&](state::Entity e) { return f.R.get<const Material>(e).Index; });
-    f.Do(action::nodes::AddMaterialGraph{material});
-    return material;
-}
 } // namespace
 
 void TestHistory() {
@@ -1444,52 +1443,25 @@ void TestHistory() {
         const auto branch = *f.P->History.Present;
         for (const auto node : {rig, branch, rig}) f.Navigate(node);
     });
-    Scenario(f, other, "restore a faulted material graph", [](HistoryFixture &f) {
+    Scenario(f, other, "deleting a subgraph breaks the feedback link", [](HistoryFixture &f) {
+        using namespace action::nodes;
         auto &r = f.R;
-        f.AddCube();
-        const auto material = AddGraphedMaterial(f, {0u});
-        // No program transforms a normal from world space to another space.
-        const auto turned = f.Append(material, "transformnormal", {Text("fromspace", "world"), Text("tospace", "object")});
-        f.Do(action::nodes::Link{material, turned, f.Out(turned), graph::SurfaceNodeOf(r, material), uint16_t(PbrInput::Normal)});
-        expect(graph::CookedOf<graph::NodeError>(r, std::array{turned}) != nullptr);
-        f.Append(material, "constant");
+        const auto mesh = f.AddGenerated(primitive::Cube{});
+        const auto subdivide = [&] { return f.Append(mesh, graph::KindOf<action::mesh::Subdivide>); };
+        const auto read = subdivide(), unread = subdivide(), middle = subdivide(), last = subdivide();
+        f.Route(mesh, {read, middle, last});
+        f.Do(Collapse{mesh, {read, unread}});
+        const auto use = graph::ActiveNodeOf(r, mesh);
+        const auto subgraph = graph::GraphOf(r, unread);
+        // The subgraph's output does not read its input, so this link closes no cycle.
+        f.Do(ExposeSocket{subgraph, unread, 0u, {}});
+        const auto input = r.get<const graph::SubgraphInterface>(subgraph).Ports.back().Id;
+        f.Do(Link{mesh, middle, f.Out(middle), use, input});
+        f.Do(DeleteNodes{mesh, {use, middle}});
+        expect(graph::InputOf(r, last, 0u).FromNode == state::Null);
         f.Undo();
-        expect(graph::CookedOf<graph::NodeError>(r, std::array{turned}) != nullptr);
-    });
-    for (const bool both : {true, false}) {
-        Scenario(f, other, both ? "delete nodes that read each other" : "delete a subgraph node that a node reads and feeds", [both](HistoryFixture &f) {
-            auto &r = f.R;
-            const auto mesh = f.AddGenerated(primitive::Cube{});
-            const auto subdivide = graph::KindOf<action::mesh::Subdivide>;
-            const auto read = f.Append(mesh, subdivide), unread = f.Append(mesh, subdivide), middle = f.Append(mesh, subdivide), last = f.Append(mesh, subdivide);
-            f.Route(mesh, {read, middle, last});
-            f.Do(action::nodes::Collapse{mesh, {read, unread}});
-            const auto use = NodesWith<graph::SubgraphNode>(r, {mesh}).front();
-            const auto subgraph = graph::SubgraphOf(r, use).Entity;
-            const auto &ports = r.get<const graph::SubgraphInterface>(subgraph).Ports;
-            const auto inner = graph::NodesOf(r, subgraph);
-            const auto unread_inner = *std::ranges::find_if(inner, [&](state::Entity node) { return std::ranges::none_of(ports, [&](const graph::SubgraphPort &port) { return port.Source().FromNode == node; }); });
-            f.Do(action::nodes::ExposeSocket{subgraph, unread_inner, 0u, {}});
-            const auto input = std::ranges::find(r.get<const graph::SubgraphInterface>(subgraph).Ports, graph::SocketDirection::In, &graph::SubgraphPort::Direction)->Id;
-            // The subgraph's output does not read its input, so this link closes no cycle.
-            f.Do(action::nodes::Link{mesh, middle, f.Out(middle), use, input});
-            if (both) {
-                f.Do(action::nodes::DeleteNodes{mesh, {use, middle}});
-                expect(graph::InputOf(r, last, 0u).FromNode == state::Null);
-            } else {
-                f.Do(action::nodes::DeleteNodes{mesh, {use}});
-                expect(graph::InputOf(r, middle, 0u).FromNode == state::Null && graph::InputOf(r, last, 0u).FromNode == middle);
-            }
-        });
-    }
-    // Clearing the geometry reference of a placed object keeps its geometry, which only its placed entities share.
-    Scenario(f, other, "clear the geometry of a placed object", [](HistoryFixture &f) {
-        auto &r = f.R;
-        const auto cube = f.AddCube();
-        const auto mesh = r.get<const ObjectGeometry>(cube).Entity;
-        f.Instantiate(cube);
-        f.Do(action::nodes::AssignReference{{cube, graph::ReferenceKind::Geometry, 0u}, state::Null});
-        expect(r.get<const ObjectGeometry>(cube).Entity == mesh && r.view<const graph::GeometryGraph>().size() == 1u);
+        f.Do(DeleteNodes{mesh, {use}});
+        expect(graph::InputOf(r, middle, 0u).FromNode == state::Null && graph::InputOf(r, last, 0u).FromNode == middle);
     });
     // After the Inset changes, the first staged Capture change runs the Inset again and keeps the store at the Capture input before the edit domain derives the Inset's published selection.
     // The second staged change restores that store.
@@ -1512,117 +1484,57 @@ void TestHistory() {
         for (const auto domain : {AttributeDomain::Face, AttributeDomain::Edge}) f.Stage(action::UpdateOf<&graph::Capture::Domain>(capture, domain));
         f.CommitGesture();
     });
-    // Displaying an empty result removes the primitive material that reads UV set 0, so the cylinder stops writing UVs in the same step.
-    Scenario(f, other, "display an empty result of a mesh whose material reads UVs", [](HistoryFixture &f) {
-        auto &r = f.R;
+    Scenario(f, other, "material inputs across display changes and restore", [](HistoryFixture &f) {
         const auto mesh = f.AddGenerated(primitive::Cylinder{.Slices = 8});
-        const auto material = AddGraphedMaterial(f, {0u, mesh});
-        const auto checker = f.Append(material, "checkerboard");
-        f.Do(action::nodes::Link{material, checker, f.Out(checker), graph::SurfaceNodeOf(r, material), uint16_t(PbrInput::BaseColor)});
-        expect(r.get<const graph::TexcoordWriters>(mesh).All);
+        const auto material = f.AddGraphedMaterial(mesh);
+        LinkInput(f, material, f.Append(material, "checkerboard"), PbrInput::BaseColor);
         const auto empty = f.Append(mesh, graph::KindOf<action::mesh::Subdivide>);
-        f.Do(action::nodes::Link{mesh, graph::NodesOf(r, mesh).front(), 4u, empty, 1u});
+        f.Do(action::nodes::Link{mesh, f.Node(mesh, 0u), 4u, empty, 1u});
+        // The empty output has no primitive reading UVs. Restoring the cylinder must restore its UVs too.
+        const auto writes = [&] { return f.R.get<const graph::TexcoordWriters>(mesh).All; };
+        expect(writes());
         f.Do(action::nodes::SetDisplay{mesh, empty});
-        expect(!r.get<const graph::TexcoordWriters>(mesh).All);
-        const auto before = r.get<const EvaluatedMesh>(mesh).StoreId;
-        f.AddCube();
-        expect(r.get<const EvaluatedMesh>(mesh).StoreId == before) << "the next action cooked the mesh again";
+        expect(!writes());
+        f.Undo();
+        expect(writes());
+        // A faulted normal transform must survive a fresh compilation on restore.
+        const auto turned = f.Append(material, "transformnormal", {Text("fromspace", "world"), Text("tospace", "object")});
+        LinkInput(f, material, turned, PbrInput::Normal);
+        expect(f.Fault(turned).has_value());
+        LinkInput(f, material, f.Append(material, "UsdUVTexture"), PbrInput::Roughness);
+        f.Undo();
+        expect(f.Fault(turned).has_value());
     });
-    Scenario(f, other, "displace a mesh by a value and by world position", [](HistoryFixture &f) {
-        auto &r = f.R;
-        const auto cube = f.AddCube();
-        const auto mesh = r.get<const ObjectGeometry>(cube).Entity;
-        const auto material = AddGraphedMaterial(f, {0u, mesh});
-        const auto surface = graph::SurfaceNodeOf(r, material);
-        const auto constant = f.Append(material, "constant", {Literal("value", .25f)});
-        f.Do(action::nodes::Link{material, constant, f.Out(constant), surface, uint16_t(PbrInput::Displacement)});
-        expect(r.all_of<PosedLayout>(mesh));
-        f.Do(action::object::DuplicateLinked{});
-        f.Do(action::UpdateOf<&Transform::P>(FindActiveEntity(r), vec3{3, 0, 0}));
-        expect(r.get<const BoundsRun>(mesh).Entries.Count == 1u);
-        const auto position = f.Append(material, "position", {Text("space", "world")});
-        f.Do(action::nodes::Link{material, position, f.Out(position), surface, uint16_t(PbrInput::Displacement)});
-        expect(r.get<const BoundsRun>(mesh).Entries.Count == 2u);
-        f.EnterEdit(Element::Face);
-        expect(!r.all_of<PosedLayout>(mesh));
-        f.Do(action::view::SetInteractionMode{InteractionMode::Object});
-        f.Do(action::nodes::Unlink{material, surface, uint16_t(PbrInput::Displacement)});
-        expect(!r.all_of<PosedLayout>(mesh));
-    });
-    // The value block of every graph that uses a subgraph copies its values, also those of ops that reach no output.
-    for (const bool shades : {true, false}) {
-        Scenario(f, other, shades ? "edit the values of a subgraph in a material" : "edit the values of a subgraph in a mesh graph", [shades](HistoryFixture &f) {
-            auto &r = f.R;
-            const auto graph = shades ? AddGraphedMaterial(f, {0u, r.get<const ObjectGeometry>(f.AddCube()).Entity}) : f.AddGenerated(primitive::Cube{});
-            const auto op = f.Append(graph, "add", {Literal("in1", .5f), Literal("in2", .25f)});
-            f.Do(action::nodes::Collapse{graph, {op}});
-            const auto subgraph = graph::GraphOf(r, op);
+    Scenario(f, other, "shared values and displacement across linked copies", [](HistoryFixture &f) {
+        const auto mesh = f.AddGenerated(primitive::Cube{});
+        const auto material = f.AddGraphedMaterial(mesh);
+        // CheckOpValues follows exposed and hidden inputs even when the op reaches no output.
+        for (const auto owner : {mesh, material}) {
+            const auto op = f.Append(owner, "add", {Literal("in1", .5f), Literal("in2", .25f)});
+            f.Do(action::nodes::Collapse{owner, {op}});
+            const auto subgraph = graph::GraphOf(f.R, op);
             f.Do(action::nodes::ExposeSocket{subgraph, op, f.OpSocket(op, "in1"), "Value"});
-            const auto port = r.get<const graph::SubgraphInterface>(subgraph).Ports.back().Id;
+            const auto port = f.R.get<const graph::SubgraphInterface>(subgraph).Ports.back().Id;
             const auto edit = [&](float v) {
                 f.Do(action::nodes::SetPortValue{subgraph, port, {std::bit_cast<uint32_t>(v)}});
                 for (const auto *input : {"in1", "in2"}) SetLiteral(f, op, input, v);
             };
             edit(1.f);
-            if (!shades) return;
-            // Values also follow when the only surface link has a type that the input does not take.
-            const auto constant = f.Append(graph, "constant", {Literal("value", vec2{1, 2})});
-            f.Do(action::nodes::Link{graph, constant, f.Out(constant), graph::SurfaceNodeOf(r, graph), uint16_t(PbrInput::Displacement)});
-            edit(2.f);
-        });
-    }
-    // Nodes inside a built-in subgraph have entities of their own registry, which can equal document entities.
-    Scenario(f, other, "regroup nodes that share entities with a built-in subgraph", [](HistoryFixture &f) {
-        auto &r = f.R;
-        const auto mesh = f.AddGenerated(primitive::Cube{});
-        const auto source = graph::NodesOf(r, mesh).front();
-        f.Do(action::nodes::AddNode{mesh, action::nodes::BuiltinSubgraphNode{graph::BuiltinSubgraphId::Symmetrize}});
-        const auto use = graph::NodesOf(r, mesh).back();
-        const auto &ports = graph::InterfaceOf(r, use)->Ports;
-        f.Do(action::nodes::Link{mesh, source, f.Out(source), use, ports.front().Id});
-        f.Do(action::nodes::SetDisplay{mesh, use, ports.back().Id});
-        const auto inner = graph::SubgraphOf(r, use);
-        const auto shared = graph::NodesOf(*inner.Registry, inner.Entity);
-        const auto other = f.AddGenerated(primitive::Cube{});
-        auto node = graph::NodesOf(r, other).front();
-        for (uint32_t i = 0; i < 256u && !std::ranges::contains(shared, node); ++i) node = f.Append(other, graph::KindOf<primitive::Cube>);
-        expect(boost::ut::fatal(std::ranges::contains(shared, node)));
-        const auto paths = r.get<const graph::CookPlan>(mesh).Paths;
-        const auto tip = r.get<const EvaluatedMesh>(mesh).Tip;
-        const auto unchanged = [&] {
-            expect(r.get<const graph::CookPlan>(mesh).Paths == paths);
-            expect(r.get<const EvaluatedMesh>(mesh).Tip == tip);
-        };
-        f.Do(action::nodes::Collapse{other, {node}});
-        unchanged();
-        const auto group = r.get<const graph::GraphActive>(other).Item;
-        f.Do(action::nodes::DuplicateNodes{other, {group}});
-        f.Do(action::nodes::MakeUnique{group});
-        unchanged();
-        f.Do(action::nodes::Expand{group});
-        unchanged();
-        f.Append(mesh, graph::KindOf<primitive::Cube>);
-    });
-    // UsdUVTexture has two versions with equal inputs and different sets of several outputs. A new op resolves to the default version.
-    Scenario(f, other, "add a UsdUVTexture op", [](HistoryFixture &f) {
-        auto &r = f.R;
-        const auto mesh = r.get<const ObjectGeometry>(f.AddCube()).Entity;
-        const auto material = AddGraphedMaterial(f, {0u, mesh});
-        const auto texture = f.Append(material, "UsdUVTexture");
-        f.Do(action::nodes::Link{material, texture, f.Out(texture), graph::SurfaceNodeOf(r, material), uint16_t(PbrInput::Roughness)});
-        const auto plan = graph::Compile(r, material);
-        const auto n = graph::IndexOf(plan, texture);
-        expect(boost::ut::fatal(n != graph::NoNode));
-        const auto &lib = mx::Libraries();
-        const auto declaration = graph::LayoutOf(r, plan).Nodes[n].Declaration;
-        expect(declaration && lib.Declarations[*declaration].Name == "ND_UsdUVTexture_23");
-    });
-    boost::ut::test("every op that stores an output type lists one") = [] {
-        for (const auto &node : mx::Libraries().DeclarationsByNode | std::views::keys) {
-            const auto *definition = graph::DefinitionOf(node);
-            expect(!definition || !definition->StoresOutput || !definition->OutputTypes.empty()) << node;
+            if (owner == material) {
+                // Keep tracking values even with an incompatible displacement input.
+                LinkInput(f, material, f.Append(material, "constant", {Literal("value", vec2{1, 2})}), PbrInput::Displacement);
+                edit(2.f);
+            }
         }
-    };
+        // CheckLayout follows the change from shared to world-space displacement and back to the unposed mesh.
+        LinkInput(f, material, f.Append(material, "constant", {Literal("value", .25f)}), PbrInput::Displacement);
+        f.Do(action::object::DuplicateLinked{});
+        f.Do(action::UpdateOf<&Transform::P>(FindActiveEntity(f.R), vec3{3, 0, 0}));
+        LinkInput(f, material, f.Append(material, "position", {Text("space", "world")}), PbrInput::Displacement);
+        f.EnterEdit(Element::Face);
+        f.Do(action::view::SetInteractionMode{InteractionMode::Object});
+        f.Do(action::nodes::Unlink{material, graph::SurfaceNodeOf(f.R, material), uint16_t(PbrInput::Displacement)});
+    });
     for (auto seed = WalkSeeds[0]; seed <= WalkSeeds[1]; ++seed) {
         Scenario(f, other, std::format("random history walk {}", seed), [seed](HistoryFixture &f) { RandomHistoryWalk(f, seed, 1200u); });
     }

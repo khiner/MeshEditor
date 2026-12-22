@@ -50,17 +50,6 @@ SustainedState AsBed(SustainedState e, float cell_spread = RestCellSpread) {
     return e;
 }
 
-void ExpectSettles(auto &&make_state) {
-    Scene scene{1, 64, 0.2f, 1};
-    const auto state = make_state(scene.Slot);
-    const auto signal = scene.Render(256, BlockSize, &state);
-    const std::span whole{signal};
-    const auto quarter = whole.size() / 4;
-    expect(AllFinite(whole));
-    expect(Peak(whole.subspan(2 * quarter, quarter)) > 0.f);
-    expect(Peak(whole.last(quarter)) < Peak(whole.subspan(2 * quarter, quarter)) * 2.f);
-}
-
 SustainedState SilentContact() {
     return {.Blend = {.Points = {0, 1, 0}, .Weights = {0.5f, 0.5f, 0.f}}, .N = {0.f, 1.f, 0.f}};
 }
@@ -81,16 +70,34 @@ double RelaxationPerCycle(float scale, float approach_amp, float tangent_amp, do
 }
 } // namespace
 int main() {
-    "a contact at rest excites nothing"_test = [] {
-        Scene scene{1, 64, 0.2f, 1};
-        const auto resting = RestingContact(scene.Slot);
-        expect(Peak(scene.Render(8, BlockSize, &resting)) == 0.f);
-    };
-
-    "a bedded contact at rest excites nothing"_test = [] {
-        Scene scene{1, 64, 0.2f, 1};
-        const auto resting = AsBed(RestingContact(scene.Slot));
-        expect(Peak(scene.Render(8, BlockSize, &resting)) == 0.f);
+    static constexpr float RestInvMass{1.6f};
+    "contacts stay silent at rest and settle in motion"_test = [] {
+        for (const bool bed : {false, true}) {
+            std::vector<float> fixed;
+            for (const float inverse_mass : {0.f, RestInvMass}) {
+                Scene scene{1, 64, 0.2f, 1, inverse_mass};
+                const auto contact = [&](auto make) {
+                    const auto state = make(scene.Slot);
+                    return bed ? AsBed(state) : state;
+                };
+                const auto resting = contact(RestingContact);
+                expect(Peak(scene.Render(8, BlockSize, &resting)) == 0.f) << bed << inverse_mass;
+                const auto moving = contact(MovingContact);
+                const auto signal = scene.Render(256, BlockSize, &moving);
+                const std::span whole{signal};
+                const auto quarter = whole.size() / 4;
+                const auto peak = Peak(whole.subspan(2 * quarter, quarter));
+                expect(AllFinite(whole) && peak > 0.f && Peak(whole.last(quarter)) < peak * 2.f) << bed << inverse_mass;
+                if (inverse_mass == 0) fixed = signal;
+                else {
+                    expect(MaxDifference(signal, fixed) > 0.f);
+                    // Audio can stay finite even when the body drifts away.
+                    const auto travel = std::abs(Surface(scene.Audio).VoiceCarry.front().RigidNormal);
+                    expect(travel < (bed ? 2.f * RestCellSpread : 10.f * RestPenetration)) << bed << travel;
+                    expect(Rms(whole.last(2 * quarter)) <= Rms(whole.first(2 * quarter)) * 4.0);
+                }
+            }
+        }
     };
 
     "a bed whose cells are one asperity wide takes Hertz outright"_test = [] {
@@ -116,10 +123,6 @@ int main() {
         expect(MaxDifference(stiff, soft) > 0.f);
     };
 
-    "a moving bedded contact settles rather than diverging"_test = [] {
-        ExpectSettles([](int32_t slot) { return AsBed(MovingContact(slot)); });
-    };
-
     // With zero surface travel, vibration feedback through the contact force must decay after a strike.
     "the coupling loop decays rather than sustaining itself"_test = [] {
         constexpr float LongestT60{0.2f};
@@ -134,8 +137,6 @@ int main() {
         // Allow for floating-point residuals after five T60 intervals.
         expect(Peak(whole.last(BlockSize)) < Peak(whole) * 1e-8f) << Peak(whole) << Peak(whole.last(BlockSize));
     };
-
-    "a moving contact settles rather than diverging"_test = [] { ExpectSettles(MovingContact); };
 
     "coupling damps the contact rather than driving it"_test = [] {
         const auto render = [](float coupling) {
@@ -179,45 +180,17 @@ int main() {
         expect(r4 < r3 * 1.5) << r3 << r4;
     };
 
-    "the render does not depend on how many threads share it"_test = [] {
-        const auto render = [](uint32_t renderers) {
-            Scene scene{16, 64, 0.2f, renderers};
+    "rendering agrees across thread counts and block boundaries"_test = [] {
+        const auto render = [](uint32_t threads, uint32_t frames) {
+            Scene scene{16, 64, 0.2f, threads};
             scene.Strike(1.f);
             const auto moving = MovingContact(scene.Slot);
-            return scene.Render(32, BlockSize, &moving);
+            return scene.Render(8192 / frames, frames, &moving);
         };
-        const auto single = render(1), split = render(4);
-        expect(Peak(single) > 0.f);
-        expect(MaxDifference(single, split) < Peak(single) * 1e-5f);
-    };
-
-    static constexpr float RestInvMass{1.6f};
-
-    "a contact at rest excites nothing when the body can move"_test = [] {
-        Scene scene{1, 64, 0.2f, 1, RestInvMass};
-        const auto resting = RestingContact(scene.Slot);
-        const auto signal = scene.Render(8, BlockSize, &resting);
-        expect(Peak(signal) == 0._f);
-    };
-
-    "the body's own motion changes what a contact excites"_test = [] {
-        Scene fixed{1, 64, 0.2f, 1, 0.f};
-        Scene movable{1, 64, 0.2f, 1, RestInvMass};
-        const auto fixed_contact = MovingContact(fixed.Slot);
-        const auto movable_contact = MovingContact(movable.Slot);
-        const auto a = fixed.Render(8, BlockSize, &fixed_contact);
-        const auto b = movable.Render(8, BlockSize, &movable_contact);
-        expect(Peak(a) > 0._f);
-        expect(MaxDifference(a, b) > 0._f);
-    };
-
-    // Check displacement because bounded excitation can keep audio finite even when the body diverges from equilibrium.
-    "the body rides its contact rather than walking off it"_test = [] {
-        Scene scene{1, 64, 0.2f, 1, RestInvMass};
-        const auto moving = MovingContact(scene.Slot);
-        scene.Render(64, BlockSize, &moving);
-        const auto travel = std::abs(Surface(scene.Audio).VoiceCarry.front().RigidNormal);
-        expect(travel < 10.f * RestPenetration) << travel;
+        const auto signal = render(1, 256);
+        expect(Peak(signal) > 0.f);
+        expect(MaxDifference(signal, render(4, 256)) < Peak(signal) * 1e-5f);
+        expect(MaxDifference(signal, render(1, 1024)) == 0.f);
     };
 
     // Geometry changes can cause extreme penetration beyond both force models' valid ranges.
@@ -228,14 +201,6 @@ int main() {
         for (auto &t : wild.Tracks) t.Sigma = 1e24f;
         const auto signal = scene.Render(8, BlockSize, &wild);
         expect(AllFinite(signal));
-    };
-
-    "a bedded contact holds the body inside its own height spread"_test = [] {
-        Scene scene{1, 64, 0.2f, 1, RestInvMass};
-        const auto moving = AsBed(MovingContact(scene.Slot));
-        scene.Render(64, BlockSize, &moving);
-        const auto travel = std::abs(Surface(scene.Audio).VoiceCarry.front().RigidNormal);
-        expect(travel < 2.f * RestCellSpread) << travel;
     };
 
     "a contact whose normal turns rides it as steadily as a fixed one"_test = [] {
@@ -264,15 +229,6 @@ int main() {
         const auto rolling = run(2.f * std::numbers::pi_v<float> / float(Blocks)), fixed = run(0.f);
         expect(rolling.Travel < 10.f * RestPenetration) << rolling.Travel;
         expect(rolling.Level < fixed.Level * 2) << rolling.Level << fixed.Level;
-    };
-
-    "a movable body settles rather than diverging"_test = [] {
-        Scene scene{1, 64, 0.2f, 1, RestInvMass};
-        const auto moving = MovingContact(scene.Slot);
-        const auto signal = scene.Render(64, BlockSize, &moving);
-        expect(AllFinite(signal));
-        const std::span<const float> whole{signal};
-        expect(Rms(whole.subspan(whole.size() / 2)) <= Rms(whole.subspan(0, whole.size() / 2)) * 4.0);
     };
 
     "a flank junction shortens a pressed mode's ring"_test = [] {
@@ -343,17 +299,6 @@ int main() {
             expect(Near(shed(std::numbers::pi / 2, Amplitude, 3 * Amplitude) / quadrature, 9., 0.01));
             expect(Near(shed(std::numbers::pi / 2, 3 * Amplitude, Amplitude) / quadrature, 3., 0.01));
         }
-    };
-
-    "the render does not depend on where the block boundaries fall"_test = [] {
-        const auto render = [](uint32_t blocks, uint32_t frames) {
-            Scene scene{1, 64, 0.2f, 1};
-            const auto moving = MovingContact(scene.Slot);
-            return scene.Render(blocks, frames, &moving);
-        };
-        const auto whole = render(8, 1024), split = render(32, 256);
-        expect(Peak(whole) > 0.f);
-        expect(MaxDifference(whole, split) == 0.f);
     };
 
     return RunSuites();

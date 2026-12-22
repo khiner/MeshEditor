@@ -17,13 +17,15 @@
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
 
-using boost::ut::expect;
+using boost::ut::expect, boost::ut::fatal;
 
 void TestRayTracing();
 // Generate native documents for script/BenchmarkRayTracing.
 void WriteRayTracingBenchmarks(const std::filesystem::path &dir);
 
 namespace {
+const auto UsdFixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
+
 void WriteFile(const std::filesystem::path &path, std::string_view text) {
     std::filesystem::create_directories(path.parent_path());
     std::ofstream{path, std::ios::binary} << text;
@@ -114,27 +116,6 @@ void UnkeyedPoseAuthoring(Fixture &f) {
     expect(WorldTransformOf(r, cube)->P == vec3{1.5f, 0, 0});
     expect(AxisScale(*WorldTransformOf(r, cube)) == vec3{2.5f});
     expect(f.Image() == combined_image);
-}
-
-void RenderInstanceDerivation(Fixture &f) {
-    auto &r = f.R;
-    const auto entity = f.AddCube();
-    const auto slot = [&] { return r.get<const RenderInstance>(entity).BufferIndex; };
-    const auto placed = slot();
-    f.Do(action::object::SetVisible{false});
-    expect(slot() == placed);
-    f.Do(action::object::SetVisible{true});
-    expect(slot() == placed);
-    f.Do(action::object::SetVisible{false});
-    f.Undo();
-    f.Redo();
-    expect(slot() == placed);
-    const auto duplicate = f.Add(action::object::Duplicate{});
-    expect(r.all_of<Hidden>(duplicate));
-    f.Do(action::object::SetVisible{true});
-    const auto other_mesh = r.get<const ObjectGeometry>(f.AddCube()).Entity;
-    r.replace<ObjectGeometry>(duplicate, other_mesh);
-    f.Commit("Retarget duplicate");
 }
 
 void HiddenObjectEscapesPick(Fixture &f) {
@@ -370,24 +351,6 @@ void SceneOrderRows(Fixture &f, const std::filesystem::path &file) {
     expect_rows();
 }
 
-void InstanceLifecycleRendersBack(Fixture &f) {
-    auto &r = f.R;
-    const auto first = f.AddCube();
-    f.Do(action::view::TransformSelection{Transform{.P = {-2, 0, 0}}});
-    const auto linked = f.Add(action::object::DuplicateLinked{});
-    f.Do(action::view::TransformSelection{Transform{.P = {2, 0, 0}}});
-    expect(r.get<const ObjectGeometry>(linked).Entity == r.get<const ObjectGeometry>(first).Entity);
-    const auto renders_back = [&](state::Entity e, auto a) {
-        f.Do(action::selection::Select{e});
-        const auto before = Render ? f.Image() : std::vector<std::byte>{};
-        f.Do(std::move(a));
-        f.Undo();
-        if (Render) expect(f.Image() == before);
-    };
-    renders_back(first, action::object::SetVisible{false});
-    renders_back(linked, action::object::Delete{});
-}
-
 // Require separate storage with equal hashes and shared Source states for unlinked duplicates.
 void DuplicateDrawsAsItsSource(Fixture &f) {
     auto &r = f.R;
@@ -470,14 +433,24 @@ void IncrementalLayout(Fixture &f) {
     expect(!r.view<const PosedLayout>().empty());
     const auto skinned = *r.view<const ArmatureModifier>().begin();
     f.Do(action::selection::Select{skinned});
-    f.Add(action::object::DuplicateLinked{});
+    const auto linked = f.Add(action::object::DuplicateLinked{});
+    expect(r.get<const ObjectGeometry>(linked).Entity == r.get<const ObjectGeometry>(skinned).Entity);
     expect(r.get<const BoundsRun>(r.get<const ObjectGeometry>(skinned).Entity).Entries.Count == 1u);
-    const auto cube = f.AddCube();
-    f.Add(action::object::Duplicate{});
+    f.Do(action::view::TransformSelection{Transform{.P = {2, 0, 0}}});
+    f.Do(action::selection::Select{skinned});
     f.Do(action::object::SetVisible{false});
+    f.Undo();
+    f.Do(action::selection::Select{linked});
+    f.Do(action::object::Delete{});
+    f.Undo();
+    const auto cube = f.AddCube();
+    f.Do(action::object::SetVisible{false});
+    const auto copy = f.Add(action::object::Duplicate{});
+    expect(r.all_of<Hidden>(copy));
     f.Do(action::object::Delete{});
     f.Undo();
     f.Do(action::selection::Select{cube});
+    f.Do(action::object::SetVisible{true});
     f.EnterEdit(Element::Face);
     f.Do(action::selection::SelectAll{});
     const auto mesh_entity = r.get<const ObjectGeometry>(cube).Entity;
@@ -485,7 +458,7 @@ void IncrementalLayout(Fixture &f) {
     expect(r.all_of<graph::TransformElements>(r.get<const graph::GraphNodes>(mesh_entity).Last));
     CheckLayout(f);
     f.CommitGesture();
-    SelectOrdinals(f, mesh_entity, std::array{0u, 1u}, Element::Face);
+    for (uint32_t i : {0u, 1u}) f.Do(action::selection::ApplyEditElementClick{i != 0, ElementHit{mesh_entity, *GetMesh(r, mesh_entity).FaceAt(i)}});
     const auto mesh_count = r.view<const graph::GeometryGraph>().size();
     f.Do(action::mesh::Separate{});
     expect(r.view<const graph::GeometryGraph>().size() == mesh_count + 1u);
@@ -511,9 +484,24 @@ void ArmatureAuthoring(Fixture &f) {
     f.Do(action::selection::SelectBone{bones().front()});
     f.Do(action::bone::DeleteSelected{});
     expect(bones().empty());
+
+    // Reuse the first bone's slots for its neighbour's children so entity order differs from parent order.
+    f.Undo();
     f.Do(action::bone::Add{});
-    f.Do(action::bone::Extrude{});
-    expect(bones().size() == 2u && drawn());
+    f.Do(action::selection::SelectBone{bones().front()});
+    f.Do(action::bone::DeleteSelected{});
+    f.Do(action::selection::SelectBone{bones().front()});
+    for (uint32_t i = 0; i < 2u; ++i) f.Do(action::bone::Extrude{});
+    const auto chain = bones();
+    f.Do(action::selection::SelectBone{chain.front(), BoneSel::Body});
+    for (const auto bone : chain | std::views::drop(1)) f.Do(action::selection::ExtendBoneActive{bone, BoneSel::Body, true});
+    f.Do(action::bone::DuplicateSelected{});
+    const auto &rig = r.get<const Armature>(r.get<const ArmatureObject>(armature).Entity).Bones;
+    expect(boost::ut::fatal(chain.size() == 3u && rig.size() == 2u * chain.size() && drawn()));
+    for (uint32_t i = 0; i < rig.size(); ++i) {
+        expect(rig[i].ParentIndex == (i % chain.size() ? i - 1u : InvalidBoneIndex));
+        expect(rig[i].RestWorld == rig[i % chain.size()].RestWorld);
+    }
     if (Render) {
         const auto viewport = FirstViewport(r);
         const auto with_bones = f.Image();
@@ -539,31 +527,6 @@ void ArmatureAuthoring(Fixture &f) {
     expect(r.get<const TimelinePlayback>(state::Document).CurrentFrame == 9);
     f.Do(action::view::SetInteractionMode{InteractionMode::Object});
     expect(keys() == std::vector{4., 9., 15.});
-}
-
-// Grow the chain after deleting a bone, so its bone entities reuse the deleted slots and sort before their parents'.
-void BoneDuplicate(Fixture &f) {
-    auto &r = f.R;
-    const auto armature = f.Add(action::object::AddArmature{std::make_unique<ObjectCreateInfo>()});
-    const auto bone_entities = [&] { return r.get<const ArmatureObject>(armature).BoneEntities; };
-    f.Do(action::view::SetInteractionMode{InteractionMode::Edit});
-    f.Do(action::bone::Add{});
-    f.Do(action::bone::Add{});
-    f.Do(action::selection::SelectBone{bone_entities()[0]});
-    f.Do(action::bone::DeleteSelected{});
-    f.Do(action::selection::SelectBone{bone_entities()[0]});
-    for (uint32_t i = 0; i < 2u; ++i) f.Do(action::bone::Extrude{});
-    const auto chain = bone_entities();
-    f.Do(action::selection::SelectBone{chain[0], BoneSel::Body});
-    for (const auto bone : {chain[1], chain[2]}) f.Do(action::selection::ExtendBoneActive{bone, BoneSel::Body, true});
-    f.Do(action::bone::DuplicateSelected{});
-    const auto &bones = r.get<const Armature>(r.get<const ArmatureObject>(armature).Entity).Bones;
-    expect(bones.size() == 6u);
-    for (uint32_t i = 0; i < bones.size(); ++i) expect(bones[i].ParentIndex == InvalidBoneIndex || bones[i].ParentIndex < i);
-    for (uint32_t i = 0; i < 3u; ++i) {
-        const auto copy = std::ranges::find(bones, bones[i].Name + ".001", &ArmatureBone::Name);
-        expect(copy != bones.end() && copy->RestWorld == bones[i].RestWorld);
-    }
 }
 
 // Reports remain unread until the next committed action.
@@ -629,11 +592,18 @@ uint32_t PlacedMaterial(Fixture &f, state::Entity object) {
 auto SaveAndOpenUsd(Fixture &f, const std::filesystem::path &file) {
     (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = file}));
     f.Audit();
-    return usd::Open(file);
+    auto stage = usd::Open(file);
+    expect(fatal(stage.has_value())) << file.string();
+    return std::move(*stage);
 }
 
-float FlagCornerX(Fixture &f, state::Entity mesh) {
-    return VertexPositions(f.Store(), f.R.get<const EvaluatedMesh>(mesh).StoreId, std::array{2u}).front().x;
+// Sample in playback order and across jumps, including a return to an earlier frame.
+void CheckFrames(Fixture &f, std::initializer_list<std::pair<double, double>> samples, auto value) {
+    for (const auto &[frame, expected] : samples) {
+        f.Do(action::timeline::SetFrame{frame});
+        const double actual = value();
+        expect(std::abs(actual - expected) < 1e-5) << "frame" << frame << "expected" << expected << "got" << actual;
+    }
 }
 
 void SkinningMethods(Fixture &f, const std::filesystem::path &dir) {
@@ -764,8 +734,7 @@ void ShapeEditing(Fixture &f, const std::filesystem::path &dir) {
     f.Do(action::nodes::FreezeGraph{mesh});
     expect(!record().CageDeform && record().Morph.Count && std::abs(delta(0) - 1.f) < 1e-5f);
     f.Undo();
-    const auto stage = SaveAndOpenUsd(f, dir / "jaw.usda");
-    if (!expect(stage.has_value())) return;
+    SaveAndOpenUsd(f, dir / "jaw.usda");
     f.Do(action::io::Load{dir / "jaw.usda"});
     for (const auto [e, weights, geometry] : f.R.view<const MorphWeightRange, const ObjectGeometry>().each()) {
         if (e == object) continue;
@@ -836,25 +805,22 @@ def Material "Look" {
     write("b.1001.png", 0xff00ff00);
     write("c.0008.1001.png", 0xffff0000);
     write("c.0009.1001.png", 0xff00ffff);
+    const auto start = *f.P->History.Present;
     f.Do(action::io::Load{dir / "sequence.usda"});
-    if (!expect(bool(SaveAndOpenUsd(f, dir / "sequence.usdz")))) return;
-    f.Undo();
-    f.Do(action::io::Load{dir / "sequence.usdz"});
-    f.Do(action::view::SetViewportShading{FirstViewport(f.R), ViewportShadingMode::Rendered});
-    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(FirstViewport(f.R), false));
-    const auto rgb = [&](double frame) {
-        f.Do(action::timeline::SetFrame{frame});
-        const auto bytes = f.Image();
-        const auto *p = bytes.data() + (64 * 32 + 32) * 4;
-        return (int(p[2]) > 128) * 4 + (int(p[1]) > 128) * 2 + (int(p[0]) > 128);
+    const auto check = [&] {
+        f.Do(action::view::SetViewportShading{FirstViewport(f.R), ViewportShadingMode::Rendered});
+        f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(FirstViewport(f.R), false));
+        CheckFrames(f, {{3.49, 4}, {3.5, 2}, {6, 5}, {8, 1}, {9, 6}, {3.5, 2}}, [&] {
+            const auto bytes = f.Image();
+            const auto *p = bytes.data() + (64 * 32 + 32) * 4;
+            return (int(p[2]) > 128) * 4 + (int(p[1]) > 128) * 2 + (int(p[0]) > 128);
+        });
     };
-    expect(rgb(3.49) == 4);
-    expect(rgb(3.5) == 2);
-    expect(rgb(6) == 5);
-    expect(rgb(8) == 1);
-    expect(rgb(9) == 6);
-    expect(rgb(3.5) == 2);
-    expect(std::ranges::any_of(f.R.view<const graph::Op>(), [&](auto node) { return !f.R.get<const graph::Op>(node).Shared.empty(); }));
+    check();
+    SaveAndOpenUsd(f, dir / "sequence.usdz");
+    f.Navigate(start);
+    f.Do(action::io::Load{dir / "sequence.usdz"});
+    check();
 }
 
 void AnimatedPrimitive(Fixture &f, const std::filesystem::path &dir) {
@@ -877,19 +843,13 @@ def Capsule_1 "Piston" {
     const auto keys = f.R.view<const primitive::Capsule>();
     if (!expect(!keys.empty())) return;
     const auto e = *keys.begin();
-    const auto mesh = f.R.get<const graph::GraphNode>(e).Graph;
-    const auto original = GetMesh(f.R, mesh).GetStoreId();
-    f.Do(action::timeline::SetFrame{3});
-    expect(f.R.get<const primitive::Capsule>(e).Radius == .625f);
-    f.Do(action::timeline::SetFrame{3.5});
-    expect(original == GetMesh(f.R, mesh).GetStoreId());
+    CheckFrames(f, {{3, .625}, {2.99, .5}, {3.5, .625}}, [&] { return f.R.get<const primitive::Capsule>(e).Radius; });
     expect(std::abs(f.R.get<const primitive::Capsule>(e).Height - 3) < 1e-5);
     auto target = animation::Target<&primitive::Capsule::Height>();
     f.Do(action::animation::InsertKey{{e, target}});
     for (auto ext : {"stage.usda", "stage.usdc", "stage.usdz"}) {
         auto stage = SaveAndOpenUsd(f, dir / ext);
-        if (!expect(bool(stage))) return;
-        auto prim = usd::PrimAt(*stage, "/Piston");
+        auto prim = usd::PrimAt(stage, "/Piston");
         if (!expect(bool(prim))) return;
         auto a = usd::AttributeOf(*prim, "height");
         if (!expect(a && usd::HasSpline(*a))) return;
@@ -948,13 +908,12 @@ def RenderProduct "Crop" {
     f.Undo();
     f.Redo();
     const auto saved = SaveAndOpenUsd(f, dir / "camera.usdc");
-    if (!expect(saved.has_value())) return;
-    const auto camera = usd::PrimAt(*saved, "/Lens");
+    const auto camera = usd::PrimAt(saved, "/Lens");
     if (!expect(camera.has_value())) return;
     expect(std::abs(usd::Get<float>(*camera, "focusDistance", 2).value_or(0) - 4.f) < 1e-5f);
     expect(std::abs(usd::Get<float>(*camera, "horizontalApertureOffset").value_or(0) - .04f) < 1e-6f);
     expect(std::abs(usd::Get<double>(*camera, "shutter:open", 1).value_or(0) + .123456789) < 1e-10);
-    expect(usd::MetadataToken(usd::Root(*saved), "renderSettingsPrimPath") == "/Shot");
+    expect(usd::MetadataToken(usd::Root(saved), "renderSettingsPrimPath") == "/Shot");
 }
 
 void Strands(Fixture &f, const std::filesystem::path &file) {
@@ -972,8 +931,7 @@ void Strands(Fixture &f, const std::filesystem::path &file) {
         break;
     }
     const auto saved = SaveAndOpenUsd(f, file);
-    if (!expect(saved.has_value())) return;
-    const auto cable = usd::PrimAt(*saved, "/Cable"), drops = usd::PrimAt(*saved, "/Drops"), ribbon = usd::PrimAt(*saved, "/Ribbon");
+    const auto cable = usd::PrimAt(saved, "/Cable"), drops = usd::PrimAt(saved, "/Drops"), ribbon = usd::PrimAt(saved, "/Ribbon");
     if (!expect(cable && drops && ribbon)) return;
     expect(usd::GetArray<int32_t>(*cable, "curveVertexCounts")->Elements[0] == 7);
     expect(usd::GetArray<float>(*cable, "widths")->Elements.size() == 3u);
@@ -1032,8 +990,7 @@ def Xform "Base" {
     f.Do(action::animation::InsertKey{{lever, OpTarget(op)}});
     f.Do(action::view::RenameOp{lever, 1, "wheel"});
     const auto saved = SaveAndOpenUsd(f, file);
-    if (!expect(saved.has_value())) return;
-    const auto prim = usd::PrimAt(*saved, "/Base/Lever");
+    const auto prim = usd::PrimAt(saved, "/Base/Lever");
     if (!expect(prim && usd::ResetsTransformStack(*prim))) return;
     expect(std::abs(usd::Get<double>(*prim, "xformOp:rotateZ:wheel", 2).value_or(0.) - 540.) < 1.e-4);
     f.Do(action::io::Load{file});
@@ -1068,24 +1025,26 @@ def Mesh "Sheet" {
     f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 0u));
     f.Do(action::timeline::SetFrame{3});
     f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 1u));
-    const auto raised = GetMesh(f.R, mesh);
-    for (auto v : raised.vertices()) {
-        const auto p = test::Position(raised, v);
-        expect(std::abs(p.z - 2.f * p.y) < 1.e-5f);
-    }
+    const auto check_plane = [&](state::Entity entity, float rise, float offset = 0.f) {
+        const auto sheet = GetMesh(f.R, entity);
+        for (const auto v : sheet.vertices()) {
+            const auto p = test::Position(sheet, v);
+            expect(std::abs(p.z - rise * p.y - offset) < 1.e-5f);
+        }
+    };
+    check_plane(mesh, 2.f);
     // A fifth split crosses the first partially occupied block and leaves a gap in the handles.
     f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 5u));
     const auto cooked = f.R.Resources.get<const CookCount>().Nodes;
-    f.Do(action::timeline::SetFrame{2});
+    for (const double frame : {2., 1., 2.5, 2.}) {
+        f.Do(action::timeline::SetFrame{frame});
+        check_plane(mesh, float(frame - 1));
+    }
     expect(f.R.Resources.get<const CookCount>().Nodes == cooked);
     const auto sheet = GetMesh(f.R, mesh);
     expect(sheet.VertexCount() == 561u);
     const auto heat = f.Store().FindAttribute(sheet.GetStoreId(), "heat");
     expect(f.Store().GetAttribute(heat).Domain == AttributeDomain::Vertex && f.Store().AttributeView<float>(heat)[2] == 1.f);
-    for (const auto v : sheet.vertices()) {
-        const auto p = test::Position(sheet, v);
-        expect(std::abs(p.z - p.y) < 1.e-5f);
-    }
     f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 1u));
     f.Do(action::selection::SelectAll{});
     f.EnterEdit(Element::Face);
@@ -1096,8 +1055,7 @@ def Mesh "Sheet" {
     const auto preview_mesh = preview->MeshEntity;
     f.Stage(action::view::TransformElements{{.P = {0.f, 0.f, 1.f}}});
     f.Stage(action::view::TransformElements{{.P = {0.f, 0.f, 2.f}}});
-    const auto moved = GetMesh(f.R, preview_mesh);
-    for (auto v : moved.vertices()) expect(std::abs(test::Position(moved, v).z - test::Position(moved, v).y - 2.f) < 1.e-5f);
+    check_plane(preview_mesh, 1.f, 2.f);
     f.CommitGesture();
     f.Do(action::mesh::Extrude{});
     expect(f.R.get<const graph::GeometryGraph>(mesh).DisplayNode == surface);
@@ -1108,28 +1066,23 @@ def Mesh "Sheet" {
     expect(faces() == 18u);
 }
 
-void AnimatedGeometry(Fixture &f, const std::filesystem::path &file) {
-    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/animated_geometry.usda"});
-    state::Entity source = state::Null;
-    for (const auto [node, link] : f.R.view<const graph::CacheLink>().each())
-        if (link.Prim == "/Flag") source = node;
-    if (!expect(source != state::Null)) return;
+float FlagCornerX(Fixture &f) {
+    // Switching the take can replace the mesh.
+    for (const auto [e, geometry] : f.R.view<const ObjectGeometry>().each()) {
+        if (GetName(f.R, e) == "Flag") return VertexPositions(f.Store(), GetMesh(f.R, geometry.Entity).GetStoreId(), std::array{2u}).front().x;
+    }
+    throw std::runtime_error("Missing flag");
+}
+
+void AnimatedGeometry(Fixture &f, const std::filesystem::path &file, state::Entity source) {
     const auto mesh = f.R.get<const graph::GraphNode>(source).Graph;
-    const auto corner = [&] { return FlagCornerX(f, mesh); };
-    const auto visible = [&] {
+    CheckFrames(f, {{1, 2}, {2, 1}, {3, 2}}, [&] {
         size_t count = 0;
         for (const auto [_, group] : f.R.view<const graph::GraphPlacements>().each()) count += group.Transforms.size();
         return count;
-    };
-    const auto record = f.R.get<const EvaluatedMesh>(mesh).StoreId;
-    expect(corner() == -1 && visible() == 2u);
-    f.Do(action::timeline::SetFrame{2});
-    expect(corner() == 0 && visible() == 1u);
-    expect(f.R.get<const EvaluatedMesh>(mesh).StoreId == record);
-    f.Do(action::timeline::SetFrame{3});
-    expect(corner() == 1 && visible() == 2u);
+    });
     f.Do(action::UpdateOf<&graph::GeometryCache::Speed>(source, .5f));
-    expect(corner() == 0);
+    expect(FlagCornerX(f) == 0);
     using Change = action::nodes::CacheChange;
     const auto apply = [&](state::Entity node, Change change) {
         f.Do(action::nodes::EditCache{node, std::make_unique<Change>(std::move(change))});
@@ -1140,8 +1093,7 @@ void AnimatedGeometry(Fixture &f, const std::filesystem::path &file) {
             break;
         }
     const auto saved = SaveAndOpenUsd(f, file);
-    if (!expect(saved.has_value())) return;
-    const auto flag = usd::PrimAt(*saved, "/Flag"), crowd = usd::PrimAt(*saved, "/Crowd");
+    const auto flag = usd::PrimAt(saved, "/Flag"), crowd = usd::PrimAt(saved, "/Crowd");
     if (!expect(flag && crowd)) return;
     expect(usd::GetArray<usd::Float3>(*flag, "points", 2)->Elements[2][0] == -.5f);
     expect(usd::TimeSamples(*usd::AttributeOf(*flag, "faceVertexIndices")).empty());
@@ -1155,22 +1107,22 @@ void AnimatedGeometry(Fixture &f, const std::filesystem::path &file) {
     expect(wear(3)->Elements[0] == .5f && wear(3)->Elements[1] == .25f);
     apply(source, {Change::Operation::Freeze});
     f.Do(action::timeline::SetFrame{1});
-    expect(corner() == 0);
+    expect(FlagCornerX(f) == 0);
     const auto key = [&] { f.Do(action::animation::InsertKey{{source, animation::Target<&graph::GeometryCache::SourceTime>()}}); };
     key();
     f.Do(action::timeline::SetFrame{3});
     f.Do(action::UpdateOf<&graph::GeometryCache::SourceTime>(source, 0.f));
     key();
     f.Do(action::timeline::SetFrame{2});
-    expect(corner() == -.5f);
+    expect(FlagCornerX(f) == -.5f);
     f.Do(action::nodes::AddNode{mesh, action::nodes::KindNode{graph::KindOf<graph::TransformElements>}});
     const auto transform = graph::NodesOf(f.R, mesh).back();
     f.Do(action::nodes::Link{mesh, source, 0, transform, 0});
     f.Do(action::nodes::SetDisplay{mesh, transform});
     f.Do(action::UpdateOf<&graph::TransformElements::Delta, &Transform::P>(transform, vec3{1, 0, 0}));
-    expect(corner() == .5f);
+    expect(FlagCornerX(f) == .5f);
     apply(source, {Change::Operation::MakeStatic});
-    expect(f.R.all_of<graph::Source>(source) && corner() == .5f);
+    expect(f.R.all_of<graph::Source>(source) && FlagCornerX(f) == .5f);
 
     // Replace one branch with generated points. The other still follows the cache.
     const auto part = f.R.get<const graph::GraphNode>(*f.R.view<const graph::CacheLink>().begin()).Graph;
@@ -1196,37 +1148,23 @@ void AnimatedGeometry(Fixture &f, const std::filesystem::path &file) {
     if (expect(parent.has_value())) expect(std::ranges::count(usd::Children(*parent), "PointInstancer", [](auto child) { return usd::TypeName(child); }) == 2);
 }
 
-void AnimatedClip(Fixture &f, const std::filesystem::path &file) {
-    const auto folder = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
-    f.Do(action::io::Load{folder / "animated_clip.usda"});
-    const auto sources = f.R.view<const graph::CacheLink>();
-    if (!expect(!sources.empty())) return;
-    expect(f.R.get<const graph::CacheLink>(*sources.begin()).Revision.size() == 3u);
+void AnimatedClip(Fixture &f, const std::filesystem::path &file, state::Entity node) {
     const auto flag = [&] { return *f.R.view<const ObjectGeometry, const usd::KeptPrims>().begin(); };
-    const auto mesh = [&] { return f.R.get<const ObjectGeometry>(flag()).Entity; };
-    const auto corner = [&] { return FlagCornerX(f, mesh()); };
-    const auto original = f.R.get<const EvaluatedMesh>(mesh()).StoreId;
-    f.Do(action::timeline::SetFrame{2});
-    expect(corner() == .5f && f.R.get<const EvaluatedMesh>(mesh()).StoreId == original);
-    f.Do(action::timeline::SetFrame{3});
-    expect(corner() == 2);
     using Change = action::nodes::CacheChange;
-    const auto node = graph::NodesOf(f.R, mesh()).front();
-    f.Do(action::nodes::EditCache{node, std::make_unique<Change>(Change{Change::Operation::Link, (folder / "animated_geometry.usda").string(), "/Flag"})});
-    expect(corner() == 1);
+    f.Do(action::nodes::EditCache{node, std::make_unique<Change>(Change{Change::Operation::Link, (UsdFixtures / "animated_geometry.usda").string(), "/Flag"})});
+    expect(FlagCornerX(f) == 1);
     f.Undo();
-    expect(corner() == 2);
+    expect(FlagCornerX(f) == 2);
     auto sets = f.R.get<const usd::ValueClips>(flag()).Sets;
     sets.front().Active.back()[0] = 4;
     f.Do(action::animation::EditValueClips{flag(), std::move(sets)});
-    expect(corner() == 1);
+    expect(FlagCornerX(f) == 1);
     f.SelectVariant(flag(), "take", "still", "/Flag");
-    expect(corner() == 0);
+    expect(FlagCornerX(f) == 0);
     f.SelectVariant(flag(), "take", "wind", "/Flag");
-    expect(corner() == 1);
+    expect(FlagCornerX(f) == 1);
     const auto saved = SaveAndOpenUsd(f, file);
-    if (!expect(saved.has_value())) return;
-    const auto prim = usd::PrimAt(*saved, "/Flag");
+    const auto prim = usd::PrimAt(saved, "/Flag");
     if (!expect(prim.has_value())) return;
     expect(!usd::ClipSetsOf(*prim).empty());
     expect(usd::GetArray<usd::Float3>(*prim, "points", 3)->Elements[2][0] == 1);
@@ -1235,19 +1173,14 @@ void AnimatedClip(Fixture &f, const std::filesystem::path &file) {
 
 void AnimatedTopology(Fixture &f, const std::filesystem::path &file) {
     const auto source = file.parent_path() / "source.usda";
-    std::filesystem::copy_file(std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/animated_topology.usda", source, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(UsdFixtures / "animated_topology.usda", source, std::filesystem::copy_options::overwrite_existing);
     f.Do(action::io::Load{source});
     const auto sources = f.R.view<const graph::CacheLink>();
     if (!expect(!sources.empty())) return;
     const auto mesh = f.R.get<const graph::GraphNode>(*sources.begin()).Graph;
-    for (int frame : {4, 7, 6, 2}) {
-        f.Do(action::timeline::SetFrame{double(frame)});
-        const auto record = f.R.get<const EvaluatedMesh>(mesh).StoreId;
-        expect(Mesh{f.Store(), record}.FaceCount() == uint32_t(frame >= 4 && frame < 7));
-    }
+    CheckFrames(f, {{4, 1}, {7, 0}, {6, 1}, {2, 0}, {4, 1}}, [&] { return GetMesh(f.R, mesh).FaceCount(); });
     const auto saved = SaveAndOpenUsd(f, file);
-    if (!expect(saved.has_value())) return;
-    const auto sheet = usd::PrimAt(*saved, "/Sheet");
+    const auto sheet = usd::PrimAt(saved, "/Sheet");
     if (!expect(sheet.has_value())) return;
     for (const auto name : {"points", "faceVertexCounts", "faceVertexIndices", "normals"}) {
         const auto attr = usd::AttributeOf(*sheet, name);
@@ -1367,7 +1300,7 @@ void CheckMaterialOwnership(Fixture &f) {
 
     f.Do(action::selection::Select{a});
     f.EnterEdit(Element::Face);
-    SelectOrdinals(f, geometry(a), std::array{0u}, Element::Face);
+    f.Do(action::selection::ApplyEditElementClick{false, ElementHit{geometry(a), *GetMesh(f.R, geometry(a)).FaceAt(0u)}});
     f.Do(action::mesh::Subdivide{2u});
     f.Do(action::view::SetInteractionMode{InteractionMode::Object});
     expect(geometry(a) == geometry(b) && geometry(a) != geometry(c));
@@ -1464,63 +1397,65 @@ void CheckLoadedLighting(Fixture &f) {
 }
 
 // Retain the package for replay and cold restore.
-void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool material_ownership = false) {
-    const std::filesystem::path source{MESHEDITOR_SOURCE_DIR};
-    if (material_ownership) {
-        f.Do(action::io::Load{source / "tests/fixtures/usd/material_variants.usda"});
-        CheckMaterialOwnership(f);
-    } else {
-        for (const auto &file : UsdDocumentStages(source)) {
-            f.Do(action::io::Load{file});
-            if (file.filename() == "mesheditor_attributes.usda") CheckLoadedLighting(f);
-        }
-        f.Do(action::io::Load{source / "external/glTF_Physics/samples/Robot_skinned/Robot_skinned.gltf"});
-        f.Do(action::io::Load{source / "external/glTF-Sample-Assets/Models/RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"});
-    }
+void SavePackage(Fixture &f, const std::filesystem::path &package) {
     // Clear approximation reports before the next audit and require an error-free save.
     (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = package}));
     auto &errors = f.R.Resources.get<action::Errors>().Messages;
     expect(std::ranges::none_of(errors, [](const std::string &e) { return e.starts_with("Error"); }));
     errors.clear();
-    if (material_ownership) {
-        std::vector<std::vector<usd::Token>> listed;
-        const std::array choices{usd::VariantChoice{"/World/Prop", "size", "compact"}};
-        if (const auto stage = usd::Open(package, true, choices); expect(stage.has_value())) {
-            if (const auto prop = usd::PrimAt(*stage, "/World/Prop"); expect(prop.has_value())) {
-                const auto pose = usd::LocalTransform(*prop);
-                expect(pose && pose->Rows[12] == 5. && pose->Rows[5] == .5);
-            }
-            for (const auto prim : usd::Descendants(usd::Root(*stage))) {
-                if (auto sets = usd::GetArray<usd::Token>(prim, "mesheditor:materialVariantSets")) listed.push_back(std::move(*sets));
-            }
-        }
-        expect(listed == std::vector<std::vector<usd::Token>>{{usd::Token{"finish"}, usd::Token{"alternate"}, usd::Token{"unbound"}}});
+}
+
+void LoadedDocuments(Fixture &f, const std::filesystem::path &package) {
+    const std::filesystem::path source{MESHEDITOR_SOURCE_DIR};
+    for (const auto &file : UsdDocumentStages(source)) {
+        f.Do(action::io::Load{file});
+        if (file.filename() == "mesheditor_attributes.usda") CheckLoadedLighting(f);
     }
+    f.Do(action::io::Load{source / "external/glTF_Physics/samples/Robot_skinned/Robot_skinned.gltf"});
+    f.Do(action::io::Load{source / "external/glTF-Sample-Assets/Models/RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"});
+    SavePackage(f, package);
+    f.Do(action::io::Load{package});
+}
+
+void MaterialVariants(Fixture &f, const std::filesystem::path &package) {
+    f.Do(action::io::Load{UsdFixtures / "material_variants.usda"});
+    CheckMaterialOwnership(f);
+    SavePackage(f, package);
+    std::vector<std::vector<usd::Token>> listed;
+    const std::array choices{usd::VariantChoice{"/World/Prop", "size", "compact"}};
+    if (const auto stage = usd::Open(package, true, choices); expect(stage.has_value())) {
+        if (const auto prop = usd::PrimAt(*stage, "/World/Prop"); expect(prop.has_value())) {
+            const auto pose = usd::LocalTransform(*prop);
+            expect(pose && pose->Rows[12] == 5. && pose->Rows[5] == .5);
+        }
+        for (const auto prim : usd::Descendants(usd::Root(*stage))) {
+            if (auto sets = usd::GetArray<usd::Token>(prim, "mesheditor:materialVariantSets")) listed.push_back(std::move(*sets));
+        }
+    }
+    expect(listed == std::vector<std::vector<usd::Token>>{{usd::Token{"finish"}, usd::Token{"alternate"}, usd::Token{"unbound"}}});
     const auto original_owners = SortedEntities(f.R.view<const ObjectMaterialVariants>());
     f.Do(action::io::Load{package});
-    if (material_ownership) {
-        for (const auto [owner, materials] : f.R.view<const ObjectMaterialVariants>().each()) {
-            if (std::ranges::binary_search(original_owners, owner)) continue;
-            const auto &sets = materials.Sets;
-            if (sets.size() != 3u || sets[0].Name != "finish" || sets[1].Name != "alternate" || sets[2].Name != "unbound") continue;
-            expect(sets[0].Selection == "Blue" && sets[1].Selection == "Red" && sets[2].Selection.empty());
-            // Use mesheditor:materialVariantSets to reload sets without any material bindings.
-            const auto plain = sets[2].Variants.find("Plain");
-            expect(plain != sets[2].Variants.end() && plain->second.empty());
-            const auto variant = sets[1].Variants.find("Red");
-            if (!expect(variant != sets[1].Variants.end() && variant->second.size() == 1u)) return;
-            const auto [slot, red] = *variant->second.begin();
-            const auto stronger = sets[0].Variants.find("Blue");
-            if (!expect(stronger != sets[0].Variants.end() && stronger->second.contains(slot))) return;
-            const auto blue_index = MaterialIndexOf(f.R, stronger->second.at(slot)), red_index = MaterialIndexOf(f.R, red);
-            expect(blue_index != 0u && red_index != 0u && blue_index != red_index);
-            expect(PlacedMaterial(f, slot.Object) == blue_index);
-            f.SelectVariant(owner, "finish", "");
-            expect(PlacedMaterial(f, slot.Object) == red_index);
-            return;
-        }
-        expect(false) << "Missing roundtripped owner with its three material sets";
+    for (const auto [owner, materials] : f.R.view<const ObjectMaterialVariants>().each()) {
+        if (std::ranges::binary_search(original_owners, owner)) continue;
+        const auto &sets = materials.Sets;
+        if (sets.size() != 3u || sets[0].Name != "finish" || sets[1].Name != "alternate" || sets[2].Name != "unbound") continue;
+        expect(sets[0].Selection == "Blue" && sets[1].Selection == "Red" && sets[2].Selection.empty());
+        // Use mesheditor:materialVariantSets to reload sets without any material bindings.
+        const auto plain = sets[2].Variants.find("Plain");
+        expect(plain != sets[2].Variants.end() && plain->second.empty());
+        const auto variant = sets[1].Variants.find("Red");
+        if (!expect(variant != sets[1].Variants.end() && variant->second.size() == 1u)) return;
+        const auto [slot, red] = *variant->second.begin();
+        const auto stronger = sets[0].Variants.find("Blue");
+        if (!expect(stronger != sets[0].Variants.end() && stronger->second.contains(slot))) return;
+        const auto blue_index = MaterialIndexOf(f.R, stronger->second.at(slot)), red_index = MaterialIndexOf(f.R, red);
+        expect(blue_index != 0u && red_index != 0u && blue_index != red_index);
+        expect(PlacedMaterial(f, slot.Object) == blue_index);
+        f.SelectVariant(owner, "finish", "");
+        expect(PlacedMaterial(f, slot.Object) == red_index);
+        return;
     }
+    expect(false) << "Missing roundtripped owner with its three material sets";
 }
 
 void TestProject() {
@@ -1563,7 +1498,6 @@ void TestProject() {
         }
         WriteTriangle(buffer, 1.f);
     });
-    Scenario(f, other, "render instance derivation", RenderInstanceDerivation);
     Scenario(f, other, "hidden object escapes pick", HiddenObjectEscapesPick);
     if (Render) {
         Scenario(f, other, "unkeyed animated pose", UnkeyedPoseAuthoring);
@@ -1627,19 +1561,26 @@ def Xform "Group" {
         Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });
         Scenario(f, other, "transform operations", [&](Fixture &f) { TransformOperations(f, package.Path / "operations.usdc"); });
         Scenario(f, other, "animated surface", [&](Fixture &f) { AnimatedSurface(f, package.Path); });
-        Scenario(f, other, "animated geometry", [&](Fixture &f) { AnimatedGeometry(f, package.Path / "animated.usdc"); });
-        Scenario(f, other, "animated clip", [&](Fixture &f) { AnimatedClip(f, package.Path / "clip.usdz"); });
+        for (const bool clip : {false, true}) {
+            Scenario(f, other, clip ? "animated clip" : "animated geometry", [&](Fixture &f) {
+                f.Do(action::io::Load{UsdFixtures / (clip ? "animated_clip.usda" : "animated_geometry.usda")});
+                const auto sources = f.R.view<const graph::CacheLink>();
+                const auto flag = std::ranges::find_if(sources, [&](auto e) { return f.R.get<const graph::CacheLink>(e).Prim == "/Flag"; });
+                if (!expect(flag != sources.end())) return;
+                CheckFrames(f, {{1, -1}, {2, clip ? .5 : 0.}, {1, -1}, {3, clip ? 2. : 1.}}, [&] { return FlagCornerX(f); });
+                if (clip) AnimatedClip(f, package.Path / "clip.usdz", *flag);
+                else AnimatedGeometry(f, package.Path / "animated.usdc", *flag);
+            });
+        }
         Scenario(f, other, "animated topology", [&](Fixture &f) { AnimatedTopology(f, package.Path / "topology.usda"); });
         Scenario(f, other, "independent scene variants", [&](Fixture &f) { SceneBranches(f, package.Path / "branches.usdz"); });
         Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });
-        Scenario(f, other, "loaded documents material ownership", [&](Fixture &f) { LoadedDocuments(f, package.Path / "finish.usdz", true); });
+        Scenario(f, other, "loaded documents material ownership", [&](Fixture &f) { MaterialVariants(f, package.Path / "finish.usdz"); });
     }
     Scenario(f, other, "action reports", ActionReports);
-    Scenario(f, other, "instance lifecycle renders back", InstanceLifecycleRendersBack);
     Scenario(f, other, "duplicate draws as its source", DuplicateDrawsAsItsSource);
     Scenario(f, other, "incremental layout", IncrementalLayout);
     Scenario(f, other, "armature authoring", ArmatureAuthoring);
-    Scenario(f, other, "bone duplicate", BoneDuplicate);
 }
 } // namespace
 

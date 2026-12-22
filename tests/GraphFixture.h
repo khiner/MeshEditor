@@ -2,6 +2,7 @@
 
 #include "MeshProperties.h"
 #include "ProjectFixture.h"
+#include "gpu/MaterialPattern.h"
 #include "graph/NodeEditor.h"
 #include "graph/OpNodes.h"
 #include "mesh/GeometryRefresh.h"
@@ -181,6 +182,12 @@ struct GraphFixture : Fixture {
     }
 };
 
+inline state::Entity NewestMaterial(const Fixture &f) {
+    return std::ranges::max(f.R.view<const Material>(), {}, [&](state::Entity e) { return f.R.get<const Material>(e).Index; });
+}
+inline void LinkInput(GraphFixture &f, state::Entity material, state::Entity from, PbrInput input) {
+    f.Do(action::nodes::Link{material, from, f.Out(from), graph::SurfaceNodeOf(f.R, material), uint16_t(input)});
+}
 inline action::nodes::SetOpInput OpInputOf(state::Entity node, std::string_view input, action::nodes::OpInputValue value) {
     return {node, std::string{input}, std::make_unique<action::nodes::OpInputValue>(std::move(value))};
 }
@@ -296,4 +303,4 @@ inline GeometrySelection PublishedKernel(GraphFixture &f, uint32_t clone, MeshTo
     return EditorGeometrySelection(f.Store(), clone);
 }
 
-void TestOperators(GraphFixture &f, Fixture &other);
+void TestOperators(GraphFixture &f, GraphFixture &other);

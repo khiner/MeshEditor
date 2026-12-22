@@ -346,6 +346,13 @@ void TestHistoryAgainstModel() {
     ToyApp app;
     expect(app.H.Begin(dir));
     std::map<uint32_t, decltype(app.State())> expected{{0, app.State()}};
+    const auto fill = [&](uint32_t value) { app.Step(0x80000000u | value); };
+    fill(1);
+    const auto a = *app.H.Present;
+    expected.emplace(a, app.State());
+    fill(2);
+    const auto b = *app.H.Present;
+    expected.emplace(b, app.State());
     std::mt19937 rng{19};
     for (uint32_t seed = 1; seed <= 80; ++seed) {
         if (seed % 7 == 0) app.H.Navigate(rng() % app.H.Nodes.size());
@@ -370,10 +377,19 @@ void TestHistoryAgainstModel() {
     }
     expect(app.H.Save());
     for (int pass = 0; pass < 3; ++pass) {
-        if (pass == 2) {
-            expect(app.H.Close());
-            expect(app.H.Open(dir));
+        if (pass) {
+            // Eviction can drop a child. Reopening also drops the protected undo window.
+            app.H.Navigate(pass == 1 ? a : b);
+            if (pass == 1) app.H.Evict(0);
+            else app.Reopen(dir);
+            const auto target = pass == 1 ? b : a;
+            expect(!app.H.Nodes[target].Hot);
             expect(app.State() == expected.at(*app.H.Present));
+            const auto replays = app.Replays;
+            fill(pass == 1 ? 2 : 1);
+            expect(app.H.Present == target && app.H.Nodes[target].Hot.has_value());
+            expect(app.H.Nodes.size() == expected.size() && app.Replays == replays);
+            expect(app.State() == expected.at(target));
         }
         for (const auto &[node, state] : expected) {
             if (pass) {
@@ -404,38 +420,6 @@ void TestHistoryAgainstModel() {
     expect(!app.H.Audit(why));
     app.Buf.Storage[0] ^= std::byte{1};
     expect(app.H.Audit(why));
-}
-
-// Matching adjacent cold states must allow navigation without replay even after reopening.
-void TestCommitIdentity() {
-    const TestDir dir{"projectstore_identity"};
-    ToyApp app;
-    app.H.Begin(dir);
-    constexpr uint32_t Fill1 = 0x80000000u | 1, Fill2 = 0x80000000u | 2;
-    app.Step(Fill1);
-    const auto a = *app.H.Present;
-    app.Step(Fill2);
-    const auto b = *app.H.Present;
-    const auto count = app.H.Nodes.size();
-    app.H.Navigate(a);
-    app.H.Evict(0);
-    expect(!app.H.Nodes[b].Hot);
-    const int replays_before = app.Replays;
-    app.Step(Fill2);
-    expect(app.H.Present == b);
-    expect(app.H.Nodes[b].Hot.has_value());
-    expect(app.H.Nodes.size() == count);
-    expect(app.Replays == replays_before);
-    app.Reopen(dir);
-    expect(!app.H.Nodes[a].Hot);
-    app.Step(Fill1);
-    expect(app.H.Present == a);
-    expect(app.H.Nodes.size() == count);
-    expect(app.Replays == replays_before);
-    app.H.Navigate(b);
-    app.H.Navigate(a);
-    ExpectAudit(app.H);
-    app.H.Close();
 }
 
 void TestReplace() {
@@ -650,7 +634,6 @@ const boost::ut::suite ProjectStore = [] {
     boost::ut::test("capture epoch") = TestCaptureEpoch;
     boost::ut::test("buffer against a model") = TestBufferAgainstModel;
     boost::ut::test("history against a model") = TestHistoryAgainstModel;
-    boost::ut::test("commit identity") = TestCommitIdentity;
     boost::ut::test("replace") = TestReplace;
     boost::ut::test("failed begin") = TestFailedBegin;
     boost::ut::test("damaged stores keep every node whose records survive") = TestDamagedStores;

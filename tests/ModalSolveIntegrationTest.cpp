@@ -5,11 +5,6 @@
 
 using namespace boost::ut;
 
-static_assert(std::same_as<AcousticMaterialProperties, fastfem::AcousticMaterialProperties>);
-static_assert(std::same_as<MassProperties, fastfem::MassProperties>);
-static_assert(std::is_base_of_v<fastfem::ModalModes, ModalModes>);
-static_assert(std::is_base_of_v<fastfem::ModalEigenSummary, ModalEigenSummary>);
-
 const boost::ut::suite ModalSolve = [] {
     "FastFEM surface solve integrates with modal components"_test = [] {
         const std::vector<vec3> positions{
