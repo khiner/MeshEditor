@@ -4,6 +4,7 @@
 #include "materialx/Surface.h"
 #include "render/SurfaceFields.h"
 #include "scene/Entity.h"
+#include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 
 #include "action/Bone.h"
@@ -2238,13 +2239,18 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
     if (editable) DrawPortPicker(r, panel, graph, interactive);
 }
 
+template<typename K>
 bool ObjectChoice(const state::Registry &r, const char *label, state::Entity &value) {
     bool changed = false;
     const auto current = r.valid(value) ? value : state::Null;
     const auto objects = [&] {
         std::vector<state::Entity> choices{state::Null};
-        for (const auto [e, geometry] : r.view<const ObjectGeometry>(state::Documents).each()) {
-            if (DrawsMesh(r, geometry.Entity)) choices.push_back(e);
+        if constexpr (std::same_as<K, InstanceOnPoints>) {
+            for (const auto e : SortedEntities(r.view<const SubgraphItems>()))
+                if (IsSceneSubgraph(r, e)) choices.push_back(e);
+        } else {
+            for (const auto [e, geometry] : r.view<const ObjectGeometry>(state::Documents).each())
+                if (DrawsMesh(r, geometry.Entity)) choices.push_back(e);
         }
         return choices;
     };
@@ -2380,7 +2386,7 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
             }
             EndDisabled();
         } else {
-            Run<M>([&](state::Entity &v) { return ObjectChoice(R, label, v); });
+            Run<M>([&](state::Entity &v) { return ObjectChoice<K>(R, label, v); });
         }
         if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             ui::Hovered = {
@@ -3015,7 +3021,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
         } else if constexpr (std::same_as<K, SubdivisionSurface>) {
             const auto &p = a.get<const K>(active);
             ParameterEdit<K> edit{{}, r, panel, active, p, linked, interactive && editable, nullptr};
-            ui::DrawFields<K, &K::Scheme>(edit);
+            edit.template Draw<&K::Scheme>();
             const auto levels = [&]<auto M>(const char *fallback) {
                 const auto label = field::ChainLabel<M>.c_str();
                 edit.template Run<M>([&](uint32_t &v) {
@@ -3031,17 +3037,20 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
             levels.template operator()<&K::RenderLevels>(p.Levels == K::Auto ? "Auto" : "Viewport");
             const auto *plan = r.try_get<const CookPlan>(page.Mesh);
             if (plan && TerminalSurface(*plan) == active) {
-                ui::DrawFields<K, &K::EditCage>(edit);
+                edit.template Draw<&K::EditCage>();
                 if (p.Levels == K::Auto)
                     if (auto n = SurfaceLevel(r, page.Mesh); n && !r.all_of<GraphPlacements>(page.Mesh))
                         TextDisabled(*n ? "Viewport level %u" : "Cage only (scene budget)", *n);
             }
-            if (p.CacheRules || (plan && std::ranges::any_of(plan->Nodes, [](const auto &node) { return node.Kind == KindOf<GeometryCache>; }))) ui::DrawFields<K, &K::CacheRules>(edit);
+            if (p.CacheRules || (plan && std::ranges::any_of(plan->Nodes, [](const auto &node) { return node.Kind == KindOf<GeometryCache>; }))) edit.template Draw<&K::CacheRules>();
             if (p.Scheme != SubdivisionScheme::Bilinear) {
-                ui::DrawFields<K, &K::Limit>(edit);
-                if (!p.CacheRules) ui::DrawFields<K, &K::Boundary, &K::FaceVarying>(edit);
+                edit.template Draw<&K::Limit>();
+                if (!p.CacheRules) {
+                    edit.template Draw<&K::Boundary>();
+                    edit.template Draw<&K::FaceVarying>();
+                }
             }
-            if (!p.CacheRules && p.Scheme == SubdivisionScheme::CatmullClark) ui::DrawFields<K, &K::Triangles>(edit);
+            if (!p.CacheRules && p.Scheme == SubdivisionScheme::CatmullClark) edit.template Draw<&K::Triangles>();
         } else if constexpr (std::same_as<K, DefineShape>) {
             const auto &p = a.get<const K>(active);
             Text("%s %s", p.Remove ? "Remove" : "Define", p.Name.data());
@@ -3067,13 +3076,13 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
                 }
                 ui::Describe("Destination", "Write positions to the base mesh or to one blend shape on its control mesh.");
             }
-            if constexpr (std::same_as<K, SetPosition>) ui::DrawFields<K, &K::Offset>(edit);
+            if constexpr (std::same_as<K, SetPosition>) edit.template Draw<&K::Offset>();
             else {
-                ui::DrawFields<K, &K::Delta, &K::Pivot, &K::Frame, &K::Mirror>(edit);
+                ui::DrawFields<K, &K::Shape, &K::AlignHandles>(edit);
                 if (const auto id = DrawnStoreId(r, page.Mesh)) {
                     const auto &store = r.Resources.get<const MeshStore>();
                     const auto shape = store.Points(*id);
-                    if (shape && shape->Basis == PointBasis::Bezier) ui::DrawFields<K, &K::AlignHandles>(edit);
+                    if (shape && shape->Basis == PointBasis::Bezier) edit.template Draw<&K::AlignHandles>();
                 }
             }
         } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
