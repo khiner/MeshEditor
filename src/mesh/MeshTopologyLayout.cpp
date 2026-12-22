@@ -32,7 +32,9 @@ MeshStore::TopologyCounts TopologyOutputBounds(const MeshTopologyTask &task, Mes
         case MeshTopologyOp::ExtrudeRegion: {
             const uint64_t steps = task.Op == MeshTopologyOp::ExtrudeRegion ? task.Steps : 1u;
             const auto vh = GpuCount(H * steps), vf = GpuCount(F * steps);
-            return counts(V + GpuCount(V * steps), H + 5ull * vh + (task.Op == MeshTopologyOp::ExtrudeRegion ? 2u * V * steps : 0u), F + vf + vh);
+            // An inset vertex has one copy per region part meeting there, at most one per face corner.
+            const uint64_t copies = task.Op == MeshTopologyOp::InsetRegion ? H : V * steps;
+            return counts(V + GpuCount(copies), H + 5ull * vh + (task.Op == MeshTopologyOp::ExtrudeRegion ? 2u * V * steps : 0u), F + vf + vh);
         }
         case MeshTopologyOp::DuplicateGeometry:
         case MeshTopologyOp::SplitGeometry: return counts(2 * V, 6 * H, 2 * F + H);
@@ -68,13 +70,18 @@ MeshStore::TopologyCounts TopologyOutputBounds(const MeshTopologyTask &task, Mes
             const uint64_t first_face = TopologyPrimitiveHeaderWords + boundary;
             if (first_face >= task.List.size()) throw std::invalid_argument("Topology primitive list has an incomplete boundary.");
             const uint64_t primitives = task.List[first_face];
-            uint64_t cursor = first_face + 1, corners = 0, faces = 0;
-            for (uint64_t f = 0; f < primitives; ++f) {
+            if (TopologyPrimitiveRowWords * (primitives + 1) > task.List.size() - first_face - 1) throw std::invalid_argument("Topology primitive list has incomplete rows.");
+            uint64_t row = first_face + 1, cursor = row + TopologyPrimitiveRowWords * (primitives + 1), corners = 0, face_corners = 0, faces = 0;
+            for (uint64_t f = 0;; ++f, row += TopologyPrimitiveRowWords) {
+                // Each GPU thread starts from its primitive's row.
+                if (task.List[row] != cursor || task.List[row + 1] != faces || task.List[row + 2] != face_corners) throw std::invalid_argument("Topology primitive list has an invalid row.");
+                if (f == primitives) break;
                 if (cursor >= task.List.size()) throw std::invalid_argument("Topology face list has incomplete faces.");
                 const uint64_t n = task.List[cursor++];
                 if (n < 2 || n > (task.List.size() - cursor) / 2u) throw std::invalid_argument("Topology primitive list has an invalid loop.");
                 cursor += 2u * n;
                 corners += n;
+                face_corners += n > 2u ? n : 0u;
                 faces += n > 2u;
             }
             if (cursor != task.List.size()) throw std::invalid_argument("Topology face list has trailing words.");

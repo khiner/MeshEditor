@@ -19,8 +19,6 @@ void InitAudioSystem(state::Registry &);
 void DeinitAudioSystem(state::Registry &);
 bool HasPendingModalSolves(const state::Registry &);
 void CancelModalSolves(state::Registry &);
-// Advance pending solves from the given epoch so surviving entities receive results after restore.
-void KeepModalSolves(state::Registry &, uint64_t epoch);
 void RemoveAudioComponents(state::Registry &, state::Entity sound_entity);
 
 void ApplyModalModel(state::Registry &, state::Entity sound_entity, const std::filesystem::path &);

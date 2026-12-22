@@ -4,6 +4,8 @@
 #include "animation/Keying.h"
 #include "armature/Armature.h"
 #include "audio/ModalModes.h"
+#include "editor/AudioIntegration.h"
+#include "editor/AudioJobs.h"
 #include "graph/OccurrenceImages.h"
 #include "mesh/Unsubdivide.h"
 #include "physics/PhysicsSystem.h"
@@ -11,6 +13,7 @@
 #include "render/MaterialComponents.h"
 #include "viewport/FrameState.h"
 #include <imgui_internal.h>
+#include <thread>
 
 using boost::ut::expect, boost::ut::fatal;
 
@@ -2427,6 +2430,35 @@ void TimeCollider(GraphFixture &f, const GraphDescription &graph) {
     f.Do(action::timeline::SetStartFrame{1});
     expect(same(poses(), jumped));
 }
+// Full sampling evaluates the mesh at each sample's time, then restores the document.
+void RenderTimedBlur(GraphFixture &f, auto &&begin) {
+    auto &r = f.R;
+    const auto viewport = FirstViewport(r);
+    Build(f, TimeMoves);
+    f.Do(action::timeline::SetFrame{4});
+    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::MaterialPreview});
+    f.Do(action::UpdateOf<&ViewportDisplay::MotionBlur>(viewport, std::optional{MotionBlur{.Shutter = 2.f, .Steps = 4, .Method = MotionBlurMethod::FullSampling}}));
+    r.Resources.get<FrameState>().Capturing = true;
+    RequestFrame(r, viewport);
+    f.P->Settle();
+    begin();
+    f.Render();
+    r.Resources.get<FrameState>().Capturing = false;
+    expect(r.get<const Viewport>(viewport).RecordedPhase == RenderPhase::BlurAccumulate);
+}
+void MotionBlurKeepsSolve(GraphFixture &f) {
+    auto &r = f.R;
+    const auto cube = f.AddCube();
+    f.Do(action::audio::EnsureModalSettings{cube});
+    RenderTimedBlur(f, [&] { LaunchModalSolve(r, cube, r.get<const ModalSolveSettings>(cube), r.get<const AcousticMaterial>(cube)); });
+    while (HasPendingModalSolves(r)) {
+        f.P->Frame();
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    f.P->Frame();
+    f.Step(true);
+    expect(r.all_of<ModalModes>(cube));
+}
 
 constexpr std::array<std::pair<std::string_view, AttributeDomain>, 4> DomainNames{{{"vertex", AttributeDomain::Vertex}, {"edge", AttributeDomain::Edge}, {"face", AttributeDomain::Face}, {"corner", AttributeDomain::Corner}}};
 struct ConvertedType {
@@ -2870,7 +2902,7 @@ struct ImageRow {
     float Parameter{}; // A blur's size, or a derivative's scale
     bool Gaussian{};
 };
-const std::array<ImageRow, 13> ImageRows{{
+const std::array<ImageRow, 14> ImageRows{{
     {"NoiseReadback", ImageProperty::Readback, [](GraphFixture &f) { const auto [uv, xy] = UvComponents(f); return f.Append(GraphOf(f.R, uv), "noise2d", {From("texcoord", uv), OutputType(mx::Type::Float), Literal("amplitude", 4.f)}); }},
     {"PositionReadback", ImageProperty::Readback, [](GraphFixture &f) { return f.Append(f.AddSourced(UvSquare(4)).first, "position"); }},
     {"NormalReadback", ImageProperty::Readback, [](GraphFixture &f) { return f.Append(f.AddSourced(UvSquare(4)).first, "normal"); }},
@@ -2883,6 +2915,14 @@ const std::array<ImageRow, 13> ImageRows{{
          f.Do(action::io::LoadGltf{BoxTextured});
          const auto blur = f.Append(SortedEntities(f.R.view<const GeometryGraph>()).front(), "blur", {Literal("size", .02f)});
          f.Do(OpInputOf(blur, "in", ImageRead{SortedEntities(f.R.view<const Image>()).front(), true}));
+         return blur; }, .02f},
+    {"SharedTextureBox", ImageProperty::Blur, [](GraphFixture &f) {
+         f.Do(action::io::LoadGltf{BoxTextured});
+         const auto mesh = SortedEntities(f.R.view<const GeometryGraph>()).front();
+         const auto owner = f.Append(mesh, "blur"), blur = f.Append(mesh, "blur", {Literal("size", .02f)});
+         f.R.patch<graph::Op>(blur, [&](graph::Op &op) { op.Shared.emplace("in", SocketLink{owner, f.OpSocket(owner, "in")}); });
+         f.Commit("Share the image input");
+         f.Do(OpInputOf(owner, "in", ImageRead{SortedEntities(f.R.view<const Image>()).front(), true}));
          return blur; }, .02f},
     {"LinearNormal", ImageProperty::Derivative, [](GraphFixture &f) { const auto uv = UvComponents(f).first; return HeightNormal(f, f.Append(GraphOf(f.R, uv), "dotproduct", {From("in1", uv), Literal("in2", vec2{.8f, -.5f})}), 4.f); }, 4.f},
     {"SquareNormal", ImageProperty::Derivative, [](GraphFixture &f) {
@@ -2944,7 +2984,8 @@ void CheckImage(GraphFixture &f, const ImageRow &row) {
             const auto width = image->Width, height = image->Height, stride = uint32_t(blurred.size()) / (width * height);
             const auto &op = f.R.get<const graph::Op>(node);
             const auto input = InputOf(f.R, node, f.OpSocket(node, "in")).FromNode;
-            const auto texels = op.Images.contains("in")                                                                                                 ? DecodedTexture(f, op.Images.find("in")->second) :
+            const auto *read = ImageInputOf(f.R, op, "in");
+            const auto texels = read                                                                                                                     ? DecodedTexture(f, *read) :
                 f.R.get<const GraphNode>(input).Kind == KindOf<Bake> || (f.R.all_of<graph::Op>(input) && f.R.get<const graph::Op>(input).Node == "blur") ? BakedTexels(f, input) :
                                                                                                                                                            BakedTexels(f, BakeEach(f, mesh, std::array{input}, width, height).front());
             expect(Near(blurred, Blurred(texels, width, height, stride, row.Parameter, row.Gaussian), 2e-3f));
@@ -3005,6 +3046,7 @@ void TestGraphs() {
     for (const auto &row : TimedGraphs) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { Timed(f, row); });
     Scenario(f, other, "TimeCollider", [](GraphFixture &f) { TimeCollider(f, TimeMoves); });
     Scenario(f, other, "UntimedCollider", [](GraphFixture &f) { TimeCollider(f, DoubledPositions); });
+    Scenario(f, other, "MotionBlurKeepsSolve", MotionBlurKeepsSolve);
     for (const auto &row : BuiltGraphs) Survives(f, other, row.Name, row.Build);
     TestOperators(f, other);
     SubgraphInstances(f, other);

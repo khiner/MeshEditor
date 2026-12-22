@@ -355,10 +355,11 @@ void Apply(state::Registry &r, const AssignReference &a) {
             break;
         case Geometry: {
             // Duplicate shared geometry when clearing the reference.
+            // Placed entities show their source's geometry, so only another document object shares it.
             const auto drawn = r.get<const ObjectGeometry>(e).Entity;
             if (source == state::Null) {
                 bool shared = false;
-                for (const auto [object, geometry] : r.view<const ObjectGeometry>().each()) shared |= object != e && geometry.Entity == drawn;
+                for (const auto [object, geometry] : r.view<const ObjectGeometry>(state::Documents).each()) shared |= object != e && geometry.Entity == drawn;
                 if (shared) r.replace<ObjectGeometry>(e, object::CopyGeometry(r, drawn));
                 break;
             }

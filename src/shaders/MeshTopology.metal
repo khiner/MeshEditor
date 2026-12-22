@@ -415,7 +415,8 @@ kernel void TopologyDissolveRegions(TOPOLOGY_ARGS) {
     uint boundary = 0u, first = InvalidOffset;
     for (uint h = range.x; h < range.y; ++h) {
         if (TopoEdgeDissolved(ctx, job, h)) continue;
-        ++boundary;
+        // The extra count keeps a pinched region's walk from closing in its boundary count.
+        boundary += TopoRegionPinched(ctx, job, root, h) ? 2u : 1u;
         first = min(first, h);
     }
     if (boundary == 0u) return;
@@ -423,9 +424,11 @@ kernel void TopologyDissolveRegions(TOPOLOGY_ARGS) {
     atomic_fetch_min_explicit(&AtomicWord(ctx.RegionStart(job))[root], first, memory_order_relaxed);
 }
 
+// Pass 1 counts again, since the restored edges of one region can keep vertices of its neighbors.
 kernel void TopologyDissolveWalk(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(f);
     if (!TopologyIsDissolve(job.Op) || f >= job.SrcFaceCount || ctx.FaceLabels(job)[f] != f) return;
+    if (pc.PassParameter == 1u && (!(ctx.State(job)[0] & TopoRegionsRestored) || ctx.WalkLength(job)[f] == 0u)) return;
     ctx.WalkLength(job)[f] = TopoWalkRegion(ctx, job, f, InvalidOffset, InvalidOffset);
 }
 
@@ -437,6 +440,7 @@ kernel void TopologyDissolveRevert(TOPOLOGY_ARGS) {
     if (ctx.WalkLength(job)[ctx.FaceLabels(job)[ctx.SrcFaceOf(job, h)]] != 0u) return;
     ctx.FlagHalfedges(job)[h] &= ~TopoDissolved;
     if (!ctx.SrcEdgeFirst(job, h)) return;
+    atomic_fetch_or_explicit(AtomicWord(ctx.State(job)), TopoRegionsRestored, memory_order_relaxed);
     const auto corners = ctx.SrcCorners(job);
     device atomic_uint *removed = AtomicWord(ctx.VertexEdgeDissolved(job));
     atomic_fetch_sub_explicit(&removed[corners[h]], 1u, memory_order_relaxed);
@@ -666,7 +670,15 @@ kernel void TopologyCountVertices(TOPOLOGY_ARGS) {
             corners *= 1u + 4u * rings;
         } else corners = 0u;
     }
-    const uint copies = TopoVertexCopies(ctx, job, v);
+    uint copies = TopoVertexCopies(ctx, job, v);
+    // Copy an inset rim vertex once per region part meeting there.
+    if (job.Op == MeshTopologyOp::InsetRegion && copies) {
+        const uint parts = TopoRimEntries(ctx, job, v);
+        if (parts > 1u) {
+            ctx.FlagVertices(job)[v] |= TopoRegionMeets;
+            copies = parts;
+        }
+    }
     const uint wires=job.Op==MeshTopologyOp::ExtrudeRegion ? (TopoRegionConnectsVertex(ctx,job,v) ? 2u*job.Steps : 0u) :
         (TopoLineCore(job) && !TopologyCopiesSelection(job.Op) && !TopologyExtrudesSides(job.Op) ? 2u*copies : 0u);
     uint provenance = job.Op == MeshTopologyOp::Subdivide && TopoSurface(job) && own ? TopoSubdivideVertexMask(ctx, job, v, [](uint, uint, float) {}) : 0u;
@@ -714,6 +726,19 @@ kernel void TopologyCountHalfedges(TOPOLOGY_ARGS) {
     ctx.WriteCounts(job, entry, uint3(added, side ? job.Steps : 0u, side ? 4u * job.Steps : 0u), 0u, provenance);
 }
 
+// Flag the source edges of listed primitive `q`.
+inline void TopoMarkListedEdges(TopoContext ctx, device const MeshTopologyJob &job, uint q) {
+    device const uint *list = ctx.Lists(job);
+    device const uint *rows = list + TopologyPrimitiveHeaderWords + list[1];
+    if (q >= rows[0]) return;
+    const uint cursor = rows[1u + TopologyPrimitiveRowWords * q];
+    const auto src = ctx.Src(job);
+    const uint n = list[cursor];
+    for (uint k = 0u; k < n; ++k) {
+        const uint h = list[cursor + 2u * k + 2u];
+        if (h != InvalidOffset) atomic_fetch_or_explicit(AtomicWord(&ctx.FlagHalfedges(job)[src.EdgeHalfedge(src.Edge(h))]), TopoListed, memory_order_relaxed);
+    }
+}
 kernel void TopologyCountFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_simdgroup]], uint simd_width [[threads_per_simdgroup]]) {
     TOPOLOGY_THREAD(f);
     if (job.Op == MeshTopologyOp::SplitConcaveFaces) {
@@ -724,7 +749,10 @@ kernel void TopologyCountFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_s
             return;
         }
     }
-    if (f > job.SrcFaceCount + 1u) return;
+    if (f > job.SrcFaceCount + 1u) {
+        if (job.Op == MeshTopologyOp::AddPrimitives && job.ListOffset != InvalidOffset) TopoMarkListedEdges(ctx, job, f - job.SrcFaceCount - 2u);
+        return;
+    }
     const uint entry = ctx.FaceEntry(job, f);
     if (f < job.SrcFaceCount) {
         uint provenance = 0u;
@@ -737,22 +765,11 @@ kernel void TopologyCountFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_s
     uint wire_corners=0u;
     if (f == job.SrcFaceCount && job.Op == MeshTopologyOp::AddPrimitives && job.ListOffset != InvalidOffset) {
         device const uint *list = ctx.Lists(job);
-        listed.x = list[0];
-        uint cursor = TopologyPrimitiveHeaderWords + list[1];
-        const uint primitives = list[cursor++];
-        for (uint i = 0u; i < primitives; ++i) {
-            const uint n=list[cursor++];
-            if (n==2u) wire_corners+=2u;
-            else { ++listed.y; listed.z+=n; }
-            for (uint k=0u;k<n;++k) {
-                const uint h=list[cursor+2u*k+1u];
-                if (h!=InvalidOffset) {
-                    const auto src=ctx.Src(job);
-                    ctx.FlagHalfedges(job)[src.EdgeHalfedge(src.Edge(h))] |= TopoListed;
-                }
-            }
-            cursor += 2u*n;
-        }
+        device const uint *rows = list + TopologyPrimitiveHeaderWords + list[1];
+        const uint primitives = rows[0];
+        device const uint *total = rows + 1u + TopologyPrimitiveRowWords * primitives;
+        listed = uint3(list[0], total[1], total[2]);
+        wire_corners = 2u * (primitives - total[1]);
     }
     ctx.WriteCounts(job, entry, listed, wire_corners);
 }
@@ -1092,17 +1109,22 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
         (ctx.FlagHalfedges(job)[h] & TopoSideFlip) != 0u || job.Op == MeshTopologyOp::Solidify;
     const uint a_out = vertex_offsets[a], b_out = vertex_offsets[b];
     const uint4 sources = flip ? uint4(h, prev, prev, h) : uint4(prev, h, h, prev);
+    // An inset rim quad joins the copies for this halfedge's region part.
+    uint a_top = a_out + job.Steps, b_top = b_out + job.Steps;
     if (job.Op == MeshTopologyOp::InsetRegion) {
+        a_top = a_out + TopoRegionCopy(ctx, job, a, prev);
+        b_top = b_out + TopoRegionCopy(ctx, job, b, h);
         const float3 n = TopoDirection(float3(ctx.SrcFaceNormals(job)[ctx.SrcFaceOf(job, h)]));
         const float3 inward = TopoDirection(cross(n, ctx.SrcPosition(job, b) - ctx.SrcPosition(job, a)));
-        *ctx.Inward(job, b_out + 1u, 0u) = packed_float3(inward);
-        *ctx.Inward(job, a_out + 1u, 1u) = packed_float3(inward);
+        *ctx.Inward(job, b_top, 0u) = packed_float3(inward);
+        *ctx.Inward(job, a_top, 1u) = packed_float3(inward);
     }
     // One quad per layer, from the layer below to the layer's copies, and only the last layer's top edge is selected.
     // Assign quads to the second output for extrusion sides or rims and the final top edge to the edge extrusion top.
     const uint bottom = 1u, top = 3u;
     for (uint layer = 1u; layer <= job.Steps; ++layer) {
-        const uint a_below = a_out + layer - 1u, b_below = b_out + layer - 1u, a_copy = a_out + layer, b_copy = b_out + layer;
+        const uint a_below = a_out + layer - 1u, b_below = b_out + layer - 1u;
+        const uint a_copy = layer == job.Steps ? a_top : a_out + layer, b_copy = layer == job.Steps ? b_top : b_out + layer;
         const uint4 loop = flip ? uint4(b_below, a_below, a_copy, b_copy) : uint4(a_below, b_below, b_copy, a_copy);
         const uint quad = base + 4u * (layer - 1u);
         for (uint k = 0u; k < 4u; ++k) ctx.WriteCorner(job, quad + k, loop[k], sources[k], sources[k], 0.f, k == bottom || k == top ? h : InvalidOffset, k == top && layer == job.Steps, uint(k == top && layer == job.Steps));
@@ -1110,6 +1132,68 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
     }
 }
 
+// Emit listed element `q`: the primitives, then the grid's inner vertices.
+inline void TopoEmitListed(TopoContext ctx, device const MeshTopologyJob &job, uint q) {
+    device const uint *list = ctx.Lists(job);
+    // Inherit new vertex attributes only from the listed source vertex.
+    const uint listed = list[0];
+    const uint attribute_source = list[3];
+    const uint span=list[2],boundary=list[1],rows=boundary/2u-span;
+    device const uint *row = list + TopologyPrimitiveHeaderWords + boundary;
+    const uint primitives = row[0];
+    if (!primitives || q >= primitives + listed) return;
+    const uint entry = ctx.FaceEntry(job, job.SrcFaceCount);
+    device const uint *vertex_offsets = ctx.Counts(job, TopoCountVertices);
+    const uint new_vertices = vertex_offsets[entry];
+    const uint4 grid_vertices=listed ? uint4(list[TopologyPrimitiveHeaderWords],list[TopologyPrimitiveHeaderWords+span],
+        list[TopologyPrimitiveHeaderWords+boundary/2u],list[TopologyPrimitiveHeaderWords+boundary/2u+span]) : uint4(attribute_source);
+    if (q >= primitives) {
+        const uint i = q - primitives;
+        const uint x=i%(span-1u)+1u,y=i/(span-1u)+1u;
+        const float u=float(x)/float(span),v=float(y)/float(rows);
+        const auto rail=[&](uint k) { return ctx.SrcPosition(job,list[TopologyPrimitiveHeaderWords+k%boundary]); };
+        const float3 p=rail(x)*(1.f-v)+rail(2u*span+rows-x)*v+rail(span+y)*u+rail(boundary-y)*(1.f-u)-
+            (rail(0u)*((1.f-u)*(1.f-v))+rail(span)*(u*(1.f-v))+rail(2u*span+rows)*((1.f-u)*v)+rail(span+rows)*(u*v));
+        ctx.WriteVertexMap4(job,new_vertices+i,grid_vertices,u,v);
+        const float3 base=mix(mix(ctx.SrcPosition(job,grid_vertices.x),ctx.SrcPosition(job,grid_vertices.y),u),
+            mix(ctx.SrcPosition(job,grid_vertices.w),ctx.SrcPosition(job,grid_vertices.z),u),v);
+        *ctx.Inward(job, new_vertices + i, 0u) = packed_float3(p-base);
+        ctx.SelectDstVertex(job, new_vertices + i);
+        return;
+    }
+    row += 1u + TopologyPrimitiveRowWords * q;
+    const uint cursor = row[0] + 1u, length = list[row[0]];
+    if (length==2u) {
+        const auto out=[&](uint v) { return v<job.SrcVertexCount ? vertex_offsets[v] : new_vertices+v-job.SrcVertexCount; };
+        TopoEmitLine(ctx,job,ctx.WireCornerOffset(job,entry)+2u*(q-row[1]),out(list[cursor]),out(list[cursor+2u]),InvalidOffset,InvalidOffset,InvalidOffset,true);
+        return;
+    }
+    const uint fd = ctx.Counts(job, TopoCountFaces)[entry] + row[1], base = ctx.Counts(job, TopoCountCorners)[entry] + row[2];
+    uint4 grid_corners=uint4(InvalidOffset);
+    if (listed) for (uint k=0u;k<4u;++k) grid_corners[k]=ctx.SrcAnyCornerAt(job,grid_vertices[k]);
+    uint any = job.SrcFaceCount ? ctx.SrcAnyCornerAt(job, attribute_source) : InvalidOffset;
+    uint source_face = job.SrcFaceCount ? ctx.SrcFaceOf(job, any) : InvalidOffset;
+    for (uint k = 0u; k < length; ++k) {
+        if (list[cursor + 2u*k] < job.SrcVertexCount) {
+            any = ctx.SrcAnyCornerAt(job, list[cursor + 2u*k]);
+            if (job.SrcFaceCount) {
+                const uint incident = ctx.SrcFaceOf(job, any);
+                if (incident != InvalidOffset) source_face = incident;
+            }
+            break;
+        }
+    }
+    for (uint k = 0u; k < length; ++k) {
+        const uint v = list[cursor + 2u*k];
+        const uint source_corner = v < job.SrcVertexCount ? ctx.SrcAnyCornerAt(job, v) : any;
+        if (v<job.SrcVertexCount) ctx.WriteCorner(job,base+k,vertex_offsets[v],source_corner,source_corner,0.f,list[cursor+2u*k+1u],true);
+        else {
+            const uint i=v-job.SrcVertexCount,x=i%(span-1u)+1u,y=i/(span-1u)+1u;
+            ctx.WriteCorner4(job,base+k,new_vertices+i,grid_corners,float(x)/float(span),float(y)/float(rows),list[cursor+2u*k+1u],true);
+        }
+    }
+    TopoEmitFace(ctx, job, fd, base, length, source_face, true, 1u);
+}
 kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_simdgroup]], uint simd_width [[threads_per_simdgroup]]) {
     TOPOLOGY_THREAD(f);
     if (job.Op == MeshTopologyOp::Triangulate) {
@@ -1133,21 +1217,23 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         });
         if (split) return;
     }
-    if (f > job.SrcFaceCount) return;
+    if (f >= job.SrcFaceCount) {
+        if (f > job.SrcFaceCount + 1u && job.Op == MeshTopologyOp::AddPrimitives && job.ListOffset != InvalidOffset) TopoEmitListed(ctx, job, f - job.SrcFaceCount - 2u);
+        return;
+    }
     const uint entry = ctx.FaceEntry(job, f);
     if (ctx.Span(job, TopoCountFaces, entry) == 0u &&
         ctx.Span(job, TopoCountWireCorners, entry) == 0u) return;
     uint fd = ctx.Counts(job, TopoCountFaces)[entry];
     uint base = ctx.Counts(job, TopoCountCorners)[entry];
     const uint new_vertices = ctx.Counts(job, TopoCountVertices)[entry];
-    const bool list_entry = f == job.SrcFaceCount;
-    const uint2 range = list_entry ? uint2(0u, 0u) : ctx.SrcFaceRange(job, f);
+    const uint2 range = ctx.SrcFaceRange(job, f);
     const uint n = range.y - range.x;
-    const bool selected = !list_entry && ctx.SrcSelectedFace(job, f);
+    const bool selected = ctx.SrcSelectedFace(job, f);
     device const uint *vertex_offsets = ctx.Counts(job, TopoCountVertices);
     const auto src_corners = ctx.SrcCorners(job);
     device const uint *targets = ctx.VertexTargets(job);
-    if (TopologyIsMerge(job.Op) && !list_entry) {
+    if (TopologyIsMerge(job.Op)) {
         TopoEmitWeld(ctx,job,f,fd,base);
         return;
     }
@@ -1163,7 +1249,7 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         TopoEmitFace(ctx, job, fd++, base, n, f, select, marks);
         base += n;
     };
-    if (job.Op == MeshTopologyOp::ExtrudeRegion && !list_entry) {
+    if (job.Op == MeshTopologyOp::ExtrudeRegion) {
         if (!selected || !ctx.DelOrig(job)) {
             source_loop(0u, selected, false, false, 0u);
         }
@@ -1270,69 +1356,6 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         job.Op == MeshTopologyOp::AddPrimitives ||
         TopologyIsDissolve(job.Op) || TopologyIsMerge(job.Op);
     const bool own_selected = individual || duplicated ? false : (job.Op == MeshTopologyOp::KeepSelectedFaces || selected) && job.Op != MeshTopologyOp::ExtrudeEdges;
-    if (f == job.SrcFaceCount) {
-        if (job.Op != MeshTopologyOp::AddPrimitives || job.ListOffset == InvalidOffset) return;
-        device const uint *list = ctx.Lists(job);
-        // Inherit new vertex attributes only from the listed source vertex.
-        const uint listed = list[0];
-        const uint attribute_source = list[3];
-        const uint span=list[2],boundary=list[1],rows=boundary/2u-span;
-        const uint4 grid_vertices=listed ? uint4(list[TopologyPrimitiveHeaderWords],list[TopologyPrimitiveHeaderWords+span],
-            list[TopologyPrimitiveHeaderWords+boundary/2u],list[TopologyPrimitiveHeaderWords+boundary/2u+span]) : uint4(attribute_source);
-        uint4 grid_corners=uint4(InvalidOffset);
-        if (listed) for (uint k=0u;k<4u;++k) grid_corners[k]=ctx.SrcAnyCornerAt(job,grid_vertices[k]);
-        for (uint i = 0u; i < listed; ++i) {
-            const uint x=i%(span-1u)+1u,y=i/(span-1u)+1u;
-            const float u=float(x)/float(span),v=float(y)/float(rows);
-            const auto rail=[&](uint k) { return ctx.SrcPosition(job,list[TopologyPrimitiveHeaderWords+k%boundary]); };
-            const float3 p=rail(x)*(1.f-v)+rail(2u*span+rows-x)*v+rail(span+y)*u+rail(boundary-y)*(1.f-u)-
-                (rail(0u)*((1.f-u)*(1.f-v))+rail(span)*(u*(1.f-v))+rail(2u*span+rows)*((1.f-u)*v)+rail(span+rows)*(u*v));
-            ctx.WriteVertexMap4(job,new_vertices+i,grid_vertices,u,v);
-            const float3 base=mix(mix(ctx.SrcPosition(job,grid_vertices.x),ctx.SrcPosition(job,grid_vertices.y),u),
-                mix(ctx.SrcPosition(job,grid_vertices.w),ctx.SrcPosition(job,grid_vertices.z),u),v);
-            *ctx.Inward(job, new_vertices + i, 0u) = packed_float3(p-base);
-            ctx.SelectDstVertex(job, new_vertices + i);
-        }
-        uint cursor = TopologyPrimitiveHeaderWords + boundary;
-        const uint faces = list[cursor++];
-        uint wire_base=ctx.WireCornerOffset(job,ctx.FaceEntry(job,f));
-        for (uint i = 0u; i < faces; ++i) {
-            const uint length = list[cursor++];
-            if (length==2u) {
-                const uint a=list[cursor], b=list[cursor+2u];
-                TopoEmitLine(ctx,job,wire_base,a<job.SrcVertexCount ? vertex_offsets[a] : new_vertices+a-job.SrcVertexCount,
-                    b<job.SrcVertexCount ? vertex_offsets[b] : new_vertices+b-job.SrcVertexCount,InvalidOffset,InvalidOffset,InvalidOffset,true);
-                wire_base+=2u; cursor+=4u;
-                continue;
-            }
-            uint any = job.SrcFaceCount ? ctx.SrcAnyCornerAt(job, attribute_source) : InvalidOffset;
-            uint source_face = job.SrcFaceCount ? ctx.SrcFaceOf(job, any) : InvalidOffset;
-            for (uint k = 0u; k < length; ++k) {
-                if (list[cursor + 2u*k] < job.SrcVertexCount) {
-                    any = ctx.SrcAnyCornerAt(job, list[cursor + 2u*k]);
-                    if (job.SrcFaceCount) {
-                        const uint incident = ctx.SrcFaceOf(job, any);
-                        if (incident != InvalidOffset) source_face = incident;
-                    }
-                    break;
-                }
-            }
-            for (uint k = 0u; k < length; ++k) {
-                const uint v = list[cursor + 2u*k];
-                const uint source_corner = v < job.SrcVertexCount ? ctx.SrcAnyCornerAt(job, v) : any;
-                if (v<job.SrcVertexCount) ctx.WriteCorner(job,base+k,vertex_offsets[v],source_corner,source_corner,0.f,list[cursor+2u*k+1u],true);
-                else {
-                    const uint i=v-job.SrcVertexCount,x=i%(span-1u)+1u,y=i/(span-1u)+1u;
-                    ctx.WriteCorner4(job,base+k,new_vertices+i,grid_corners,float(x)/float(span),float(y)/float(rows),list[cursor+2u*k+1u],true);
-                }
-            }
-            TopoEmitFace(ctx, job, fd, base, length, source_face, true, 1u);
-            ++fd;
-            base += length;
-            cursor += 2u*length;
-        }
-        return;
-    }
     if (individual) {
         for (uint k = 0u; k < n; ++k) {
             const uint h = range.x + k;
@@ -1372,7 +1395,7 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         const uint m = targets[v];
         if (m == previous) continue;
         previous = m;
-        const uint v_out = vertex_offsets[m] + (TopoFaceUsesCopy(ctx, job, selected, v) ? job.Steps : 0u);
+        const uint v_out = vertex_offsets[m] + (TopoFaceUsesCopy(ctx, job, selected, v) ? TopoRegionCopy(ctx, job, v, h) : 0u);
         const bool listed_edge=job.Op==MeshTopologyOp::AddPrimitives && (ctx.FlagHalfedges(job)[h]&TopoListed);
         ctx.WriteCorner(job, base + emitted++, v_out, h, h, 0.f, h, listed_edge || ((edges_from_source || own_selected) && ctx.SrcSelectedEdge(job, ctx.SrcEdge(job, h))));
     }

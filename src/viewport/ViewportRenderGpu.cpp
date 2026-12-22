@@ -1742,7 +1742,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             const std::array colors{mtl::LoadColor(*targets.Screen->SceneColorImage)};
             const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
             set_transparency_tiles(pass.get());
-            encoder = encode::BeginScenePass(chain, pass.get(), "TransparentPass", {{MTL::StageDispatch, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
+            // Load scene color after the scene pass writes it, which the shadow filter does not wait for when lighting is sampled.
+            encoder = encode::BeginScenePass(chain, pass.get(), "TransparentPass", {{MTL::StageDispatch, MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
             draw_transparent();
         }
     }

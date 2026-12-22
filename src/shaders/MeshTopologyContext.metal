@@ -24,7 +24,9 @@ constant uint TopoOnBoundary = 16u; // A vertex on a selected face's open edge
 constant uint TopoDissolvable = 32u; // A vertex a dissolve may drop once two edges remain at it
 constant uint TopoListed = 64u;
 constant uint TopoLimitedQueued = 256u;
+constant uint TopoRegionMeets = 512u; // A vertex where several inset region parts meet, with one copy per part
 constant uint TopoLabelsConverged = 4u;
+constant uint TopoRegionsRestored = 8u; // State bit: a dissolved region got its edges back
 constant uint TopoSurfaceVertex = 128u; // A dissolve source vertex with at least one face user
 constant uint TopoDissolved = 4u;
 constant uint TopoWireRemoved = 8u; // A loose edge attached to a dissolved surface vertex
@@ -477,25 +479,39 @@ inline uint TopoNextBoundary(TopoContext ctx, device const MeshTopologyJob &job,
     return n;
 }
 
+// Whether another part of the dissolved region `root` meets the end of its border halfedge `h` at that vertex alone.
+// An edge that remains inside the region is no border.
+inline bool TopoRegionPinched(TopoContext ctx, device const MeshTopologyJob &job, uint root, uint h) {
+    const auto inside = [&](uint f) { return f != InvalidOffset && ctx.FaceLabels(job)[f] == root; };
+    if (inside(ctx.SrcFaceOf(job, ctx.SrcOpposite(job, h)))) return false;
+    for (const auto item : ctx.Src(job).Fan(ctx.SrcVertexDomain(job).Handle(ctx.SrcCorners(job)[h]))) {
+        if (item.x != h && item.y != InvalidOffset && inside(ctx.SrcFaceDomain(job).Index(item.y)) &&
+            !inside(ctx.SrcFaceOf(job, ctx.SrcOpposite(job, item.x)))) return true;
+    }
+    return false;
+}
+
 // Walks a region's boundary from its start halfedge and counts the corners that remain, emitting them when `base` is valid.
-// Returns zero when the walk does not close in the region's boundary count.
+// Returns zero when one loop cannot represent the region: it has several boundaries, is pinched, or would keep a vertex twice in a row.
 inline uint TopoWalkRegion(TopoContext ctx, device const MeshTopologyJob &job, uint root, uint fd, uint base) {
     const uint start = ctx.RegionStart(job)[root];
     const uint boundary = ctx.RegionBoundary(job)[root];
     if (start == InvalidOffset || boundary == 0u) return 0u;
     const auto corners = ctx.SrcCorners(job);
     device const uint *vertex_offsets = ctx.Counts(job, TopoCountVertices);
-    uint h = start, steps = 0u, kept = 0u;
+    uint h = start, steps = 0u, kept = 0u, first = InvalidOffset, previous = InvalidOffset;
     do {
         if (++steps > boundary) return 0u;
         const uint v = corners[h];
         if (!TopoVertexRemoved(ctx, job, v)) {
             if (base != InvalidOffset) ctx.WriteCorner(job, base + kept, vertex_offsets[v], h, h, 0.f, h, ctx.SrcSelectedEdge(job, ctx.SrcEdge(job, h)));
-            ++kept;
+            if (v == previous) return 0u;
+            if (kept++ == 0u) first = v;
+            previous = v;
         }
         h = TopoNextBoundary(ctx, job, h);
     } while (h != start);
-    return steps == boundary ? kept : 0u;
+    return steps == boundary && first != previous ? kept : 0u;
 }
 
 // Whether a dissolve emits a source face's own loop, which happens when its region root's walk failed.
@@ -596,6 +612,34 @@ inline bool TopoFaceUsesCopy(TopoContext ctx, device const MeshTopologyJob &job,
     if (!face_selected) return false;
     if (job.Op != MeshTopologyOp::SplitGeometry && !TopoRegionMoves(ctx, job)) return false;
     return TopoVertexCopies(ctx, job, v) != 0u;
+}
+
+// A rim halfedge belongs to the only selected face on its edge.
+inline bool TopoRimHalfedge(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
+    return ctx.SrcSelectedFace(job, ctx.SrcFaceOf(job, h)) && (ctx.FlagHalfedges(job)[h] & TopoSide) != 0u;
+}
+// One per inset region part meeting at `v`
+inline uint TopoRimEntries(TopoContext ctx, device const MeshTopologyJob &job, uint v) {
+    uint entries = 0u;
+    for (const auto item : ctx.Src(job).Fan(ctx.SrcVertexDomain(job).Handle(v))) entries += uint(item.y != InvalidOffset && TopoRimHalfedge(ctx, job, item.x));
+    return entries;
+}
+// Return the offset from v's own output to the copy used by the selected face of corner `h` at `v`.
+// Copies follow the fan order of v's entering rim halfedges, and a part with no rim halfedge at `v` uses `v` itself.
+inline uint TopoRegionCopy(TopoContext ctx, device const MeshTopologyJob &job, uint v, uint h) {
+    if (!(ctx.FlagVertices(job)[v] & TopoRegionMeets)) return job.Steps;
+    const ConnectivityFan fan = ctx.Src(job).Fan(ctx.SrcVertexDomain(job).Handle(v));
+    uint rim = h;
+    for (uint step = 0u; !TopoRimHalfedge(ctx, job, rim); ++step) {
+        if (step == fan.Count) return 0u;
+        rim = ctx.SrcPrev(job, ctx.SrcOpposite(job, rim));
+    }
+    uint copy = 1u;
+    for (const auto item : fan) {
+        if (item.x == rim) return copy;
+        copy += uint(item.y != InvalidOffset && TopoRimHalfedge(ctx, job, item.x));
+    }
+    return 0u;
 }
 
 inline bool TopoHalfedgeMakesSide(TopoContext ctx, device const MeshTopologyJob &job, uint h) {

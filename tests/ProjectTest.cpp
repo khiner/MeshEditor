@@ -3,6 +3,7 @@
 #include "RunSuites.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
+#include "armature/Armature.h"
 #include "gltf/GltfScene.h"
 #include "graph/GeometryCache.h"
 #include "image/ImageEncode.h"
@@ -538,6 +539,31 @@ void ArmatureAuthoring(Fixture &f) {
     expect(r.get<const TimelinePlayback>(state::Document).CurrentFrame == 9);
     f.Do(action::view::SetInteractionMode{InteractionMode::Object});
     expect(keys() == std::vector{4., 9., 15.});
+}
+
+// Grow the chain after deleting a bone, so its bone entities reuse the deleted slots and sort before their parents'.
+void BoneDuplicate(Fixture &f) {
+    auto &r = f.R;
+    const auto armature = f.Add(action::object::AddArmature{std::make_unique<ObjectCreateInfo>()});
+    const auto bone_entities = [&] { return r.get<const ArmatureObject>(armature).BoneEntities; };
+    f.Do(action::view::SetInteractionMode{InteractionMode::Edit});
+    f.Do(action::bone::Add{});
+    f.Do(action::bone::Add{});
+    f.Do(action::selection::SelectBone{bone_entities()[0]});
+    f.Do(action::bone::DeleteSelected{});
+    f.Do(action::selection::SelectBone{bone_entities()[0]});
+    for (uint32_t i = 0; i < 2u; ++i) f.Do(action::bone::Extrude{});
+    const auto chain = bone_entities();
+    f.Do(action::selection::SelectBone{chain[0], BoneSel::Body});
+    for (const auto bone : {chain[1], chain[2]}) f.Do(action::selection::ExtendBoneActive{bone, BoneSel::Body, true});
+    f.Do(action::bone::DuplicateSelected{});
+    const auto &bones = r.get<const Armature>(r.get<const ArmatureObject>(armature).Entity).Bones;
+    expect(bones.size() == 6u);
+    for (uint32_t i = 0; i < bones.size(); ++i) expect(bones[i].ParentIndex == InvalidBoneIndex || bones[i].ParentIndex < i);
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const auto copy = std::ranges::find(bones, bones[i].Name + ".001", &ArmatureBone::Name);
+        expect(copy != bones.end() && copy->RestWorld == bones[i].RestWorld);
+    }
 }
 
 // Reports remain unread until the next committed action.
@@ -1613,6 +1639,7 @@ def Xform "Group" {
     Scenario(f, other, "duplicate draws as its source", DuplicateDrawsAsItsSource);
     Scenario(f, other, "incremental layout", IncrementalLayout);
     Scenario(f, other, "armature authoring", ArmatureAuthoring);
+    Scenario(f, other, "bone duplicate", BoneDuplicate);
 }
 } // namespace
 

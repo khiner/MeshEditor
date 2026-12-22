@@ -18,6 +18,13 @@ struct SimplifyAt {
         return Elected((Pass.Parameter & SimplifyLastParity) != 0u) == 0u && counts[0] && counts[1] > Job.Budget;
     }
 };
+constant uint SimplifyLoopHeld = 4u;
+constant uint SimplifyRingHeld = 24u;
+// A face's corner run. Its first vertices are held, so a small face is walked without further reads.
+struct SimplifyLoop {
+    uint First, Count;
+    uint Held[SimplifyLoopHeld];
+};
 struct SimplifyMesh {
     device const BindlessSet &B;
     device SimplifyJob &Job;
@@ -40,20 +47,43 @@ struct SimplifyMesh {
     bool Selected(uint v) const { return MaskBit(BindlessBuffer(uint, B, SelectedBits.Slot) + SelectedBits.Offset, v); }
     uint Flags(uint v) const { return Words(FlagRun)[v]; }
     bool Adjacent(uint v, uint n) const { return Conn.FaceSides(v, n) != 0u; }
+    SimplifyLoop Loop(uint f) const {
+        const uint2 range = Conn.FaceHalfedges(f);
+        SimplifyLoop loop;
+        loop.First = range.x;
+        loop.Count = range.y - range.x;
+        for (uint k = 0u; k < min(loop.Count, SimplifyLoopHeld); ++k) loop.Held[k] = Conn.VertexOf(range.x + k);
+        return loop;
+    }
+    uint VertexAt(const thread SimplifyLoop &loop, uint k) const { return k < SimplifyLoopHeld ? loop.Held[k] : Conn.VertexOf(loop.First + k); }
+    bool Has(const thread SimplifyLoop &loop, uint v) const {
+        for (uint k = 0u; k < loop.Count; ++k) {
+            if (VertexAt(loop, k) == v) return true;
+        }
+        return false;
+    }
+    // The vertices after and before the item's corner.
+    uint2 Beside(uint2 item) const {
+        const uint2 range = Conn.FaceHalfedges(item.y);
+        return uint2(Conn.VertexOf(item.x + 1u < range.y ? item.x + 1u : range.x), Conn.VertexOf(item.x == range.x ? range.y - 1u : item.x - 1u));
+    }
     template<typename Visit> void ForAffected(uint a, uint b, Visit visit) const {
         for (const auto item : Conn.Fan(a)) {
-            if (item.y != InvalidOffset) visit(item.y);
+            if (item.y == InvalidOffset) continue;
+            const SimplifyLoop loop = Loop(item.y);
+            visit(item.y, loop);
         }
         for (const auto item : Conn.Fan(b)) {
-            if (item.y != InvalidOffset && !Conn.FaceHas(item.y, a)) visit(item.y);
+            if (item.y == InvalidOffset) continue;
+            const SimplifyLoop loop = Loop(item.y);
+            if (!Has(loop, a)) visit(item.y, loop);
         }
     }
     // Visit the merged loop without consecutive duplicates or a repeated first vertex at the end.
-    template<typename Visit> uint Replaced(uint f, uint a, uint b, Visit visit) const {
-        const uint2 range = Conn.FaceHalfedges(f);
+    template<typename Visit> uint Replaced(const thread SimplifyLoop &loop, uint a, uint b, Visit visit) const {
         uint count = 0u, first = InvalidOffset, last = InvalidOffset;
-        for (uint h = range.x; h < range.y; ++h) {
-            uint v = Conn.VertexOf(h);
+        for (uint i = 0u; i < loop.Count; ++i) {
+            uint v = VertexAt(loop, i);
             if (v == b) v = a;
             if (count && v == last) continue;
             if (first == InvalidOffset) first = v;
@@ -63,8 +93,8 @@ struct SimplifyMesh {
         if (count > 1u && first == last) --count;
         uint k = 0u;
         last = InvalidOffset;
-        for (uint h = range.x; h < range.y && k < count; ++h) {
-            uint v = Conn.VertexOf(h);
+        for (uint i = 0u; i < loop.Count && k < count; ++i) {
+            uint v = VertexAt(loop, i);
             if (v == b) v = a;
             if (k && v == last) continue;
             last = v;
@@ -72,26 +102,27 @@ struct SimplifyMesh {
         }
         return count;
     }
-    uint ReplacedAt(uint f, uint a, uint b, uint at) const {
+    // The loop once `b` joins `a`, read through MergedAt.
+    SimplifyLoop Merged(const thread SimplifyLoop &loop, uint a, uint b) const {
+        SimplifyLoop merged;
+        merged.Count = Replaced(loop, a, b, [&](uint k, uint v) { if (k < SimplifyLoopHeld) merged.Held[k] = v; });
+        return merged;
+    }
+    uint MergedAt(const thread SimplifyLoop &merged, const thread SimplifyLoop &loop, uint a, uint b, uint at) const {
+        if (at < SimplifyLoopHeld) return merged.Held[at];
         uint found = InvalidOffset;
-        Replaced(f, a, b, [&](uint k, uint v) { if (k == at) found = v; });
+        Replaced(loop, a, b, [&](uint k, uint v) { if (k == at) found = v; });
         return found;
     }
-    // The area vector of a loop, with `a` at `position` once `b` joins it, when `replaced`.
-    float3 Normal(uint f, uint a, uint b, bool replaced, float3 position) const {
+    // The area vector of `count` vertices, with `a` at `position` when `moved`.
+    template<typename At> float3 Area(uint count, At at, uint a, bool moved, float3 position) const {
         float3 n = float3(0.f), origin = float3(0.f), previous = float3(0.f);
-        uint count = 0u;
-        const auto accumulate = [&](uint k, uint v) {
-            const float3 p = replaced && v == a ? position : Position(v);
+        for (uint k = 0u; k < count; ++k) {
+            const uint v = at(k);
+            const float3 p = moved && v == a ? position : Position(v);
             if (k == 0u) origin = p;
             else if (k >= 2u) n += cross(previous - origin, p - origin);
             previous = p;
-            ++count;
-        };
-        if (replaced) Replaced(f, a, b, accumulate);
-        else {
-            const uint2 range = Conn.FaceHalfedges(f);
-            for (uint h = range.x; h < range.y; ++h) accumulate(h - range.x, Conn.VertexOf(h));
         }
         return n;
     }
@@ -177,60 +208,69 @@ kernel void SimplifyFaceTriangles(JOB_TABLE_ARGS(SimplifyPass)) {
 
 // Whether collapsing `b` onto `a` at `position` keeps the faces around them simple, unflipped and distinct.
 inline bool SimplifyValid(SimplifyMesh m, uint a, uint b, float3 position) {
-    uint users = 0u;
-    for (const auto item : m.Conn.Fan(a)) {
-        const uint f = item.y;
-        if (f == InvalidOffset || !m.Conn.FaceHas(f, b)) continue;
-        const uint2 range = m.Conn.FaceHalfedges(f);
-        for (uint h = range.x; h < range.y; ++h) {
-            const uint v = m.Conn.VertexOf(h), n = m.Conn.VertexOf(m.Conn.Next(h, f));
-            if ((v == a && n == b) || (v == b && n == a)) ++users;
-        }
-    }
-    if (users < 1u || users > 2u) return false;
+    // The third vertices of the triangles on the edge, and the first vertices beside a
+    uint users = 0u, triangles = 0u, around = 0u, opposite[2] = {InvalidOffset, InvalidOffset}, ring[SimplifyRingHeld];
     for (const auto item : m.Conn.Fan(a)) {
         if (item.y == InvalidOffset) continue;
-        const uint neighbors[2] = {m.Conn.VertexOf(m.Conn.Next(item.x, item.y)), m.Conn.From(item.x)};
-        for (uint side = 0u; side < 2u; ++side) {
-            const uint c = neighbors[side];
-            if (c == a || c == b || !m.Adjacent(b, c)) continue;
-            bool opposite = false;
-            for (const auto shared : m.Conn.Fan(a)) {
-                const uint f = shared.y;
-                if (f == InvalidOffset) continue;
-                opposite = opposite || (m.Conn.Valence(f) == 3u && m.Conn.FaceHas(f, b) && m.Conn.FaceHas(f, c));
-            }
-            if (!opposite) return false;
+        const uint2 beside = m.Beside(item);
+        for (uint side = 0u; side < 2u; ++side, ++around) {
+            if (around < SimplifyRingHeld) ring[around] = beside[side];
         }
+        const SimplifyLoop loop = m.Loop(item.y);
+        if (!m.Has(loop, b)) continue;
+        uint third = InvalidOffset;
+        for (uint k = 0u; k < loop.Count; ++k) {
+            const uint v = m.VertexAt(loop, k), n = m.VertexAt(loop, k + 1u < loop.Count ? k + 1u : 0u);
+            if ((v == a && n == b) || (v == b && n == a)) ++users;
+            if (v != a && v != b) third = v;
+        }
+        if (loop.Count == 3u && third != InvalidOffset && triangles < 2u) opposite[triangles++] = third;
     }
+    if (users < 1u || users > 2u) return false;
     const bool boundary_a = (m.Flags(a) & SimplifyBoundary) != 0u, boundary_b = (m.Flags(b) & SimplifyBoundary) != 0u;
     if (boundary_a != boundary_b || (boundary_a && users != 1u)) return false;
+    // A vertex beside both ends must be the third vertex of a triangle on the edge.
+    for (const auto item : m.Conn.Fan(b)) {
+        if (item.y == InvalidOffset) continue;
+        const uint2 beside = m.Beside(item);
+        for (uint side = 0u; side < 2u; ++side) {
+            const uint c = beside[side];
+            if (c == a || c == b || c == opposite[0] || c == opposite[1]) continue;
+            bool shared = around > SimplifyRingHeld && m.Adjacent(a, c);
+            for (uint i = 0u; i < min(around, SimplifyRingHeld); ++i) shared = shared || ring[i] == c;
+            if (shared) return false;
+        }
+    }
     uint kept = 0u;
     bool valid = true;
-    m.ForAffected(a, b, [&](uint f) {
+    m.ForAffected(a, b, [&](uint f, const thread SimplifyLoop &loop) {
         if (!valid) return;
-        const uint count = m.Replaced(f, a, b, [](uint, uint) {});
+        const SimplifyLoop merged = m.Merged(loop, a, b);
+        const uint count = merged.Count;
         if (count < 3u) return;
-        const float3 before = m.Normal(f, a, b, false, position), after = m.Normal(f, a, b, true, position);
+        const auto at = [&](uint k) { return m.MergedAt(merged, loop, a, b, k); };
+        const float3 before = m.Area(loop.Count, [&](uint k) { return m.VertexAt(loop, k); }, a, false, position), after = m.Area(count, at, a, true, position);
         if (!(dot(before, after) > 1e-6f * length(before) * length(after)) || !(length(after) > 1e-8f * length(before))) {
             valid = false;
             return;
         }
         for (uint i = 0u; i < count && valid; ++i) {
-            const uint v = m.ReplacedAt(f, a, b, i);
-            for (uint j = i + 1u; j < count; ++j) valid = valid && m.ReplacedAt(f, a, b, j) != v;
+            const uint v = at(i);
+            for (uint j = i + 1u; j < count; ++j) valid = valid && at(j) != v;
         }
-        uint x = InvalidOffset;
-        m.Replaced(f, a, b, [&](uint, uint v) { if (x == InvalidOffset && v != a) x = v; });
-        for (const auto item : m.Conn.Fan(x)) {
+        for (const auto item : m.Conn.Fan(at(0u) == a ? at(1u) : at(0u))) {
             const uint g = item.y;
-            if (!valid || g == InvalidOffset || g <= f || !(m.Conn.FaceHas(g, a) || m.Conn.FaceHas(g, b)) || m.Replaced(g, a, b, [](uint, uint) {}) != count) continue;
+            if (!valid || g == InvalidOffset || g <= f) continue;
+            const SimplifyLoop other = m.Loop(g);
+            if (!(m.Has(other, a) || m.Has(other, b))) continue;
+            const SimplifyLoop other_merged = m.Merged(other, a, b);
+            if (other_merged.Count != count) continue;
             bool same = true;
             for (uint i = 0u; i < count && same; ++i) {
-                const uint v = m.ReplacedAt(f, a, b, i);
-                bool held = false;
-                for (uint j = 0u; j < count; ++j) held = held || m.ReplacedAt(g, a, b, j) == v;
-                same = held;
+                const uint v = at(i);
+                bool found = false;
+                for (uint j = 0u; j < count; ++j) found = found || m.MergedAt(other_merged, other, a, b, j) == v;
+                same = found;
             }
             if (same) valid = false;
         }
@@ -260,9 +300,9 @@ kernel void SimplifyCandidates(JOB_TABLE_ARGS(SimplifyPass)) {
     const float cost = q.Cost(p);
     if (!(cost < m.Job.MaxCost) || !SimplifyValid(m, a, c, p)) return;
     uint reduction = 0u;
-    m.ForAffected(a, c, [&](uint f) {
-        const uint n = m.Conn.Valence(f), count = m.Replaced(f, a, c, [](uint, uint) {});
-        reduction += (n - 2u) - (count >= 3u ? count - 2u : 0u);
+    m.ForAffected(a, c, [&](uint, const thread SimplifyLoop &loop) {
+        const uint count = m.Merged(loop, a, c).Count;
+        reduction += (loop.Count - 2u) - (count >= 3u ? count - 2u : 0u);
     });
     errors[e] = cost;
     device float *positions = m.Floats(m.Job.Positions) + 3u * e;

@@ -190,17 +190,16 @@ void Apply(state::Registry &r, const Action &action) {
                 };
                 std::unordered_map<BoneId, BoneId> orig_to_new;
                 std::vector<std::pair<state::Entity, BoneId>> duplicated; // {original entity, new bone id}
-                for (const auto e : r.view<BoneSelection, BoneIndex>()) {
-                    if (r.get<SubElementOf>(e).Parent != arm_obj_entity) continue;
-                    const auto &bone = armature.Bones[r.get<BoneIndex>(e).Index];
-                    const auto parent = bone.ParentBoneId == InvalidBoneId ? std::optional<BoneId>{} : std::optional{bone.ParentBoneId};
-                    const auto new_id = armature.AddBone(unique_name(bone.Name), parent, bone.RestLocal);
+                // Bones follow their parents, so a parent is copied first.
+                const auto &bone_entities = r.get<const ArmatureObject>(arm_obj_entity).BoneEntities;
+                for (uint32_t i = 0, count = armature.Bones.size(); i < count; ++i) {
+                    const auto e = bone_entities[i];
+                    if (!r.all_of<BoneSelection>(e)) continue;
+                    const auto bone = armature.Bones[i]; // Copy because AddBone grows Bones
+                    const auto copied_parent = orig_to_new.find(bone.ParentBoneId);
+                    const auto new_id = armature.AddBone(unique_name(bone.Name), copied_parent != orig_to_new.end() ? copied_parent->second : bone.ParentBoneId, bone.RestLocal);
                     orig_to_new[bone.Id] = new_id;
                     duplicated.emplace_back(e, new_id);
-                }
-                for (const auto &dup : duplicated) {
-                    auto &nb = armature.Bones[*armature.FindBoneIndex(dup.second)];
-                    if (const auto it = orig_to_new.find(nb.ParentBoneId); it != orig_to_new.end()) nb.ParentBoneId = it->second;
                 }
                 if (duplicated.empty()) return;
 

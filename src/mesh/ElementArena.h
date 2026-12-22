@@ -482,8 +482,19 @@ private:
         if (first != InvalidOffset) visit(first, BlockSize - first);
     }
     static uint32_t LongestFreeRun(const LiveMask &live) {
-        uint32_t longest = 0u;
-        ForEachFreeRun(live, [&](uint32_t, uint32_t count) { longest = std::max(longest, count); return false; });
+        const auto slots = Prefix(BlockSize);
+        uint32_t longest = 0u, run = 0u; // `run` free slots end where the word starts.
+        for (uint32_t w = 0; w < BlockWords; ++w) {
+            const auto free = ~live[w] & slots[w];
+            run += uint32_t(std::countr_one(free));
+            longest = std::max(longest, run);
+            if (free == ~0u) continue;
+            run = uint32_t(std::countl_one(free));
+            // `bits` marks each slot that starts `length` free slots.
+            uint32_t length = 0u;
+            for (auto bits = free; bits; bits &= bits >> 1u) ++length;
+            longest = std::max(longest, length);
+        }
         return longest;
     }
     static uint32_t FreeRunStart(const LiveMask &live, uint32_t count) {

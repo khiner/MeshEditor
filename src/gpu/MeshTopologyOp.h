@@ -95,8 +95,10 @@ enum class BooleanOperation : uint32_t {
 };
 
 // Primitive-list header: vertex count, boundary length, span and attribute source.
-// The boundary handles, the primitive count and the loops of vertex and source corner pairs follow it.
+// The boundary handles, the primitive count, one row per primitive with a closing row, and the loops of vertex and source corner pairs follow it.
 GPU_CONSTANT uint32_t TopologyPrimitiveHeaderWords = 4u;
+// A primitive's row: its loop's offset in the list, then the faces and the face corners before it.
+GPU_CONSTANT uint32_t TopologyPrimitiveRowWords = 3u;
 
 GPU_CONSTANT uint32_t MaxTopologyOutputs = 4u;
 GPU_CONSTANT uint32_t TopologyFlagNewLoopsOnly = 1u; // Subdivide: select only the new loops

@@ -608,17 +608,20 @@ void Apply(state::Registry &r, const Action &action) {
                     return port ? PortSocket(r, link.FromNode, *port, SocketDirection::Out) : SocketOf(r, link.FromNode, link.FromSocket);
                 };
                 // Reconnect through a subgraph's bypass input or the sole compatible input on other nodes.
-                const auto through = [&](this const auto &self, SocketLink link) -> SocketLink {
+                // A bypass input need not feed its output, so removed nodes can lead back to a followed link.
+                const auto through = [&](this const auto &self, SocketLink link, std::vector<SocketLink> followed = {}) -> SocketLink {
                     if (link.FromNode == state::Null || !is_removed(link.FromNode)) return link;
+                    if (std::ranges::contains(followed, link)) return {};
+                    followed.push_back(link);
                     if (r.all_of<SubgraphNode>(link.FromNode)) {
                         const auto input = SubgraphBypassInput(r, link.FromNode, link.FromSocket);
-                        return input ? self(InputOf(r, link.FromNode, *input)) : SocketLink{};
+                        return input ? self(InputOf(r, link.FromNode, *input), followed) : SocketLink{};
                     }
                     const auto output = SocketOf(r, link.FromNode, link.FromSocket);
                     SocketLink source{};
                     uint32_t sources = 0;
                     for (const auto input : r.get<const NodeInputs>(link.FromNode).Links) {
-                        const auto read = self(input);
+                        const auto read = self(input, followed);
                         if (read.FromNode == state::Null) continue;
                         const auto value = carried(read);
                         if (!(value.Types & output.Types) || value.Varies != output.Varies) continue;
@@ -627,11 +630,24 @@ void Apply(state::Registry &r, const Action &action) {
                     }
                     return sources == 1 ? source : SocketLink{};
                 };
+                const auto reads = [&](state::Entity from, state::Entity node) {
+                    std::vector<state::Entity> reached{from};
+                    for (size_t i = 0; i < reached.size(); ++i) {
+                        const auto at = reached[i];
+                        if (at == node) return true;
+                        if (at == a.Graph || is_removed(at)) continue;
+                        ForEachInput(r, at, [&](uint16_t, SocketLink link) {
+                            if (link.FromNode != state::Null && !std::ranges::contains(reached, link.FromNode)) reached.push_back(link.FromNode);
+                        });
+                    }
+                    return false;
+                };
+                // Reject a source that reads the node, which would close a cycle.
                 const auto reconnected = [&](state::Entity node, uint16_t socket, SocketLink link) {
                     const auto source = through(link);
                     const auto *port = PortOf(r, node, socket);
                     const auto into = port ? PortSocket(r, node, *port, SocketDirection::In) : SocketOf(r, node, socket);
-                    return source.FromNode != state::Null && Links(carried(source), into) ? source : SocketLink{};
+                    return source.FromNode != state::Null && Links(carried(source), into) && !reads(source.FromNode, node) ? source : SocketLink{};
                 };
                 for (const auto node : nodes) {
                     if (is_removed(node)) continue;

@@ -19,7 +19,7 @@ struct KeptPrim;
 } // namespace usd
 
 namespace graph {
-// Inputs is zero on faults. Uniform surfaces omit the per-hit numeric program.
+// Inputs is zero on faults and without a surface link. Uniform surfaces omit the per-hit numeric program.
 // Base indexes the material's value block and Attributes follows attribute table order.
 struct MaterialCode {
     std::optional<uint32_t> Program;
@@ -41,7 +41,7 @@ struct MaterialProgram : MaterialCode {
         uint32_t Offset;
         const AnimationChannel *Channel(const state::Registry &) const;
     };
-    std::vector<Binding> Bindings; // Literal or port owning each active input.
+    std::vector<Binding> Bindings; // Literal or port owning each value of the block
     uint32_t Flags{};
     BoundaryProgram Coverage, Optics;
     // Direct reads use the same image table as the surface program.

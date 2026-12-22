@@ -8,7 +8,9 @@
 #include "mesh/SharpnessOperations.h"
 #include "mesh/Simplify.h"
 
+#include <numbers>
 #include <random>
+#include <set>
 
 using namespace boost::ut;
 
@@ -350,6 +352,24 @@ void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_
         if (blue(color.z)) expect(ci[h] == int32_t(color.z));
         expect(cb[h] == (ci[h] >= 1000));
     });
+}
+
+GeometrySelection FaceSelection(const Mesh &mesh, std::vector<uint32_t> faces) {
+    std::set<uint32_t> vertices;
+    for (const auto face : faces) {
+        for (const auto v : test::FaceVertices(mesh, he::FH{face})) vertices.insert(*v);
+    }
+    auto selection = test::SelectionWhere(mesh, [&](he::VH v) { return vertices.contains(*v); });
+    selection.Faces = std::move(faces);
+    return selection;
+}
+// A square grid of squares, without those a space marks
+MeshData Grid(uint32_t side, std::string_view squares) {
+    const auto plane = primitive::CreateMesh(primitive::Plane{.Subdivisions = {side, side}}).Data;
+    MeshData grid{plane.Positions};
+    for (uint32_t i = 0u; i < squares.size(); ++i)
+        if (squares[i] != ' ') grid.AddFace(plane.Face(i));
+    return grid;
 }
 } // namespace
 
@@ -724,6 +744,100 @@ void RegisterGeometryOperationsTests() {
             }
             f.Store().Release(id);
         }
+    };
+    "an inset of parts that meet at a vertex alone adds what each part's own inset adds"_test = [] {
+        GeometryFixture f;
+        using Case = std::pair<MeshData, std::vector<std::vector<uint32_t>>>;
+        const auto fan = primitive::CreateMesh(primitive::Circle{.Segments = 6u, .Fill = primitive::FillType::Fan}).Data;
+        // The last has an unselected face between its parts at an open boundary vertex.
+        for (const auto &[data, parts] : {Case{Grid(2u, "aaaa"), {{0u}, {3u}}}, Case{fan, {{0u}, {2u}, {4u}}}, Case{fan, {{0u, 1u}, {3u}}}, Case{Grid(2u, "aa a"), {{0u}, {2u}}}}) {
+            for (auto task : {MeshTopologyTask{.Param0 = .1f}, MeshTopologyTask{.Param0 = .1f, .Param1 = .05f, .Flags = TopologyFlagEvenOffset}}) {
+                task.Op = MeshTopologyOp::InsetRegion;
+                const auto inset = [&](const std::vector<uint32_t> &faces) {
+                    const auto id = f.Create(MeshData{data});
+                    task.SourceId = id;
+                    task.Selection = FaceSelection(f.Get(id), faces);
+                    f.Run(task);
+                    const auto mesh = f.Get(id);
+                    auto result = std::pair{mesh.VertexCount() - uint32_t(data.Positions.size()), Shapes(mesh, Element::Face, AllHandles(mesh).Faces)};
+                    f.Store().Release(id);
+                    return result;
+                };
+                uint32_t added = 0u;
+                std::vector<std::vector<std::array<int64_t, 3>>> alone;
+                for (const auto &part : parts) {
+                    const auto [vertices, faces] = inset(part);
+                    added += vertices;
+                    alone.append_range(faces);
+                }
+                std::ranges::sort(alone);
+                const auto [vertices, faces] = inset(parts | std::views::join | std::ranges::to<std::vector>());
+                expect(vertices == added) << vertices << added;
+                expect(std::ranges::includes(alone, faces));
+            }
+        }
+    };
+    "an inset of subdivided faces that meet at vertices alone repeats exactly and leaves no copy at its vertex"_test = [] {
+        GeometryFixture f;
+        std::optional<std::vector<vec3>> first;
+        for (uint32_t run = 0u; run < 4u; ++run) {
+            const auto id = f.Create(primitive::CreateMesh(primitive::UVSphere{.Slices = 12, .Stacks = 6}));
+            const auto [subdivided, diff] = RunDiff(f, {.SourceId = id, .Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll});
+            expect(fatal(subdivided.GeometryId == id && !diff.Created.Faces.empty()));
+            // Take the created faces that share no edge with an earlier taken face, so they meet only at vertices.
+            std::vector<uint32_t> taken;
+            for (const auto face : diff.Created.Faces) {
+                const auto mesh = f.Get(id);
+                const auto apart = [&](he::HH h) { const auto opposite = test::Opposite(mesh, h); return !opposite || !std::ranges::contains(taken, *test::Face(mesh, opposite)); };
+                if (std::ranges::all_of(test::FaceHalfedges(mesh, he::FH{face}), apart)) taken.push_back(face);
+            }
+            f.Run({.SourceId = id, .Op = MeshTopologyOp::InsetRegion, .Param0 = .02f, .Selection = FaceSelection(f.Get(id), taken)});
+            const auto positions = ExactShapeOf(f.Store(), id).Positions;
+            auto points = Points(f.Get(id));
+            std::ranges::sort(points);
+            expect(std::ranges::adjacent_find(points) == points.end());
+            expect(positions == first.value_or(positions)) << run;
+            first = positions;
+            f.Store().Release(id);
+        }
+    };
+    "an extrusion makes one copy of a vertex where its region meets itself at that vertex alone"_test = [] {
+        GeometryFixture f;
+        const auto id = f.Create(Grid(2u, "aaaa"));
+        f.Run({.SourceId = id, .Op = MeshTopologyOp::ExtrudeRegion, .Selection = FaceSelection(f.Get(id), {0u, 3u})});
+        expect(std::ranges::count(Points(f.Get(id)), Key(vec3{0.f})) == 2);
+    };
+    "a dissolve restores a region that one loop cannot represent, and its neighbor keeps their shared vertices"_test = [] {
+        GeometryFixture f;
+        // Dissolves the edges between squares of one letter.
+        const auto dissolved = [&](uint32_t side, std::string squares, std::pair<uint32_t, uint32_t> kept = {}) {
+            const auto id = f.Create(Grid(side, squares));
+            std::erase(squares, ' ');
+            std::vector<uint32_t> edges;
+            {
+                const auto mesh = f.Get(id);
+                const auto region = [&](he::HH h) { return squares[mesh.FaceOrdinal(test::Face(mesh, h))]; };
+                for (const auto e : mesh.edges()) {
+                    const auto h = test::Halfedge(mesh, e), opposite = test::Opposite(mesh, h);
+                    const auto [a, b] = test::EdgeVertices(mesh, e);
+                    if (opposite && region(h) == region(opposite) && std::minmax(*a, *b) != kept) edges.push_back(*e);
+                }
+            }
+            const auto result = f.Run({.SourceId = id, .Op = MeshTopologyOp::DissolveEdges, .Selection = GeometrySelection{.Edges = edges}});
+            const auto mesh = f.Get(result.GeometryId);
+            std::multiset<size_t> sizes;
+            for (const auto face : mesh.faces()) sizes.insert((test::FaceVertices(mesh, face) | std::views::transform(&he::VH::operator*) | std::ranges::to<std::set>()).size());
+            return sizes;
+        };
+        const auto squares = [](size_t count) { return std::views::repeat(size_t{4u}, count) | std::ranges::to<std::multiset>(); };
+        // The region surrounds a hole that meets its outer boundary at a vertex.
+        expect(dissolved(3u, " aaa aaaa") == squares(7u));
+        // An edge that stays joins the outer boundary to the hole.
+        expect(dissolved(3u, "aaaa aaaa", {1u, 5u}) == squares(8u));
+        // The ring stays, so the two squares beside it keep the vertex between them.
+        auto expected = squares(14u);
+        expected.insert(5u);
+        expect(dissolved(4u, "aaabacabaaadefgh") == expected);
     };
     "a bevel of some edges of a closed mesh leaves it closed"_test = [] {
         GeometryFixture f;

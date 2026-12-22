@@ -1347,6 +1347,24 @@ struct Builder {
         for (const auto v : n.V) words.push_back(type == mx::Type::Integer || type == mx::Type::Boolean ? uint32_t(int32_t(v)) : std::bit_cast<uint32_t>(v));
         return words;
     }
+    // An op decodes its file as linear or sRGB. A file no image was imported for is a sparse key.
+    bool OpDecodes(const Text &file) {
+        const auto &space = file.ColorSpace;
+        const auto imported = Context.Images.find(file.V);
+        return Linear(space) || space == "auto" || (space == mx::SrgbTexture && (imported == Context.Images.end() || !Floating(imported->second.Head)));
+    }
+    // Expand a node whose file has a color space that an op does not decode, so its inner image nodes convert the color space.
+    bool ConvertsThroughGraph(uint32_t scope, uint32_t node) {
+        if (!A.InlinesGraph(scope, node) || (scope == Network && Net.Animated(node))) return false;
+        const auto &n = A.NodesOf(scope)[node];
+        const auto &ports = Lib.Declarations[n.Declaration].Inputs;
+        return std::ranges::any_of(std::views::iota(0u, uint32_t(ports.size())), [&](uint32_t p) {
+            if (ports[p].Type != mx::Type::Filename) return false;
+            const auto file = Get<Text>(A.Input(scope, n, p));
+            if (file && !file->V.empty()) ImageOf(file->V);
+            return file && !OpDecodes(*file);
+        });
+    }
     // Require a unique declaration for the input types and first output type.
     std::map<uint32_t, bool> Expressible;
     bool OpSelects(uint32_t declaration) {
@@ -1395,7 +1413,7 @@ struct Builder {
                     const auto vector_color = [](mx::Type a, mx::Type b) { return (a == mx::Type::Vector3 && b == mx::Type::Color3) || (a == mx::Type::Vector4 && b == mx::Type::Color4); };
                     if (d.Node == "convert" && (scope != Network || !Net.SampledPorts.contains({output.Node, 0})) && node.Inputs.size() == 1u && (vector_color(d.Inputs[0].Type, d.Outputs[0].Type) || vector_color(d.Outputs[0].Type, d.Inputs[0].Type))) return Emit(scope, node.Inputs[0].Source, d.Inputs[0].Type);
                     const bool inline_graph = A.InlinesGraph(scope, output.Node) && (Lib.Declarations[node.Declaration].Node == "UsdUVTexture" || !OpSelects(node.Declaration)) && !(scope == Network && (Net.ShaderMetadata.contains(output.Node) || Net.Animated(output.Node)));
-                    if ((scope == Network && Net.Inlined[output.Node]) || inline_graph) {
+                    if ((scope == Network && Net.Inlined[output.Node]) || ConvertsThroughGraph(scope, output.Node) || inline_graph) {
                         const auto inner = A.InnerScope(scope, output.Node);
                         return Emit(inner, A.Scopes[inner].Graph->Outputs[output.Output], type);
                     }
@@ -1508,9 +1526,7 @@ struct Builder {
     // Use a library conversion node when the texture format cannot decode to the working space.
     Link ToWorkingSpace(Link image, const Text &file) {
         const auto &space = file.ColorSpace;
-        if (Linear(space) || space == "auto" || (image.Type != mx::Type::Color3 && image.Type != mx::Type::Color4)) return image;
-        const auto imported = Context.Images.find(file.V);
-        if (space == mx::SrgbTexture && (imported == Context.Images.end() || !Floating(imported->second.Head))) return image;
+        if (OpDecodes(file) || (image.Type != mx::Type::Color3 && image.Type != mx::Type::Color4)) return image;
         const auto conversion = std::format("{}_to_lin_rec709", space);
         if (mx::NodeDeclarations(Lib, conversion).empty()) {
             Net.UnconvertedSpaces.emplace(space);

@@ -51,14 +51,23 @@ MeshTopologyTask PrimitiveListTask(const MeshStore &meshes, const Mesh &mesh, st
     task.List = {uint32_t(vertices), uint32_t(grid_loop.size()), grid_span, attribute_source};
     task.List.insert(task.List.end(), grid_loop.begin(), grid_loop.end());
     task.List.push_back(uint32_t(loops.size()));
-    for (const auto &loop : loops) {
+    size_t row = task.List.size();
+    task.List.resize(row + TopologyPrimitiveRowWords * (loops.size() + 1u));
+    uint32_t faces = 0u, corners = 0u;
+    for (size_t l = 0u;; ++l) {
+        for (const uint32_t word : {uint32_t(task.List.size()), faces, corners}) task.List[row++] = word;
+        if (l == loops.size()) return task;
+        const auto &loop = loops[l];
+        if (loop.size() > 2u) {
+            ++faces;
+            corners += uint32_t(loop.size());
+        }
         task.List.push_back(uint32_t(loop.size()));
         for (const auto &[vertex, source] : loop) {
             task.List.push_back(vertex);
             task.List.push_back(source);
         }
     }
-    return task;
 }
 
 std::unordered_map<uint64_t, uint32_t> SourcesOf(const SelectedChains &chains) {

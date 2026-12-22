@@ -690,24 +690,32 @@ std::optional<PatternAlpha> DirectRead(const ops::Graph &graph, std::span<const 
     return read;
 }
 
+// Clear the faults of plan nodes outside `faulted` and leave the others for Keep, which writes only a changed fault.
+void DropFaultsExcept(state::Registry &r, const CookPlan &plan, std::span<const uint32_t> faulted) {
+    for (uint32_t n = 0; n < plan.Nodes.size(); ++n)
+        if (!std::ranges::contains(faulted, n)) Drop<NodeError>(r, PathOf(plan, n));
+}
 // Update derived layouts, faults and programs outside Apply.
 // Clear faults and programs when the last Surface input disconnects.
 std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entity material, std::vector<std::string> &coverage) {
     auto links = LinksOf(r, material);
     auto &plan = links.Plan;
     LayoutOpValues(r, material, plan, links.Layout);
-    for (uint32_t n = 0; n < plan.Nodes.size(); ++n) Drop<NodeError>(r, PathOf(plan, n));
-    if (links.Outputs.empty() || links.Mismatch) {
-        if (links.Mismatch) Keep(r, PathOf(plan, links.Surface), NodeError{NodeFault::Mismatch});
-        r.remove<MaterialProgram>(material);
-        return {};
-    }
     CompiledMaterial m{.Material = material};
     auto &kept = m.Program;
     for (const auto &slot : links.Layout.Slots) {
         const auto source = slot.Source(r, plan);
         if (source.FromNode != state::Null) kept.Bindings.push_back({source.FromNode, source.FromSocket, slot.Kind != OpSlotKind::Literal, false, slot.Offset});
     }
+    if (links.Outputs.empty() || links.Mismatch) {
+        DropFaultsExcept(r, plan, links.Mismatch ? std::span<const uint32_t>{&links.Surface, 1u} : std::span<const uint32_t>{});
+        if (links.Mismatch) Keep(r, PathOf(plan, links.Surface), NodeError{NodeFault::Mismatch});
+        // Ops that do not reach the surface still hold values.
+        if (!kept.Bindings.empty()) return m;
+        r.remove<MaterialProgram>(material);
+        return {};
+    }
+    std::vector<uint32_t> faulted;
     const auto compile = [&](OpGraph &source, MaterialCode &code) -> const ops::Compiled * {
         // Keep one attribute slot per animated reader, even when two names currently agree.
         for (uint32_t i = 0; i < source.Graph.Nodes.size(); ++i) {
@@ -722,6 +730,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         }
         const auto &compiled = ops::CompileShared(ops::GetDrivers(r), source.Graph, ops::Domain::Surface);
         if (!compiled.Program) {
+            for (const auto &fault : compiled.Program.error()) faulted.push_back(source.Nodes[fault.Node]);
             KeepFaults(r, plan, source, compiled.Program.error());
             return nullptr;
         }
@@ -761,17 +770,20 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         links.Outputs.erase(links.Outputs.begin() + i);
         links.Sockets.erase(links.Sockets.begin() + i);
         links.Inputs &= ~displacement;
-        if (links.Outputs.empty()) return m;
+        if (links.Outputs.empty()) {
+            DropFaultsExcept(r, plan, faulted);
+            return m;
+        }
     }
     kept.Inputs = links.Inputs;
     auto source = SurfaceGraph(r, links, &m);
     auto &graph = source.Graph;
-    if (!graph.Outputs.empty() || graph.Surface) {
-        m.Compiled = compile(source, kept);
-        if (!m.Compiled) {
-            kept = {.Displacement = std::move(kept.Displacement), .AlphaImages = std::move(kept.AlphaImages), .Bindings = std::move(kept.Bindings)};
-            return m;
-        }
+    const bool shades = !graph.Outputs.empty() || graph.Surface;
+    if (shades) m.Compiled = compile(source, kept);
+    DropFaultsExcept(r, plan, faulted);
+    if (shades && !m.Compiled) {
+        kept = {.Displacement = std::move(kept.Displacement), .AlphaImages = std::move(kept.AlphaImages), .Bindings = std::move(kept.Bindings)};
+        return m;
     }
     // Cutouts are tested on candidates. Evaluate optical properties only on the selected boundary.
     const auto outputs = std::exchange(graph.Outputs, {});
@@ -816,6 +828,14 @@ void CompileMaterials(state::Registry &r, std::span<const state::Entity> materia
         r.emplace_or_replace<MaterialProgram>(m.Material, std::move(m.Program));
     }
     for (auto material : materials) r.Resources.get<RenderChanges>().Materials.emplace(material);
+    auto &changes = r.Resources.get<MaterialGraphChanges>();
+    changes.Destinations.clear();
+    changes.Displacement.clear();
+    for (const auto [_, program, block] : r.view<const MaterialProgram, const OpValueBlock>().each())
+        for (const auto &[owner, input, shared, displaced, offset] : program.Bindings) {
+            if (shared) changes.Destinations[{owner, input}].push_back(block.Block.Offset + offset);
+            if (displaced) changes.Displacement.emplace(owner, input);
+        }
 }
 
 void ForEachPattern(const state::Registry &r, auto &&visit) {
@@ -845,8 +865,6 @@ bool WritePatterns(state::Registry &r) {
     const auto count = r.Resources.get<const MaterialRecords>().Count<PBRMaterial>();
     patterns.Count = count;
     patterns.Values.clear();
-    changes.Destinations.clear();
-    changes.Displacement.clear();
     bool named = false;
     if (!patterns.Records) patterns.Records = std::make_unique<mtl::Buffer>(buffers.Ctx, 0);
     auto &records = *patterns.Records;
@@ -879,14 +897,7 @@ bool WritePatterns(state::Registry &r) {
             }
         }
         records.Update(BytesOf(pattern), index * sizeof(MaterialPattern));
-        if (block && (index < count || !surface.Inputs)) {
-            patterns.Values.push_back(block->Block);
-            if (&r == &m)
-                for (const auto &[owner, input, shared, displaced, offset] : surface.Bindings) {
-                    if (shared) changes.Destinations[{owner, input}].push_back(block->Block.Offset + offset);
-                    if (displaced) changes.Displacement.emplace(owner, input);
-                }
-        }
+        if (block && (index < count || !surface.Inputs)) patterns.Values.push_back(block->Block);
     });
     patterns.AttributeStart = named ? records.Count<uint32_t>() : InvalidOffset;
     if (named) changes.Meshes.emplace(state::Document);

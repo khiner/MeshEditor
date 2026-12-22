@@ -12,3 +12,8 @@ void ParallelFor(uint32_t count, auto &&body) {
     }
     dispatch_apply(count, DISPATCH_APPLY_AUTO, ^(size_t i) { body(uint32_t(i)); });
 }
+
+// Run body(first, last) concurrently over `runs` consecutive ranges that split [0, count).
+void ParallelRanges(size_t count, uint32_t runs, auto &&body) {
+    ParallelFor(runs, [&](uint32_t run) { body(count * run / runs, count * (run + 1u) / runs); });
+}

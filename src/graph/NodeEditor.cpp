@@ -2580,7 +2580,7 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
         const auto literal = op.Literals.find(name);
         const auto type = literal != op.Literals.end() ? literal->second : port.Type;
         // Prefer images to values on mixed inputs with assigned images.
-        const bool image = socket.Types == TypeBit(DataType::Image) || op.Images.contains(name);
+        const bool image = socket.Types == TypeBit(DataType::Image) || ImageInputOf(r, op, name);
         const auto hovered = [&](const char *status) {
             if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = image ? "Image" : TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str(), .Status = status};
         };

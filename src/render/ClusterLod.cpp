@@ -182,76 +182,65 @@ void BuildWeld(const ClusterLodMesh &mesh, const ClusterLodPrimitive &primitive,
     const bool uniform_face = mesh.Weld.CornerClassMode == uint32_t(CornerClassMode::UniformFace);
     const bool source_vertex_only = key.WordCount() == 3u && mesh.Weld.CornerClassMode != uint32_t(CornerClassMode::Mixed) &&
         mesh.Weld.CustomNormals.empty() && (!uniform_face || !mesh.Weld.MorphShadingAuthored);
+    constexpr uint32_t BlockTriangles{16u * 1024u};
+    const uint32_t block_count = (primitive.TriangleCount + BlockTriangles - 1u) / BlockTriangles;
+    const auto for_each_triangle_block = [&](auto &&body) {
+        ParallelFor(block_count, [&](uint32_t block) {
+            const uint32_t first = block * BlockTriangles;
+            const uint32_t last = std::min(first + BlockTriangles, primitive.TriangleCount);
+            body(block, first, last);
+        });
+    };
+    const auto source_vertex = [&](uint32_t corner) { return primitive_indices.TriangleAt(corner / 3u)[corner % 3u]; };
+    // Number the render vertices by their earliest corners, which determine the serial weld's order.
+    // Each corner's vertex starts as the index of the entry holding the earliest corner welded to it.
+    const auto number = [&](std::vector<uint32_t> &entries) {
+        std::vector<uint32_t> offsets(block_count + 1u);
+        for_each_triangle_block([&](uint32_t block, uint32_t first, uint32_t last) {
+            uint32_t count = 0u;
+            for (uint32_t corner = first * 3u; corner < last * 3u; ++corner) {
+                count += uint32_t(entries[weld.CornerVertices[corner]] == corner);
+            }
+            offsets[block + 1u] = count;
+        });
+        std::inclusive_scan(offsets.begin(), offsets.end(), offsets.begin());
+        const uint32_t total = offsets.back();
+        weld.Representative.resize(total);
+        weld.Positions.resize(total);
+        for_each_triangle_block([&](uint32_t block, uint32_t first, uint32_t last) {
+            uint32_t render_vertex = offsets[block];
+            for (uint32_t corner = first * 3u; corner < last * 3u; ++corner) {
+                if (entries[weld.CornerVertices[corner]] != corner) continue;
+                weld.Representative[render_vertex] = corner;
+                const float *position = SourcePosition(mesh, source_vertex(corner));
+                weld.Positions[render_vertex] = {position[0], position[1], position[2]};
+                ++render_vertex;
+            }
+            assert(render_vertex == offsets[block + 1u]);
+        });
+        ParallelRanges(total, block_count, [&](size_t first, size_t last) {
+            for (size_t vertex = first; vertex < last; ++vertex) entries[weld.CornerVertices[weld.Representative[vertex]]] = uint32_t(vertex);
+        });
+        ParallelRanges(corner_count, block_count, [&](size_t first, size_t last) {
+            for (size_t corner = first; corner < last; ++corner) weld.CornerVertices[corner] = entries[weld.CornerVertices[corner]];
+        });
+    };
     if (source_vertex_only && dense_source_vertices) {
         weld.SourceVertices.assign(size_t(vertex_span), ClusterLodInvalid);
         if (!serial && corner_count >= 256u * 1024u) {
-            constexpr uint32_t BlockTriangles{16u * 1024u};
-            const uint32_t block_count = (primitive.TriangleCount + BlockTriangles - 1u) / BlockTriangles;
-            const auto for_each_triangle_block = [&](auto &&body) {
-                ParallelFor(block_count, [&](uint32_t block) {
-                    const uint32_t first = block * BlockTriangles;
-                    const uint32_t last = std::min(first + BlockTriangles, primitive.TriangleCount);
-                    body(block, first, last);
-                });
-            };
-            // The earliest corner of each source vertex determines the serial weld's render-vertex order.
-            // Store source handles in the final corner array during parallel reduction.
             for_each_triangle_block([&](uint32_t, uint32_t first, uint32_t last) {
                 for (uint32_t triangle = first; triangle < last; ++triangle) {
                     const auto vertices = primitive_indices.TriangleAt(triangle);
                     for (uint32_t k = 0u; k < 3u; ++k) {
-                        const uint32_t corner = triangle * 3u + k, source = vertices[k];
+                        const uint32_t corner = triangle * 3u + k, source = vertices[k] - weld.VertexFirst;
                         weld.CornerVertices[corner] = source;
-                        const std::atomic_ref entry{weld.SourceVertices[source - weld.VertexFirst]};
+                        const std::atomic_ref entry{weld.SourceVertices[source]};
                         uint32_t prior = entry.load(std::memory_order_relaxed);
                         while (corner < prior && !entry.compare_exchange_weak(prior, corner, std::memory_order_relaxed)) {}
                     }
                 }
             });
-            std::vector<uint32_t> offsets(block_count + 1u);
-            for_each_triangle_block([&](uint32_t block, uint32_t first, uint32_t last) {
-                uint32_t count = 0u;
-                for (uint32_t corner = first * 3u; corner < last * 3u; ++corner) {
-                    const uint32_t source = weld.CornerVertices[corner];
-                    count += uint32_t(weld.SourceVertices[source - weld.VertexFirst] == corner);
-                }
-                offsets[block] = count;
-            });
-            uint32_t total = 0u;
-            for (uint32_t block = 0u; block < block_count; ++block) {
-                const uint32_t count = offsets[block];
-                offsets[block] = total;
-                total += count;
-            }
-            offsets[block_count] = total;
-            weld.Representative.resize(total);
-            weld.Positions.resize(total);
-            for_each_triangle_block([&](uint32_t block, uint32_t first, uint32_t last) {
-                uint32_t render_vertex = offsets[block];
-                for (uint32_t corner = first * 3u; corner < last * 3u; ++corner) {
-                    const uint32_t source = weld.CornerVertices[corner];
-                    if (weld.SourceVertices[source - weld.VertexFirst] != corner) continue;
-                    weld.Representative[render_vertex] = corner;
-                    const float *position = SourcePosition(mesh, source);
-                    weld.Positions[render_vertex] = {position[0], position[1], position[2]};
-                    ++render_vertex;
-                }
-                assert(render_vertex == offsets[block + 1u]);
-            });
-            constexpr uint32_t VertexBlock{64u * 1024u};
-            ParallelFor((total + VertexBlock - 1u) / VertexBlock, [&](uint32_t block) {
-                const uint32_t last = std::min((block + 1u) * VertexBlock, total);
-                for (uint32_t vertex = block * VertexBlock; vertex < last; ++vertex) {
-                    const uint32_t corner = weld.Representative[vertex];
-                    const uint32_t source = weld.CornerVertices[corner];
-                    weld.SourceVertices[source - weld.VertexFirst] = vertex;
-                }
-            });
-            for_each_triangle_block([&](uint32_t, uint32_t first, uint32_t last) {
-                for (uint32_t corner = first * 3u; corner < last * 3u; ++corner) {
-                    weld.CornerVertices[corner] = weld.SourceVertices[weld.CornerVertices[corner] - weld.VertexFirst];
-                }
-            });
+            number(weld.SourceVertices);
         } else {
             weld.Representative.reserve(corner_count);
             weld.Positions.reserve(corner_count);
@@ -266,6 +255,24 @@ void BuildWeld(const ClusterLodMesh &mesh, const ClusterLodPrimitive &primitive,
                 }
             }
         }
+    } else if (!serial && corner_count >= 256u * 1024u) {
+        using Words = std::array<uint32_t, MaxWeldKeyWords>;
+        const auto key_of = [&](uint32_t corner) {
+            Words words{};
+            if (source_vertex_only) words[0] = source_vertex(corner);
+            else key.Write(corner, source_vertex(corner), key.FlatFaceTriangle(corner / 3u), words);
+            return words;
+        };
+        const uint32_t key_words = source_vertex_only ? 1u : key.WordCount();
+        weld.Keys.Reset(key_words, 0u);
+        // Table entries are addressed in 32 bits.
+        auto table = weld.Keys.Entered(std::min(std::bit_ceil(size_t(corner_count) + corner_count / 4u), size_t{1u} << 32u), corner_count, key_of, [&](uint32_t corner, uint32_t entry) { weld.CornerVertices[corner] = entry; });
+        number(table);
+        std::vector<uint32_t> keys(weld.Representative.size() * key_words);
+        ParallelRanges(weld.Representative.size(), block_count, [&](size_t first, size_t last) {
+            for (size_t vertex = first; vertex < last; ++vertex) std::ranges::copy_n(key_of(weld.Representative[vertex]).begin(), key_words, &keys[vertex * key_words]);
+        });
+        weld.Keys.Assign(std::move(keys), std::move(table));
     } else {
         weld.Representative.reserve(corner_count);
         weld.Positions.reserve(corner_count);
@@ -296,39 +303,42 @@ void BuildWeld(const ClusterLodMesh &mesh, const ClusterLodPrimitive &primitive,
     weld.AttributeCount = 3u + 2u * uint32_t(std::ranges::count(key.Uvs, true)) +
         (key.Tangents ? 4u : 0u) + (mesh.Weld.CornerColors.empty() ? 0u : 4u);
     weld.Attributes.resize(size_t(weld_count) * weld.AttributeCount);
-    for (uint32_t v = 0; v < weld_count; ++v) {
-        const uint32_t handle = key.Handle(weld.Representative[v]);
-        float *attribute = &weld.Attributes[size_t(v) * weld.AttributeCount]; // NOLINT(misc-const-correctness)
-        const auto normal = key.FlatFaceTriangle(weld.Representative[v] / 3u) ?
-            mesh.Normals.VertexNormals[SourceVertexIndex(mesh, mesh.CornerVertices[first_index + weld.Representative[v]])] / ShadingAttributeScale :
-            mesh.Normals[handle];
-        *attribute++ = normal.x;
-        *attribute++ = normal.y;
-        *attribute++ = normal.z;
-        for (uint32_t set = 0; set < MaxWeldUvSets; ++set) {
-            if (!key.Uvs[set]) continue;
-            const auto uv = mesh.Weld.CornerUvs[set].Attribute[handle];
-            *attribute++ = uv.x;
-            *attribute++ = uv.y;
+    constexpr uint32_t AttributeBlock{16u * 1024u};
+    ParallelRanges(weld_count, serial ? 1u : (weld_count + AttributeBlock - 1u) / AttributeBlock, [&](size_t first, size_t last) {
+        for (auto v = uint32_t(first); v < last; ++v) {
+            const uint32_t handle = key.Handle(weld.Representative[v]);
+            float *attribute = &weld.Attributes[size_t(v) * weld.AttributeCount]; // NOLINT(misc-const-correctness)
+            const auto normal = key.FlatFaceTriangle(weld.Representative[v] / 3u) ?
+                mesh.Normals.VertexNormals[SourceVertexIndex(mesh, mesh.CornerVertices[first_index + weld.Representative[v]])] / ShadingAttributeScale :
+                mesh.Normals[handle];
+            *attribute++ = normal.x;
+            *attribute++ = normal.y;
+            *attribute++ = normal.z;
+            for (uint32_t set = 0; set < MaxWeldUvSets; ++set) {
+                if (!key.Uvs[set]) continue;
+                const auto uv = mesh.Weld.CornerUvs[set].Attribute[handle];
+                *attribute++ = uv.x;
+                *attribute++ = uv.y;
+            }
+            if (key.Tangents) {
+                const auto tangent = mesh.Weld.CornerTangents.Attribute[handle];
+                const vec3 vector{tangent.x, tangent.y, tangent.z};
+                const auto direction = Dot(vector, vector) > 1e-8f ? Normalize(vector) : vec3{};
+                *attribute++ = direction.x;
+                *attribute++ = direction.y;
+                *attribute++ = direction.z;
+                *attribute++ = tangent.w;
+            }
+            if (!mesh.Weld.CornerColors.empty()) {
+                const auto color = mesh.Weld.CornerColors.Attribute[handle];
+                *attribute++ = color.x;
+                *attribute++ = color.y;
+                *attribute++ = color.z;
+                *attribute++ = color.w;
+            }
+            assert(attribute == &weld.Attributes[size_t(v + 1u) * weld.AttributeCount]);
         }
-        if (key.Tangents) {
-            const auto tangent = mesh.Weld.CornerTangents.Attribute[handle];
-            const vec3 vector{tangent.x, tangent.y, tangent.z};
-            const auto direction = Dot(vector, vector) > 1e-8f ? Normalize(vector) : vec3{};
-            *attribute++ = direction.x;
-            *attribute++ = direction.y;
-            *attribute++ = direction.z;
-            *attribute++ = tangent.w;
-        }
-        if (!mesh.Weld.CornerColors.empty()) {
-            const auto color = mesh.Weld.CornerColors.Attribute[handle];
-            *attribute++ = color.x;
-            *attribute++ = color.y;
-            *attribute++ = color.z;
-            *attribute++ = color.w;
-        }
-        assert(attribute == &weld.Attributes[size_t(v + 1u) * weld.AttributeCount]);
-    }
+    });
 
     weld.Remap.assign(weld_count, 0u);
     if (serial || weld_count < ParallelPositionRemapVertices) {

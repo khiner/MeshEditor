@@ -34,12 +34,14 @@ ResidentBuffer BufferContext::AcquireWorkspace(uint64_t bytes, std::span<const s
     if (bytes > std::bit_floor(uint64_t(Ctx.Device->maxBufferLength()))) throw std::length_error("Metal workspace address space exhausted.");
     const auto capacity = std::bit_ceil(std::max(bytes, uint64_t{16u << 10}));
     if (!capacity || capacity > Ctx.Device->maxBufferLength()) throw std::length_error("Metal workspace address space exhausted.");
-    auto &bin = WorkspaceCache[std::countr_zero(capacity)];
     UsedWorkspace workspace;
-    if (!bin.empty()) {
-        workspace = std::move(bin.back());
-        bin.pop_back();
-        CachedWorkspaceBytes -= capacity;
+    // A cached workspace of up to eight times the capacity serves the request, so a small chain does not hold the largest one.
+    auto bin = size_t(std::countr_zero(capacity));
+    for (const auto last = std::min(bin + 3u, WorkspaceCache.size() - 1u); WorkspaceCache[bin].empty() && bin < last;) ++bin;
+    if (auto &cached = WorkspaceCache[bin]; !cached.empty()) {
+        workspace = std::move(cached.back());
+        cached.pop_back();
+        CachedWorkspaceBytes -= workspace.Buffer.Length();
     } else {
         // New Metal buffers start zeroed.
         workspace.Buffer = ResidentBuffer{Ctx, capacity};
@@ -352,19 +354,23 @@ std::vector<Buffer> CloneFootprints(BufferContext &ctx, std::span<const BufferFo
     if (!count) return clones;
     const auto copies = ctx.Ctx.Pages().Allocate(uint32_t(count), false);
     clones.reserve(footprints.size());
+    std::vector<std::pair<std::byte *, const std::byte *>> copied;
     for (size_t f = 0u, first = 0u; f < footprints.size(); ++f) {
         const auto &[source, pages] = footprints[f];
         const auto *bytes = source->Contents().data();
         for (size_t i = 0u, p = 0u; i < pages.size(); ++i) {
             while (physical[f][p] != pages[i] / HistoryPagesPerPhysical) ++p;
             const auto offset = pages[i] % HistoryPagesPerPhysical * HistoryPageBytes;
-            std::memcpy(copies[first + p]->Contents().data() + offset, bytes + uint64_t(pages[i]) * HistoryPageBytes, HistoryPageBytes);
+            copied.emplace_back(copies[first + p]->Contents().data() + offset, bytes + uint64_t(pages[i]) * HistoryPageBytes);
         }
         auto &clone = clones.emplace_back(ctx, 0u);
         clone.Storage = std::make_shared<SparseBuffer>(source->Storage, physical[f], std::span{copies}.subspan(first, physical[f].size()));
         clone.UpdateSlot();
         first += physical[f].size();
     }
+    ParallelRanges(copied.size(), uint32_t(copied.size() * HistoryPageBytes / (4u << 20) + 1u), [&](size_t first, size_t last) {
+        for (size_t i = first; i < last; ++i) std::memcpy(copied[i].first, copied[i].second, HistoryPageBytes);
+    });
     return clones;
 }
 } // namespace mtl

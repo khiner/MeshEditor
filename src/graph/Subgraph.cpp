@@ -488,7 +488,14 @@ NodeCopies CopyInto(state::Registry &r, state::Entity graph, const state::Regist
     CopyLiterals(r, from, copies);
     return copies;
 }
-void RewritePaths(state::Registry &r, const std::function<void(NodePath &)> &rewrite) {
+void RewritePaths(state::Registry &r, const std::function<bool(state::Entity)> &matches, const std::function<void(NodePath &, NodePath::iterator)> &rewrite_at) {
+    // Nodes inside a built-in subgraph belong to another registry, whose entities can equal document entities.
+    const auto rewrite = [&](NodePath &path) {
+        for (auto at = path.begin(); at != path.end(); ++at) {
+            if (matches(*at)) return rewrite_at(path, at);
+            if (const auto *use = r.valid(*at) ? r.try_get<const SubgraphNode>(*at) : nullptr; use && std::holds_alternative<BuiltinSubgraphId>(use->SubgraphId)) return;
+        }
+    };
     const auto move = [&]<typename T> {
         std::vector<std::pair<NodePath, T>> held, moved;
         for (const auto node : SortedEntities(r.view<const T>())) held.emplace_back(NodePath{node}, r.get<const T>(node));
@@ -678,9 +685,7 @@ void Apply(state::Registry &r, const Collapse &a) {
             }
         }
     }
-    RewritePaths(r, [&](NodePath &path) {
-        if (const auto at = std::ranges::find_if(path, collapsed); at != path.end()) path.insert(at, use);
-    });
+    RewritePaths(r, collapsed, [&](NodePath &path, auto at) { path.insert(at, use); });
     LayoutSubgraphValues(r, subgraph);
     for (const auto &[node, words] : literals) WriteLiterals(r, node, words);
     LayoutGraphValues(r, graph);
@@ -730,9 +735,8 @@ std::vector<state::Entity> ExpandNode(state::Registry &r, state::Entity use) {
             p.DisplayPath = shown.FromNode != state::Null ? p.DisplayPath : NodePath{};
         });
     }
-    RewritePaths(r, [&](NodePath &path) {
-        const auto at = std::ranges::find(path, use);
-        if (at == path.end() || at + 1 == path.end()) return;
+    RewritePaths(r, [&](state::Entity node) { return node == use; }, [&](NodePath &path, auto at) {
+        if (at + 1 == path.end()) return;
         *(at + 1) = copies(*(at + 1));
         path.erase(at);
     });
@@ -795,9 +799,8 @@ void Apply(state::Registry &r, const MakeUnique &a) {
     r.replace<SubgraphInterface>(copy, std::move(interface));
     if (const auto *clips = subgraph.Registry->try_get<const AnimationClips>(subgraph.Entity)) r.emplace<AnimationClips>(copy, *clips);
     r.patch<SubgraphNode>(a.Use, [&](SubgraphNode &use) { use.SubgraphId = copy; });
-    RewritePaths(r, [&](NodePath &path) {
-        const auto at = std::ranges::find(path, a.Use);
-        if (at != path.end() && at + 1 != path.end()) *(at + 1) = copies(*(at + 1));
+    RewritePaths(r, [&](state::Entity node) { return node == a.Use; }, [&](NodePath &path, auto at) {
+        if (at + 1 != path.end()) *(at + 1) = copies(*(at + 1));
     });
 }
 bool SubgraphUsed(const state::Registry &r, state::Entity subgraph) {

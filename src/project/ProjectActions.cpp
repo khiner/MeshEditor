@@ -6,7 +6,6 @@
 #include "action/Dispatch.h"
 #include "action/Errors.h"
 #include "animation/Keying.h"
-#include "editor/AudioIntegration.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
 #include "mesh/MeshStore.h"
@@ -94,7 +93,8 @@ bool ContinuesSelection(const action::Action &a) {
         Is<action::selection::ApplyBoxSelect>(a) || Is<action::selection::SelectAll>(a) || Is<action::selection::DeselectAll>(a) || Is<action::view::SetEditMode>(a);
 }
 
-bool NamesDerived(action::Action &a) {
+// Used only by an assert.
+[[maybe_unused]] bool NamesDerived(action::Action &a) {
     bool derived = false;
     state::ForEachEntity(a, [&](state::Entity e) { derived |= e != state::Null && state::IsDerived(e); });
     return derived;
@@ -209,14 +209,11 @@ void RestoreAtPlayhead(Project &session, const store::Snapshot &base) {
 }
 // Only graph outputs changed during playback, so preserve modal solves, posted steps and interaction state.
 void ReturnToRecorded(Project &session) {
-    auto &r = session.R;
     auto base = *std::exchange(session.PlaybackBase, std::nullopt);
-    const auto epoch = r.Epoch;
     session.Returning = true;
     RestoreAtPlayhead(session, base);
     session.Returning = false;
     session.History.Release(base);
-    KeepModalSolves(r, epoch);
 }
 // Evaluate frame-dependent graphs during playback without recording changes to the base state.
 void PinPlaybackBase(Project &session) {

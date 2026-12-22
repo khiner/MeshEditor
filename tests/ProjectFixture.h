@@ -13,13 +13,17 @@
 #include "editor/Engine.h"
 #include "graph/Cook.h"
 #include "graph/NodeView.h"
+#include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
 #include "mesh/NormalDeriveGpu.h"
 #include "object/ObjectOps.h"
 #include "project/ProjectActions.h"
+#include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
+#include "render/MaterialComponents.h"
+#include "render/MaterialPatterns.h"
 #include "render/ObjectGeometry.h"
 #include "render/SceneUpdates.h"
 #include "render/Textures.h"
@@ -189,6 +193,8 @@ inline void CheckLayout(Fixture &f) {
     const auto &buffers = r.Resources.get<const GpuBuffers>();
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &render = meshes.Render();
+    const auto materials = GetMaterials(r);
+    const auto displacements = DisplacementRecords(r.Resources.get<const MaterialPatterns>());
     const bool edit = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
     const auto fail = [&](std::string_view what) {
         std::println("layout at node {}: {}", f.P->History.Present.value(), what);
@@ -214,8 +220,17 @@ inline void CheckLayout(Fixture &f) {
             continue;
         }
         const auto &target = r.get<const ShapeTarget>(state::Document);
+        const auto records = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
         bool deformed = edit && target.Mesh == entity && FindLayer(record->Shapes, target.Id);
+        bool displaced = false;
         if (!edit) {
+            for (const auto &instance : records.subspan(models.InstanceRange.Offset, models.InstanceCount)) {
+                ForEachTriangleMaterial(meshes, buffers, *record, instance.MaterialOffset, [&](uint32_t i) {
+                    if (i >= materials.size() || materials[i].DisplacementScale == 0.f) return;
+                    displaced |= (i < displacements.size() && displacements[i].Program.Index != InvalidOffset) || HasDisplacementValue(materials[i]);
+                });
+            }
+            deformed = displaced;
             for (const auto object : std::span{buffers.Instances.Owners}.subspan(models.InstanceRange.Offset, models.InstanceCount)) {
                 const auto *modifier = record->SkinGroups ? r.try_get<const ArmatureModifier>(object) : nullptr;
                 const auto *pose_state = modifier ? r.try_get<const ArmaturePoseState>(modifier->ArmatureObjectEntity) : nullptr;
@@ -223,11 +238,15 @@ inline void CheckLayout(Fixture &f) {
                 deformed |= record->MorphTargetCount && r.all_of<MorphWeightRange>(object);
             }
         }
-        std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> groups;
-        const auto records = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
+        // Displacement that varies by instance also separates poses, which their position namespaces identify.
+        const auto *displacement = r.try_get<const MeshDisplacement>(entity);
+        const auto pose_of = [&](const InstanceRecord &instance) {
+            return std::array{instance.ArmatureDeformOffset, instance.MorphWeightsOffset, displacement && displacement->PerInstance ? instance.PositionNamespace : InvalidOffset};
+        };
+        std::map<std::array<uint32_t, 3>, std::vector<uint32_t>> groups;
         for (uint32_t i = 0; i < models.InstanceCount; ++i) {
             const auto slot = models.InstanceRange.Offset + i;
-            groups[{records[slot].ArmatureDeformOffset, records[slot].MorphWeightsOffset}].push_back(slot);
+            groups[pose_of(records[slot])].push_back(slot);
         }
         const uint32_t count = deformed ? uint32_t(groups.size()) : 1u;
         if (run->Entries.Count != count) fail("entry count");
@@ -235,8 +254,7 @@ inline void CheckLayout(Fixture &f) {
         const auto entries = buffers.BoundsReduceEntries.Get(run->Entries);
         for (uint32_t i = 0u; i < entries.size(); ++i) {
             if (deformed) {
-                const auto &instance = records[entries[i].FirstInstance];
-                const auto &slots = groups.at({instance.ArmatureDeformOffset, instance.MorphWeightsOffset});
+                const auto &slots = groups.at(pose_of(records[entries[i].FirstInstance]));
                 if (entries[i].FirstInstance != slots.front() || entries[i].InstanceCount != slots.size()) fail("entry instances");
             } else if (entries[i].FirstInstance != models.InstanceRange.Offset || entries[i].InstanceCount != models.InstanceCount) fail("entry instances");
             if (entries[i].VertexOwner != record->Vertices.Index) fail("entry vertex owner");
@@ -255,7 +273,7 @@ inline void CheckLayout(Fixture &f) {
             arena.ForEachBlock(set, [&](uint32_t, const auto &) { ++blocks; });
             return blocks;
         };
-        const bool authored_morph = record->MorphShadingAuthored && std::ranges::any_of(groups, [](const auto &g) { return g.first.second != InvalidOffset; });
+        const bool authored_morph = !displaced && record->MorphShadingAuthored && std::ranges::any_of(groups, [](const auto &g) { return g.first[1] != InvalidOffset; });
         const bool derive = !authored_morph && MakeDeriveEntryInputs(meshes, record->StoreId).has_value();
         uint32_t jobs = 0u;
         meshes.ForEachPrimitive(*record, [&](ElementHandle, const PrimitiveRecord &primitive) {
@@ -280,6 +298,22 @@ inline void CheckLayout(Fixture &f) {
     }
     if (buffers.TopologyMeshes != topology_meshes) fail("topology tallies");
     if (buffers.SharpEditMeshes != sharp_meshes) fail("sharp-edge tally");
+}
+
+// Restoring lays op values out again, so each block must already hold the values of its graph.
+inline void CheckOpValues(Fixture &f) {
+    const auto &r = f.R;
+    const auto &values = r.Resources.get<const GpuBuffers>().OpValues;
+    for (const auto [owner, block] : r.view<const graph::OpValueBlock>().each()) {
+        if (r.all_of<graph::Subgraph>(owner)) continue;
+        const auto plan = graph::Compile(r, owner);
+        for (const auto &slot : graph::LayoutOf(r, plan).Slots) {
+            const auto *held = graph::FindOpSlot(block, graph::PathOf(plan, slot.Node), slot.Input, slot.Type, slot.Kind);
+            const bool current = held && (slot.Kind == graph::OpSlotKind::Literal || std::ranges::equal(values.Get({block.Block.Offset + held->Offset, mx::Words(slot.Type)}), slot.Values(r, plan)));
+            if (!current) std::println("graph {} at node {} holds a stale value of input {}", state::Index(owner), f.P->History.Present.value(), slot.Input);
+            boost::ut::expect(current);
+        }
+    }
 }
 
 // Pair block entities with their sources in block order.
@@ -550,6 +584,7 @@ struct Live {
         }
         CheckLayout(f);
         CheckInstances(f);
+        CheckOpValues(f);
         const bool edit = f.R.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
         if (framed && !edit) {
             const auto &buffers = f.R.Resources.get<const GpuBuffers>();

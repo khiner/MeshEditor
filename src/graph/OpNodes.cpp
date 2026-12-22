@@ -247,9 +247,9 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
     const auto &lib = mx::Libraries();
     OpLayout layout{.Nodes = std::vector<OpLayout::Node>(plan.Nodes.size())};
     std::vector<mx::TypedInput> given;
-    const auto unlinked = [](const Op &op, const PlanLink &link, std::string_view name) -> std::optional<mx::Type> {
+    const auto unlinked = [&r](const Op &op, const PlanLink &link, std::string_view name) -> std::optional<mx::Type> {
         if (link.Constant) return ValueTypeOf(link.Constant->Type);
-        if (op.Images.contains(name)) return mx::Type::Filename;
+        if (ImageInputOf(r, op, name)) return mx::Type::Filename;
         if (const auto literal = op.Literals.find(name); literal != op.Literals.end()) return literal->second;
         return {};
     };
@@ -316,7 +316,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
             }
         }
         for (const auto &[name, type] : op.Literals)
-            if (!std::ranges::contains(placed, std::string_view{name})) add(n, name, type, literal);
+            if (!std::ranges::contains(placed, std::string_view{name})) add(n, name, type, literal, InputSocket(*definition, name));
     }
     return layout;
 }
@@ -790,14 +790,14 @@ static void RemapKeys(state::Registry &r, state::Entity node, auto remap) {
         animation::EraseChannels(r, node, *clips, [&](auto &channel) {
             auto &t = channel.Target;
             if (t.Component != state::Key<Op>() && t.Component != state::Key<SubgraphInterface>()) return false;
-            const auto to = remap(t.Offset);
+            const auto to = remap(t);
             if (!to) return true;
             t.Offset = *to;
             return false;
         });
 }
 void RemoveInputKeys(state::Registry &r, state::Entity node, uint16_t input) {
-    RemapKeys(r, node, [&](uint16_t i) { return i == input ? std::nullopt : std::optional{i}; });
+    RemapKeys(r, node, [&](const ChannelTarget &t) { return t.Offset == input ? std::nullopt : std::optional{t.Offset}; });
 }
 
 void WriteOpLiteral(state::Registry &r, state::Entity node, std::string_view input, mx::Type type, std::span<const uint32_t> words) {
@@ -976,9 +976,12 @@ void Apply(state::Registry &r, const ChangeOp &a) {
             if (definition->Sockets[s].Name == name) return SocketLink{a.Node, s};
         return SocketLink{};
     };
-    RemapKeys(r, a.Node, [&](uint16_t slot) {
-        const std::string_view name{prior->Sockets[slot].Name};
-        return changed.Literals.contains(name) ? InputSocket(*definition, name) : std::nullopt;
+    RemapKeys(r, a.Node, [&](const ChannelTarget &target) -> std::optional<uint16_t> {
+        const auto name = ChoiceName(*op, target.Offset);
+        if (target.Kind == ValueKind::Text) return TextType(*definition, name) == mx::Type::String ? ChoiceSocket(*definition, name) : std::nullopt;
+        const auto socket = InputSocket(*definition, name);
+        const bool kept = target.Kind == ValueKind::Image ? socket && definition->Sockets[*socket].Types & TypeBit(DataType::Image) : changed.Literals.contains(name);
+        return kept ? socket : std::nullopt;
     });
     r.replace<Op>(a.Node, std::move(changed));
     r.replace<NodeInputs>(a.Node, std::move(links));

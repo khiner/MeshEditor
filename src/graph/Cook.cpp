@@ -2978,8 +2978,8 @@ std::expected<ImageValue, NodeFault> FilterNode(state::Registry &r, const CookPl
     };
     const auto &link = plan.Inputs[plan.InputFirst[node]];
     if (resolved.Outputs.front() == mx::Type::Filename) {
-        const auto read = op.Images.find(definition.Sockets.front().Name);
-        const auto input = ImageOf(r, plan, values, {link.FromNode, link.FromSocket, link.FromNode == NoNode && read != op.Images.end() ? read->second : ImageRead{}});
+        const auto *read = ImageInputOf(r, op, definition.Sockets.front().Name);
+        const auto input = ImageOf(r, plan, values, {link.FromNode, link.FromSocket, read ? *read : ImageRead{}});
         if (!input.Texture.Texture || !(size > 0.f)) {
             HoldNone(r, holder);
             return input;
@@ -3906,7 +3906,9 @@ void FinishChain(state::Registry &r, const PathRun &run) {
         OwnMesh(r, run.Mesh, InvalidOffset);
         PublishPlacements(r, run.Mesh, state::Null, {});
     }
-    PublishCooked(r, run.Mesh, run.Record, run.Faulted ? NodePath{} : NodePath{std::from_range, PathOf(*run.Plan, run.Path.back())}, run.Rendered, run.Reuse == TopologyReuse::Restored || run.Record != run.Start || TopologyRevisions(meshes, run.Record) != run.Topology);
+    // Cached states precede edit-domain derivation, so a restored state must derive its selection again.
+    const bool restored = run.Kept || run.Reuse == TopologyReuse::Restored;
+    PublishCooked(r, run.Mesh, run.Record, run.Faulted ? NodePath{} : NodePath{std::from_range, PathOf(*run.Plan, run.Path.back())}, run.Rendered, restored || run.Record != run.Start || TopologyRevisions(meshes, run.Record) != run.Topology);
 }
 
 // Graph supplies the chain's image inputs and, when Rooted, its initial record.
@@ -5200,7 +5202,9 @@ void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Ent
 } // namespace graph
 
 namespace {
-void SettleChanges(state::Registry &r, EventPass pass) {
+// Also check the UV writers of the drawn meshes, whose records a previous cook in this pass published.
+// Return the cooked meshes whose UV writers no longer match their drawn records.
+std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std::span<const state::Entity> drawn = {}) {
     using namespace graph;
     const bool sampling = pass == EventPass::SampleGeometry;
     const bool cook = sampling || pass == EventPass::Frame || pass == EventPass::Settle;
@@ -5241,7 +5245,6 @@ void SettleChanges(state::Registry &r, EventPass pass) {
         surfaces.Capture = capture;
         surfaces.SurfaceShare = share;
     }
-    r.Resources.get<TimeCooks>().Meshes.clear();
     const auto graph_of = [&](state::Entity e) {
         const auto *node = r.valid(e) ? r.try_get<const GraphNode>(e) : nullptr;
         return node ? node->Graph : e;
@@ -5414,21 +5417,31 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     // Rerun generators whose UV output changed.
     const auto &render_changes = r.Resources.get<const RenderChanges>();
     const bool refresh = pass == EventPass::Restore || references || AnyChanged(render_changes.Materials, render_changes.ActiveMaterialVariant, render_changes.ObjectMaterials, r.Resources.get<const MeshChanges>().Material);
-    std::vector<state::Entity> material_coordinate_readers;
-    if (refresh || !planned.empty()) {
-        for (const auto [_, materials] : r.view<const ObjectMaterialVariants>().each()) {
-            ForEachMaterialBinding(materials, [&](const MaterialBindingSlot &slot, state::Entity material) {
-                if (!(MaterialAttributes(r, MaterialIndexOf(r, material), 0u, false) & MeshAttributeBit_TexCoord0)) return;
-                if (const auto *geometry = r.try_get<const ObjectGeometry>(slot.Object)) material_coordinate_readers.push_back(geometry->Entity);
-            });
+    std::optional<std::vector<state::Entity>> material_coordinate_readers;
+    const auto reads_texcoords = [&](state::Entity mesh) {
+        if (TexcoordsRead(r, mesh, changes.Readers)) return true;
+        if (!material_coordinate_readers) {
+            material_coordinate_readers.emplace();
+            for (const auto [_, materials] : r.view<const ObjectMaterialVariants>().each()) {
+                ForEachMaterialBinding(materials, [&](const MaterialBindingSlot &slot, state::Entity material) {
+                    if (!(MaterialAttributes(r, MaterialIndexOf(r, material), 0u, false) & MeshAttributeBit_TexCoord0)) return;
+                    if (const auto *geometry = r.try_get<const ObjectGeometry>(slot.Object)) material_coordinate_readers->push_back(geometry->Entity);
+                });
+            }
+            SortUnique(*material_coordinate_readers);
         }
-        SortUnique(material_coordinate_readers);
+        return std::ranges::binary_search(*material_coordinate_readers, mesh);
+    };
+    auto checked = refresh ? SortedEntities(r.view<const CookPlan>()) : planned;
+    if (!refresh) {
+        checked.append_range(drawn);
+        SortUnique(checked);
     }
-    for (const auto mesh : refresh ? SortedEntities(r.view<const CookPlan>()) : planned) {
+    for (const auto mesh : checked) {
         const auto *held = r.try_get<const TexcoordWriters>(mesh);
         const bool replanned = std::ranges::binary_search(planned, mesh);
         if (!held && !replanned) continue;
-        const bool all = std::ranges::binary_search(material_coordinate_readers, mesh) || TexcoordsRead(r, mesh, changes.Readers);
+        const bool all = reads_texcoords(mesh);
         if (!replanned && held->All == all) continue;
         const auto &plan = r.get<const CookPlan>(mesh);
         std::vector<uint32_t> generators;
@@ -5468,7 +5481,7 @@ void SettleChanges(state::Registry &r, EventPass pass) {
             CookBatch(r, batch);
         }
     }
-    if (!cook) return;
+    if (!cook) return {};
     std::map<state::Entity, std::vector<bool>> timed;
     if (now.Frame != cooked_time.Frame || now.Fps != cooked_time.Fps) {
         const bool frame = now.Frame != cooked_time.Frame;
@@ -5544,7 +5557,7 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     SortUnique(cooked);
     if (cooked.empty() && inputs.empty() && changes.Moved.empty()) {
         handle();
-        return;
+        return {};
     }
     SortUnique(inputs);
     const auto readers_of = [](const auto &readers, state::Entity source) {
@@ -5606,9 +5619,10 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     // Classify a cook as time-only when neither the graph nor its dependencies changed independently.
     auto &time_cooks = r.Resources.get<TimeCooks>().Meshes;
     std::ranges::set_difference(cooked, authored, std::back_inserter(time_cooks));
+    SortUnique(time_cooks);
     if (order.empty()) {
         handle();
-        return;
+        return {};
     }
     auto &cook_pass = r.Resources.get<CookPass>();
     const auto mesh = order.size() == 1u ? order.front() : state::Null;
@@ -5742,16 +5756,29 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     }
     r.Resources.get<CookCount>().Value += order.size();
     handle();
+    // A cook can change the drawn primitive materials that decide whether generators write UV set 0.
+    std::vector<state::Entity> stale;
+    for (const auto e : order) {
+        if (const auto *held = r.try_get<const TexcoordWriters>(e); held && held->All != reads_texcoords(e)) stale.push_back(e);
+    }
+    return stale;
 }
 } // namespace
 
 void SettleGeometryGraphs(state::Registry &r, EventPass pass) {
     graph::CacheReadBatch batch{r.Resources.get<graph::CacheReaders>()};
-    SettleChanges(r, pass);
-    r.Resources.get<AnimationChanges>().Dimensions.clear();
-    // Defer later writes in the same event pass until the next evaluation.
+    r.Resources.get<TimeCooks>().Meshes.clear();
     auto &changes = r.Resources.get<graph::CookChanges>();
-    for (auto *changed : {&changes.Graph, &changes.Inputs, &changes.HandleInputs, &changes.Created}) changed->clear();
+    // Defer later writes in the same event pass until the next evaluation.
+    const auto settle = [&](std::span<const state::Entity> drawn) {
+        auto stale = SettleChanges(r, pass, drawn);
+        for (auto *changed : {&changes.Graph, &changes.Inputs, &changes.HandleInputs, &changes.Created}) changed->clear();
+        r.Resources.get<AnimationChanges>().Dimensions.clear();
+        return stale;
+    };
+    // Cook the meshes whose UV writers changed with their drawn materials again, so no step holds writers that its records do not match.
+    // One more cook settles the writers unless the primitive materials of a result depend on its UV set 0.
+    if (const auto stale = settle({}); !stale.empty()) settle(stale);
 }
 
 std::vector<state::Entity> TimeDependentMeshes(const state::Registry &r) {

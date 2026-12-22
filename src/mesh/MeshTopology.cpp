@@ -113,6 +113,7 @@ constexpr std::array CountPasses{
     TiledPass{MeshPass::TopologyDissolveRegions, SrcFaces},
     TiledPass{MeshPass::TopologyDissolveWalk, SrcFaces},
     TiledPass{MeshPass::TopologyDissolveRevert, SrcHalfedges},
+    TiledPass{MeshPass::TopologyDissolveWalk, SrcFaces, 1},
     TiledPass{MeshPass::TopologyMarkFaces, SrcFaces, 4},
     TiledPass{MeshPass::TopologyMergeTable, TableEntries},
     TiledPass{MeshPass::TopologyLineKeys, SrcHalfedges},
@@ -200,6 +201,7 @@ PrimitiveListReferences ParsePrimitiveListReferences(const MeshTopologyTask &tas
     if (list[attribute_source] >= task.AppendedBase) throw std::invalid_argument("Topology face list attribute source is not an existing vertex handle.");
     uint64_t cursor = TopologyPrimitiveHeaderWords + uint64_t(list[1]);
     const auto faces = list[cursor++];
+    cursor += TopologyPrimitiveRowWords * (uint64_t(faces) + 1u);
     PrimitiveListReferences result;
     result.PrimitiveCount = faces;
     result.Offsets.push_back(uint32_t(attribute_source));
@@ -297,7 +299,9 @@ void AddJob(Batch &batch, const MeshTopologyJob &job, const MeshTopologyTask &ta
     tiles[SrcVertices] = TileCount(V, TileElements);
     tiles[RetainedEdgeVertices] = TopologyClassifiesEdges(job.Op) ? TileCount(V, TileElements) : 0u;
     tiles[SrcHalfedges] = TileCount(H, TileElements);
-    tiles[SrcFaces] = TileCount(F + 2u, TileElements);
+    // Each listed primitive and vertex takes a thread past the two list entries.
+    const uint64_t appended = job.Op == MeshTopologyOp::AddPrimitives && job.ListOffset != InvalidOffset ? uint64_t(task.List[TopologyPrimitiveHeaderWords + task.List[1]]) + task.List[0] : 0u;
+    tiles[SrcFaces] = TileCount(F + 2u + appended, TileElements);
     const auto listed = ((job.Flags & (TopologyFlagListSelects | TopologyFlagEdgeLists)) || job.Op == MeshTopologyOp::ReplaceFaces) && !task.List.empty() ? task.List.front() : 0u;
     tiles[ListEntries] = TileCount((job.Flags & TopologyFlagScreenCuts) ? job.SrcEdgeCount : listed, TileElements);
     tiles[CountBlocks] = TopologyCountQuantities * job.CountBlockCount;

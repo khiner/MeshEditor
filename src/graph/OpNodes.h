@@ -96,7 +96,7 @@ struct OpLayout {
         mx::Type Type;
         OpSlotKind Kind;
         uint32_t Offset; // In words from the block's start
-        std::optional<uint16_t> Socket; // Only active literals and port constants have a source
+        std::optional<uint16_t> Socket; // Empty for field defaults
         SocketLink Source(const state::Registry &, const CookPlan &) const;
         std::span<const uint32_t> Values(const state::Registry &, const CookPlan &) const;
     };

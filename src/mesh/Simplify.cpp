@@ -23,6 +23,7 @@ struct Simplification {
     SlotOffset At{};
     SimplifyJob Job{};
     uint32_t EdgeCapacity{};
+    Range EdgeWords{};
     bool Reducing{};
     bool Changed{};
     uint32_t Triangles{}, Target{};
@@ -44,12 +45,15 @@ void Renew(Simplification &s) {
     s.Job.Layers = meshes.Layers(s.Id);
     const auto edges = meshes.Arenas().EdgeHalfedges.HandleBound(meshes.Get(s.Id).EdgeData);
     if (edges <= s.EdgeCapacity) return;
-    s.EdgeCapacity = edges;
+    // Each round's new edges take handles above the bound, so reserve ahead of them. Every pass of a round writes an edge's words before reading them.
+    s.EdgeCapacity = edges + edges / 2u;
     auto &scratch = s.Chain.Scratch;
-    s.Job.Errors = scratch.Allocate(edges).Offset;
-    s.Job.Positions = scratch.Allocate(3u * edges).Offset;
-    s.Job.Reductions = scratch.Allocate(edges).Offset;
-    s.Job.Winners = scratch.Allocate(edges).Offset;
+    scratch.Release(s.EdgeWords);
+    s.EdgeWords = scratch.Allocate(6u * s.EdgeCapacity);
+    s.Job.Errors = s.EdgeWords.Offset;
+    s.Job.Positions = s.Job.Errors + s.EdgeCapacity;
+    s.Job.Reductions = s.Job.Positions + 3u * s.EdgeCapacity;
+    s.Job.Winners = s.Job.Reductions + s.EdgeCapacity;
 }
 
 void Record(Simplification &s, MeshPass pass, uint32_t tiles, uint32_t parameter) {

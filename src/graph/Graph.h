@@ -849,8 +849,8 @@ NodeCopies CopyNodes(state::Registry &, const state::Registry &from, std::span<c
 std::vector<SocketLink> CopiedInputs(const state::Registry &from, state::Entity node, const NodeCopies &, const LinkMap &link);
 // Append copies in authoring order and include their op literals in the value layout.
 NodeCopies CopyInto(state::Registry &, state::Entity graph, const state::Registry &from, std::span<const state::Entity> originals, const LinkMap &link);
-// Rewrite cached occurrences, record tips and display paths across all meshes.
-void RewritePaths(state::Registry &, const std::function<void(NodePath &)> &);
+// Rewrite cached occurrences, record tips and display paths across all meshes from the first document node that matches.
+void RewritePaths(state::Registry &, const std::function<bool(state::Entity)> &matches, const std::function<void(NodePath &, NodePath::iterator)> &rewrite_at);
 
 struct SocketEdit {
     state::Entity Node;

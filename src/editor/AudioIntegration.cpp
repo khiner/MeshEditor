@@ -508,20 +508,13 @@ void LaunchModalSolve(state::Registry &r, state::Entity e, const ModalSolveSetti
         return {ModalModelData{std::move(result->Modes), result->Mass, std::move(result->Tetrahedra), std::move(result->Summary)}, {inputs.OperatorHash, std::move(result->Basis)}};
     };
     // This write tracks a transient job outside Apply.
-    r.Resources.get<ModalSolveJobs>().Jobs.push_back(std::make_shared<ModalSolveJob>(e, r.Epoch, Job<ModalGenerationResult, fastfem::SolveMonitor>{GetName(r, e), std::move(work)}));
+    r.Resources.get<ModalSolveJobs>().Jobs.push_back(std::make_shared<ModalSolveJob>(e, Job<ModalGenerationResult, fastfem::SolveMonitor>{GetName(r, e), std::move(work)}));
 }
 
 bool HasPendingModalSolves(const state::Registry &r) { return !r.Resources.get<const ModalSolveJobs>().Jobs.empty(); }
 
 void CancelModalSolves(state::Registry &r) {
     if (auto *jobs = r.Resources.find<ModalSolveJobs>()) Reset(*jobs, r);
-}
-void KeepModalSolves(state::Registry &r, uint64_t epoch) {
-    if (auto *jobs = r.Resources.find<ModalSolveJobs>()) {
-        for (auto &job : jobs->Jobs) {
-            if (job->Epoch == epoch) job->Epoch = r.Epoch;
-        }
-    }
 }
 
 void RegisterAudioComponentHandlers(state::Registry &r) {
@@ -572,7 +565,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             ++it;
             continue;
         }
-        if (!job.Work.Cancelled() && job.Epoch == r.Epoch) {
+        if (!job.Work.Cancelled()) {
             // The warm-start slot is derived state.
             if (result->WarmStart.Basis) r.Resources.get<ModalWarmStart>() = std::move(result->WarmStart);
             if (!result->Model) std::println(stderr, "Modal model computation failed.");

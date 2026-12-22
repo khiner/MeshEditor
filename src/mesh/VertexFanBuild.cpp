@@ -21,12 +21,17 @@ void ReleaseFormerFans(MeshStore &meshes, const FanBatch &batch, std::span<const
         if (used < job.HalfedgeCount) released.emplace_back(job.FirstItem + used, job.HalfedgeCount - used);
         if (job.Fresh) continue;
         const bool created = meshes.CreatedInStep(store_ids[k]);
+        // Consecutive vertices mostly hold consecutive runs, so join them here.
+        const auto add = [](std::vector<uvec2> &runs, uvec2 run) {
+            if (!runs.empty() && runs.back().x + runs.back().y == run.x) runs.back().y += run.y;
+            else runs.push_back(run);
+        };
         // Release only previously owned runs.
         for (uint32_t i = 0u; i < job.VertexCount; ++i) {
             const uvec2 former{scratch[job.Metadata + 4u * i + 2u], scratch[job.Metadata + 4u * i + 3u]};
             if (!former.y) continue;
-            released.push_back(former);
-            if (created) zeroed.push_back(former);
+            add(released, former);
+            if (created) add(zeroed, former);
         }
     }
     std::ranges::sort(zeroed, {}, [](uvec2 run) { return run.x; });

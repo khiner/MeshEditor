@@ -13,7 +13,6 @@ struct ModalGenerationResult {
 // An in-flight modal solve, at most one per sound entity.
 struct ModalSolveJob {
     state::Entity Entity;
-    uint64_t Epoch;
     Job<ModalGenerationResult, fastfem::SolveMonitor> Work;
 };
 struct ModalSolveJobs {
