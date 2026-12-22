@@ -501,6 +501,8 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         expect(messages == std::vector<std::string>{"Loop in parents"}) << at();
         return refused(unchanged, "loop in parents");
     };
+    // Draw steps from a shuffled deck that holds each step once and each node step twice, so every pass through the deck draws every step.
+    std::vector<WalkStep> deck;
     for (; step < steps; ++step) {
         if (below(4) == 0u) {
             boost::ut::log << std::format("{} history", at());
@@ -509,9 +511,12 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
             else f.Navigate(uint32_t(below(f.P->History.Nodes.size())));
             continue;
         }
-        constexpr auto first_node = size_t(WalkStep::AddNode), node_entries = size_t(WalkStep::Count) - first_node;
-        const auto draw = below(first_node + 2u * node_entries);
-        const auto entry = WalkStep(draw < first_node ? draw : first_node + (draw - first_node) / 2u);
+        if (deck.empty()) {
+            for (size_t i = 0; i < size_t(WalkStep::Count); ++i) deck.insert(deck.end(), i < size_t(WalkStep::AddNode) ? 1u : 2u, WalkStep(i));
+            std::ranges::shuffle(deck, rng);
+        }
+        const auto entry = deck.back();
+        deck.pop_back();
         // Report the seed and step before each check for reproducible failures.
         boost::ut::log << std::format("{} {}", at(), WalkStepNames[size_t(entry)]);
         // Verify unchanged geometry across grouping, expansion, Make Unique, port exposure, freezing and page navigation.
@@ -528,15 +533,17 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                 }
                 case WalkStep::AddEmpty: {
                     const std::string requested = below(2) ? "Thing" : "Other";
-                    bool taken = false;
-                    uint64_t past = 0;
-                    for (const auto [e, name] : r.view<const Name>().each()) {
-                        taken |= name.Value == requested;
-                        if (name.Value.size() > requested.size() && NameStem(name.Value) == requested) past = std::max(past, std::stoull(name.Value.substr(requested.size() + 1u)));
+                    // Request the name again when it was free, so the step always meets a name collision.
+                    for (bool taken = false; !taken;) {
+                        uint64_t past = 0;
+                        for (const auto [e, name] : r.view<const Name>().each()) {
+                            taken |= name.Value == requested;
+                            if (name.Value.size() > requested.size() && NameStem(name.Value) == requested) past = std::max(past, std::stoull(name.Value.substr(requested.size() + 1u)));
+                        }
+                        const auto expected = taken ? std::format("{}_{}", requested, past + 1u) : requested;
+                        expect(r.get<const Name>(f.AddEmpty(requested)).Value == expected) << at() << expected;
                     }
-                    const auto expected = taken ? std::format("{}_{}", requested, past + 1u) : requested;
-                    expect(r.get<const Name>(f.AddEmpty(requested)).Value == expected) << at() << expected;
-                    if (taken) ++reached["name collision"];
+                    ++reached["name collision"];
                     return true;
                 }
                 case WalkStep::AddLight: return attempt(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
@@ -551,6 +558,8 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return true;
                 }
                 case WalkStep::RemoveViewport: {
+                    // Add a viewport if only one exists, so another remains.
+                    if (viewports().size() < 2u) f.AddViewport();
                     const auto viewport = pick(viewports());
                     std::map<state::Entity, ViewCameraState> cameras;
                     for (const auto e : viewports())
@@ -598,7 +607,13 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     }
                     return parent_to_active(loop);
                 }
-                case WalkStep::MoveActive: return FindActiveEntity(r) != state::Null && attempt(action::UpdateOf<&Transform::P>(action::OnActive{}, vec3{coordinate(), coordinate(), coordinate()}));
+                case WalkStep::MoveActive: {
+                    if (FindActiveEntity(r) == state::Null) {
+                        if (objects().empty() && !attempt(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>()})) return false;
+                        if (FindActiveEntity(r) == state::Null && !attempt(action::selection::Select{pick(objects())})) return false;
+                    }
+                    return attempt(action::UpdateOf<&Transform::P>(action::OnActive{}, vec3{coordinate(), coordinate(), coordinate()}));
+                }
                 case WalkStep::Delete: return attempt(action::object::Delete{});
                 case WalkStep::Duplicate: return below(2) ? attempt(action::object::Duplicate{}) : attempt(action::object::DuplicateLinked{});
                 case WalkStep::LookThroughCamera: {
@@ -693,8 +708,17 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return !items.empty() && attempt(Collapse{FrameScene(r), some(items, 2u)});
                 }
                 case WalkStep::ExpandItems: {
-                    const auto subgraph = pick(SortedEntities(r.view<const graph::SubgraphItems>()));
-                    return subgraph != state::Null && attempt(Expand{subgraph});
+                    // A subgraph with instances does not expand. Collapse scene items into a new subgraph when every subgraph has instances or none exists.
+                    const auto free = [&] {
+                        auto subgraphs = SortedEntities(r.view<const graph::SubgraphItems>());
+                        std::erase_if(subgraphs, [&](state::Entity e) { return SubgraphInstanced(r, e); });
+                        return subgraphs;
+                    };
+                    if (free().empty()) {
+                        const auto items = graph::GraphItems(r, FrameScene(r));
+                        if (items.empty() || !attempt(Collapse{FrameScene(r), some(items, 2u)}) || free().empty()) return false;
+                    }
+                    return attempt(Expand{pick(free())});
                 }
                 case WalkStep::ExposePort: {
                     const auto subgraph = some_scene_subgraph();
@@ -822,14 +846,20 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return attempt(ExposeSocket{subgraph, node, socket.Id, {}});
                 }
                 case WalkStep::NumericValue: {
+                    const auto numeric_ports = [&](state::Entity holder) {
+                        std::vector<const graph::SubgraphPort *> ports;
+                        for (const auto &port : graph::InterfaceOf(r, holder)->Ports)
+                            if (graph::ReadsDefault(port)) ports.push_back(&port);
+                        return ports;
+                    };
                     auto holders = uses();
                     holders.append_range(subgraphs());
-                    const auto holder = pick(holders);
+                    std::erase_if(holders, [&](state::Entity holder) { return numeric_ports(holder).empty(); });
+                    // Add a Fill Holes node, whose Sides port is numeric, if no holder has a numeric input, and a cube if no graph exists.
+                    if (holders.empty() && graphs().empty() && !attempt(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>()})) return false;
+                    const auto holder = holders.empty() ? add_node(pick(graphs()), BuiltinSubgraphNode{graph::BuiltinSubgraphId::FillHoles}) : pick(holders);
                     if (holder == state::Null) return false;
-                    std::vector<const graph::SubgraphPort *> ports;
-                    for (const auto &port : graph::InterfaceOf(r, holder)->Ports)
-                        if (graph::ReadsDefault(port)) ports.push_back(&port);
-                    if (ports.empty()) return false;
+                    const auto ports = numeric_ports(holder);
                     const auto &port = *ports[below(ports.size())];
                     if (below(4) == 0u) return attempt(ClearPortValue{holder, port.Id});
                     const bool real = port.Types & (graph::NumericTypes & ~(graph::TypeBit(graph::DataType::Int) | graph::TypeBit(graph::DataType::Bool)));
