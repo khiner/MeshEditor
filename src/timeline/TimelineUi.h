@@ -9,7 +9,7 @@ struct TimelineTheme;
 
 // Supply sorted keyframes for the summary row and enable interactive to emit actions.
 // Scrubbing lasts while the marker is pressed.
-void RenderTimeline(const TimelineRange &, const TimelinePlayback &, const TimelineView &, state::Registry &, const Animations &, std::span<const float> keyframes, const TimelineIcons &, const InterfaceTheme &, const TimelineTheme &, bool &scrubbing, bool interactive);
+void RenderTimeline(const TimelineRange &, const TimelinePlayback &, const TimelineView &, state::Registry &, const Animations &, std::span<const double> keyframes, const TimelineIcons &, const InterfaceTheme &, const TimelineTheme &, bool &scrubbing, bool interactive);
 void DrawTimelineStyle(state::Registry &);
 
 // Left and Right step a frame, Shift jumps to an endpoint and Ctrl uses the navigation delta.

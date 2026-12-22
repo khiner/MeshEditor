@@ -1,5 +1,6 @@
 #include "gltf/TransformExport.h"
 #include "TransformMath.h"
+#include "animation/Refine.h"
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 
@@ -99,7 +100,7 @@ std::vector<double> SampleTimes(const TransformOp &op, const AnimationChannel &c
 }
 } // namespace
 
-size_t TransformExport::Add(size_t index, const Transform &rest, const TransformStack &stack, const AnimationClips *clips, double fps, const Write &write) {
+size_t TransformExport::Add(size_t index, const Transform &rest, const TransformStack &stack, const AnimationClips *clips, double fps, double end, const Write &write) {
     const auto animations = clips ? std::span{clips->Clips} : std::span<const AnimationClip>{};
     const TransformKeys keys{clips};
     for (auto &op : stack.Values) Projective |= op.Projective;
@@ -140,7 +141,11 @@ size_t TransformExport::Add(size_t index, const Transform &rest, const Transform
             if (!ch || ch->Times.empty()) continue;
             AnimationChannel track{};
             track.Interp = ch->Interp == AnimationInterpolation::Step ? AnimationInterpolation::Step : AnimationInterpolation::Linear;
-            track.Times = SampleTimes(op, *ch, ref.Inverse, fps, Sampled);
+            if (ch->Curve()) {
+                Sampled = true;
+                auto linear = animation::LinearCurve<float>(*ch, end, op.Default.empty() ? 0 : op.Default.front());
+                track.Times = SampleTimes(op, linear, ref.Inverse, fps, Sampled);
+            } else track.Times = SampleTimes(op, *ch, ref.Inverse, fps, Sampled);
             // Write each sample directly into its output channels, keeping only the previous rotations.
             using enum fastgltf::AnimationPath;
             const bool translate = op.Kind <= OpKind::TranslateZ, rotate = op.Kind >= OpKind::RotateX;
@@ -165,7 +170,7 @@ size_t TransformExport::Add(size_t index, const Transform &rest, const Transform
             const auto emit = [&](size_t node, fastgltf::AnimationPath path, auto &values) {
                 if (values.empty()) return;
                 track.Target.Count = path == Rotation ? 4 : 3;
-                track.Values = std::move(values);
+                track.Values() = std::move(values);
                 write(clip.Animation, {.nodeIndex = node, .path = path}, track);
             };
             emit(outer, Translation, p);

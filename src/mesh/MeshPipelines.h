@@ -213,6 +213,7 @@ enum class MeshPass : uint16_t {
     TopologyBooleanCount,
     TopologyBooleanScatter,
     TopologyFaceTables,
+    PrimitivePoints,
     RefinePoints,
     TopologyGatherVertices,
     PositionVerticesGather,

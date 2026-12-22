@@ -14,6 +14,7 @@
 #include "mesh/MeshStores.h"
 #include "object/ObjectOps.h"
 #include "physics/PhysicsTypes.h"
+#include "project/Assets.h"
 #include "render/GpuBufferOps.h"
 #include "render/GpuSceneState.h"
 #include "render/MaterialComponents.h"
@@ -344,6 +345,18 @@ void Apply(state::Registry &r, const Action &action) {
                 for_each_mesh_target(a.Target, [&](state::Entity e) { r.emplace_or_replace<MeshMaterialAssignment>(e, *a.PrimitiveIndex, entity); });
             },
             [&](const AddImage &a) {
+                if (a.Sequence) {
+                    auto pattern = graph::SequencePattern(a.Path, a.Tiled);
+                    if (!pattern) return Fail(r, pattern.error());
+                    const auto name = pattern->filename().string();
+                    auto ref = project::AssetReference(r, *pattern).string();
+                    if (a.Replace != state::Null) {
+                        if (!r.valid(a.Replace) || !r.all_of<Image>(a.Replace)) return;
+                        r.patch<Image>(a.Replace, [&](Image &image) {image.Source=std::move(ref);image.Name=name; });
+                        return;
+                    }
+                    return ::Select(r, ::AddImage(r, std::move(ref), MimeType::None, name));
+                }
                 const auto image = AddImageFile(r, a.Path);
                 if (!image) return Fail(r, image.error());
                 ::Select(r, *image);

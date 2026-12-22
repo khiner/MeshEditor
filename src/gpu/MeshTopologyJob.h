@@ -12,6 +12,20 @@ GPU_CONSTANT uint32_t TopologyCountQuantities = 5u;
 GPU_CONSTANT uint32_t NoTopologyOutput = 15u;
 GPU_CONSTANT uint32_t NoTopologyOutputs = 0xffffu;
 
+enum class PrimitiveForm : uint32_t { Plane,
+                                      Box,
+                                      Sphere,
+                                      Cylinder,
+                                      Capsule };
+struct PrimitivePointsJob {
+    SlotOffset Table;
+    uint32_t Slot, Count;
+    PrimitiveForm Form;
+    vec3 Size;
+    uint32_t Slices, Rows;
+    mat3 Rotation;
+};
+
 // Populate outputs after the count scan and exact allocation on the host.
 // Arena offsets index the arenas the push constants identify by slot.
 struct RefinePointsJob {

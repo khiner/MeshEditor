@@ -1439,6 +1439,52 @@ inline float3 TopoCopyNormal(TopoContext ctx, device const MeshTopologyJob &job,
 
 #include "SurfaceWeights.metal"
 
+// Preserve the generator's vertex order and UVs while only dimensions change.
+kernel void PrimitivePoints(JOB_TABLE_ARGS(PrimitivePointsJob)) {
+    JOB_THREAD(pc, d);
+    if (d >= pc.Count) return;
+    const float3 size = float3(pc.Size);
+    const uint n = pc.Slices;
+    float3 p;
+    if (pc.Form == PrimitiveForm::Box) {
+        p = size * float3((d + 1) & 2 ? 1 : -1, d & 2 ? 1 : -1, d & 4 ? 1 : -1);
+    } else if (pc.Form == PrimitiveForm::Plane) {
+        p = size * float3(2.f * (d % (n + 1)) / n - 1.f, 0.f, 1.f - 2.f * (d / (n + 1)) / pc.Rows);
+    } else {
+        float r, y;
+        uint i;
+        if (pc.Form == PrimitiveForm::Cylinder) {
+            bool top = d >= n && d < 2 * n;
+            i = d % n;
+            r = d >= 2 * n || (d == n && !size.z) ? 0.f : top ? size.z :
+                                                                size.x;
+            y = ((d >= 2 * n ? d != 2 * n : top) ? .5f : -.5f) * size.y;
+        } else {
+            const bool pole = d == 0 || d + 1 == pc.Count;
+            const uint row = d ? (d - 1) / n : 0;
+            i = d ? (d - 1) % n : 0;
+            if (pc.Form == PrimitiveForm::Sphere) {
+                const float a = float(row + 1) / pc.Rows;
+                r = pole ? 0.f : size.x * sinpi(a);
+                y = size.x * (pole ? (d ? -1.f : 1.f) : cospi(a));
+            } else {
+                const bool top = pole ? d == 0 : row < pc.Rows;
+                const float m = size.y > 0.f ? (size.x - size.z) / size.y : 0.f;
+                const float scale = sqrt(1.f + m * m);
+                const float mid = .5f - atan(m) * M_1_PI_F;
+                const float a = top ? mid * float(row + 1) / pc.Rows : mid + (1.f - mid) * float(row - pc.Rows) / pc.Rows;
+                const float radius = top ? size.z : size.x;
+                r = pole ? 0.f : radius * scale * sinpi(a);
+                y = (top ? .5f : -.5f) * size.y + radius * ((pole ? (top ? 1.f : -1.f) : cospi(a)) * scale - m);
+            }
+        }
+        float u = 2.f * i / n;
+        p = float3(r * cospi(u), y, r * sinpi(u));
+    }
+    const uint at = HandleAddress<MeshElementBlockSize>(b, pc.Table, d);
+    BindlessBufferMutable(Vertex, b, pc.Slot)[at].Position = pc.Rotation.Unpack() * p;
+}
+
 kernel void RefinePoints(JOB_TABLE_ARGS(RefinePointsJob)) {
     JOB_THREAD(pc,d);
     if (d >= pc.Count) return;

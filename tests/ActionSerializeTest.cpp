@@ -81,7 +81,10 @@ struct Filler {
     }
     void Fill(auto &value) {
         using T = std::remove_cvref_t<decltype(value)>;
-        if constexpr (std::same_as<T, bool>) value = true;
+        if constexpr (std::same_as<T, usd::Curve>) {
+            const usd::Knot k{.Time = double(Next++), .Value = 2};
+            value = usd::ChangeKnot({}, {}, &k);
+        } else if constexpr (std::same_as<T, bool>) value = true;
         else if constexpr (std::is_enum_v<T>) value = T(std::underlying_type_t<T>(Next++));
         else if constexpr (std::is_arithmetic_v<T>) value = T(Next++);
         else if constexpr (std::same_as<T, std::string> || std::same_as<T, std::filesystem::path>) value = std::to_string(Next++);
@@ -137,7 +140,7 @@ template<class T, class... Outer> constexpr bool FillableIn = [] {
     if constexpr ((std::same_as<T, Outer> || ...)) return true;
     else if constexpr (!requires { sizeof(T); }) return false;
     else if constexpr (!std::is_default_constructible_v<T>) return false;
-    else if constexpr (std::is_arithmetic_v<T> || std::is_enum_v<T> || std::same_as<T, std::string> || std::same_as<T, std::filesystem::path>) return true;
+    else if constexpr (std::same_as<T, usd::Curve> || std::is_arithmetic_v<T> || std::is_enum_v<T> || std::same_as<T, std::string> || std::same_as<T, std::filesystem::path>) return true;
     else if constexpr (IsVector<T> || IsArray<T> || IsOptional<T> || Set<T>) return FillableIn<typename T::value_type, T, Outer...>;
     else if constexpr (Map<T>) return FillableIn<typename T::key_type, T, Outer...> && FillableIn<typename T::mapped_type, T, Outer...>;
     else if constexpr (IsUniquePtr<T>) return FillableIn<typename T::element_type, T, Outer...>;

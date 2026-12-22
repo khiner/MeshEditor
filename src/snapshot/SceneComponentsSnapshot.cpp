@@ -13,7 +13,6 @@
 #include "timeline/TimelineTheme.h"
 
 namespace snapshot::detail {
-
 void RegisterScene(Tables &tables) {
     Classify(
         tables,

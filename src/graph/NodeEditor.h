@@ -19,6 +19,7 @@ std::string UsesText(uint32_t uses);
 // Retain displayed textures through UI frame completion.
 void HoldShownImage(const state::Registry &, NodesPanel::ShownImage &, std::shared_ptr<const void> hold);
 // Show the material or the output at `path` and report unavailable previews.
+void DrawSequence(const state::Registry &, state::Entity, bool interactive, state::Entity owner, uint16_t socket);
 void DrawUdim(const state::Registry &, state::Entity, bool interactive);
 void DrawSurfaceInputs(state::Registry &, NodesPanel &, state::Entity material);
 void DrawMaterialPreview(state::Registry &, state::Entity material, std::span<const state::Entity> path);

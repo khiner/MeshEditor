@@ -1,8 +1,8 @@
 #pragma once
 
+#include "animation/AnimationData.h"
 #include "mesh/ArmatureDeformData.h"
 #include "mesh/MorphTargetData.h"
-#include "usd/Animation.h"
 #include "usd/Conversion.h"
 #include "usd/Geom.h"
 
@@ -25,7 +25,7 @@ struct SceneSkeleton {
     std::vector<uint32_t> Parents; // Root sentinel ~0u
     std::vector<Transform> Rest; // Local restTransforms or derived from bindTransforms
     std::vector<Matrix4> Bind; // In the skeleton's space
-    std::vector<Channel> Channels;
+    std::vector<std::vector<AnimationChannel>> Tracks; // Bone deltas in joint order
     std::string Animation; // Empty path for unbound animations
     std::vector<uint32_t> SkinSlots; // First binding for each joint order, geometry bind and inverse bind set
     std::vector<SceneBoneConstraint> Constraints; // In each joint's stack order
@@ -48,7 +48,7 @@ struct SceneBlendShapes {
     std::vector<std::string> Names;
     std::vector<std::string> Paths;
     MorphTargetData Targets;
-    std::optional<Channel> Weights; // Owned by the mesh
+    std::optional<AnimationChannel> Weights; // Owned by the mesh
 };
 
 struct SceneAnimation {
@@ -56,7 +56,6 @@ struct SceneAnimation {
     std::vector<SceneSkeleton> Skeletons;
     std::vector<SceneSkin> Skins;
     std::vector<SceneBlendShapes> BlendShapes;
-    std::vector<Channel> Channels; // Owned by scene nodes
 };
 
 // Return the chain's final skeleton and bound animation unless a joint precedes its parent.

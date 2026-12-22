@@ -38,12 +38,13 @@ void Apply(state::Registry &r, const Action &action) {
                                              PresentationLighting::MaterialPreview;
         r.get_or_emplace<PendingViewSetup>(state::Document).Presentation = lighting;
     };
-    const auto set_frame = [&](int frame) {
+    const auto set_frame = [&](double frame) {
         r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = frame; });
         r.edit<PlaybackFrame>(state::Document).Value = frame;
     };
     const auto step_frame = [&](int delta) {
-        const int frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame + delta;
+        const auto current = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+        const int frame = int(delta < 0 ? std::ceil(current) : std::floor(current)) + delta;
         set_frame(r.get<const TimelineNavigation>(state::Document).Wrap ? WrapFrame(frame, r.get<const TimelineRange>(state::Document)) : frame);
     };
     std::visit(
@@ -78,20 +79,20 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const JumpKeyframe &a) {
                 const auto &keys = r.get<const SelectedKeyframes>(state::Document).Frames;
-                const int current = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+                const double current = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
                 const auto &range = r.get<const TimelineRange>(state::Document);
                 const bool wrap = r.get<const TimelineNavigation>(state::Document).Wrap;
                 // Wrap to the opposite end of the range and ignore keys outside it.
-                const auto in_range = [&](float key) { return !wrap || (key >= float(range.StartFrame) && key <= float(range.EndFrame)); };
-                const auto frame_of = [](float key) { return int(std::lround(key)); };
-                const auto first_past = [&](auto &&ordered, auto &&past) -> std::optional<int> {
-                    for (const float key : ordered) {
-                        if (in_range(key) && past(frame_of(key))) return frame_of(key);
-                    }
-                    if (const auto it = wrap ? std::ranges::find_if(ordered, in_range) : std::ranges::end(ordered); it != std::ranges::end(ordered)) return frame_of(*it);
+                const auto in_range = [&](double key) { return !wrap || (key >= range.StartFrame && key <= range.EndFrame); };
+                const auto first_past = [&](auto &&ordered, auto &&past) -> std::optional<double> {
+                    for (double key : ordered)
+                        if (in_range(key) && past(key)) return key;
+                    if (wrap)
+                        for (double key : ordered)
+                            if (in_range(key)) return key;
                     return std::nullopt;
                 };
-                const auto target = a.Next ? first_past(keys, [&](int frame) { return frame > current; }) : first_past(std::views::reverse(keys), [&](int frame) { return frame < current; });
+                const auto target = a.Next ? first_past(keys, [&](double frame) { return frame > current; }) : first_past(std::views::reverse(keys), [&](double frame) { return frame < current; });
                 if (target) set_frame(*target);
             },
             [&](const SetView &a) { r.replace<TimelineView>(state::Document, TimelineView{a.PixelsPerFrame, a.ViewCenterFrame}); },

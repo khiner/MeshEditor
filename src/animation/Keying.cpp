@@ -16,7 +16,7 @@ void PublishClips(state::Registry &r, state::Entity e, AnimationClips &clips) {
 
 namespace {
 // Keys closer than this in seconds replace each other.
-constexpr float KeyEpsilon{1e-4f};
+constexpr double KeyEpsilon{1e-10};
 
 // Return the key index at `seconds`, or the insertion index with false when no key exists.
 std::pair<size_t, bool> FindKey(std::span<const double> times, double seconds) {
@@ -37,23 +37,9 @@ void SplitWeights(AnimationClip &clip, std::optional<double> at = {}) {
     }
 }
 
-void SetKey(AnimationChannel &channel, double seconds, const auto &value, auto &data) {
-    const auto n = uint32_t(value.size());
-    const auto [i, replace] = FindKey(channel.Times, seconds);
-    const bool cubic = channel.Interp == AnimationInterpolation::CubicSpline;
-    const uint32_t stride = cubic ? 3 * n : n;
-    if (!replace) {
-        channel.Times.insert(channel.Times.begin() + i, seconds);
-        data.insert(data.begin() + i * stride, stride, 0);
-        for (auto &k : channel.Blocks)
-            if (k >= i) ++k;
-    }
-    std::erase(channel.Blocks, i);
-    std::ranges::copy(value, data.begin() + channel.ValueOffset(i));
-}
-
 // Missing fields count as unchanged.
 bool FieldChanged(const state::Registry &r, state::Entity e, const AnimationChannel &channel, double seconds, std::vector<float> &scratch) {
+    if (channel.Target.Discrete()) return ReadChoice(r, e, channel.Target) != channel.Choice(seconds);
     if (StackChannel(channel.Target)) {
         auto *pending = r.try_get<const UnkeyedPose>(e);
         if (!pending) return false;
@@ -112,7 +98,7 @@ double CurrentSeconds(const state::Registry &r) {
     return FrameSeconds(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame);
 }
 double FrameSeconds(const state::Registry &r, double frame) {
-    return std::max(0., frame - 1.) / r.get<const TimelineRange>(state::Document).Fps;
+    return (frame - 1.) / r.get<const TimelineRange>(state::Document).Fps;
 }
 
 ChannelState QueryChannel(const state::Registry &r, const KeyTarget &key, double seconds) {
@@ -155,7 +141,7 @@ void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seco
             const auto *field = FieldData(r, key.Entity, key.Target);
             if (!field) continue;
             sample = {WideField(key.Target, field)};
-        } else {
+        } else if (!key.Target.Discrete()) {
             value.resize(key.Target.Count);
             if (value.empty() || !ReadField(r, key.Entity, key.Target, value)) continue;
         }
@@ -173,12 +159,37 @@ void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seco
             auto *channel = clip->Find(target);
             if (!channel) {
                 channel = &clip->Channels.emplace_back(AnimationChannel{.Target = target});
-                if (target.WideScalar()) channel->WideRest = sample[0];
-                else if (target.Component != state::Key<PosedLocal>()) channel->Rest.assign_range(fields);
+                if (target.Discrete()) channel->Keys = std::vector<InputChoice>{ReadChoice(r, owner, target)};
+                else if (target.WideScalar() || (op && op->Precision == OpPrecision::Double)) {
+                    channel->Keys.emplace<std::vector<double>>();
+                    if (target.WideScalar()) channel->WideRest = sample.front();
+                } else if (target.Component != state::Key<PosedLocal>()) channel->Rest.assign_range(fields);
             }
-            if (target.WideScalar() || (op && op->Precision == OpPrecision::Double)) SetKey(*channel, seconds, sample, channel->Wide);
-            else if (op) SetKey(*channel, seconds, sample, channel->Values);
-            else SetKey(*channel, seconds, fields, channel->Values);
+            auto &ch = *channel;
+            const auto [i, replace] = FindKey(ch.Times, seconds);
+            if (auto *curve = ch.Curve()) {
+                ch.SetCurve(usd::KeyCurve(*curve, replace ? ch.Times[i] : seconds, sample.empty() ? fields.front() : sample.front()));
+                return;
+            }
+            if (!replace) {
+                ch.Times.insert(ch.Times.begin() + i, seconds);
+                for (auto &k : ch.Blocks)
+                    if (k >= i) ++k;
+            } else std::erase(ch.Blocks, i);
+            if (target.Discrete()) {
+                if (!replace) ch.Choices().emplace(ch.Choices().begin() + i + 1);
+                ch.Choices()[i + 1] = ReadChoice(r, owner, target);
+                return;
+            }
+            const auto store = [&](auto &data) {
+                const auto stride = target.Count * (ch.Interp == AnimationInterpolation::CubicSpline ? 3 : 1);
+                if (!replace) data.insert(data.begin() + i * stride, stride, 0);
+                const auto dest = data.begin() + ch.ValueOffset(i);
+                if (sample.empty()) std::ranges::copy(fields, dest);
+                else std::ranges::copy(sample, dest);
+            };
+            if (auto *wide = ch.Wide()) store(*wide);
+            else store(ch.Values());
         };
         const bool weights = key.Target.Component == state::Key<MorphWeightRange>();
         if (weights && key.Target.Count == 1) SplitWeights(*clip);
@@ -206,8 +217,10 @@ void DeleteKeys(state::Registry &r, state::Entity entity, const std::optional<Ch
             const auto stride = data.size() / ch.Times.size();
             data.erase(data.begin() + i * stride, data.begin() + (i + 1) * stride);
         };
-        if (ch.Wide.empty()) erase(ch.Values);
-        else erase(ch.Wide);
+        if (auto *curve = ch.Curve()) ch.Keys = usd::ChangeKnot(*curve, ch.Times[i], nullptr);
+        else if (ch.Target.Discrete()) ch.Choices().erase(ch.Choices().begin() + 1 + i);
+        else if (auto *wide = ch.Wide()) erase(*wide);
+        else erase(ch.Values());
         std::erase(ch.Blocks, i);
         for (auto &k : ch.Blocks)
             if (k > i) --k;

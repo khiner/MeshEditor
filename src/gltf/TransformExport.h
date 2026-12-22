@@ -10,6 +10,6 @@ struct TransformExport {
     std::vector<fastgltf::Node> Parents;
     bool Sampled{}, Projective{};
     using Write = std::function<void(size_t, fastgltf::AnimationChannel, const AnimationChannel &)>;
-    size_t Add(size_t, const Transform &, const TransformStack &, const AnimationClips *, double fps, const Write &);
+    size_t Add(size_t, const Transform &, const TransformStack &, const AnimationClips *, double fps, double end, const Write &);
 };
 } // namespace gltf

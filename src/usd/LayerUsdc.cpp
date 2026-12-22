@@ -24,6 +24,7 @@ enum class Crate : uint8_t {
     VariantSelectionMap,
     TimeSamples,
     DoubleVector = 48,
+    Spline = 59,
 };
 
 constexpr std::array<Crate, UsdStorageUnsupported + 1> Crates{
@@ -468,6 +469,20 @@ struct Writer {
                 if (spec.Custom) Field("custom", Rep(Crate::Bool, 1, true));
                 if (spec.Uniform) Field("variability", Rep(Crate::Variability, 1, true));
                 if (spec.Default) Field("default", Pack(*spec.Default));
+                if (spec.Spline) {
+                    Minor = std::max<uint8_t>(Minor, std::array{0, 12, 13, 15, 16}[CurveVersion(spec.Spline)]);
+                    std::map<double, Value> data;
+                    const auto bytes = CurveBinary(spec.Spline, data);
+                    const auto at = Out.Tell();
+                    Out.Put(uint64_t(bytes.size()));
+                    Out.Bytes(bytes.data(), bytes.size());
+                    Out.Put(uint64_t(data.size()));
+                    for (const auto &[time, dict] : data) {
+                        Out.Put(time);
+                        Dictionary(dict.Entries);
+                    }
+                    Field("spline", Rep(Crate::Spline, at));
+                }
                 if (!spec.Samples.empty()) Field("timeSamples", TimeSamples(spec.Samples));
                 if (spec.Paths) Field("connectionPaths", PathListOp(*spec.Paths));
                 break;

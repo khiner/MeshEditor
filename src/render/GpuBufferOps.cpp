@@ -1,8 +1,10 @@
 #include "render/GpuBufferOps.h"
 
 #include "gpu/MeshletClassification.h"
+#include "graph/MaterialGraphs.h"
 #include "render/MaterialPatterns.h"
 #include "render/RayTracingScene.h"
+#include "render/Textures.h"
 
 #include "Paths.h"
 #include "state/Registry.h"
@@ -267,11 +269,17 @@ void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, co
 
     // Keep static graph inputs in the live arena. Only animated blocks follow the pattern table in each pose.
     const auto &patterns = r.Resources.get<const MaterialPatterns>();
-    if (patterns.Animated.empty()) return dst.Patterns.reset();
+    dst.Frames.clear();
+    const auto &textures = r.Resources.get<const TextureStore>();
+    if (!patterns.Frames.empty())
+        for (auto it : textures.Animated)
+            if (patterns.Frames.contains(it->first)) dst.Frames.push_back(it->second);
+    dst.AttributeRevision = patterns.AnimatedNames ? graph::MaterialsRevision(r) : 0;
+    if (!patterns.AnimatedNames && patterns.Animated.empty() && dst.Frames.empty()) return dst.Patterns.reset();
     const auto table = patterns.Records->GetSpan<uint32_t>();
     uint32_t count = table.size();
     for (const auto &block : patterns.Animated) count += block.Values.Count;
-    if (previous && previous->Patterns && previous->Patterns->Count<uint32_t>() == count) {
+    if (previous && dst.AttributeRevision == previous->AttributeRevision && previous->Frames == dst.Frames && previous->Patterns && previous->Patterns->Count<uint32_t>() == count) {
         uint32_t offset = table.size();
         if (std::ranges::all_of(patterns.Animated, [&](const auto &block) {
                 const auto saved = previous->Patterns->GetSpan<uint32_t>({offset, block.Values.Count});
@@ -286,6 +294,12 @@ void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, co
     auto words = dst.Patterns->SetCount<uint32_t>(count);
     auto out = std::ranges::copy(table, words.begin()).out;
     const auto records = dst.Patterns->GetMutableSpan<MaterialPattern>({0, patterns.Count});
+    if (patterns.AnimatedNames || !dst.Frames.empty()) {
+        for (auto &record : records) {
+            if (record.Program.Images.Slot == patterns.Records->Slot) record.Program.Images.Slot = dst.Patterns->Slot;
+            if (record.Program.Attributes.Slot == patterns.Records->Slot) record.Program.Attributes.Slot = dst.Patterns->Slot;
+        }
+    }
     for (const auto &[index, range] : patterns.Animated) {
         auto &base = records[index].Program.Values;
         base = {dst.Patterns->Slot, uint32_t(out - words.begin()) + base.Offset - range.Offset};

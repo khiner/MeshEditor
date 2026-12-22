@@ -16,7 +16,14 @@ struct UvTransform {
 // Return none for shear or zero scale.
 std::optional<UvTransform> UvTransformOf(const std::array<float, 6> &rows);
 
-std::string_view AddressMode(TextureWrap);
+inline constexpr std::array<std::string_view, 4> AddressModes{"clamp", "constant", "mirror", "periodic"};
+constexpr std::string_view AddressMode(TextureWrap wrap) { return AddressModes[uint8_t(wrap)]; }
+constexpr std::string_view AddressMode(std::string_view wrap) {
+    if (wrap == "repeat") return "periodic";
+    if (wrap == "black" || wrap == "useMetadata") return "constant";
+    return wrap;
+}
+TextureSampling ImageSampling(std::string_view u, std::string_view v, std::string_view filter, bool srgb = false);
 // Use nearest sampling within and across mip levels for closest and linear sampling otherwise.
 std::tuple<TextureFilter, TextureFilter, MipFilter> FiltertypeFilters(std::string_view filtertype);
 inline constexpr std::array<std::string_view, 2> TextureFilterNames{"nearest", "linear"};

@@ -1,7 +1,9 @@
-#include "usd/Animation.h"
+#include "usd/Stage.h"
 #include "usd/Package.h"
 
 #include <deque>
+#include <pxr/base/ts/binary.h>
+#include <pxr/usd/sdf/fileIO_Common.h>
 
 #include <pxr/base/gf/matrix2d.h>
 #include <pxr/base/gf/matrix3d.h>
@@ -163,11 +165,19 @@ StageTime TimeOf(const Stage &stage) {
         std::vector<double> times;
         for (auto prim : stage.Handle->Source->TraverseAll())
             for (const auto &a : prim.GetAuthoredAttributes())
-                if (a.GetTimeSamples(&times) && !times.empty()) {
+                if (a.HasSpline()) {
+                    const auto span = a.GetSpline().GetKnots().GetTimeSpan();
+                    if (!span.IsEmpty()) {
+                        if (!start) range[0] = std::min(range[0], span.GetMin());
+                        if (!end) range[1] = std::max(range[1], span.GetMax());
+                    }
+                } else if (a.GetTimeSamples(&times) && !times.empty()) {
                     if (!start) range[0] = std::min(range[0], times.front());
                     if (!end) range[1] = std::max(range[1], times.back());
                 }
     }
+    if (start && !end && range[1] < range[0]) range[1] = range[0];
+    if (end && !start && range[0] > range[1]) range[0] = range[1];
     const bool valid = range[0] <= range[1];
     const double tcps = TimeCodesPerSecond(stage), fps = stage.Handle->Source->GetFramesPerSecond();
     return {valid ? range[0] : 0, valid ? range[1] : 0, tcps > 0 ? tcps : 24, fps > 0 ? fps : 24, valid};
@@ -191,7 +201,7 @@ std::string Path(Prim prim) { return Native(prim).GetPath().GetString(); }
 std::string PrimIdentifier(Prim prim) { return Native(prim).GetName().GetString(); }
 std::string DisplayName(Prim prim) {
     auto name = Native(prim).GetDisplayName();
-    return name.empty() ? PrimIdentifier(prim) : name;
+    return name.empty() && !Native(prim).HasAuthoredDisplayName() ? PrimIdentifier(prim) : name;
 }
 std::string TypeName(Prim prim) { return Native(prim).GetTypeName().GetString(); }
 Specifier SpecifierOf(Prim prim) { return Specifier(Native(prim).GetSpecifier()); }
@@ -226,6 +236,14 @@ bool IsCustom(Relationship rel) { return Native(rel).IsCustom(); }
 bool IsAuthored(Attribute attr) { return Native(attr).IsAuthored(); }
 bool IsAuthored(Relationship rel) { return Native(rel).IsAuthored(); }
 bool HasDefault(Attribute attr) { return Native(attr).HasAuthoredMetadata(SdfFieldKeys->Default); }
+ChannelDefault DefaultOf(Attribute attr) {
+    if (Native(attr).GetResolveInfo(UsdTimeCode::Default()).ValueIsBlocked()) return ChannelDefault::Blocked;
+    return HasDefault(attr) ? ChannelDefault::Value : ChannelDefault::Missing;
+}
+double ScalarFallback(Attribute attr) {
+    double value{};
+    return Native(attr).GetFallbackValue(&value) ? value : 0;
+}
 bool HasSpline(Attribute attr) { return Native(attr).HasSpline(); }
 
 namespace {
@@ -258,12 +276,18 @@ std::vector<std::string> Targets(Relationship rel) {
     Native(rel).GetTargets(&paths);
     return Strings(paths);
 }
-std::optional<std::string> AnchoredAssetPath(Attribute attr) {
+std::optional<std::string> AnchoredAssetPath(Attribute attr, Time time) {
     const auto &a = Native(attr);
     SdfAssetPath asset;
-    if (!a.Get(&asset) || asset.GetAssetPath().empty()) return {};
-    for (const auto &spec : a.GetPropertyStack())
-        if (spec->HasDefaultValue()) return SdfComputeAssetPathRelativeToLayer(spec->GetLayer(), asset.GetAssetPath());
+    if (!a.Get(&asset, Code(time)) || asset.GetAssetPath().empty()) return {};
+    for (const auto &spec : a.GetPropertyStack(Code(time)))
+        if ((time && spec->HasField(SdfFieldKeys->TimeSamples)) || spec->HasDefaultValue()) {
+            const auto &path = asset.GetAssetPath();
+            auto resolved = SdfComputeAssetPathRelativeToLayer(spec->GetLayer(), path);
+            if (resolved == path && !path.starts_with(".") && !path.starts_with("/") && (path.contains("{") || path.contains("<UDIM>")))
+                return SdfComputeAssetPathRelativeToLayer(spec->GetLayer(), "./" + path);
+            return resolved;
+        }
     return {};
 }
 
@@ -348,6 +372,246 @@ std::optional<Value> Convert(const VtValue &value) {
     return out;
 }
 } // namespace
+
+struct CurveData {
+    TsSpline Spline;
+};
+namespace {
+Curve HoldCurve(const TsSpline &s) { return {std::make_shared<CurveData>(s)}; }
+
+template<class F> void KnotType(const TsKnot &k, F fn) {
+    if (k.IsHolding<float>()) fn.template operator()<float>();
+    else if (k.IsHolding<GfHalf>()) fn.template operator()<GfHalf>();
+    else fn.template operator()<double>();
+}
+
+Knot ReadKnot(const TsKnot &k) {
+    Knot out{.Time = k.GetTime(), .Jump = k.IsDualValued(), .Interpolation = int(k.GetNextInterpolation())};
+    KnotType(k, [&]<class T>() {
+        T value{}, left{}, in{}, out_slope{};
+        k.GetValue(&value);
+        k.GetPreValue(&left);
+        k.GetPreTanSlope(&in);
+        k.GetPostTanSlope(&out_slope);
+        out.Value = double(value);
+        out.Left = double(left);
+        out.In = {k.GetPreTanWidth(), double(in), int(k.GetPreTanAlgorithm())};
+        out.Out = {k.GetPostTanWidth(), double(out_slope), int(k.GetPostTanAlgorithm())};
+    });
+    return out;
+}
+void WriteKnot(TsKnot &k, const Knot &v) {
+    k.SetTime(v.Time);
+    k.SetNextInterpolation(TsInterpMode(v.Interpolation));
+    k.SetPreTanWidth(v.In.Width);
+    k.SetPostTanWidth(v.Out.Width);
+    KnotType(k, [&]<class T>() {
+        k.SetValue(T(v.Value));
+        if (v.Jump) k.SetPreValue(T(v.Left));
+        else k.ClearPreValue();
+        k.SetPreTanSlope(T(v.In.Slope));
+        k.SetPostTanSlope(T(v.Out.Slope));
+    });
+    k.SetPreTanAlgorithm(TsTangentAlgorithm(v.In.Algorithm));
+    k.SetPostTanAlgorithm(TsTangentAlgorithm(v.Out.Algorithm));
+}
+
+// Authored inner loops still occur in existing USD assets.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+// Keep the order of operations identical to ordinary keys. A one-ulp shift at a jump selects the other value.
+TsSpline ConvertSpline(const TsSpline &s, double factor, TfType type, double width, auto time) {
+    TsSpline result(type);
+    result.SetCurveType(s.GetCurveType());
+    TsKnotMap knots;
+    for (const auto &old : s.GetKnots()) {
+        auto v = ReadKnot(old);
+        v.Time = time(v.Time);
+        v.Value *= factor;
+        v.Left *= factor;
+        for (auto *tangent : {&v.In, &v.Out}) {
+            tangent->Width *= width;
+            tangent->Slope *= factor / width;
+        }
+        TsKnot knot(type);
+        WriteKnot(knot, v);
+        knot.SetCustomData(old.GetCustomData());
+        knots.insert(knot);
+    }
+    result.SetKnots(knots);
+    auto pre = s.GetPreExtrapolation(), post = s.GetPostExtrapolation();
+    for (auto *end : {&pre, &post}) {
+        end->slope *= factor / width;
+        if (end->loopBoundaryTime) end->loopBoundaryTime = time(*end->loopBoundaryTime);
+    }
+    result.SetPreExtrapolation(pre);
+    result.SetPostExtrapolation(post);
+    if (s.HasLoops() && s.HasInnerLoops()) {
+        auto loop = s.GetInnerLoopParams();
+        loop.protoStart = time(loop.protoStart);
+        loop.protoEnd = time(loop.protoEnd);
+        loop.valueOffset *= factor;
+        result.SetInnerLoopParams(loop);
+    }
+    return result;
+}
+} // namespace
+
+Curve ReadCurve(Attribute attr, double start, double rate, double scale) {
+    if (!HasSpline(attr)) return {};
+    const auto s = Native(attr).GetSpline();
+    if (s.IsEmpty()) return {};
+    if (start == 0 && rate == 1 && scale == 1) return HoldCurve(s);
+    return HoldCurve(ConvertSpline(s, scale, scale == 1 ? s.GetValueType() : TfType::Find<double>(), 1 / rate, [=](double t) { return (t - start) / rate; }));
+}
+
+Curve OutputCurve(const Curve &curve, double start, double rate, double scale, const std::string &type) {
+    const auto out = type == "half" ? TfType::Find<GfHalf>() : type == "float" ? TfType::Find<float>() :
+                                                                                 TfType::Find<double>();
+    return HoldCurve(ConvertSpline(curve.Data->Spline, scale, out, rate, [=](double t) { return start + t * rate; }));
+}
+bool EqualCurve(const Curve &a, const Curve &b) { return a.Data->Spline == b.Data->Spline; }
+bool SampleCurve(const Curve &c, double t, double &value) { return c.Data->Spline.Eval(t, &value); }
+// Bound the Bezier control hull, including jumps, repeated regions and sloped ends.
+double CurveBound(const Curve &c, double start, double end) {
+    const auto &s = c.Data->Spline;
+    double limit = 0;
+    for (double time : {start, end}) {
+        double value;
+        if (s.Eval(time, &value)) limit = std::max(limit, std::abs(value));
+    }
+    const auto hermite = s.GetCurveType() == TsCurveTypeHermite;
+    const auto keys = s.HasLoops() ? s.GetKnotsWithLoopsBaked(GfInterval{start, end}) : s.GetKnots();
+    std::optional<Knot> previous;
+    for (const auto &key : keys) {
+        const auto k = ReadKnot(key);
+        const auto left = k.Jump ? k.Left : k.Value;
+        limit = std::max({limit, std::abs(k.Value), std::abs(left)});
+        if (previous && previous->Interpolation == TsInterpCurve) {
+            const double width = (k.Time - previous->Time) / 3;
+            limit = std::max({limit, std::abs(left - k.In.Slope * (hermite ? width : k.In.Width)), std::abs(previous->Value + previous->Out.Slope * (hermite ? width : previous->Out.Width))});
+        }
+        previous = k;
+    }
+    return limit;
+}
+std::vector<double> CurveTimes(const Curve &c, std::optional<double> loopEnd) {
+    const auto &s = c.Data->Spline;
+    if (loopEnd && (!s.HasLoops() || *loopEnd <= 0)) return {};
+    const auto knots = loopEnd ? s.GetKnotsWithLoopsBaked(GfInterval{0, *loopEnd}) : s.GetKnots();
+    std::vector<double> times;
+    times.reserve(knots.size());
+    for (const auto &k : knots) times.push_back(k.GetTime());
+    return times;
+}
+Knot GetKnot(const Curve &c, double time) {
+    TsKnot k;
+    if (c.Data->Spline.GetKnot(time, &k)) return ReadKnot(k);
+    return {.Time = time};
+}
+CurveSettings Settings(const Curve &c) {
+    const auto &s = c.Data->Spline;
+    auto end = [](auto v) { return End{int(v.mode), v.slope, v.loopBoundaryTime}; };
+    CurveSettings result{int(s.GetCurveType()), end(s.GetPreExtrapolation()), end(s.GetPostExtrapolation())};
+    if (s.HasLoops() && s.HasInnerLoops()) {
+        auto p = s.GetInnerLoopParams();
+        return {result.Type, result.Before, result.After, p.protoStart, p.protoEnd, p.valueOffset, p.numPreLoops, p.numPostLoops};
+    }
+    return result;
+}
+Curve ChangeSettings(const Curve &c, const CurveSettings &v) {
+    auto s = c.Data->Spline;
+    auto end = [](const End &e) {
+        TsExtrapolation x(TsExtrapMode(e.Mode));
+        x.slope = e.Slope;
+        x.loopBoundaryTime = e.Boundary;
+        return x;
+    };
+    s.SetCurveType(TsCurveType(v.Type));
+    s.SetPreExtrapolation(end(v.Before));
+    s.SetPostExtrapolation(end(v.After));
+    if (s.HasLoops() && s.HasInnerLoops()) s.SetInnerLoopParams({v.Start, v.Stop, v.Pre, v.Post, v.Offset});
+    return HoldCurve(s);
+}
+#pragma clang diagnostic pop
+Curve MakeCurve(const std::vector<Knot> &keys) {
+    TsSpline s(TfType::Find<double>());
+    TsKnotMap knots;
+    for (const auto &v : keys) {
+        TsKnot k(s.GetValueType());
+        WriteKnot(k, v);
+        knots.insert(k);
+    }
+    s.SetKnots(knots);
+    if (!keys.empty()) {
+        if (keys.front().Interpolation == TsInterpValueBlock) s.SetPreExtrapolation(TsExtrapolation(TsExtrapValueBlock));
+        if (keys.back().Interpolation == TsInterpValueBlock) s.SetPostExtrapolation(TsExtrapolation(TsExtrapValueBlock));
+    }
+    return HoldCurve(s);
+}
+Curve ChangeKnot(const Curve &c, std::optional<double> old_time, const Knot *v) {
+    TsSpline s = c ? c.Data->Spline : TsSpline(TfType::Find<double>());
+    TsKnot k(s.GetValueType());
+    if (old_time) {
+        if (!s.GetKnot(*old_time, &k)) return c;
+        if (!v || *old_time != v->Time) s.RemoveKnot(*old_time);
+    }
+    if (v) {
+        WriteKnot(k, *v);
+        if (!s.SetKnot(k)) return c;
+    }
+    return s.IsEmpty() ? Curve{} : HoldCurve(s);
+}
+Curve KeyCurve(const Curve &c, double t, double value) {
+    auto s = c.Data->Spline;
+    TsKnot k(s.GetValueType());
+    if (!s.GetKnot(t, &k)) {
+        if (s.CanBreakdown(t) && s.Breakdown(t)) s.GetKnot(t, &k);
+        else {
+            if (s.HasLoops() && !s.GetKnots().GetTimeSpan().Contains(t)) return c;
+            k.SetTime(t);
+            k.SetNextInterpolation(TsInterpLinear);
+        }
+    }
+    KnotType(k, [&]<class T>() { k.SetValue(T(value)); });
+    if (!s.SetKnot(k)) return c;
+    return HoldCurve(s);
+}
+
+uint8_t CurveVersion(const Curve &c) { return Ts_BinaryDataAccess::GetBinaryFormatVersion(c.Data->Spline); }
+std::string CurveText(const Curve &c, size_t indent) {
+    std::ostringstream stream;
+    Sdf_TextOutput output(stream, "curve");
+    Sdf_FileIOUtility::WriteSpline(output, indent, c.Data->Spline);
+    output.Close();
+    return std::move(stream).str();
+}
+std::vector<uint8_t> CurveBinary(const Curve &c, std::map<double, Value> &data) {
+    std::vector<uint8_t> bytes;
+    const std::unordered_map<double, VtDictionary> *custom;
+    Ts_BinaryDataAccess::GetBinaryData(c.Data->Spline, &bytes, &custom);
+    for (const auto &[t, dict] : *custom) data.emplace(t, *Convert(VtValue(dict)));
+    return bytes;
+}
+std::string EncodeCurve(const Curve &c) {
+    const auto &s = c.Data->Spline;
+    std::vector<uint8_t> bytes;
+    const std::unordered_map<double, VtDictionary> *custom;
+    Ts_BinaryDataAccess::GetBinaryData(s, &bytes, &custom);
+    if (custom->empty()) return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+    const char *type = s.IsHolding<float>() ? "float" : s.IsHolding<GfHalf>() ? "half" :
+                                                                                "double";
+    return std::string("#usda 1.4\ndef \"C\" {\n    ") + type + " v.spline = {\n" + CurveText(c, 1) + "    }\n}\n";
+}
+Curve DecodeCurve(const std::string &bytes) {
+    if (bytes.starts_with("#usda")) {
+        auto layer = SdfLayer::CreateAnonymous("curve.usda");
+        if (!layer->ImportFromString(bytes)) return {};
+        auto attr = layer->GetAttributeAtPath(SdfPath("/C.v"));
+        return attr ? HoldCurve(attr->GetSpline()) : Curve{};
+    }
+    return HoldCurve(Ts_BinaryDataAccess::CreateSplineFromBinaryData({bytes.begin(), bytes.end()}, {}));
+}
 
 ValueType TypeOf(Attribute attr) {
     const auto type = Native(attr).GetTypeName();

@@ -172,6 +172,18 @@ void ReleaseImages(state::Registry &r, const std::unordered_set<state::Entity> &
     for (const auto [e, op] : r.view<const Op>().each())
         if (std::ranges::any_of(op.Images, reads)) r.patch<Op>(e, [&](Op &edited) { std::erase_if(edited.Images, reads); });
 
+    for (const auto [e, clips, _] : r.view<const AnimationClips, const Op>().each()) {
+        const auto visit = [&](auto &data, auto fn) {
+            for (auto &clip : data.Clips)
+                for (auto &channel : clip.Channels)
+                    if (channel.Target.Kind == ValueKind::Image)
+                        for (auto &choice : channel.Choices())
+                            if (auto *read = std::get_if<ImageRead>(&choice); read && images.contains(read->ImageEntity)) fn(*read);
+        };
+        bool used = false;
+        visit(clips, [&](auto &) { used = true; });
+        if (used) r.patch<AnimationClips>(e, [&](auto &data) { visit(data, [](ImageRead &read) { read = {}; }); });
+    }
     std::unordered_set<uint32_t> slots;
     for (const auto e : images)
         if (const auto *image = r.try_get<const Image>(e)) slots.insert(image->Slot);

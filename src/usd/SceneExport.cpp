@@ -10,6 +10,7 @@
 #include "TransformMath.h"
 #include "animation/Clips.h"
 #include "animation/Evaluate.h"
+#include "animation/Keying.h"
 #include "animation/MorphWeights.h"
 #include "animation/Refine.h"
 #include "armature/Armature.h"
@@ -19,6 +20,7 @@
 #include "audio/WavWriter.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
+#include "graph/MaterialImport.h"
 #include "image/ImageEncode.h"
 #include "mesh/MeshComponents.h"
 #include "project/Assets.h"
@@ -31,6 +33,7 @@
 #include "timeline/Timeline.h"
 #include "usd/CameraFields.h"
 #include "usd/LightFields.h"
+#include "usd/ShapeFields.h"
 
 namespace usd {
 namespace {
@@ -84,11 +87,11 @@ std::optional<std::string_view> GprimTypeOf(const state::Registry &r, state::Ent
         const auto &c = r.get<const primitive::Cylinder>(node);
         if (c.Slices != ShapeSegments || c.Cap != primitive::Cylinder{}.Cap) return {};
         if (!c.TopRadius) return "Cylinder";
-        return *c.TopRadius == 0.f ? "Cone" : "Cylinder_1";
+        return *c.TopRadius == 0.f && !animation::ActiveChannel(r, node, {state::Key<primitive::Cylinder>(), offsetof(primitive::Cylinder, TopRadius), 1}) ? "Cone" : "Cylinder_1";
     }
     if (kind == graph::KindOf<primitive::Capsule>) {
         const auto &c = r.get<const primitive::Capsule>(node);
-        return c.Slices == ShapeSegments && c.Rings == ShapeSegments / 4u ? std::optional{"Capsule"} : std::nullopt;
+        return c.Slices == ShapeSegments && c.Rings == ShapeSegments / 4u ? std::optional{c.TopRadius ? "Capsule_1" : "Capsule"} : std::nullopt;
     }
     if (kind == graph::KindOf<primitive::Plane>) return r.get<const primitive::Plane>(node).Subdivisions == uvec2{1, 1} ? std::optional{"Plane"} : std::nullopt;
     return {};
@@ -240,11 +243,6 @@ struct Writer {
     void Apply(PrimSpec prim, std::string api) const { Apply(prim, std::array{std::move(api)}); }
 
     double CodeOf(double seconds) const { return StartCode + seconds * CodesPerSecond; }
-    // Prefer an integer frame if conversion preserves float seconds.
-    double CodeOf(float seconds) const {
-        const auto code = StartCode + double(seconds) * CodesPerSecond, frame = std::round(code);
-        return float((frame - StartCode) / CodesPerSecond) == seconds ? frame : code;
-    }
 
     const AnimationClip *ClipOf(state::Entity e) const {
         const auto *clips = ActiveAnimation ? R.try_get<const AnimationClips>(e) : nullptr;
@@ -262,9 +260,7 @@ struct Writer {
         return value;
     }
     // Merge key times for linear USD sampling and keep the last key at duplicate times.
-    // Sample each spline frame and insert the previous value immediately before each step at the preceding float.
-    std::vector<float> TimesOf(const auto &channels) {
-        std::vector<float> times;
+    void ForEachSample(const auto &channels, auto emit, std::vector<double> times = {}) {
         for (const auto *channel : channels) {
             if (!channel || channel->Times.empty()) continue;
             if (std::ranges::adjacent_find(channel->Times) != channel->Times.end()) Problem("Channel keys at the time of their next key are left out");
@@ -272,29 +268,55 @@ struct Writer {
             if (channel->Interp == AnimationInterpolation::CubicSpline) AddFrames(*channel, times);
         }
         SortUnique(times);
-        return times;
+        for (size_t i = 0; i < times.size(); ++i) {
+            // A sample immediately before a step can round onto it in time codes.
+            const auto code = CodeOf(times[i]);
+            const bool coincident = i + 1 < times.size() && code == CodeOf(times[i + 1]);
+            emit(times[i], coincident ? std::nextafter(code, -INFINITY) : code);
+        }
     }
-    void AddFrames(const AnimationChannel &channel, auto &times) const {
-        const double last = StartCode + double(channel.Times.back()) * CodesPerSecond;
-        for (double code = std::floor(StartCode + double(channel.Times.front()) * CodesPerSecond) + 1; code < last; ++code) times.push_back((code - StartCode) / CodesPerSecond);
+    void AddFrames(const AnimationChannel &channel, std::vector<double> &times) const {
+        const double last = CodeOf(channel.Times.back());
+        for (double code = std::floor(CodeOf(channel.Times.front())) + 1; code < last; ++code) times.push_back((code - StartCode) / CodesPerSecond);
     }
-    static std::vector<float> Evaluate(const AnimationChannel &channel, float seconds) {
-        std::vector<float> out(channel.Target.Count);
-        animation::EvaluateChannel(channel, seconds, out);
-        return out;
-    }
-    static bool AtRest(const AnimationChannel &channel, std::span<const float> times) {
-        return std::ranges::all_of(times, [&](float t) { return std::ranges::equal(Evaluate(channel, t), channel.Rest); });
-    }
-    static constexpr std::array<std::string_view, 3> TransformFields{"translations", "rotations", "scales"};
 
     graph::ImageExport Images{Dir, Package};
+    struct Sequence {
+        std::string Pattern;
+        std::set<int64_t> Written;
+    };
+    std::map<std::string, Sequence> Sequences;
+    graph::TileDirectories TileDirectories;
 
     std::string WriteAsset(std::string_view name, std::span<const std::byte> bytes) {
         const auto asset = Images.WriteAsset(name, bytes);
         if (asset) return *asset;
         Error = std::format("Cannot write image {}: {}", name, asset.error());
         return {};
+    }
+
+    std::string SequencePath(const std::string &file) {
+        auto &sequence = Sequences[file];
+        if (sequence.Pattern.empty()) sequence.Pattern = std::format("seq{}_{}", Sequences.size(), std::filesystem::path{InnermostPath(file)}.filename().string());
+        auto pattern = std::filesystem::path{sequence.Pattern};
+        if (Package && !graph::ImageExport::PackageExtension(pattern)) pattern.replace_extension(".png");
+        return "./" + pattern.string();
+    }
+    void WriteMember(const std::string &file, int64_t frame) {
+        auto &sequence = Sequences.at(file);
+        if (!sequence.Written.insert(frame).second) return;
+        const auto concrete = FrameFile(file, frame);
+        const auto copy = [&](const std::string &source, uint32_t tile = 0) {
+            auto target = FrameFile(sequence.Pattern, frame);
+            if (tile) target.replace(target.find(UdimToken), UdimToken.size(), std::to_string(tile));
+            if (auto part = MapPackageMember(source)) WriteAsset(target, part->Bytes);
+            else if (auto bytes = File::Read(source)) WriteAsset(target, std::as_bytes(std::span{*bytes}));
+            else Problem("Missing sequence member " + source);
+        };
+        if (!concrete.contains(UdimToken)) return copy(concrete);
+        const auto tiles = graph::UdimTiles(concrete, &TileDirectories);
+        if (tiles.empty()) Problem("Missing sequence member " + concrete);
+        for (const auto &tile : tiles) copy(tile.Path, tile.Number);
     }
 
     // Return an asset path and copy packaged or embedded files alongside the stage.
@@ -319,7 +341,7 @@ struct Writer {
             if (const auto bytes = File::Read(file)) asset = WriteAsset(std::filesystem::path{file}.filename().string(), std::as_bytes(std::span{*bytes}));
             else Error = std::format("Cannot read {} for the package", file);
         }
-        if (const std::filesystem::path path{asset}; !Package && path.is_absolute() && (asset.contains(UdimToken) || std::filesystem::exists(path))) {
+        if (const std::filesystem::path path{asset}; !Package && path.is_absolute() && (asset.contains(UdimToken) || IsSequence(asset) || std::filesystem::exists(path))) {
             // Write external paths relative to the stage when both share a directory below the filesystem root.
             const auto from = path.lexically_normal(), dir = std::filesystem::absolute(Dir).lexically_normal();
             const auto top = [](const std::filesystem::path &p) { return std::next(p.begin()) == p.end() ? std::filesystem::path{} : *std::next(p.begin()); };
@@ -338,6 +360,10 @@ struct Writer {
         const double imaginary = double(q.x) * q.x + double(q.y) * q.y + double(q.z) * q.z;
         return {{q.x, q.y, q.z}, double(q.w) * q.w >= imaginary ? std::copysign(std::sqrt(std::max(0.0, 1 - imaginary)), q.w) : double(q.w)};
     }
+    void WriteCurve(AttributeSpec attr, const AnimationChannel &channel, double scale = 1) {
+        auto &spec = attr.Owner->Specs[attr.Index];
+        spec.Spline = OutputCurve(*channel.Curve(), StartCode, CodesPerSecond, scale, spec.TypeName);
+    }
     void WriteTransform(PrimSpec prim, state::Entity e, const Transform &rest, const TransformStack *local = nullptr, bool reset = false, std::span<const AnimationClip> clips = {}) {
         std::vector<Token> order;
         if (reset) order.push_back({"!resetXformStack!"});
@@ -353,18 +379,16 @@ struct Writer {
                 if (field && op.Kind == OpKind::Orient) Set(attr, ComposableRotation(quat{float(v[3]), float(v[0]), float(v[1]), float(v[2])}), time);
                 else EncodeOp(op, v, [&](const auto &value) { Set(attr, value, time); });
             };
-            write(value);
+            if (channel && channel->Default == ChannelDefault::Blocked) Block(attr);
+            else write(value);
             if (!channel) return;
+            if (channel->Curve()) return WriteCurve(attr, *channel);
             std::array<double, 16> sample;
             if (channel->Interp != AnimationInterpolation::Linear) {
-                std::array<float, 16> values;
-                const auto v = std::span{values}.first(op.Width());
-                for (auto t : TimesOf(std::array{channel})) {
-                    animation::EvaluateChannel(*channel, t, v);
-                    std::ranges::copy(v, sample.begin());
-                    write(std::span{sample}.first(v.size()), CodeOf(t));
-                }
-                return;
+                const auto v = std::span{sample}.first(op.Width());
+                return WriteSamples(attr, channel, nullptr, false, [&](double t, double code) {
+                    if (animation::SampleOperation(*channel, t, v)) write(v, code);
+                });
             }
             for (size_t i = 0; i < channel->Times.size(); ++i) {
                 const auto t = CodeOf(channel->Times[i]);
@@ -391,14 +415,10 @@ struct Writer {
     }
 
     void WriteVisibility(PrimSpec prim, state::Entity e) {
-        const auto *visibility = R.try_get<const Visibility>(e);
-        const auto *channel = ChannelOf(e, ::animation::Target<&Visibility::Visible>());
-        const bool visible = !visibility || At(e, *visibility).Visible;
-        if (visible && !channel) return;
-        const auto attribute = Attr(prim, "visibility", "token", false);
-        Set(attribute, Token{visible ? "inherited" : "invisible"});
-        if (!channel) return;
-        for (size_t k = 0; k < channel->Times.size(); ++k) Set(attribute, Token{channel->Values[k] == 0.f ? "invisible" : "inherited"}, CodeOf(channel->Times[k]));
+        const auto *v = R.try_get<const Visibility>(e);
+        const auto *channel = ChannelOf(e, animation::Target<&Visibility::Visible>());
+        if (channel || (v && !v->Visible))
+            WriteField(prim, "visibility", "token", At(e, v ? *v : Visibility{}), channel, nullptr, [](const Visibility &value) { return Token{value.Visible ? "inherited" : "invisible"}; });
     }
 
     // USD has a focus distance but no target. Evaluate just the two ancestor chains at export.
@@ -448,10 +468,12 @@ struct Writer {
     void WriteSamples(AttributeSpec attr, const AnimationChannel *a, const AnimationChannel *b, bool discrete, auto put) {
         const auto &first = a ? *a : *b;
         std::vector<double> merged;
-        if ((a && b) || first.Interp == AnimationInterpolation::CubicSpline) {
+        if ((a && b) || first.Curve() || first.Interp == AnimationInterpolation::CubicSpline) {
             for (const auto *ch : {a, b}) {
                 if (!ch) continue;
-                merged.append_range(ch->Times);
+                // A vector attribute cannot carry one component's scalar spline.
+                if (ch->Curve()) animation::RefineCurve<double>(*ch, (R.get<const TimelineRange>(state::Document).EndFrame - 1.) / CodesPerSecond, [&](double t, float) { merged.push_back(t); });
+                else merged.append_range(ch->Times);
                 if (ch->Interp == AnimationInterpolation::CubicSpline && !ch->Times.empty()) AddFrames(*ch, merged);
             }
             SortUnique(merged);
@@ -463,11 +485,7 @@ struct Writer {
         for (size_t i = 0; i < times.size(); ++i) {
             const auto t = times[i];
             const auto code = CodeOf(t);
-            const auto blocked = [&](const AnimationChannel *ch) {
-                if (!ch || ch->Blocks.empty()) return false;
-                const auto j = std::ranges::upper_bound(ch->Times, t) - ch->Times.begin();
-                return ch->Blocked(j ? j - 1 : 0);
-            };
+            const auto blocked = [&](const AnimationChannel *ch) { return ch && !ch->Blocks.empty() && ch->Blocked(ch->KeyIndex(t)); };
             if (i && step && !previous_blocked) put(std::nextafter(t, times[i - 1]), std::nextafter(code, CodeOf(times[i - 1])));
             previous_blocked = blocked(a) || blocked(b);
             if (previous_blocked) Block(attr, code);
@@ -476,10 +494,15 @@ struct Writer {
     }
 
     // Author a property from one field, or two when USD combines independently keyed values.
-    AttributeSpec WriteField(PrimSpec prim, std::string_view name, std::string_view type, const auto &base, const AnimationChannel *a, const AnimationChannel *b, auto value, bool nonlinear = false) {
+    AttributeSpec WriteField(PrimSpec prim, std::string_view name, std::string_view type, const auto &base, const AnimationChannel *a, const AnimationChannel *b, auto value, bool nonlinear = false, double scale = 1) {
         auto attr = MakeAttribute(prim, name, type, name.starts_with(MeshEditorNamespace), false);
-        Set(attr, value(base));
+        if (a && a->Default == ChannelDefault::Blocked && (!b || b->Default == ChannelDefault::Blocked)) Block(attr);
+        else if (!a || b || a->Default == ChannelDefault::Value) Set(attr, value(base));
         if (!a && !b) return attr;
+        if (a && a->Curve() && !b && !nonlinear && (type == "float" || type == "double")) {
+            WriteCurve(attr, *a, scale);
+            return attr;
+        }
         const auto sample = [&](double time) {
             auto v = base;
             if (a) animation::ApplyChannel(v, *a, time);
@@ -518,7 +541,7 @@ struct Writer {
             WriteField(prim, name, std::same_as<T, double> ? "double" : "float", base, key, height, [&](const C &c) {
                 const double v = name == "focalLength" ? c.FocalLength() : name == "horizontalAperture" ? c.HalfWidth() :
                                                                                                           c.*M;
-                return T(v / scale); }, base.Angular);
+                return T(v / scale); }, base.Angular && (name == "focalLength" || name == "horizontalAperture"), 1 / scale);
         });
         if (const auto *planes = R.try_get<const CameraPlanes>(e)) {
             auto attr = Attr(prim, "clippingPlanes", "float4[]");
@@ -580,12 +603,12 @@ struct Writer {
             WriteLink(prim, "shadowLink", links->Shadow);
         }
         bool shaping = false, shadow = false;
-        auto write = [&]<auto M>(std::string_view name, std::string_view type, auto convert, bool skip = false) -> std::optional<AttributeSpec> {
+        auto write = [&]<auto M>(std::string_view name, std::string_view type, auto convert, bool skip = false, double factor = 1) -> std::optional<AttributeSpec> {
             const auto *ch = ChannelOf(e, animation::Target<M>());
             if (!ch && skip) return {};
             shaping |= name.starts_with("inputs:shaping:");
             shadow |= name.starts_with("inputs:shadow:");
-            const auto attr = WriteField(prim, name, type, light, ch, nullptr, [&](const L &l) { return convert(l.*M); });
+            const auto attr = WriteField(prim, name, type, light, ch, nullptr, [&](const L &l) { return convert(l.*M); }, false, factor);
             if (type == "color3f") SetMetadata(attr, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
             return attr;
         };
@@ -594,7 +617,7 @@ struct Writer {
             const bool skip = optional && light.*M == fallback && name != "inputs:shaping:cone:angle" && name != "mesheditor:innerAngle";
             if constexpr (std::same_as<decltype(fallback), vec3>) write.template operator()<M>(name, "color3f", [](vec3 c) { return ToFloat3(c); }, skip);
             else if constexpr (std::same_as<decltype(fallback), bool>) write.template operator()<M>(name, "bool", [](uint32_t b) { return bool(b); }, skip);
-            else write.template operator()<M>(name, "float", [&](float f) { return scale == 1 ? f : Solve(double(f) / scale, [&](float x) { return float(x * scale) == f; }); }, skip);
+            else write.template operator()<M>(name, "float", [&](float f) { return scale == 1 ? f : Solve(double(f) / scale, [&](float x) { return float(x * scale) == f; }); }, skip, 1 / scale);
         });
         if (light.HasCone() && !light.SmoothCone) {
             WriteField(prim, "inputs:shaping:cone:softness", "float", light, ChannelOf(e, animation::Target<&L::InnerConeAngle>()), ChannelOf(e, animation::Target<&L::OuterConeAngle>()), [](const L &l) { return l.OuterConeAngle > 0 ? std::clamp(1 - l.InnerConeAngle / l.OuterConeAngle, 0.f, 1.f) : 0.f; }, true);
@@ -774,8 +797,69 @@ struct Writer {
             return std::format("{}.outputs:{}", node_path(from.Node), outputs[from.Output].Name);
         };
         const auto &record = GetMaterials(R)[R.get<const Material>(entity).Index];
-        const auto animate = [&](AttributeSpec attr, mx::Type type, const graph::MaterialXAuthoring::Field &field) {
+        const auto &range = R.get<const TimelineRange>(state::Document);
+        const auto channel = [&](uint32_t n, std::string_view name) {
+            const auto it = authoring.Samples.find({n, name});
+            return it == authoring.Samples.end() ? nullptr : it->second.A;
+        };
+        // Visit only the interval where this held filename is active. The first key extends back to the start.
+        const auto write_file = [&](AttributeSpec attr, const std::string &file, uint32_t n, const AnimationChannel *ch = nullptr, size_t i = 0) {
+            const bool timed = IsSequence(file);
+            const bool copy = (Package || file.ends_with(']')) && (timed || (file.contains(UdimToken) && std::filesystem::path{file}.is_absolute()));
+            const auto code = i ? Time{CodeOf(ch->Times[i - 1])} : Time{};
+            // UsdUVTexture has no frameoffset, so a shifted origin requires concrete paths.
+            const bool shifted = timed && range.StartFrame != 1 && lib.Declarations[graph.Nodes[n].Declaration].Node == "UsdUVTexture";
+            if (!attr.Owner && !copy) return;
+            const auto path = copy ? SequencePath(file) : AssetOf(file);
+            if (attr.Owner) Set(attr, AssetPath{shifted && code ? FrameFile(path, int64_t(std::floor(*code))) : path, ""}, code);
+            if (!copy && !shifted) return;
+            if (!timed) return WriteMember(file, 0);
+            if (ch && !i) return;
+            const auto start = i > 1 ? std::max(double(range.StartFrame), *code) : double(range.StartFrame);
+            const auto stop = ch && i < ch->Times.size() ? CodeOf(ch->Times[i]) : INFINITY;
+            const auto reader = authoring.Readers.find(n);
+            const auto member = [&](double frame, double t) {
+                const auto f = reader == authoring.Readers.end() ? std::optional{int64_t(std::floor(frame))} : graph::ImageReader{R, reader->second, t}.Member(frame);
+                if (f) WriteMember(file, *f);
+            };
+            for (double frame = std::ceil(start); frame <= range.EndFrame && frame < stop; ++frame) {
+                if (shifted && attr.Owner && code != frame) Set(attr, AssetPath{FrameFile(path, int64_t(frame)), ""}, frame);
+                if (copy) member(frame, animation::FrameSeconds(R, frame));
+            }
+            if (!copy) return;
+            if (code && *code >= start && *code <= range.EndFrame) member(*code, ch->Times[i - 1]);
+            for (auto name : {"frameoffset", "framerange", "frameendaction"}) {
+                const auto *driver = channel(n, name);
+                if (!driver) continue;
+                const auto first = std::ranges::lower_bound(driver->Times, start, {}, [&](double t) { return CodeOf(t); });
+                for (auto t = first; t != driver->Times.end() && CodeOf(*t) < stop && CodeOf(*t) <= range.EndFrame; ++t) member(CodeOf(*t), *t);
+            }
+        };
+        const auto animate = [&](AttributeSpec attr, mx::Type type, const graph::MaterialXAuthoring::Field &field, uint32_t n, std::string_view name) {
             const auto &[read, a, b] = field;
+            if (a && a->Target.Discrete()) {
+                const auto put = [&](size_t i, Time code) {
+                    const auto &choice = a->Choices()[i];
+                    if (const auto *image = std::get_if<ImageRead>(&choice)) {
+                        const auto e = image->ImageEntity;
+                        const auto path = R.all_of<Udim>(e) ? Images.WriteTiles(R, e) : std::expected<std::string, std::string>{ImageFile(R, e)};
+                        if (!path) {
+                            Error = path.error();
+                            return;
+                        }
+                        write_file(attr, *path, n, a, i);
+                    } else if (a->Token || name == "sourceColorSpace") Set(attr, Token{std::get<std::string>(choice)}, code);
+                    else Set(attr, std::get<std::string>(choice), code);
+                };
+                if (a->Default == ChannelDefault::Blocked) Block(attr);
+                else if (a->Default == ChannelDefault::Value) put(0, {});
+                for (size_t i = 0; i < a->Times.size(); ++i) {
+                    const auto code = CodeOf(a->Times[i]);
+                    if (a->Blocked(i)) Block(attr, code);
+                    else put(i + 1, code);
+                }
+                return;
+            }
             const auto put = [&](Time seconds, Time code) {
                 if (read) {
                     auto at = record;
@@ -788,24 +872,46 @@ struct Writer {
                     SetValue(attr, *ShadeValue(type, mx::Value{std::move(words)}), code);
                 }
             };
-            if ((a && !a->NoDefault) || (b && !b->NoDefault)) put({}, {});
+            if (a && a->Default == ChannelDefault::Blocked && !b) Block(attr);
+            else if ((a && a->Default == ChannelDefault::Value) || (b && b->Default == ChannelDefault::Value)) put({}, {});
+            if (a && a->Curve() && !b && type == mx::Type::Float) return WriteCurve(attr, *a);
             WriteSamples(attr, a, b, type == mx::Type::Integer || type == mx::Type::Boolean, put);
         };
+        struct InterfaceInput {
+            unsigned Uses{};
+            std::string Name;
+        };
+        std::map<const AnimationChannel *, InterfaceInput> shared;
+        for (const auto &[key, field] : authoring.Samples)
+            if (field.A && field.A->Target.Discrete()) ++shared[field.A].Uses;
+        uint32_t inputIndex = 0;
         std::vector<std::string> outputs(document.Outputs.size());
         const auto write = [&](PrimSpec prim, uint32_t n, std::string_view name, mx::Type type, const auto &source, const mx::Value *fallback, std::string_view space = {}, bool extension = false) {
             const auto *value = std::get_if<mx::Value>(&source);
             const auto sample = authoring.Samples.find({n, name});
             const bool animated = sample != authoring.Samples.end();
             if (!animated && value && fallback && *value == *fallback) return;
-            const auto attribute = extension ? Custom(prim, name, ShadeTypeName(type)) : Attr(prim, std::format("inputs:{}", name), ShadeTypeName(type));
+            const auto storage = name == "sourceColorSpace" || (animated && sample->second.A && sample->second.A->Token) ? "token" : ShadeTypeName(type);
+            const auto attribute = extension ? Custom(prim, name, storage) : Attr(prim, std::format("inputs:{}", name), storage);
             if (value) {
-                if (animated) animate(attribute, type, sample->second);
-                else if (auto shade = ShadeValue(type, *value)) {
+                if (animated) {
+                    const auto *ch = sample->second.A;
+                    if (auto it = shared.find(ch); it != shared.end() && it->second.Uses > 1) {
+                        auto &target = it->second.Name;
+                        if (target.empty()) {
+                            target = std::format("inputs:{}_{}", name, inputIndex++);
+                            animate(Attr(*PrimAt(S, graph_path), target, storage), type, sample->second, n, name);
+                        } else if (type == mx::Type::Filename) {
+                            // Another reader can reach different sequence members through its own offset.
+                            for (size_t i = 1; i < ch->Choices().size(); ++i) write_file({}, ImageFile(R, std::get<ImageRead>(ch->Choices()[i]).ImageEntity), n, ch, i);
+                        }
+                        SetConnections(attribute, std::array{graph_path + "." + target});
+                    } else animate(attribute, type, sample->second, n, name);
+                } else if (auto shade = ShadeValue(type, *value)) {
                     if (type == mx::Type::Filename) {
                         PutHeldImage(prim, shade->Texts.front());
-                        shade->Texts.front() = AssetOf(shade->Texts.front());
-                    }
-                    SetValue(attribute, *shade);
+                        write_file(attribute, shade->Texts.front(), n);
+                    } else SetValue(attribute, *shade);
                 }
             } else if constexpr (std::same_as<std::remove_cvref_t<decltype(source)>, mx::Source>) {
                 if (const auto *from = std::get_if<mx::NodeOutput>(&source)) SetConnections(attribute, std::array{output_of(*from)});
@@ -818,11 +924,30 @@ struct Writer {
             const auto prim = Shader(node_path(n), d.Name);
             if (const auto metadata = authoring.ShaderMetadata.find(n); metadata != authoring.ShaderMetadata.end()) WritePrimMetadata(prim, metadata->second);
             for (const auto &output : d.Outputs) Attr(prim, std::format("outputs:{}", output.Name), ShadeTypeName(output.Type));
+            // The first exported time code opens at display frame one. Keep the sequence on its original member.
+            const auto reader = authoring.Readers.find(n);
+            const bool shift = range.StartFrame != 1 && (d.Node == "image" || d.Node == "tiledimage") &&
+                reader != authoring.Readers.end() && graph::ImageReader{R, reader->second}.UsesSequence();
             for (const auto &[index, source, space] : node.Inputs) {
                 const auto &port = d.Inputs[index];
-                write(prim, n, port.Name, port.Type, source, ops || !space.empty() ? nullptr : &port.Default, space);
+                if (!shift || port.Name != "frameoffset") write(prim, n, port.Name, port.Type, source, ops || !space.empty() ? nullptr : &port.Default, space);
+            }
+            if (shift) {
+                const auto attr = Attr(prim, "inputs:frameoffset", "int");
+                const auto *ch = channel(n, "frameoffset");
+                const auto put = [&](Time t, Time code) {
+                    const auto offset = !t && ch ? int(ch->WideRest) : graph::ImageReader{R, reader->second, t}.Offset();
+                    Set(attr, int32_t(offset + int64_t(range.StartFrame) - 1), code);
+                };
+                put({}, {});
+                if (ch) WriteSamples(attr, ch, nullptr, true, put);
             }
             for (const auto &[index, source, _] : node.Extensions) {
+                if (d.Node == "UsdUVTexture") {
+                    if (authoring.Samples.contains({n, "sourceColorSpace"})) write(prim, n, "sourceColorSpace", mx::Type::String, source, nullptr);
+                    else PutToken(prim, "inputs:sourceColorSpace", "auto", false);
+                    continue;
+                }
                 const auto &[name, type] = mx::ExtensionInputs(d.Node)[index];
                 write(prim, n, name, type, source, nullptr, {}, true);
             }
@@ -1077,17 +1202,14 @@ struct Writer {
             const auto channels = MaterialChannels(info.Material);
             std::vector<std::pair<double, PBRMaterial>> keyed_models;
             if (!channels.empty()) {
-                auto times = TimesOf(channels);
                 // A rotated V-down texture transform has a nonlinear translation in USD.
-                const auto keys = times.size();
+                std::vector<double> times;
                 ForEachTexture(m, [&](const TextureInfo &t) {
                     const auto rotation = animation::TextureTransformTargets(m, t).back().Offset;
                     for (const auto *channel : channels)
                         if (channel->Target.Offset == rotation && !channel->Times.empty() && channel->Interp != AnimationInterpolation::CubicSpline) AddFrames(*channel, times);
                 });
-                if (times.size() != keys) SortUnique(times);
-                keyed_models.reserve(times.size());
-                for (const auto time : times) keyed_models.emplace_back(CodeOf(time), At(info.Material, m, time));
+                ForEachSample(channels, [&](double t, double code) { keyed_models.emplace_back(code, At(info.Material, m, t)); }, std::move(times));
             }
             const auto &open = m.OpenPbr;
             if (m.Anisotropy.Strength != 0 || m.Transmission.Factor != 0 || open.SubsurfaceWeight != 0 || open.FuzzWeight != 0 || m.Iridescence.Factor != 0 || m.Sheen.ColorFactor != vec3{} || m.GraphInputs & GraphDistribution)
@@ -1195,23 +1317,57 @@ struct Writer {
         return attribute;
     }
 
+    // OpenUSD 26.11 computes plane extents from the default dimensions even at a numeric time.
+    void WritePlaneExtent(PrimSpec prim, const GprimShape &shape) {
+        const auto e = shape.Generator;
+        std::array<const AnimationChannel *, 2> drivers{};
+        ShapeFields("Plane", [&](auto, ChannelTarget target, double) { drivers[target.Offset / sizeof(float)] = ChannelOf(e, target); });
+        const auto [width, length] = drivers;
+        if (!width && !length) return;
+        const auto plane = At(e, r_get<primitive::Plane>(e));
+        const auto attr = Attr(prim, "extent", "float3[]");
+        const auto put = [&](vec2 half, Time time) {
+            const auto xy = shape.Axis == "X" ? vec3{0, half.y, half.x} : shape.Axis == "Y" ? vec3{half.x, 0, half.y} :
+                                                                                              vec3{half.x, half.y, 0};
+            const std::array bounds{ToFloat3(-xy), ToFloat3(xy)};
+            SetArray(attr, std::span<const Float3>{bounds}, time);
+        };
+        put(plane.HalfExtents, {});
+        if (std::ranges::none_of(drivers, [](auto *ch) { return ch && (ch->Curve() || !ch->Blocks.empty() || ch->Interp != AnimationInterpolation::Linear); }))
+            return WriteSamples(attr, width, length, false, [&](double t, double code) { put(At(e, plane, t).HalfExtents, code); });
+
+        // A non-linear or blocked dimension needs a bound over the entire animation.
+        auto half = plane.HalfExtents;
+        const auto &range = R.get<const TimelineRange>(state::Document);
+        for (int i = 0; i < 2; ++i)
+            if (auto *ch = drivers[i]) {
+                auto hi = std::max(double(half[i]), ch->CurveFallback);
+                if (auto *curve = ch->Curve()) hi = std::max(hi, CurveBound(*curve, (range.StartFrame - 1.) / range.Fps, (range.EndFrame - 1.) / range.Fps));
+                else if (auto *wide = ch->Wide()) hi = std::max(hi, std::ranges::max(*wide));
+                else hi = std::max(hi, double(std::ranges::max(ch->Values())));
+                half[i] = std::nextafter(float(hi), INFINITY);
+            }
+        put(half, double(range.StartFrame));
+    }
     void WriteShape(PrimSpec prim, std::optional<PrimSpec> geometry, state::Entity mesh_entity, const GprimShape &shape) {
         if (geometry) {
             const auto generator = shape.Generator;
-            if (shape.Type == "Cube") Put(*geometry, "size", "double", double(r_get<primitive::Cube>(generator).HalfExtents.x * 2.f));
-            else if (shape.Type == "Sphere") Put(*geometry, "radius", "double", double(r_get<primitive::UVSphere>(generator).Radius));
-            else if (shape.Type == "Plane") {
-                const auto &p = r_get<primitive::Plane>(generator);
-                Put(*geometry, "width", "double", double(p.HalfExtents.x * 2.f));
-                Put(*geometry, "length", "double", double(p.HalfExtents.y * 2.f));
-                PutToken(*geometry, "axis", shape.Axis);
-            } else if (shape.Type == "Capsule") {
-                const auto &c = r_get<primitive::Capsule>(generator);
-                PutRound(*geometry, c.Radius, {}, c.Height, shape.Axis);
-            } else {
-                const auto &c = r_get<primitive::Cylinder>(generator);
-                PutRound(*geometry, c.Radius, shape.Type == "Cylinder_1" ? c.TopRadius : std::nullopt, c.Height, shape.Axis);
-            }
+            if (shape.Type != "Cube" && shape.Type != "Sphere") PutToken(*geometry, "axis", shape.Axis);
+            ShapeFields(shape.Type, [&](std::string_view name, ChannelTarget target, double factor) {
+                const auto attr = Attr(*geometry, name, "double");
+                const auto *channel = ChannelOf(generator, target);
+                if (channel && channel->Default == ChannelDefault::Blocked) Block(attr);
+                else if (!channel || channel->Default == ChannelDefault::Value) {
+                    float v{};
+                    if (channel) animation::SampleField(*channel, {}, &v);
+                    else animation::ReadField(R, generator, target, {&v, 1});
+                    Set(attr, double(v) / factor);
+                }
+                if (!channel) return;
+                if (channel->Curve()) return WriteCurve(attr, *channel, 1 / factor);
+                WriteSamples(attr, channel, nullptr, false, [&](double t, double code) { Set(attr, animation::SampleDouble(*channel, t) / factor, code); });
+            });
+            if (shape.Type == "Plane") WritePlaneExtent(*geometry, shape);
             // Constant attribute stores leave the generator parametric.
             const auto &store = R.Resources.get<const MeshStore>();
             const auto id = MeshRecordOf(mesh_entity);
@@ -1876,8 +2032,6 @@ struct Writer {
         for (uint32_t i = 0; i < n; ++i)
             if (armature.Bones[i].Bind) bind[i] = ToMatrix4(*armature.Bones[i].Bind);
         Binds[e] = bind;
-        // Unanimated joints use rest transforms.
-        const auto rest_of = [&](uint32_t i) { return armature.Bones[i].RestLocal; };
         const auto rest_matrices = rest | std::views::transform([](const Matrix4 &m) { return std::bit_cast<Matrix4d>(m); }) | std::ranges::to<std::vector>();
         const auto bind_matrices = bind | std::views::transform([](const Matrix4 &m) { return std::bit_cast<Matrix4d>(m); }) | std::ranges::to<std::vector>();
         PutArray(prim, "joints", "token[]", std::span<const Token>{joints}, true);
@@ -1906,67 +2060,53 @@ struct Writer {
         }
         SkeletonJoints[e] = std::move(joints);
         // Sample each transform field at the union of its bone key times or use rest values when unanimated.
-        std::vector<std::array<std::optional<AnimationChannel>, 3>> channels(n);
-        std::vector<std::array<const AnimationChannel *, 3>> relative(n);
         std::array<std::vector<const AnimationChannel *>, 3> keyed;
         for (uint32_t i = 0; i < n && i < object.BoneEntities.size(); ++i) {
             const auto bone = object.BoneEntities[i];
             const auto targets = animation::TransformTargets(R, bone);
-            for (uint32_t k = 0; k < 3; ++k) {
+            for (uint32_t k = 0; k < 3; ++k)
                 if (const auto *channel = ChannelOf(bone, targets[k])) {
-                    channels[i][k] = *channel;
-                    relative[i][k] = channel;
-                    ConvertBoneChannel(*channels[i][k], armature.Bones[i].RestLocal, false);
-                    keyed[k].push_back(channel);
+                    if (keyed[k].empty()) keyed[k].resize(n);
+                    keyed[k][i] = channel;
                 }
-            }
         }
         if (std::ranges::all_of(keyed, &std::vector<const AnimationChannel *>::empty)) return;
         const auto animation_path = UniquePath(path, "Animation");
         const auto animation = DefinePrim(S, animation_path, "SkelAnimation");
         PutArray(animation, "joints", "token[]", std::span<const Token>{SkeletonJoints[e]}, true);
-        const auto translations = Attr(animation, "translations", "float3[]"), rotations = Attr(animation, "rotations", "quatf[]"), scales = Attr(animation, "scales", "half3[]");
-        const auto at = [&](uint32_t i, uint32_t k, std::optional<float> time, bool rest_relative) -> std::optional<std::vector<float>> {
-            if (!time) return {};
-            if (rest_relative) return relative[i][k] ? std::optional{Evaluate(*relative[i][k], *time)} : std::nullopt;
-            return channels[i][k] ? std::optional{Evaluate(*channels[i][k], *time)} : std::nullopt;
-        };
-        const auto write = [&](uint32_t k, auto &&values, auto &&value_at, const AttributeSpec &attribute, bool rest_relative = false) {
-            const auto times = TimesOf(keyed[k]);
-            const auto fill = [&](std::optional<float> time) {
-                for (uint32_t i = 0; i < n; ++i) values[i] = value_at(i, at(i, k, time, rest_relative));
-            };
-            if (times.empty()) {
-                fill({});
-                SetArray(attribute, std::span{std::as_const(values)});
-                return;
+        // Sample each bone once for both the USD local transform and its full-precision rest-relative value.
+        const auto write = [&]<auto M>(unsigned k, std::string_view name, std::string_view type, auto encode, auto encode_delta, std::string_view delta_type) {
+            const auto attribute = Attr(animation, name, type);
+            const auto &channels = keyed[k];
+            std::vector<decltype(encode(Transform{}.*M))> values(n);
+            if (channels.empty()) {
+                for (uint32_t i = 0; i < n; ++i) values[i] = encode(armature.Bones[i].RestLocal.*M);
+                return SetArray(attribute, std::span{std::as_const(values)});
             }
-            for (const auto time : times) {
-                fill(time);
-                SetArray(attribute, std::span{std::as_const(values)}, CodeOf(time));
-            }
+            const auto relative = Custom(animation, name, delta_type);
+            std::vector<decltype(encode_delta(Transform{}.*M))> deltas(n);
+            std::vector<bool> at_rest(n, true);
+            ForEachSample(channels, [&](double t, double code) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    const auto &local = armature.Bones[i].RestLocal;
+                    BoneDelta delta;
+                    if (channels[i]) animation::ApplyChannel(delta, *channels[i], t);
+                    const auto offset = delta.Value.*M;
+                    if (offset != Transform{}.*M) at_rest[i] = false;
+                    values[i] = encode(channels[i] ? ComposeWithDelta(local, delta.Value).*M : local.*M);
+                    deltas[i] = encode_delta(offset);
+                }
+                SetArray(attribute, std::span{std::as_const(values)}, code);
+                SetArray(relative, std::span{std::as_const(deltas)}, code);
+            });
+            std::vector<Token> explicit_keys;
+            for (uint32_t i = 0; i < n; ++i)
+                if (channels[i] && at_rest[i]) explicit_keys.push_back(SkeletonJoints[e][i]);
+            if (!explicit_keys.empty()) SetArray(Custom(animation, std::format("keyedAtRest:{}", name), "token[]"), std::span<const Token>{explicit_keys});
         };
-        std::vector<Float3> t(n);
-        std::vector<Quatf> q(n);
-        std::vector<Half3> sc(n);
-        write(0, t, [&](uint32_t i, const auto &p) { return p ? Float3{(*p)[0], (*p)[1], (*p)[2]} : ToFloat3(rest_of(i).P); }, translations);
-        write(1, q, [&](uint32_t i, const auto &r) { return r ? Quatf{{(*r)[0], (*r)[1], (*r)[2]}, (*r)[3]} : ToQuatf(rest_of(i).R); }, rotations);
-        write(2, sc, [&](uint32_t i, const auto &s) {
-            const auto scale = s ? vec3{(*s)[0], (*s)[1], (*s)[2]} : rest_of(i).S;
-            return Half3{Half(scale.x), Half(scale.y), Half(scale.z)}; }, scales);
-        // Preserve full-precision rest-relative keys in custom attributes because UsdSkel conversion rounds values and uses half scales.
-        if (!keyed[0].empty()) write(0, t, [](uint32_t, const auto &p) { return p ? Float3{(*p)[0], (*p)[1], (*p)[2]} : Float3{0, 0, 0}; }, Custom(animation, "translations", "float3[]"), true);
-        if (!keyed[1].empty()) write(1, q, [](uint32_t, const auto &r) { return r ? Quatf{{(*r)[0], (*r)[1], (*r)[2]}, (*r)[3]} : Quatf{{0, 0, 0}, 1}; }, Custom(animation, "rotations", "quatf[]"), true);
-        if (!keyed[2].empty()) {
-            std::vector<Float3> full(n);
-            write(2, full, [](uint32_t, const auto &s) { return s ? Float3{(*s)[0], (*s)[1], (*s)[2]} : Float3{1, 1, 1}; }, Custom(animation, "scales", "float3[]"), true);
-        }
-        // Record explicit rest-value keys by joint and field.
-        for (uint32_t k = 0; k < 3; ++k) {
-            const auto times = TimesOf(keyed[k]);
-            const auto at_rest = std::views::iota(0u, n) | std::views::filter([&](uint32_t i) { return relative[i][k] && AtRest(*relative[i][k], times); }) | std::views::transform([&](uint32_t i) { return SkeletonJoints[e][i]; }) | std::ranges::to<std::vector>();
-            if (!at_rest.empty()) SetArray(Custom(animation, std::format("keyedAtRest:{}", TransformFields[k]), "token[]"), std::span<const Token>{at_rest});
-        }
+        write.template operator()<&Transform::P>(0, "translations", "float3[]", ToFloat3, ToFloat3, "float3[]");
+        write.template operator()<&Transform::R>(1, "rotations", "quatf[]", ToQuatf, ToQuatf, "quatf[]");
+        write.template operator()<&Transform::S>(2, "scales", "half3[]", [](vec3 s) { return Half3{Half(s.x), Half(s.y), Half(s.z)}; }, ToFloat3, "float3[]");
         Apply(prim, "SkelBindingAPI");
         Bind(prim, "skel:animationSource", std::array{animation_path});
     }
@@ -2245,10 +2385,10 @@ struct Writer {
             const auto weights = Attr(animation, "blendShapeWeights", "float[]");
             SetArray(weights, std::span<const float>{defaults});
             auto values = defaults;
-            for (const auto time : TimesOf(channels)) {
+            ForEachSample(channels, [&](double time, double code) {
                 for (size_t i = 0; i < channels.size(); ++i) animation::EvaluateChannel(*channels[i], time, std::span{values}.subspan(offsets[i], channels[i]->Target.Count));
-                SetArray(weights, std::span<const float>{values}, CodeOf(time));
-            }
+                SetArray(weights, std::span<const float>{values}, code);
+            });
         }
     }
 
@@ -2308,9 +2448,10 @@ struct Writer {
         const auto height = [](float h) { return std::max(h, physics::MinShapeHeight); };
         if (shape.Type == "Cube") return physics::Box{vec3{r_get<primitive::Cube>(shape.Generator).HalfExtents.x * 2.f}};
         if (shape.Type == "Sphere") return physics::Sphere{r_get<primitive::UVSphere>(shape.Generator).Radius};
-        if (shape.Type == "Capsule") {
+        if (ClipOf(shape.Generator)) return {};
+        if (shape.Type.starts_with("Capsule")) {
             const auto &c = r_get<primitive::Capsule>(shape.Generator);
-            return physics::Capsule{height(c.Height), c.Radius, c.Radius};
+            return physics::Capsule{height(c.Height), c.TopRadius.value_or(c.Radius), c.Radius};
         }
         if (shape.Type == "Cylinder" || shape.Type == "Cone" || shape.Type == "Cylinder_1") {
             const auto &c = r_get<primitive::Cylinder>(shape.Generator);
@@ -4025,10 +4166,10 @@ void ScheduleRetime(const AnimationChannel &channel, const graph::CacheLink &lin
     for (size_t i = 1; i < channel.Times.size(); ++i) {
         const double start = channel.Times[i - 1], duration = double(channel.Times[i]) - start;
         if (duration <= 0 || channel.Interp == AnimationInterpolation::Step) continue;
-        const auto key = [&](size_t k) { return double(channel.Values[cubic ? 3 * k + 1 : k]); };
+        const auto key = [&](size_t k) { return double(channel.Values()[cubic ? 3 * k + 1 : k]); };
         const double base = key(i - 1), delta = key(i) - base;
-        const double c = cubic ? duration * channel.Values[3 * i - 1] : delta;
-        const double end = cubic ? duration * channel.Values[3 * i] : delta;
+        const double c = cubic ? duration * channel.Values()[3 * i - 1] : delta;
+        const double end = cubic ? duration * channel.Values()[3 * i] : delta;
         const double a = c + end - 2 * delta, b = 3 * delta - 2 * c - end;
         const auto code = [&](double u) { return link.Origin + link.Rate * (base + u * (c + u * (b + u * a))); };
         const auto frame = [&](double u) { return 1 + fps * (start + duration * u); };
@@ -4108,9 +4249,9 @@ std::expected<void, std::string> Writer::WriteGeometrySamples(state::Registry &r
         };
         if (p.UseSourceTime) {
             const auto channels = ChannelsOf(owner);
-            for (const auto t : TimesOf(channels)) insert(CodeOf(t));
+            ForEachSample(channels, [&](double, double code) { insert(code); });
             for (const auto *channel : channels) {
-                if (channel->Target.Component == state::Key<graph::GeometryCache>()) ScheduleRetime(*channel, link, range.Fps, knot);
+                if (channel->Target.Component == state::Key<graph::GeometryCache>()) ScheduleRetime(channel->Curve() ? animation::LinearCurve<double>(*channel, (range.EndFrame - 1.) / range.Fps) : *channel, link, range.Fps, knot);
             }
         } else if (p.Speed != 0) {
             for (const double t : link.Times)

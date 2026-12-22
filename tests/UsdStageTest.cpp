@@ -5,9 +5,12 @@
 #include "TestPaths.h"
 #include "TransformMath.h"
 #include "animation/Evaluate.h"
+#include "armature/Armature.h"
+#include "armature/ArmatureComponents.h"
 #include "usd/Layer.h"
 #include "usd/Package.h"
 #include "usd/Scene.h"
+#include "usd/ShapeFields.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <compression.h>
@@ -33,6 +36,24 @@ namespace {
 const std::filesystem::path SourceDir{MESHEDITOR_SOURCE_DIR};
 // The build writes one <path>.<status> file per corpus stage.
 const std::filesystem::path OracleDir{MESHEDITOR_USD_ORACLE_DIR};
+
+// Compare authored samples in the dump and also evaluate spline transforms at each display frame.
+std::set<double> TransformTimes(usd::Prim prim, const usd::StageTime *range = nullptr) {
+    std::set<double> times;
+    const auto ops = usd::GetArray<usd::Token>(prim, "xformOpOrder");
+    if (!ops) return times;
+    for (const auto &op : usd::EffectiveOrder(*ops)) {
+        const auto attr = usd::AttributeOf(prim, usd::OpProperty(op));
+        if (!attr) continue;
+        times.insert_range(usd::TimeSamples(*attr));
+        if (range && usd::HasSpline(*attr)) {
+            const auto step = range->TimeCodesPerSecond / range->FramesPerSecond;
+            for (double t = range->Start; t < range->End - step * 1e-6; t += step) times.insert(t);
+            times.insert(range->End);
+        }
+    }
+    return times;
+}
 
 // Skip metadata printed separately or represented by composition results.
 constexpr std::string_view PrimFields[]{
@@ -290,12 +311,8 @@ struct Dumper {
         if (const auto transform = usd::LocalTransform(prim)) {
             if (usd::ResetsTransformStack(prim)) Line("  xform reset");
             Line("  xform default " + Matrix(*transform));
-            std::set<double> times;
-            for (const auto &attribute : usd::TransformAttributes(prim)) {
-                if (attribute) times.insert_range(usd::TimeSamples(*attribute));
-            }
             std::vector<std::string> samples;
-            for (const auto time : times) samples.push_back(std::format("{} {}", Number(time), Matrix(*usd::LocalTransform(prim, time))));
+            for (const auto time : TransformTimes(prim)) samples.push_back(std::format("{} {}", Number(time), Matrix(*usd::LocalTransform(prim, time))));
             Samples("  ", "xform", std::move(samples));
         }
         auto names = usd::PropertyNames(prim);
@@ -573,41 +590,6 @@ std::string MatrixDifference(const numeric::mat4 &actual, std::span<const std::a
     }
     return {};
 }
-// Interpolate rotations spherically and other channels linearly, repeating endpoint values outside the keyed interval.
-std::vector<float> Evaluate(const usd::Channel &channel, float seconds) {
-    const auto n = channel.Values.size() / channel.Times.size();
-    const auto key = [&](size_t k) { return std::span{channel.Values}.subspan(k * n, n); };
-    const auto next = std::ranges::upper_bound(channel.Times, seconds) - channel.Times.begin();
-    if (next == 0) return std::ranges::to<std::vector>(key(0));
-    if (size_t(next) == channel.Times.size()) return std::ranges::to<std::vector>(key(next - 1));
-    const auto a = key(next - 1), b = key(next);
-    const float t = (seconds - channel.Times[next - 1]) / (channel.Times[next] - channel.Times[next - 1]);
-    if (channel.Field == usd::ChannelField::Rotation) {
-        const auto q = Slerp(numeric::quat{a[3], a[0], a[1], a[2]}, numeric::quat{b[3], b[0], b[1], b[2]}, t);
-        return {q.x, q.y, q.z, q.w};
-    }
-    std::vector<float> value(n);
-    for (size_t i = 0; i < n; ++i) value[i] = a[i] + (b[i] - a[i]) * t;
-    return value;
-}
-// Use rest values for absent transform channels.
-numeric::mat4 TransformAt(const Transform &rest, std::span<const usd::Channel *const, 3> channels, float seconds) {
-    auto transform = rest;
-    if (channels[0]) {
-        const auto v = Evaluate(*channels[0], seconds);
-        transform.P = {v[0], v[1], v[2]};
-    }
-    if (channels[1]) {
-        const auto v = Evaluate(*channels[1], seconds);
-        transform.R = numeric::quat{v[3], v[0], v[1], v[2]};
-    }
-    if (channels[2]) {
-        const auto v = Evaluate(*channels[2], seconds);
-        transform.S = {v[0], v[1], v[2]};
-    }
-    return ToMatrix(transform);
-}
-
 // Compare joint order, bind and rest transforms, sampled joint poses and node transforms in the converted frame.
 // Expand constant influences per point and remap skin indices into skeleton order before hashing.
 // Require normalized influences in source order or a path-specific diagnostic for each skinned mesh.
@@ -651,17 +633,18 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
         if (const auto [count, hash] = CountAndHash(order->second); count != skeleton.Joints.size() || hash != Hash(std::as_bytes(std::span{joint_bytes}))) return fail("joints differ from the dump's");
         const auto pose = find(poses, skeleton.Path);
         if (pose == poses.end()) return fail("has no pose in the dump");
-        std::vector<std::array<const usd::Channel *, 3>> channels(skeleton.Joints.size());
-        for (const auto &channel : skeleton.Channels) channels[channel.Owner][uint32_t(channel.Field)] = &channel;
         for (const auto &[label, text] : pose->second) {
             const auto matrices = ParseMatrices(text);
             if (matrices.size() != skeleton.Joints.size()) return fail(std::format("{} holds {} matrices for {} joints", label, matrices.size(), skeleton.Joints.size()));
             double time{0};
             std::from_chars(label.data(), label.data() + label.size(), time);
             for (uint32_t j = 0; j < skeleton.Joints.size(); ++j) {
-                const auto actual = label == "bind" ? usd::ToMat4(skeleton.Bind[j]) :
-                    label == "rest"                 ? ToMatrix(skeleton.Rest[j]) :
-                                                      TransformAt(skeleton.Rest[j], channels[j], animation.Time.Seconds(time));
+                auto actual = label == "bind" ? usd::ToMat4(skeleton.Bind[j]) : ToMatrix(skeleton.Rest[j]);
+                if (label != "bind" && label != "rest" && !skeleton.Tracks.empty()) {
+                    BoneDelta delta;
+                    for (const auto &ch : skeleton.Tracks[j]) animation::ApplyChannel(delta, ch, animation.Time.Seconds(time));
+                    actual = ToMatrix(ComposeWithDelta(skeleton.Rest[j], delta.Value));
+                }
                 if (auto difference = MatrixDifference(actual, std::span{matrices}.subspan(j, 1), z_up, scale); !difference.empty()) return fail(std::format("{} joint {} {}", label, skeleton.Joints[j], difference));
             }
         }
@@ -730,14 +713,11 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
         const auto *mesh = std::get_if<uint32_t>(&node.Content);
         const auto prim = usd::PrimAt(stage, node.Path);
         if (!prim || (mesh && scene.Meshes[*mesh].Skin != usd::NoIndex)) continue;
-        bool resampled = false;
-        const auto times = usd::SampleTimes(usd::TransformAttributes(*prim), animation.Time, resampled);
-        if (times.empty()) continue;
         const auto &rest = node.Local.Base;
-        for (size_t k = 0; k < times.size(); ++k) {
-            // At coincident keys representing a jump, use the later value from that time onward.
-            const auto t = times[k];
-            if (k + 1u < times.size() && animation.Time.Seconds(times[k + 1u]) == animation.Time.Seconds(t)) continue;
+        const auto times = TransformTimes(*prim, &animation.Time);
+        for (auto i = times.begin(); i != times.end(); ++i) {
+            const auto t = *i;
+            if (auto next = std::next(i); next != times.end() && animation.Time.Seconds(*next) == animation.Time.Seconds(t)) continue;
             const auto local = usd::LocalTransform(*prim, t);
             if (!local) continue;
             const auto expected = std::bit_cast<std::array<double, 16>>(local->Rows);
@@ -1119,12 +1099,14 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
             const auto path = line->substr(16u);
             return path == "-" ? std::string{} : path;
         }();
-        if (const auto *shape = std::get_if<usd::Shape>(&node.Content); shape && bound != "<none>") {
+        if (const auto *shape = std::get_if<usd::Shape>(&node.Content)) {
             const auto &material = usd::FullMaterialPath(shape->Slot);
-            if (DumpPath(prims, stage, material) != bound) return fail(std::format("binds {} where the dump binds {}", material, bound));
-        }
-        if (std::holds_alternative<usd::Shape>(node.Content) && (prim.FirstSamples.contains("radiusTop") || prim.FirstSamples.contains("radiusBottom"))) {
-            if (std::ranges::none_of(scene->Problems, [&](const std::string &problem) { return problem.contains(node.Path) && problem.contains("Time-varying shape"); })) return fail("loads sampled radii without reporting their default-time approximation");
+            if (bound != "<none>" && DumpPath(prims, stage, material) != bound) return fail(std::format("binds {} where the dump binds {}", material, bound));
+            std::string_view missing;
+            usd::ShapeFields(prim.Type, [&](std::string_view name, ChannelTarget target, double) {
+                if (prim.FirstSamples.contains(name) && !std::ranges::contains(shape->Tracks, target, &AnimationChannel::Target)) missing = name;
+            });
+            if (!missing.empty()) return fail(std::format("missing animation for {}", missing));
         }
         // Match each default-time transform to a distinct instance after placing the prototype root.
         // Allow 2e-3 because OpenUSD treats half-precision orientations as unit quaternions.

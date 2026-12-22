@@ -19,9 +19,6 @@ void AssignUVs(const SceneMesh &, std::span<std::string, 4> names);
 MeshSource TakeMeshSource(SceneMesh &, std::span<std::string, 4> names);
 MeshSource InstanceSource(const PointInstancer &, const InstancerPoints &);
 
-// Keep silhouette error below a pixel for shapes filling the viewport.
-inline constexpr uint32_t ShapeSegments{96};
-
 // Use UsdPreviewSurface defaults with display color as diffuse color and display opacity as opacity.
 inline PBRMaterial DisplayColorRecord(PBRMaterial record, vec4 color, MaterialAlphaMode alpha_mode, uint32_t double_sided) {
     record.BaseColorFactor = color, record.MetallicFactor = 0, record.RoughnessFactor = 0.5f, record.AlphaMode = alpha_mode, record.DoubleSided = double_sided;

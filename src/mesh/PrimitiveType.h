@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Field.h"
+#include "TypeList.h"
 #include "mesh/MeshSchema.h"
 #include "numeric/uvec2.h"
 #include "numeric/vec2.h"
@@ -70,9 +71,10 @@ struct Cylinder {
     uint32_t Slices{32};
     FillType Cap{FillType::Face};
 };
-// A cylinder of Height between two hemispheres of Radius, along the Y axis.
+// Tangent spherical caps meet the ends of a straight side along the Y axis.
 struct Capsule {
     float Radius{0.5}, Height{1};
+    std::optional<float> TopRadius{};
     uint32_t Slices{32}, Rings{8};
 };
 } // namespace primitive
@@ -80,6 +82,24 @@ struct Capsule {
 using PrimitiveParameters = std::variant<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve>;
 
 namespace primitive {
+using AnimatedShapes = TypeList<Capsule, Cylinder, Cube, Plane, UVSphere>;
+template<class T>
+concept AnimatedShape = InTypeList<std::remove_const_t<T>, AnimatedShapes>;
+inline constexpr const char *PlaneDimensions[]{"Half width", "Half length"};
+
+// An animated cube has one uniform half extent. A missing top radius follows the base.
+template<AnimatedShape T> void WithDimension(T &shape, auto *field, uint16_t count, auto visit) {
+    if constexpr (requires { shape.TopRadius; }) {
+        if (static_cast<const void *>(field) == &shape.TopRadius) {
+            if (shape.TopRadius) visit(&*shape.TopRadius);
+            return;
+        }
+    }
+    visit(field);
+    if constexpr (std::same_as<T, Cube>)
+        if (count == 1) shape.HalfExtents = vec3{shape.HalfExtents.x};
+}
+
 struct Preset {
     const char *Label;
     PrimitiveParameters Parameters;
@@ -154,8 +174,9 @@ template<> inline constexpr field::SpecTable<primitive::Cylinder> Specs<primitiv
     {&primitive::Cylinder::Cap, {.Help = "Leave the ends open, close each with one face, or fan triangles around a center vertex"}},
 };
 template<> inline constexpr field::SpecTable<primitive::Capsule> Specs<primitive::Capsule>{
-    {&primitive::Capsule::Radius, primitive::SizeSpec("Radius of the side and of each end's hemisphere.")},
+    {&primitive::Capsule::Radius, primitive::SizeSpec("Base radius, shared by both ends unless a top radius is specified.")},
     {&primitive::Capsule::Height, {.Min = 0, .Max = primitive::MaxSize, .Speed = 0.01f, .Unit = FieldUnit::Meters, .Widget = FieldWidget::Drag, .Help = "Length of the side between the two hemispheres"}},
+    {&primitive::Capsule::TopRadius, {.Min = 0, .Max = primitive::MaxSize, .Initial = 0.5f, .Speed = 0.01f, .Unit = FieldUnit::Meters, .Widget = FieldWidget::Drag, .Help = "Independent radius at the top of the side"}},
     {&primitive::Capsule::Slices, {.Min = 3, .Max = 128, .Help = "Number of segments around the Y axis"}},
     {&primitive::Capsule::Rings, {.Min = 1, .Max = 64, .Help = "Number of rings over each hemisphere"}},
 };

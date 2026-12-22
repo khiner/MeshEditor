@@ -43,7 +43,7 @@ mesheditor_library(mesheditor_support src/File.cpp src/Paths.cpp src/Compress.cp
 target_include_directories(mesheditor_support SYSTEM PRIVATE lib/basis_universal/zstd)
 target_link_libraries(mesheditor_support PRIVATE basisu_transcoder)
 
-mesheditor_library(MeshEditorUsd src/usd/Layer.cpp src/usd/LayerUsda.cpp src/usd/LayerUsdc.cpp src/usd/LayerUsdz.cpp src/usd/Geom.cpp src/usd/Scene.cpp src/usd/Animation.cpp src/usd/Skel.cpp src/usd/Kept.cpp src/usd/Physics.cpp src/usd/Audio.cpp src/usd/Variants.cpp)
+mesheditor_library(MeshEditorUsd src/usd/Layer.cpp src/usd/LayerUsda.cpp src/usd/LayerUsdc.cpp src/usd/LayerUsdz.cpp src/usd/Geom.cpp src/usd/Scene.cpp src/usd/Skel.cpp src/usd/Kept.cpp src/usd/Physics.cpp src/usd/Audio.cpp src/usd/Variants.cpp)
 add_dependencies(MeshEditorUsd usd_m)
 target_link_libraries(MeshEditorUsd PRIVATE mesheditor_support compression MeshEditorMaterialX)
 target_link_options(MeshEditorUsd INTERFACE "LINKER:-delay_library,$<TARGET_FILE:usd_m>" "LINKER:-rpath,@executable_path" "LINKER:-rpath,@executable_path/..")

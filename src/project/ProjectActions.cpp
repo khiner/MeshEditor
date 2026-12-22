@@ -141,7 +141,7 @@ std::expected<std::vector<std::string>, std::string> ReferencedAssets(const stor
 }
 
 // Evaluate the recorded frame before setting the playback frame to match action input order.
-void SettleRecordedFrame(Project &session, int frame, double playback_frame) {
+void SettleRecordedFrame(Project &session, double frame, double playback_frame) {
     auto &r = session.R;
     if (r.get<const TimelinePlayback>(state::Document).CurrentFrame != frame) {
         r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = frame; });

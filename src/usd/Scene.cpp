@@ -1,8 +1,10 @@
 #include "usd/Scene.h"
 #include "mesh/EdgeKey.h"
 #include "mesh/PointGeometry.h"
+#include "render/ObjectGeometry.h"
 #include "usd/CameraFields.h"
 #include "usd/LightFields.h"
+#include "usd/ShapeFields.h"
 #include "usd/TransformOps.h"
 
 #include "Parallel.h"
@@ -12,13 +14,11 @@
 namespace usd {
 namespace {
 template<typename T> T Read(Prim prim, std::string_view name, T fallback, Time time = {}) { return Get<T>(prim, name, time).value_or(fallback); }
-// Prefer double to float attributes.
-double ReadNumber(Prim prim, std::string_view name, double fallback, Time time = {}) {
-    const auto attribute = AttributeOf(prim, name);
-    if (!attribute) return fallback;
-    if (const auto value = Get<double>(*attribute, time)) return *value;
-    if (const auto value = Get<float>(*attribute, time)) return *value;
-    return fallback;
+template<class T> std::optional<T> ReadValue(Attribute attr, Time time = {}) {
+    auto v = Get<T>(attr, time);
+    if constexpr (std::same_as<T, double>)
+        if (!v) v = Get<float>(attr, time);
+    return v;
 }
 
 using ArrayValues = std::variant<Array<float>, Array<Float2>, Array<Float3>, Array<Float4>, Array<double>, Array<Double2>, Array<Double3>, Array<Double4>, Array<Half>, Array<Half2>, Array<Half3>, Array<Half4>, Array<int32_t>, Array<bool>, Array<uint8_t>, Array<uint32_t>>;
@@ -371,13 +371,15 @@ struct Reader {
             const auto width = k == Matrix ? 16 : op.Width();
             if (k <= TranslateZ && C.Scale != 1) op.Precision = OpPrecision::Double;
             source->Read(C, *attr, {}, op.Default);
-            bool sampled = false;
-            const auto times = SampleTimes(std::array{attr}, Timing, sampled);
-            if (sampled) Problem("Sampled a transform spline at the display rate on " + node.Path);
             AnimationChannel ch{};
+            const auto times = TimeSamples(*attr);
+            if (op.Default.empty()) ch.Default = DefaultOf(*attr);
+            if (width == 1 && times.empty()) ch.SetCurve(ReadCurve(*attr, Timing.Start, Timing.TimeCodesPerSecond, source->Factor));
             ch.Times.reserve(times.size());
-            if (op.Precision == OpPrecision::Double) ch.Wide.reserve(times.size() * width);
-            else ch.Values.reserve(times.size() * width);
+            if (!ch.Curve()) {
+                if (op.Precision == OpPrecision::Double) ch.Keys.emplace<std::vector<double>>().reserve(times.size() * width);
+                else ch.Values().reserve(times.size() * width);
+            }
             std::vector<double> v;
             auto projective = [](const auto &a) { return a.size() == 16 && (a[3] != 0 || a[7] != 0 || a[11] != 0 || a[15] != 1); };
             op.Projective = projective(op.Default);
@@ -394,8 +396,8 @@ struct Reader {
                     v.resize(width);
                 } else op.Projective |= projective(v);
                 ch.Times.push_back(seconds);
-                if (op.Precision == OpPrecision::Double) ch.Wide.append_range(v);
-                else ch.Values.append_range(v);
+                if (auto *wide = ch.Wide()) wide->append_range(v);
+                else ch.Values().append_range(v);
             }
             if (op.Projective) Problem("Projective transform retained with affine display on " + node.Path);
             else if (k == Matrix) {
@@ -406,14 +408,14 @@ struct Reader {
                     values.resize(n);
                 };
                 pack(op.Default);
-                pack(ch.Wide);
-                ch.Wide.shrink_to_fit();
+                pack(*ch.Wide());
+                ch.Wide()->shrink_to_fit();
             }
             // Keep explicit identity operations, nonstandard precisions and any non-TRS ordering editable.
             const int slot = CompactOffset(k);
             compact = compact && !inv && slot > prior && op.Suffix.empty() && !op.Default.empty() && ch.Blocks.empty() &&
                 op.Precision == CompactPrecision(k) && (!ch.Times.empty() || op.Default != IdentityValue(k)) &&
-                FitsCompact(k, op.Default) && FitsCompact(k, ch.Wide);
+                FitsCompact(k, op.Default) && (!ch.Wide() || FitsCompact(k, *ch.Wide()));
             prior = slot;
             if (compact) {
                 const auto &a = op.Default;
@@ -438,10 +440,7 @@ struct Reader {
             node.Local.Base = trs;
             for (auto &ch : node.Tracks) {
                 ch.Target.Offset = CompactOffset(stack.Find(ch.Target.Offset)->Kind);
-                if (!ch.Wide.empty()) {
-                    ch.Values.assign(ch.Wide.begin(), ch.Wide.end());
-                    ch.Wide = std::vector<double>{};
-                }
+                if (auto *wide = ch.Wide()) ch.Keys = std::vector<float>(wide->begin(), wide->end());
             }
         } else node.Local.Stack = std::move(stack);
     }
@@ -549,6 +548,7 @@ struct Reader {
         const auto same_attribute = [&](std::optional<Attribute> a, std::optional<Attribute> b) {
             if (!a || !b) return !a && !b;
             if (TypeName(*a) != TypeName(*b) || MetadataToken(*a, "interpolation") != MetadataToken(*b, "interpolation")) return false;
+            if (HasSpline(*a) || HasSpline(*b)) return ReadCurve(*a, 0, 1) == ReadCurve(*b, 0, 1) && ValuesEqual(*a, *b);
             const auto times = TimeSamples(*a);
             if (times != TimeSamples(*b) || !ValuesEqual(*a, *b)) return false;
             return std::ranges::all_of(times, [&](Time time) { return ValuesEqual(*a, *b, time); });
@@ -781,41 +781,37 @@ struct Reader {
     }
 
     Shape ReadShape(Prim prim, std::string_view type) {
-        const double s = C.Scale;
-        const bool two_radii = type == "Cylinder_1" || type == "Capsule_1";
-        Shape shape{.Type = type == "Cylinder_1" ? ShapeType::Cylinder : type == "Capsule_1" ? ShapeType::Capsule :
-                                                                                               ShapeType(std::ranges::find(ShapeTypes, type) - ShapeTypes.begin())};
+        Shape shape;
+        if (const auto axis = AttributeOf(prim, "axis"); axis && HasTimeSamplesOrSpline(*axis)) Problem("Ignored varying uniform axis on " + Path(prim));
         const auto axis = TokenOf(prim, "axis", "Z");
         // Align generator Y with the prim axis and plane dimensions with schema axes.
         std::array<Float3, 3> columns{Float3{1, 0, 0}, Float3{0, 1, 0}, Float3{0, 0, 1}};
         if (axis == "Z") columns = {Float3{1, 0, 0}, Float3{0, 0, 1}, Float3{0, -1, 0}};
         else if (axis == "X") columns = {Float3{0, 0, 1}, Float3{1, 0, 0}, Float3{0, 1, 0}};
-        if (shape.Type == ShapeType::Cube || shape.Type == ShapeType::Sphere) columns = {Float3{1, 0, 0}, Float3{0, 1, 0}, Float3{0, 0, 1}};
+        if (type == "Cube" || type == "Sphere") columns = {Float3{1, 0, 0}, Float3{0, 1, 0}, Float3{0, 0, 1}};
         for (uint32_t c = 0; c < 3; ++c) {
             const auto d = C.Direction(columns[c]);
             shape.Orientation[c] = vec3{d.x, d.y, d.z};
         }
-        switch (shape.Type) {
-            case ShapeType::Cube: shape.Size = float(ReadNumber(prim, "size", 2) * s); break;
-            case ShapeType::Sphere: shape.Radius = float(ReadNumber(prim, "radius", 1) * s); break;
-            case ShapeType::Cylinder:
-            case ShapeType::Cone:
-                shape.Radius = float(ReadNumber(prim, two_radii ? "radiusBottom" : "radius", 1) * s);
-                shape.Height = float(ReadNumber(prim, "height", 2) * s);
-                if (two_radii) shape.TopRadius = float(ReadNumber(prim, "radiusTop", 1) * s);
-                break;
-            case ShapeType::Capsule:
-                shape.Radius = float(ReadNumber(prim, two_radii ? "radiusBottom" : "radius", 0.5) * s);
-                shape.Height = float(ReadNumber(prim, "height", 1) * s);
-                if (two_radii) shape.TopRadius = float(ReadNumber(prim, "radiusTop", 0.5) * s);
-                if (shape.TopRadius && *shape.TopRadius != shape.Radius) Problem("Capsules of two radii draw with their bottom radius");
-                break;
-            case ShapeType::Plane:
-                shape.Width = float(ReadNumber(prim, "width", 2) * s);
-                shape.Length = float(ReadNumber(prim, "length", 2) * s);
-                break;
-        }
-        shape.Slot = {MaterialOpinions(prim), Read<bool>(prim, "doubleSided", shape.Type == ShapeType::Plane)};
+        const auto read = [&](auto parameters) {
+            ShapeFields(type, [&](std::string_view name, ChannelTarget target, double factor) {
+                const auto attr = AttributeOf(prim, name);
+                if (!attr) return;
+                const auto convert = [scale = C.Scale * factor](double v) { return v * scale; };
+                const auto fallback = ScalarFallback(*attr);
+                const auto rest = convert(ReadValue<double>(*attr).value_or(fallback));
+                animation::WithField(parameters, target, [&](void *field) { *static_cast<float *>(field) = float(rest); });
+                ReadTrack(shape.Tracks, *attr, target, rest, convert, fallback);
+            });
+            shape.Parameters = parameters;
+        };
+        using namespace primitive;
+        if (type == "Cube") read(Cube{});
+        else if (type == "Plane") read(Plane{});
+        else if (type == "Sphere") read(UVSphere{.Slices = ShapeSegments, .Stacks = ShapeSegments / 2});
+        else if (type.starts_with("Capsule")) read(Capsule{.TopRadius = type == "Capsule_1" ? std::optional{.5f} : std::nullopt, .Slices = ShapeSegments, .Rings = ShapeSegments / 4});
+        else read(Cylinder{.TopRadius = type == "Cylinder" ? std::nullopt : std::optional{0.f}, .Slices = ShapeSegments});
+        shape.Slot = {MaterialOpinions(prim), Read<bool>(prim, "doubleSided", type == "Plane")};
         MeshJob ignored{.Points = {}};
         const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
         ReadGprimColors(ignored, primvars, {&shape.Slot, 1u});
@@ -827,9 +823,40 @@ struct Reader {
         return shape;
     }
 
-    // Optics and emitters share attribute timing. Convert after reading each independent authored value.
+    // Keep authored timing, precision and value blocks across all scalar and vector fields.
     template<class T>
-    void ReadField(Prim prim, SceneNode &node, bool &resampled, std::string_view name, ChannelTarget target, auto &field, auto convert, T fallback) {
+    void ReadTrack(std::vector<AnimationChannel> &tracks, Attribute attr, ChannelTarget target, auto rest, auto convert, T fallback) {
+        const auto times = TimeSamples(attr);
+        if (times.empty() && !HasSpline(attr)) return;
+        AnimationChannel ch{.Target = target, .Default = DefaultOf(attr)};
+        if constexpr (std::floating_point<T>) {
+            ch.CurveFallback = convert(fallback);
+            if (times.empty()) ch.SetCurve(ReadCurve(attr, Timing.Start, Timing.TimeCodesPerSecond, double(convert(T(1)))));
+        }
+        if (target.Held()) ch.Interp = AnimationInterpolation::Step;
+        const auto append = [](auto &dst, auto value) {
+            if constexpr (std::same_as<decltype(value), vec3>) dst.insert(dst.end(), {value.x, value.y, value.z});
+            else dst.push_back(value);
+        };
+        if constexpr (std::same_as<T, double>) ch.WideRest = rest;
+        else append(ch.Rest, rest);
+        if (!times.empty()) {
+            using Scalar = std::conditional_t<std::same_as<T, double>, double, float>;
+            auto &values = ch.Keys.emplace<std::vector<Scalar>>();
+            values.reserve(times.size() * target.Count);
+            ch.Times.reserve(times.size());
+            for (double t : times) {
+                const auto v = ReadValue<T>(attr, t);
+                if (!v) ch.Blocks.push_back(uint32_t(ch.Times.size()));
+                ch.Times.push_back(Timing.Seconds(t));
+                append(values, convert(v.value_or(fallback)));
+            }
+        }
+        if (!ch.Times.empty()) tracks.push_back(std::move(ch));
+    }
+
+    template<class T>
+    void ReadField(Prim prim, SceneNode &node, std::string_view name, ChannelTarget target, auto &field, auto convert, T fallback) {
         auto attr = AttributeOf(prim, name);
         if (attr && name.starts_with("inputs:") && !Connections(*attr).empty()) {
             const auto source = SourceOf(prim, name);
@@ -838,34 +865,14 @@ struct Reader {
                 else Problem(std::format("Unresolved light connection {}.{} uses its local value", node.Path, name));
             } else Problem(std::format("Light connection {}.{} is retained with its local fallback", node.Path, name));
         }
-        const auto get = [&](Time t) { return attr ? Get<T>(*attr, t) : std::nullopt; };
-        field = convert(get({}).value_or(fallback));
-        if (!attr) return;
-        const auto times = SampleTimes(std::array{attr}, Timing, resampled);
-        if (times.empty()) return;
-        AnimationChannel ch{.Target = target};
-        if (target.Held()) ch.Interp = AnimationInterpolation::Step;
-        const auto append = [](auto &dst, auto value) {
-            if constexpr (std::same_as<decltype(value), vec3>) dst.insert(dst.end(), {value.x, value.y, value.z});
-            else dst.push_back(float(value));
-        };
-        if constexpr (std::same_as<T, double>) ch.WideRest = field;
-        else append(ch.Rest, field);
-        for (double t : times) {
-            auto v = get(t);
-            if (!v) ch.Blocks.push_back(uint32_t(ch.Times.size()));
-            ch.Times.push_back(Timing.Seconds(t));
-            const auto sample = convert(v.value_or(fallback));
-            if constexpr (std::same_as<T, double>) ch.Wide.push_back(sample);
-            else append(ch.Values, sample);
-        }
-        node.Tracks.push_back(std::move(ch));
+        field = convert(attr ? ReadValue<T>(*attr).value_or(fallback) : fallback);
+        if (attr) ReadTrack(node.Tracks, *attr, target, field, convert, fallback);
     }
 
-    void ReadCamera(Prim prim, SceneNode &node, bool &resampled) {
+    void ReadCamera(Prim prim, SceneNode &node) {
         auto &shot = std::get<SceneCamera>(node.Content);
         auto &camera = shot.Optics;
-        const auto read = [&](auto &&...args) { ReadField(prim, node, resampled, args...); };
+        const auto read = [&](auto &&...args) { ReadField(prim, node, args...); };
         read("projection", animation::Target<&CameraOptics::Parallel>(), camera.Parallel, [](const Token &v) { return v.Text == "orthographic"; }, Token{"perspective"});
         CameraScalars(C.Scale, Timing.TimeCodesPerSecond, [&]<auto M>(std::string_view name, double scale, auto fallback) {
             read(name, animation::Target<M>(), camera.*M, [=](auto v) { return v * scale; }, fallback);
@@ -884,7 +891,7 @@ struct Reader {
                     for (const auto &p : array->Elements) result.push_back({p[0], p[1], p[2], float(p[3] * C.Scale)});
                 return result;
             };
-            auto times = SampleTimes(std::array{a}, Timing, resampled);
+            auto times = TimeSamples(*a);
             CameraPlanes data{.Default = planes({})};
             for (double t : times) data.Keys.emplace(Timing.Seconds(t), planes(t));
             if (!times.empty() || !data.Default.empty()) shot.Planes = std::move(data);
@@ -900,7 +907,7 @@ struct Reader {
         return {c[0], c[1], c[2]};
     }
 
-    void ReadLight(Prim prim, std::string_view type, SceneNode &node, bool &resampled) {
+    void ReadLight(Prim prim, std::string_view type, SceneNode &node) {
         auto &data = std::get<Light>(node.Content);
         auto &light = data.Value;
         const auto authored = [&](std::string_view name) {
@@ -921,11 +928,11 @@ struct Reader {
         LightFields(light, C.Scale, [&]<auto M>(std::string_view name, auto fallback, double factor) {
             const auto target = animation::Target<M>();
             if constexpr (std::same_as<decltype(fallback), vec3>)
-                ReadField(prim, node, resampled, name, target, light.*M, [&](auto c) { return LinearColor(prim, name, c); }, Float3{fallback.x, fallback.y, fallback.z});
-            else ReadField(prim, node, resampled, name, target, light.*M, [&](auto v) { return v < 0 && (name == "inputs:shadow:distance" || name == "inputs:shadow:falloff") ? double(v) : double(v) * factor; }, fallback);
+                ReadField(prim, node, name, target, light.*M, [&](auto c) { return LinearColor(prim, name, c); }, Float3{fallback.x, fallback.y, fallback.z});
+            else ReadField(prim, node, name, target, light.*M, [&](auto v) { return v < 0 && (name == "inputs:shadow:distance" || name == "inputs:shadow:falloff") ? double(v) : double(v) * factor; }, fallback);
         });
         const auto asset = [&]<auto M>(std::string_view name, auto &paths) {
-            ReadField(prim, node, resampled, name, animation::Target<M>(), light.*M, [&](const AssetPath &path) {
+            ReadField(prim, node, name, animation::Target<M>(), light.*M, [&](const AssetPath &path) {
                 if (path.Authored.empty()) return 0u;
                 return LightAssets::Index(paths, path.Resolved.empty() ? path.Authored : path.Resolved); }, AssetPath{});
         };
@@ -942,7 +949,7 @@ struct Reader {
                 Problem(std::format("Unknown {} value {}", name, v.Text));
                 return 0u;
             };
-            ReadField(prim, node, resampled, "inputs:texture:format", animation::Target<&SceneLight::Mapping>(), light.Mapping, [&](const Token &v) { return index("inputs:texture:format", LightMaps, v); }, Token{"automatic"});
+            ReadField(prim, node, "inputs:texture:format", animation::Target<&SceneLight::Mapping>(), light.Mapping, [&](const Token &v) { return index("inputs:texture:format", LightMaps, v); }, Token{"automatic"});
             if (light.VersionedDome) {
                 light.Pole = DomePole(index("poleAxis", DomePoles, Read<Token>(prim, "poleAxis", Token{"scene"})));
                 if (light.Pole == DomePole::Scene && C.ZUp) light.Pole = DomePole::Z;
@@ -1054,30 +1061,13 @@ struct Reader {
         Out.Nodes[node].Content = std::move(*data);
     }
 
-    // Sample transform, visibility, camera and light channels at their attribute times.
-    void ReadChannels(Prim prim, std::string_view type, uint32_t node) {
-        auto &channels = Out.Animation.Channels;
-        bool resampled = false;
-        const auto add = [&](ChannelField field, std::span<const double> times, std::vector<float> values, std::span<const float> rest, bool keep = false) {
-            if (auto channel = MakeChannel(node, field, times, Timing, std::move(values), rest, keep)) channels.push_back(std::move(*channel));
-        };
-        if (const auto visibility = IsSchema(prim, "Imageable") ? AttributeOf(prim, "visibility") : std::nullopt) {
-            const auto times = TimeSamples(*visibility);
-            std::vector<float> visible;
-            for (const auto t : times) visible.push_back(Get<Token>(*visibility, t).value_or(Token{}).Text == "invisible" ? 0.f : 1.f);
-            add(ChannelField::Visible, times, std::move(visible), std::array{Out.Nodes[node].Invisible ? 0.f : 1.f});
-        }
-        const auto &content = Out.Nodes[node].Content;
-        if (std::holds_alternative<SceneCamera>(content)) ReadCamera(prim, Out.Nodes[node], resampled);
-        else if (std::holds_alternative<Light>(content)) ReadLight(prim, type, Out.Nodes[node], resampled);
-        else if (std::holds_alternative<Shape>(content)) {
-            constexpr std::array names{"size", "radius", "radiusTop", "radiusBottom", "height", "width", "length", "axis"};
-            if (std::ranges::any_of(names, [&](const char *name) {
-                    const auto attribute = AttributeOf(prim, name);
-                    return attribute && HasTimeSamplesOrSpline(*attribute);
-                })) Problem(std::format("Time-varying shape parameters on {} import at their default values", Path(prim)));
-        }
-        if (resampled) Problem("Spline-valued attributes are resampled at each frame of the stage's range");
+    void ReadChannels(Prim prim, std::string_view type, uint32_t index) {
+        auto &node = Out.Nodes[index];
+        if (IsSchema(prim, "Imageable"))
+            if (const auto attr = AttributeOf(prim, "visibility"))
+                ReadTrack(node.Tracks, *attr, animation::Target<&Visibility::Visible>(), !node.Invisible, [](const Token &v) { return v.Text != "invisible"; }, Token{"inherited"});
+        if (std::holds_alternative<SceneCamera>(node.Content)) ReadCamera(prim, node);
+        else if (std::holds_alternative<Light>(node.Content)) ReadLight(prim, type, node);
     }
 
     // Native prototypes use child roots and point prototypes include the root itself.
@@ -1842,23 +1832,20 @@ std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view
         const auto &skeleton = scene.Animation.Skeletons[s];
         const auto of_skeleton = [s](const auto &x) { return x.Skeleton == s; };
         if (!skeleton.SkinSlots.empty() || !std::ranges::any_of(scene.Animation.BlendShapes, of_skeleton)) continue;
-        if (skeleton.Joints.size() > 1u || !skeleton.Channels.empty() || std::ranges::any_of(skeleton.Rest, [](const Transform &t) { return t != Transform{}; })) continue;
+        if (skeleton.Joints.size() > 1u || !skeleton.Tracks.empty() || std::ranges::any_of(skeleton.Rest, [](const Transform &t) { return t != Transform{}; })) continue;
         if (std::ranges::contains(scene.Nodes, skeleton.Node, &SceneNode::Parent)) continue;
         scene.Nodes[skeleton.Node].Content = std::monostate{};
         scene.Nodes[skeleton.Node].Dropped = true;
     }
     // Only the geometry source owns vertex blocks. Placement and animation follow each bound node.
-    std::vector<bool> skinned(scene.Nodes.size());
     for (uint32_t i = 0; i < scene.Animation.Skins.size(); ++i) {
         const auto &skin = scene.Animation.Skins[i];
         if (!skin.Deform.Joints.empty()) scene.Meshes[skin.Mesh].Skin = i;
-        skinned[skin.Node] = true;
     }
     for (uint32_t i = 0; i < scene.Animation.BlendShapes.size(); ++i) {
         const auto &shapes = scene.Animation.BlendShapes[i];
         if (shapes.Targets.TargetCount) scene.Meshes[shapes.Mesh].BlendShapes = i;
     }
-    std::erase_if(scene.Animation.Channels, [&](const Channel &channel) { return channel.Field <= ChannelField::Scale && skinned[channel.Owner]; });
     ReadPhysics(stage, reader.C, reader.PhysicsPrims, scene);
     ReadAudio(stage, reader.C, reader.SoundPrims, scene);
     ReadVariants(stage, reader.VariantPrims, scene);

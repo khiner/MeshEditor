@@ -126,7 +126,12 @@ void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::spa
     frames.clear();
     if (r.view<const AnimationClips>().empty()) return;
     const auto times = [&](const AnimationChannel &channel) {
-        for (const double t : channel.Times) frames.emplace_back(1. + t * fps);
+        for (const double t : channel.Times) {
+            // A jump must land on the key even if converting back would round to its left limit.
+            double frame = 1. + t * fps;
+            if ((frame - 1.) / fps < t) frame = std::nextafter(frame, INFINITY);
+            frames.push_back(frame);
+        }
     };
     const auto append = [&](state::Entity e) {
         for (const auto &channel : ChannelsOf(animation::ActiveClip(r, e))) times(channel);
@@ -135,6 +140,8 @@ void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::spa
     const bool posing = scope.Mode == InteractionMode::Pose && scope.Bone;
     for (const auto e : selected) {
         append(e);
+        if (const auto *geometry = r.try_get<const ObjectGeometry>(e); geometry && r.all_of<graph::GeometryGraph>(geometry->Entity))
+            for (auto node : graph::NodesOf(r, geometry->Entity)) append(node);
         const auto *armature = r.try_get<const ArmatureObject>(e);
         if (!armature) continue;
         append(armature->Entity);
@@ -145,9 +152,17 @@ void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::spa
         for (const auto bone : r.view<const BoneSelection>()) append(bone);
     const auto append_material = [&](state::Entity material) {
         append(material);
-        if (const auto *program = r.try_get<const graph::MaterialProgram>(material))
+        if (const auto *program = r.try_get<const graph::MaterialProgram>(material)) {
             for (const auto &binding : program->Bindings)
                 if (const auto *ch = binding.Channel(r)) times(*ch);
+            const auto readers = [&](const graph::MaterialCode &code) {
+                for (const auto &image : code.Images)
+                    if (image.Frame.Owner != state::Null) append(image.Frame.Owner);
+                for (const auto &[_, e] : code.AttributeInputs) append(e);
+            };
+            readers(*program);
+            if (program->Displacement) readers(*program->Displacement);
+        }
     };
     // Material keys show for the material slot the active mesh displays.
     if (const auto active = FindActiveEntity(r); active != state::Null) {

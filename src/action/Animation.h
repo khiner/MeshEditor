@@ -15,6 +15,7 @@ struct InsertKey {
 };
 struct DeleteKey {
     KeyScope Keys;
+    std::optional<double> Seconds;
 };
 struct SetWeight {
     state::Entity Object;
@@ -32,6 +33,16 @@ struct SculptShape {
     state::Entity Mesh;
     uint32_t Id;
 };
+struct CurveEdit {
+    state::Entity Owner;
+    ChannelTarget Target;
+    std::optional<uint32_t> Index;
+    std::optional<usd::Knot> Knot;
+    std::optional<usd::CurveSettings> Settings;
+};
+struct EditCurve {
+    std::unique_ptr<CurveEdit> Edit;
+};
 struct RecordChanged {};
 struct AddAnimation {
     std::string Name;
@@ -45,7 +56,7 @@ struct SelectAnimation {
     uint32_t Index;
 };
 
-using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape>;
+using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::animation

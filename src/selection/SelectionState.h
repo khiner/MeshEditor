@@ -43,7 +43,7 @@ struct SelectionFlags {
 
 // Sorted unique keyframes from selected objects' active clips and the active mesh's displayed material.
 struct SelectedKeyframes {
-    std::vector<float> Frames;
+    std::vector<double> Frames;
 };
 
 // List open subtrees depth first in scene or name order at each level.

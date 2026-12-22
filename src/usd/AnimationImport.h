@@ -13,5 +13,5 @@ state::Entity AddSkeleton(state::Registry &, const SceneAnimation &, uint32_t sk
 void SkinMeshes(state::Registry &, const Scene &, std::span<const state::Entity> objects);
 // Create the named animation from scene and material channels and set the timeline to the stage range.
 // Splicing reuses the named animation and preserves the timeline.
-void KeyChannels(state::Registry &, Scene &, std::span<const state::Entity> objects, std::vector<std::pair<state::Entity, AnimationChannel>> material_channels, std::string name, bool splice);
+void KeyChannels(state::Registry &, Scene &, std::span<const state::Entity> objects, std::vector<std::pair<state::Entity, AnimationChannel>> resolved, std::string name, bool splice);
 } // namespace usd

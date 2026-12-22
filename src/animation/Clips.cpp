@@ -2,6 +2,7 @@
 #include "TransformMath.h"
 
 #include "animation/Fields.h"
+#include "gpu/MaterialPattern.h"
 #include "graph/GraphSchema.h"
 #include "state/Registry.h"
 
@@ -31,7 +32,21 @@ void CanonicalizeImportedMaterialChannels(AnimationClip &clip) {
         ++kept;
     }
     channels.resize(kept);
-    if (!overlaps) std::ranges::sort(channels, {}, [](const auto &channel) { return channel.Target.Offset; });
+    if (overlaps) return;
+    std::ranges::sort(channels, {}, [](const auto &channel) { return channel.Target.Offset; });
+    // glTF and the material inspector edit RGBA as one field. USD authors RGB and alpha separately.
+    auto *rgb = clip.Find(SurfaceTarget(PbrInput::BaseColor));
+    const auto *alpha = clip.Find(SurfaceTarget(PbrInput::Alpha));
+    if (!rgb || !alpha || alpha->Curve() || rgb->Times != alpha->Times || rgb->Interp != alpha->Interp || rgb->Blocks != alpha->Blocks || rgb->Default != alpha->Default) return;
+    const size_t n = alpha->Values().size();
+    rgb->Target.Count = 4;
+    rgb->Rest.append_range(alpha->Rest);
+    rgb->Values().resize(4 * n);
+    for (size_t i = n; i-- > 0;) {
+        std::memmove(rgb->Values().data() + 4 * i, rgb->Values().data() + 3 * i, 3 * sizeof(float));
+        rgb->Values()[4 * i + 3] = alpha->Values()[i];
+    }
+    channels.erase(channels.begin() + (alpha - channels.data()));
 }
 } // namespace
 
@@ -59,20 +74,16 @@ const AnimationChannel *ActiveChannel(const state::Registry &r, state::Entity e,
 
 namespace {
 template<class T, class U>
-bool Sample(const AnimationChannel &ch, double time, const std::vector<T> &data, std::span<U> out) {
+bool SampleKeys(const AnimationChannel &ch, double time, const std::vector<T> &data, std::span<U> out) {
     const size_t n = ch.Target.Count;
     if (!n || n != out.size() || ch.Times.empty() || data.empty()) return false;
-    const size_t j = std::ranges::upper_bound(ch.Times, time) - ch.Times.begin();
-    const size_t i = j ? j - 1 : 0;
-    // A shader value block selects the input declaration's fallback, independent of its default-time value.
-    if (ch.Blocked(i)) {
-        if (ch.Target.Component != StoreOf<PBRMaterial>() && ch.Target.Component != state::Key<graph::Op>() && ch.Target.Component != state::Key<graph::SubgraphInterface>()) return false;
-        std::copy_n(data.data() + ch.ValueOffset(i), n, out.begin());
-        return true;
-    }
+    const size_t i = ch.KeyIndex(time), j = i + 1;
+    // Readers store the declaration fallback in blocked samples. Transform operations instead have no value.
+    const bool blocked = ch.Blocked(i);
+    if (blocked && ch.Target.Component == state::Key<PosedLocal>()) return false;
     const bool cubic = ch.Interp == AnimationInterpolation::CubicSpline;
     const auto ptr = [&](size_t k) { return data.data() + ch.ValueOffset(k); };
-    if (time <= ch.Times[i] || j == ch.Times.size() || ch.Blocked(j) || ch.Interp == AnimationInterpolation::Step || ch.Target.Held()) {
+    if (time <= ch.Times[i] || j == ch.Times.size() || blocked || ch.Blocked(j) || ch.Interp == AnimationInterpolation::Step || ch.Target.Held()) {
         std::copy_n(ptr(i), n, out.begin());
         return true;
     }
@@ -109,14 +120,25 @@ bool Sample(const AnimationChannel &ch, double time, const std::vector<T> &data,
         for (size_t c = 0; c < n; ++c) out[c] = a[c] + (b[c] - a[c]) * t;
     return true;
 }
+template<class T> bool Sample(const AnimationChannel &ch, double seconds, std::span<T> out) {
+    if (auto *curve = ch.Curve()) {
+        double value;
+        if (out.size() != 1) return false;
+        if (!usd::SampleCurve(*curve, seconds, value)) {
+            if (ch.Target.Component == state::Key<PosedLocal>()) return false;
+            value = ch.CurveFallback;
+        }
+        out.front() = T(value);
+        return true;
+    }
+    if (auto *wide = ch.Wide()) return SampleKeys(ch, seconds, *wide, out);
+    return SampleKeys(ch, seconds, ch.Values(), out);
+}
 } // namespace
 void EvaluateChannel(const AnimationChannel &ch, double seconds, std::span<float> out) {
-    const bool valid = ch.Wide.empty() ? Sample(ch, seconds, ch.Values, out) : Sample(ch, seconds, ch.Wide, out);
-    if (!valid && ch.Rest.size() == out.size()) std::ranges::copy(ch.Rest, out.begin());
+    if (!Sample(ch, seconds, out) && ch.Rest.size() == out.size()) std::ranges::copy(ch.Rest, out.begin());
 }
-bool SampleOperation(const AnimationChannel &ch, double seconds, std::span<double> out) {
-    return ch.Wide.empty() ? Sample(ch, seconds, ch.Values, out) : Sample(ch, seconds, ch.Wide, out);
-}
+bool SampleOperation(const AnimationChannel &ch, double seconds, std::span<double> out) { return Sample(ch, seconds, out); }
 
 double LastKeySeconds(const state::Registry &r, std::optional<uint32_t> animation) {
     double end = 0;

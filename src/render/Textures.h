@@ -3,6 +3,7 @@
 #include "gpu/IblSamplers.h"
 #include "metal/Buffer.h"
 #include "metal/Image.h"
+#include "render/ImageRead.h"
 #include "render/LightComponents.h"
 
 #include <filesystem>
@@ -10,7 +11,6 @@
 namespace mtl {
 struct BindlessSet;
 } // namespace mtl
-struct ImageRead;
 
 inline constexpr float MaxSamplerAnisotropy{16.f};
 
@@ -41,7 +41,42 @@ struct TextureEntry {
     bool Compressed{false};
 };
 
+// Resolve asset references before scheduling work. Embedded sources use the document identity.
+struct TextureSource {
+    std::string File, Layer;
+    state::Entity Embedded{state::Null};
+    bool Srgb{}, Auto{};
+    auto operator<=>(const TextureSource &) const = default;
+};
+
+struct ImageFrames;
+struct FramePixels {
+    struct Request {
+        TextureSource Image;
+        uint16_t Sampler{};
+        uint32_t Flags{};
+        auto operator<=>(const Request &) const = default;
+    };
+    struct Member {
+        TextureEntry Entry;
+        uint64_t LastUse{};
+        MTL::Texture *Shared{}; // A document texture stays resident until the next texture sync.
+        MTL::Texture *Get() const { return Shared ? Shared : *Entry.Texture; }
+    };
+    Request Key;
+    mtl::ResidentBuffer Binding;
+    mtl::Extent2D Extent{};
+    std::vector<std::pair<uint32_t, std::shared_ptr<Member>>> Members;
+    uint64_t Address() const { return Binding ? Binding.Address() : 0; }
+};
 struct TextureStore {
+    std::shared_ptr<ImageFrames> Frames;
+    std::map<ImageInput, std::shared_ptr<const FramePixels>> Inputs;
+    // Only readers driven by the active clip or a frame pattern change between events.
+    std::vector<decltype(Inputs)::iterator> Animated, Changed;
+    std::vector<ImageInput> GeometryInputs;
+    uint64_t FrameRevision{};
+    bool FrameInputsDirty{};
     std::vector<TextureEntry> Textures;
     std::unordered_map<state::Entity, uint32_t> Index;
     // One table of Metal texture IDs per sampled set and encoding.
@@ -107,14 +142,17 @@ std::vector<std::byte> ReadbackImageRgba8(const mtl::Context &, const mtl::Textu
 
 // Return null for images unused by materials and ops.
 MTL::Texture *TextureOf(const TextureStore &, const ImageRead &);
+bool CanCaptureFrames(const TextureStore &, uint32_t samples);
+bool WaitingForImageFrame(const TextureStore &);
+bool SyncImageFrames(state::Registry &, double frame, bool rebuild, bool prefetch, bool transient = false);
 struct TextureSync {
     std::vector<state::Entity> Changed;
     std::vector<std::string> Failures, Warnings;
 };
-// Upload each sampled image once in the encodings and mip levels required by materials and op_reads.
+// Upload each sampled image once in the encodings and mip levels required by materials and graph inputs.
 // Release textures for images without readers.
 // Prefer BC6H on eligible half-float images before dropping mip levels to fit half the GPU working set.
-TextureSync SyncTextures(state::Registry &, const std::unordered_map<state::Entity, ImageUse> &op_reads);
+TextureSync SyncTextures(state::Registry &);
 // Release unused texture slots and textures whose image lost its slot.
 void ReserveImageSlots(state::Registry &);
 // Cache each world or dome once, including failures.

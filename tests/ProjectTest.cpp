@@ -5,12 +5,12 @@
 #include "animation/Fields.h"
 #include "gltf/GltfScene.h"
 #include "graph/GeometryCache.h"
+#include "image/ImageEncode.h"
 #include "materialx/Library.h"
 #include "mesh/Neighborhood.h"
 #include "project/Assets.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
-
 #include "selection/SelectionState.h"
 #include "usd/SceneExport.h"
 #include "viewport/FrameState.h"
@@ -526,18 +526,18 @@ void ArmatureAuthoring(Fixture &f) {
     f.Do(action::view::SetInteractionMode{InteractionMode::Pose});
     f.Do(action::animation::AddAnimation{"Pose"});
     for (const auto [bone, frame] : {std::pair{first, 4}, {second, 9}, {first, 15}}) {
-        f.Do(action::timeline::SetFrame{frame});
+        f.Do(action::timeline::SetFrame{double(frame)});
         f.Do(action::animation::InsertKey{{bone}});
     }
     f.Do(action::selection::SelectBone{first});
-    expect(keys() == std::vector{4.f, 15.f});
+    expect(keys() == std::vector{4., 15.});
     f.Do(action::selection::SelectBone{second});
-    expect(keys() == std::vector{9.f});
+    expect(keys() == std::vector{9.});
     f.Do(action::timeline::SetFrame{1});
     f.Do(action::timeline::JumpKeyframe{true});
     expect(r.get<const TimelinePlayback>(state::Document).CurrentFrame == 9);
     f.Do(action::view::SetInteractionMode{InteractionMode::Object});
-    expect(keys() == std::vector{4.f, 9.f, 15.f});
+    expect(keys() == std::vector{4., 9., 15.});
 }
 
 // Reports remain unread until the next committed action.
@@ -749,6 +749,127 @@ void ShapeEditing(Fixture &f, const std::filesystem::path &dir) {
         return;
     }
     expect(false);
+}
+
+void ImageSequence(Fixture &f, const std::filesystem::path &dir) {
+    WriteFile(dir / "sequence.usda", R"(#usda 1.0
+(
+    metersPerUnit = 1
+    timeCodesPerSecond = 48
+    framesPerSecond = 24
+    startTimeCode = 204
+    endTimeCode = 220
+)
+def Cube "Box" (prepend apiSchemas=["MaterialBindingAPI"]) {
+    double size = 2
+    rel material:binding = </Look>
+}
+def Material "Look" (prepend references = @mat.usda@</Look> (offset=2)) {
+    token outputs:surface.connect = </Look/Surface.outputs:surface>
+    def Shader "Surface" {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </Look/T.outputs:rgb>
+        color3f inputs:emissiveColor.connect = </Look/S.outputs:rgb>
+        token outputs:surface
+    }
+}
+)");
+    WriteFile(dir / "mat.usda", R"(#usda 1.0
+(
+    timeCodesPerSecond = 24
+)
+def Material "Look" {
+    asset inputs:file.timeSamples = {
+        101: @a.png@,
+        103.5: @b.<UDIM>.png@,
+        106: None,
+        108: @c.{04frame}.<UDIM>.png@
+    }
+    def Shader "S" {
+        uniform token info:id = "UsdUVTexture"
+        float2 inputs:st = (0.5,0.5)
+        float4 inputs:fallback = (1,0,1,1)
+        float3 outputs:rgb
+        asset inputs:file.connect = </Look.inputs:file>
+        token inputs:wrapS.timeSamples = { 101: "clamp", 103.5: "repeat" }
+        token inputs:sourceColorSpace.timeSamples = { 101: "raw", 103.5: "sRGB", 108: "auto" }
+    }
+    def Shader "T" {
+        uniform token info:id = "UsdUVTexture"
+        float2 inputs:st = (0.25,0.25)
+        float3 outputs:rgb
+        asset inputs:file.connect = </Look.inputs:file>
+    }
+}
+)");
+    const auto write = [&](const char *name, uint32_t rgba) {
+        const auto png = EncodeImagePngRgba8(std::as_bytes(std::span{&rgba, 1}), 1, 1, name).value();
+        WriteFile(dir / name, {reinterpret_cast<const char *>(png.data()), png.size()});
+    };
+    write("a.png", 0xff0000ff);
+    write("b.1001.png", 0xff00ff00);
+    write("c.0008.1001.png", 0xffff0000);
+    write("c.0009.1001.png", 0xff00ffff);
+    f.Do(action::io::Load{dir / "sequence.usda"});
+    if (!expect(bool(SaveAndOpenUsd(f, dir / "sequence.usdz")))) return;
+    f.Undo();
+    f.Do(action::io::Load{dir / "sequence.usdz"});
+    f.Do(action::view::SetViewportShading{FirstViewport(f.R), ViewportShadingMode::Rendered});
+    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(FirstViewport(f.R), false));
+    const auto rgb = [&](double frame) {
+        f.Do(action::timeline::SetFrame{frame});
+        const auto bytes = f.Image();
+        const auto *p = bytes.data() + (64 * 32 + 32) * 4;
+        return (int(p[2]) > 128) * 4 + (int(p[1]) > 128) * 2 + (int(p[0]) > 128);
+    };
+    expect(rgb(3.49) == 4);
+    expect(rgb(3.5) == 2);
+    expect(rgb(6) == 5);
+    expect(rgb(8) == 1);
+    expect(rgb(9) == 6);
+    expect(rgb(3.5) == 2);
+    expect(std::ranges::any_of(f.R.view<const graph::Op>(), [&](auto node) { return !f.R.get<const graph::Op>(node).Shared.empty(); }));
+}
+
+void AnimatedPrimitive(Fixture &f, const std::filesystem::path &dir) {
+    WriteFile(dir / "piston.usda", R"(#usda 1.0
+(
+    metersPerUnit = 1
+    timeCodesPerSecond = 24
+)
+def Capsule_1 "Piston" {
+    double radiusBottom.spline = { bezier, 1: 0.5; post held, 3: 0.625; post held, }
+    double radiusTop = 0.25
+    double height.spline = {
+        bezier,
+        1: 1; pre (0, 0); post curve (1, 0),
+        6: 5; pre (1, 0); post held,
+    }
+}
+)");
+    f.Do(action::io::Load{dir / "piston.usda"});
+    const auto keys = f.R.view<const primitive::Capsule>();
+    if (!expect(!keys.empty())) return;
+    const auto e = *keys.begin();
+    const auto mesh = f.R.get<const graph::GraphNode>(e).Graph;
+    const auto original = GetMesh(f.R, mesh).GetStoreId();
+    f.Do(action::timeline::SetFrame{3});
+    expect(f.R.get<const primitive::Capsule>(e).Radius == .625f);
+    f.Do(action::timeline::SetFrame{3.5});
+    expect(original == GetMesh(f.R, mesh).GetStoreId());
+    expect(std::abs(f.R.get<const primitive::Capsule>(e).Height - 3) < 1e-5);
+    auto target = animation::Target<&primitive::Capsule::Height>();
+    f.Do(action::animation::InsertKey{{e, target}});
+    for (auto ext : {"stage.usda", "stage.usdc", "stage.usdz"}) {
+        auto stage = SaveAndOpenUsd(f, dir / ext);
+        if (!expect(bool(stage))) return;
+        auto prim = usd::PrimAt(*stage, "/Piston");
+        if (!expect(bool(prim))) return;
+        auto a = usd::AttributeOf(*prim, "height");
+        if (!expect(a && usd::HasSpline(*a))) return;
+        expect(usd::CurveTimes(usd::ReadCurve(*a, 0, 1)).size() == 3);
+        expect(usd::Get<double>(*prim, "radiusTop") == .25);
+    }
 }
 
 void CameraShot(Fixture &f, const std::filesystem::path &dir) {
@@ -1089,7 +1210,7 @@ void AnimatedTopology(Fixture &f, const std::filesystem::path &file) {
     if (!expect(!sources.empty())) return;
     const auto mesh = f.R.get<const graph::GraphNode>(*sources.begin()).Graph;
     for (int frame : {4, 7, 6, 2}) {
-        f.Do(action::timeline::SetFrame{frame});
+        f.Do(action::timeline::SetFrame{double(frame)});
         const auto record = f.R.get<const EvaluatedMesh>(mesh).StoreId;
         expect(Mesh{f.Store(), record}.FaceCount() == uint32_t(frame >= 4 && frame < 7));
     }
@@ -1469,6 +1590,8 @@ def Xform "Group" {
         std::filesystem::create_directories(package.Path);
         Scenario(f, other, "skinning methods", [&](Fixture &f) { SkinningMethods(f, package.Path); });
         Scenario(f, other, "shape editing", [&](Fixture &f) { ShapeEditing(f, package.Path); });
+        Scenario(f, other, "image sequence", [&](Fixture &f) { ImageSequence(f, package.Path); });
+        Scenario(f, other, "animated primitive", [&](Fixture &f) { AnimatedPrimitive(f, package.Path); });
         Scenario(f, other, "camera shot", [&](Fixture &f) { CameraShot(f, package.Path); });
         Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });
         Scenario(f, other, "transform operations", [&](Fixture &f) { TransformOperations(f, package.Path / "operations.usdc"); });

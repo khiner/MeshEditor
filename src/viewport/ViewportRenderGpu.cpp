@@ -1192,6 +1192,7 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     append(buffers.InstanceMaterialHash);
     const auto &patterns = r.Resources.get<const MaterialPatterns>();
     append(patterns.Hash);
+    if (const auto &textures = r.Resources.get<const TextureStore>(); textures.Frames) append(textures.FrameRevision);
     const auto &values = ShadingRegistry(r).Resources.get<const GpuBuffers>().OpValues;
     for (const auto range : patterns.Values) append(values.Get(range));
     const auto shading_hash = std::exchange(hash, {});
@@ -2902,14 +2903,14 @@ std::vector<state::Entity> ReconcileChanges(state::Registry &r, mtl::ComputeChai
         if (change.Bits & ~MeshStore::SelectionChanged) {
             if (!deferred_positions(change)) {
                 ReleaseMeshEditWork(r, entity);
-                if (PositionsOnly(change) && !change.VertexRanges.empty() && !r.all_of<EvaluatedMesh>(entity)) positions.push_back({entity, change.VertexRanges});
+                if (PositionsOnly(change) && !change.VertexRanges.empty() && !r.all_of<EvaluatedMesh>(entity)) positions.push_back({entity, change.VertexRanges, {}, false});
             }
             RefreshMeshBinding(r, change.StoreId);
             r.emplace_or_replace<MeshGeometryDirty>(entity, EditSelectionAfter::Keep, true);
         }
         if (change.Bits & MeshStore::SelectionChanged) scene.EditSelectionDirty = true;
     }
-    RefreshEditedPositions(r, chain, positions, false);
+    RefreshEditedPositions(r, chain, positions);
     return restored_meshes;
 }
 } // namespace
@@ -3223,11 +3224,13 @@ void RecordGeometryEditBatch(state::Registry &r, mtl::ComputeChain &chain, const
     EncodeDeriveMeshNormals(r, chain, work, normals);
 }
 // Return an optional polygon repair to record after the next submit reports changed triangles.
-std::function<void()> RetessellateGeometry(state::Registry &r, mtl::ComputeChain &chain, const GeometryEditJobs &geometry) {
+std::function<void()> RetessellateGeometry(state::Registry &r, mtl::ComputeChain &chain, const GeometryEditJobs &geometry, std::span<const MeshVertexChanges> changes) {
     const auto &work = r.Resources.get<const GpuBuffers>().GeometryWork;
     std::vector<MeshRetessellation> inputs;
     std::vector<state::Entity> entities;
-    for (const auto &[entity, edit] : geometry) {
+    for (const auto &[job, change] : std::views::zip(geometry, changes)) {
+        if (!change.Retessellate) continue;
+        const auto &[entity, edit] = job;
         inputs.push_back({
             .StoreId = *DrawnStoreId(r, entity),
             .Work = &work,
@@ -3236,6 +3239,7 @@ std::function<void()> RetessellateGeometry(state::Registry &r, mtl::ComputeChain
         });
         entities.push_back(entity);
     }
+    if (inputs.empty()) return {};
     auto changed = EncodeRetessellation(r, chain, inputs);
     if (std::ranges::none_of(changed, [](const ElementWork &triangles) { return triangles.Storage.Slot != InvalidSlot; })) return {};
     return [&r, &chain, entities = std::move(entities), changed = std::move(changed)] {
@@ -3258,20 +3262,21 @@ std::function<void()> RetessellateGeometry(state::Registry &r, mtl::ComputeChain
 
 } // namespace
 
-std::function<void()> RefreshEditedPositions(state::Registry &r, mtl::ComputeChain &chain, std::span<const MeshVertexChanges> changes, bool retessellate) {
+std::function<void()> RefreshEditedPositions(state::Registry &r, mtl::ComputeChain &chain, std::span<const MeshVertexChanges> changes) {
     if (changes.empty()) return {};
     const profile::CpuScope scope{"RefreshEditedPositions"};
     GeometryEditJobs jobs;
-    for (const auto &[entity, ranges, limit] : changes) jobs.emplace_back(entity, PrepareGeometryEdit(r, entity, ranges));
+    for (const auto &change : changes) jobs.emplace_back(change.Entity, PrepareGeometryEdit(r, change.Entity, change.Ranges));
     const bool footprints_pending = std::ranges::any_of(jobs, [&](const auto &job) { return !r.get<const MeshEditWork>(job.first).FootprintReady; });
     PrepareGeometryFootprints(r, chain, jobs);
     // Complete new footprints before host reads for normal capture and retessellation.
     if (footprints_pending) chain.Submit();
     RecordGeometryEditBatch(r, chain, jobs, changes);
-    auto repair = retessellate ? RetessellateGeometry(r, chain, jobs) : std::function<void()>{};
+    auto repair = RetessellateGeometry(r, chain, jobs, changes);
     auto &scene = r.Resources.get<GpuSceneState>();
     scene.EditPositionsPending = true;
-    for (const auto &[entity, ranges, limit] : changes) {
+    for (const auto &change : changes) {
+        const auto entity = change.Entity;
         auto &work = r.edit<MeshEditWork>(entity);
         work.Modified = work.PreviewActive = true;
         r.emplace_or_replace<MeshLayoutDirty>(entity);

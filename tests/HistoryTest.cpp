@@ -627,7 +627,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return way == 0u ? attempt(MakeUnique{e}) : attempt(Expand{e, way == 2u});
                 }
                 case WalkStep::LoadRig: return r.view<const ArmatureObject>().size() < 2u && attempt(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/CesiumMan/glTF-Binary/CesiumMan.glb"});
-                case WalkStep::SetFrame: return attempt(action::timeline::SetFrame{1 + int(below(30))});
+                case WalkStep::SetFrame: return attempt(action::timeline::SetFrame{1. + int(below(30))});
                 case WalkStep::AddMaterial: {
                     const auto mesh = pick(meshes());
                     return mesh != state::Null && attempt(action::object::AddMaterial{0u, mesh});

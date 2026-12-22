@@ -302,6 +302,10 @@ const OpEntry *FindOp(std::string_view node) {
 }
 // Prefer the resolved declaration and fall back to the first declaration containing the port.
 const mx::Port *DeclaredPort(std::string_view node, std::optional<uint32_t> declaration, std::string_view name, bool input) {
+    if (node == "UsdUVTexture" && name == "sourceColorSpace") {
+        static const mx::Port color{.Name = "sourceColorSpace", .Type = mx::Type::String, .Default = std::string{"auto"}, .Uniform = true, .EnumNames = {"auto", "raw", "sRGB"}, .Doc = "Decode RGB as sRGB, leave values raw, or detect the encoding from the image."};
+        return &color;
+    }
     const auto &lib = mx::Libraries();
     if (const auto *port = declaration ? FindPort(lib.Declarations[*declaration], name, input) : nullptr) return port;
     for (const auto d : mx::NodeDeclarations(lib, node))
@@ -2272,7 +2276,27 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
         const bool reads_link = ReadsLink<Prefix..., Ms...>(Linked);
         Status = reads_link ? "Linked" : nullptr;
         BeginDisabled(reads_link);
-        const bool changed = ui::detail::RunField(R, Node, ChannelTarget{}, Read<Ms...>(), widget, /*selection=*/false, delta_capable && action::DeltaField<F>, [&](action::Target, const F &v) {
+        ChannelTarget target{};
+        if constexpr (primitive::AnimatedShape<K>) {
+            const auto offset = action::detail::FieldOffset<Prefix..., Ms...>();
+            if constexpr (std::same_as<F, float> || std::same_as<F, std::optional<float>>) target = {state::Key<K>(), offset, 1};
+            if constexpr (std::same_as<F, vec3> && std::same_as<K, primitive::Cube>) {
+                const auto v = Read<Ms...>();
+                if (v.x == v.y && v.x == v.z) target = {state::Key<K>(), offset, 1};
+            }
+            if constexpr (std::same_as<F, vec2> && std::same_as<K, primitive::Plane>) {
+                bool changed = false;
+                for (unsigned i = 0; i < 2; ++i) {
+                    target = {state::Key<K>(), uint32_t(offset + i * sizeof(float)), 1};
+                    changed |= ui::detail::RunField(R, Node, target, Read<Ms...>()[i], [&](float &v) { return DragFloat(primitive::PlaneDimensions[i], &v, .01f, primitive::MinSize, primitive::MaxSize, "%.3f m"); }, false, false, [&](action::Target, float v) {
+                        auto next=Read<Ms...>();next[i]=v;
+                        action::Emit(action::Update<vec2>{Node,state::Key<K>(),offset,next},action::Phase::Stage); });
+                }
+                EndDisabled();
+                return changed;
+            }
+        }
+        const bool changed = ui::detail::RunField(R, Node, target, Read<Ms...>(), widget, /*selection=*/false, delta_capable && action::DeltaField<F>, [&](action::Target, const F &v) {
             action::Emit(action::Update<action::UpdateValue<F>>{Node, state::Key<K>(), action::detail::FieldOffset<Prefix..., Ms...>(), action::ToUpdateValue(v)}, action::Phase::Stage);
         });
         EndDisabled();
@@ -2564,16 +2588,24 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
             TextDisabled("%s", label);
             hovered("Linked");
         } else if (image) {
-            const auto held = op.Images.find(name);
-            const auto read = held == op.Images.end() ? ImageRead{} : held->second;
+            const auto *held = ImageInputOf(r, op, name);
+            const auto read = held ? *held : ImageRead{};
+            const auto source = ChoiceSource(op, entity, name, s);
+            const auto target = InputTarget(source.FromSocket, mx::Type::Filename);
+            const auto key = animation::QueryChannel(r, {source.FromNode, target}, animation::CurrentSeconds(r));
+            ui::KeyTint tint(key);
             ui::ChoiceCombo(label, read.ImageEntity, images, [&](state::Entity e) { return e == state::Null ? std::string{"None"} : ItemName(r, e); }, [&](state::Entity e) {
-                if (interactive) action::Emit(set_input(name, ImageRead{e, read.Srgb})); });
+                if (interactive) action::Emit(set_input(name, ImageRead{e, read.Srgb,read.Auto})); });
             if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = "Image", .Help = "Document image the input reads while unlinked. Without one, the node gives its default."};
+            ui::KeyDecorator(r, source.FromNode, target, key, interactive, {});
             if (read.ImageEntity != state::Null) {
-                bool srgb = read.Srgb;
-                if (Checkbox("sRGB", &srgb) && interactive) action::Emit(set_input(name, ImageRead{read.ImageEntity, srgb}));
-                if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "sRGB", .Path = label, .Help = "Decode the image's values from sRGB to linear."};
+                if (op.Node != "UsdUVTexture") {
+                    bool srgb = read.Srgb;
+                    if (Checkbox("sRGB", &srgb) && interactive) action::Emit(set_input(name, ImageRead{read.ImageEntity, srgb}));
+                    if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "sRGB", .Path = label, .Help = "Decode the image's values from sRGB to linear."};
+                }
                 DrawUdim(r, read.ImageEntity, interactive);
+                DrawSequence(r, read.ImageEntity, interactive, entity, s);
             }
         } else if (mx::Distribution(type)) {
             TextDisabled("%s (%s)", label, TypeTitle(type));
@@ -2617,25 +2649,26 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
         }
         PopID();
     }
-    static const std::string Empty;
     for (uint16_t t = 0; t < definition.Texts.size(); ++t) {
         const auto [name, type] = definition.Texts[t];
         const auto &port = *DeclaredPort(op.Node, declaration, name, true);
-        const auto set = op.Texts.find(name);
-        const auto *held = set != op.Texts.end() ? &set->second : std::get_if<std::string>(&port.Default);
-        const auto &text = held ? *held : Empty;
         const auto *label = entry.TextLabels[t].c_str();
         PushID(int(definition.Inputs + t));
-        if (port.EnumNames.empty()) {
-            TextField(panel, label, text, [&](std::string edited) {
-                if (interactive) action::Emit(set_input(name, std::move(edited)));
-            });
-        } else {
-            ui::ChoiceCombo(label, text, port.EnumNames, std::identity{}, [&](const std::string &choice) {
-                if (interactive) action::Emit(set_input(name, choice));
-            });
-        }
+        const auto source = ChoiceSource(op, entity, name, definition.Inputs + t);
+        const auto target = InputTarget(source.FromSocket, type);
+        auto *held = TextInputOf(r, op, name);
+        if (!held && name != "sourceColorSpace") held = std::get_if<std::string>(&port.Default);
+        const auto fallback = held ? InputChoice{} : animation::ReadChoice(r, source.FromNode, target);
+        const auto &text = held ? *held : std::get<std::string>(fallback);
+        const auto key = animation::QueryChannel(r, {source.FromNode, target}, animation::CurrentSeconds(r));
+        ui::KeyTint tint(key);
+        const auto set = [&](std::string edited) {
+            if (interactive) action::Emit(set_input(name, std::move(edited)));
+        };
+        if (port.EnumNames.empty()) TextField(panel, label, text, set);
+        else ui::ChoiceCombo(label, text, port.EnumNames, std::identity{}, set);
         if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str()};
+        ui::KeyDecorator(r, source.FromNode, target, key, interactive, {});
         PopID();
     }
 }

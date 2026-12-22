@@ -82,6 +82,40 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
     }
 }
 
+static void ChooseSequence(state::Entity e, bool tiled) {
+    FileDialog::ShowOpen(ImageFileExtensions, [e, tiled](const auto &path) { action::Emit(action::object::AddImage{path, e, true, tiled}); });
+}
+void DrawSequence(const state::Registry &r, state::Entity e, bool interactive, state::Entity owner, uint16_t socket) {
+    auto pattern = ImageFile(r, e);
+    const bool sequence = IsSequence(pattern);
+    if (!sequence && (!pattern.contains(UdimToken) || r.all_of<Udim>(e))) return;
+    BeginDisabled(!interactive);
+    PushID("sequence");
+    if (sequence) {
+        if (InputText("Pattern", &pattern, ImGuiInputTextFlags_EnterReturnsTrue) && IsSequence(pattern))
+            action::Emit(action::object::AddImage{pattern, e, true, pattern.contains(UdimToken)});
+        ui::Describe("Sequence pattern", "Use {frame} or {04frame} for the frame and <UDIM> for a tile. Press Enter to update every use of this image.");
+        if (Button("Relink sequence...")) ChooseSequence(e, pattern.contains(UdimToken));
+        ui::Describe("Relink sequence", "Choose one numbered frame to replace the entire sequence for all its users.");
+    }
+    for (const auto &[key, current] : r.Resources.get<const TextureStore>().Inputs)
+        if (key.Owner == owner && key.Socket == socket) {
+            const auto &file = current->Key.Image.File;
+            if (file.empty()) TextDisabled("Outside frame range");
+            else {
+                TextWrapped("%s", file.c_str());
+                if (!current->Binding) TextDisabled("Missing frame or layer");
+                else if (file.contains(UdimToken)) {
+                    std::string list;
+                    for (auto &[number, member] : current->Members)
+                        if (member->Get()) list += std::to_string(number) + " ";
+                    if (!list.empty()) TextWrapped("Tiles  %s", list.c_str());
+                }
+            }
+        }
+    PopID();
+    EndDisabled();
+}
 void DrawUdim(const state::Registry &r, state::Entity entity, bool interactive) {
     const auto *set = r.try_get<const Udim>(entity);
     if (!set) return;
@@ -349,6 +383,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
     } else if (const auto *image = r.try_get<const ::Image>(entity)) {
         if (const auto *path = std::get_if<std::string>(&image->Source)) TextWrapped("Source: %s", path->c_str());
         else TextUnformatted("Embedded image");
+        DrawSequence(r, entity, true, state::Null, 0);
         if (image->MimeType != MimeType::None) Text("Format: %s", std::string{MimeTypeString(image->MimeType)}.c_str());
         DrawUsers(r, panel, entity);
     } else if (r.all_of<SubgraphItems>(entity)) {
@@ -518,6 +553,8 @@ void DrawSceneAddMenu(const state::Registry &r, state::Entity graph) {
         if (MenuItem("Scene")) action::Emit(action::scene::Add{"Scene"});
         if (MenuItem("Material")) action::Emit(action::object::AddMaterial{});
         if (MenuItem("Image")) FileDialog::ShowOpen(ImageFileExtensions, [](const std::filesystem::path &path) { action::Emit(action::object::AddImage{path}); });
+        if (MenuItem("Image sequence...")) ChooseSequence(state::Null, false);
+        if (MenuItem("Tiled image sequence...")) ChooseSequence(state::Null, true);
         if (MenuItem("Tiled image...")) FileDialog::ShowOpen(ImageFileExtensions, [](const auto &path) { action::Emit(action::object::SetUdim{path}); });
         if (MenuItem("Physics material")) action::Emit(action::physics::AddPhysicsMaterial{});
         if (MenuItem("Collision system")) action::Emit(action::physics::AddCollisionSystem{});

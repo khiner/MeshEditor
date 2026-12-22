@@ -673,7 +673,7 @@ std::optional<PatternAlpha> DirectRead(const ops::Graph &graph, std::span<const 
     } else if (name != "ND_image_float" && name != "ND_image_color3" && name != "ND_image_vector3") return {};
     const auto *slot = std::get_if<ops::Image>(SourceOf(*image, "file"));
     const auto *uv = linked(*image, "texcoord");
-    if (!slot || (!preview && !slot->Tiled) || (preview && images[slot->Slot].Read.ImageEntity == state::Null)) return {};
+    if (!slot || slot->Dynamic || (!preview && !slot->Tiled) || (preview && images[slot->Slot].Read.ImageEntity == state::Null)) return {};
     if (declaration(uv) != "ND_texcoord_vector2" && (!preview || SourceOf(*image, "texcoord"))) return {};
     const auto *set = uv ? std::get_if<ops::Word>(SourceOf(*uv, "index")) : nullptr;
     const auto *fallback = std::get_if<ops::Word>(SourceOf(*image, "default"));
@@ -683,16 +683,10 @@ std::optional<PatternAlpha> DirectRead(const ops::Graph &graph, std::span<const 
         const auto *literal = std::get_if<ops::Literal>(SourceOf(*image, port));
         return literal ? std::get<std::string>(literal->Value) : std::string_view{};
     };
-    const auto wrap = [](std::string_view mode) {
-        if (mode == "constant") return TextureWrap::ClampToBlack;
-        if (mode.empty() || mode == "periodic") return TextureWrap::Repeat;
-        return mode == "mirror" ? TextureWrap::MirroredRepeat : TextureWrap::ClampToEdge;
-    };
-    const auto [mag, min, mip] = ops::FiltertypeFilters(text("filtertype"));
     read.Set = set ? set->Offset : InvalidOffset;
     read.Fallback = fallback ? fallback->Offset : InvalidOffset;
     read.Image = slot->Slot;
-    read.Sampling = PackSampling({wrap(text("uaddressmode")), wrap(text("vaddressmode")), mag, min, mip, images[slot->Slot].Read.Srgb});
+    read.Sampling = PackSampling(ops::ImageSampling(text("uaddressmode"), text("vaddressmode"), text("filtertype"), images[slot->Slot].Read.Srgb));
     return read;
 }
 
@@ -714,7 +708,18 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         const auto source = slot.Source(r, plan);
         if (source.FromNode != state::Null) kept.Bindings.push_back({source.FromNode, source.FromSocket, slot.Kind != OpSlotKind::Literal, false, slot.Offset});
     }
-    const auto compile = [&](const OpGraph &source, MaterialCode &code) -> const ops::Compiled * {
+    const auto compile = [&](OpGraph &source, MaterialCode &code) -> const ops::Compiled * {
+        // Keep one attribute slot per animated reader, even when two names currently agree.
+        for (uint32_t i = 0; i < source.Graph.Nodes.size(); ++i) {
+            for (auto &input : source.Graph.Nodes[i].Inputs) {
+                if (input.Name != "geomprop") continue;
+                const auto &node = plan.Nodes[source.Nodes[i]];
+                auto *literal = std::get_if<ops::Literal>(&input.Source);
+                if (!literal || node.InBuiltinSubgraph || (!r.all_of<AnimationClips>(node.Entity) && r.get<const Op>(node.Entity).Shared.empty())) continue;
+                literal->Binding = i;
+                literal->Value = std::string{};
+            }
+        }
         const auto &compiled = ops::CompileShared(ops::GetDrivers(r), source.Graph, ops::Domain::Surface);
         if (!compiled.Program) {
             KeepFaults(r, plan, source, compiled.Program.error());
@@ -725,10 +730,12 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         code.Needs = program.Needs;
         for (const auto type : program.Outputs) code.Words += mx::Words(type);
         code.Attributes = program.Attributes;
+        for (uint32_t i = 0; i < code.Attributes.size(); ++i)
+            if (auto slot = code.Attributes[i].Binding; slot != ~0u) code.AttributeInputs.emplace_back(i, plan.Nodes[source.Nodes[slot]].Entity);
         const auto alpha = ReadsImageAlpha(source.Graph, source.Images.size());
         for (uint32_t i = 0; i < source.Images.size(); ++i) {
             const auto &read = source.Images[i].Read;
-            code.Images.push_back(read);
+            code.Images.push_back(source.Images[i]);
             if (alpha[i] && read.ImageEntity != state::Null) kept.AlphaImages.push_back(read.ImageEntity);
         }
         return &compiled;
@@ -828,8 +835,11 @@ bool WritePatterns(state::Registry &r) {
     const auto &m = ShadingRegistry(r);
     const auto value_slot = m.Resources.get<const GpuBuffers>().OpValues.Buffer.Slot;
     auto &changes = r.Resources.get<MaterialGraphChanges>();
+    if (&r == &m) r.Resources.get<TextureStore>().FrameInputsDirty = true;
+    patterns.Frames.clear();
     // Preserve program-free records for frames using previous shading features.
     const auto programs = m.view<const MaterialProgram, const Material>();
+    patterns.AnimatedNames = false;
     patterns.HasDisplacement = std::ranges::any_of(programs, [&](state::Entity e) { return bool(m.get<const MaterialProgram>(e).Displacement); });
     if (!patterns.Records && !changes.Value && !patterns.HasDisplacement && std::ranges::none_of(programs, [&](state::Entity e) { return m.get<const MaterialProgram>(e).Inputs != 0; })) return false;
     const auto count = r.Resources.get<const MaterialRecords>().Count<PBRMaterial>();
@@ -851,8 +861,12 @@ bool WritePatterns(state::Registry &r) {
         };
         if (index < count) append(surface.Surface);
         pattern.Program.Images = {records.Slot, records.Count<uint32_t>()};
-        for (const auto &image : program.Images) append(DocumentImage(m, image).Texture);
+        for (const auto &image : program.Images) {
+            if (image.Frame.Owner != state::Null) patterns.Frames[image.Frame].push_back(records.UsedSize);
+            append(DocumentImage(m, image).Texture);
+        }
         named |= !program.Attributes.empty();
+        patterns.AnimatedNames |= !program.AttributeInputs.empty();
         if (index < count) {
             pattern.Optics = surface.Optics;
             if (surface.Coverage.Index != InvalidOffset) {
@@ -990,16 +1004,31 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         const auto &node = graph.Graph.Nodes[i];
         const auto n = graph.Nodes[i];
         const auto &authored = Authored(r, plan.Nodes[n]);
+        const auto &op = authored.get<const Op>(plan.Nodes[n].Entity);
+        const auto choice = [&](std::string_view name) { return authoring && &authored == &r ? ChoiceChannel(r, plan.Nodes[n].Entity, op, name) : nullptr; };
+        const bool usdTexture = op.Node == "UsdUVTexture";
+        const auto *encoding = usdTexture ? TextInputOf(authored, op, "sourceColorSpace") : nullptr;
+        const auto *colors = usdTexture ? choice("sourceColorSpace") : nullptr;
+        bool automatic = false;
+        ImageInput reader;
         sources.clear();
         for (const auto &input : node.Inputs) {
             if (const auto *link = std::get_if<ops::Link>(&input.Source)) {
                 const mx::NodeOutput from{index[link->Node], link->Output};
                 sources.emplace_back(input.Name, from, output_type(from));
             } else if (const auto *image = std::get_if<ops::Image>(&input.Source)) {
+                reader = graph.Images[image->Slot].Frame;
                 const auto e = graph.Images[image->Slot].Read.ImageEntity;
-                std::expected<std::string, std::string> file = image->Tiled && images ? images->WriteTiles(r, e) : ImageFile(r, e);
+                std::expected<std::string, std::string> file = r.all_of<Udim>(e) && images ? images->WriteTiles(r, e) : ImageFile(r, e);
                 if (!file) return std::unexpected{file.error()};
-                sources.emplace_back(input.Name, mx::Value{std::move(*file)}, mx::Type::Filename, graph.Images[image->Slot].Read.Srgb);
+                const auto &read = graph.Images[image->Slot].Read;
+                const auto *files = choice(input.Name);
+                if (usdTexture && authoring && !colors) {
+                    automatic = encoding ? *encoding == "auto" : read.Auto;
+                    if (!encoding && files) automatic |= std::ranges::any_of(files->Choices(), [](const auto &item) { return std::get<ImageRead>(item).Auto; });
+                }
+                const bool srgb = encoding ? *encoding == "sRGB" : read.Srgb;
+                sources.emplace_back(input.Name, mx::Value{std::move(*file)}, mx::Type::Filename, srgb && !colors && !automatic, files);
             } else if (const auto *word = std::get_if<ops::Word>(&input.Source)) {
                 // Use declaration defaults for field fallbacks and omitted inputs.
                 const auto &slots = links.Layout.Slots;
@@ -1009,7 +1038,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
                 sources.emplace_back(input.Name, mx::Value{std::move(value)}, word->Type, false, authoring ? InputChannel(r, slot->Source(r, plan)) : nullptr);
             } else {
                 const auto &literal = std::get<ops::Literal>(input.Source);
-                sources.emplace_back(input.Name, literal.Value, literal.Type);
+                sources.emplace_back(input.Name, literal.Value, literal.Type, false, choice(input.Name));
             }
         }
         const auto declaration = [&]() -> std::optional<uint32_t> {
@@ -1019,6 +1048,9 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         }();
         if (!declaration) return std::unexpected{std::format("Node '{}' of material '{}' has no MaterialX declaration for its inputs", authored.get<const Op>(plan.Nodes[n].Entity).Node, name)};
         index[i] = append(*declaration, sources, i).Node;
+        if (authoring && reader.Owner != state::Null) authoring->Readers.emplace(index[i], reader);
+        if (colors) authoring->Samples.emplace(MaterialXAuthoring::Input{index[i], "sourceColorSpace"}, MaterialXAuthoring::Field{.A = colors});
+        if (automatic || colors) nodes[index[i]].Extensions.push_back({0, mx::Value{std::string{"auto"}}});
         if (const auto *kept = authoring ? authored.try_get<const usd::KeptPrims>(plan.Nodes[n].Entity) : nullptr)
             if (const auto shader = kept->Prims.find(""); shader != kept->Prims.end()) authoring->ShaderMetadata.emplace(index[i], &shader->second);
     }
@@ -1044,6 +1076,9 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     const auto words = [](auto... values) { return mx::Value{std::vector<uint32_t>{std::bit_cast<uint32_t>(values)...}}; };
     const auto color = [&](vec3 c) { return words(c.x, c.y, c.z); };
     const auto keyed = ChannelsOf(animation::ActiveClip(r, material));
+    if (!authoring && images) images->Animated = !keyed.empty() || std::ranges::any_of(plan.Nodes, [&](const auto &node) {
+                                  return !node.InBuiltinSubgraph && animation::ActiveClip(r, node.Entity);
+                              });
     const auto animated = [&](size_t offset) -> const AnimationChannel * {
         for (const auto &ch : keyed)
             if (ch.Target.Component == animation::StoreOf<PBRMaterial>() && offset - ch.Target.Offset < ch.Target.Count * sizeof(float)) return &ch;
@@ -1302,7 +1337,7 @@ ImageExport::~ImageExport() {
     for (const auto &file : Created) std::filesystem::remove(file, error);
 }
 
-static bool PackageExtension(const std::filesystem::path &path) {
+bool ImageExport::PackageExtension(const std::filesystem::path &path) {
     static constexpr std::array extensions{".usda", ".usdc", ".usd", ".usdz", ".png", ".jpg", ".jpeg", ".exr", ".avif", ".wav", ".mp3", ".m4a"};
     return std::ranges::contains(extensions, path.extension().string());
 }
@@ -1593,7 +1628,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 bake.Unbaked.push_back(std::format("Material '{}' computes its {}, which glTF does not hold{}, so it exports with the stored value", r.get<const Material>(material).Name, detail::SurfaceSockets[uint16_t(input)].Name, storage == gltf::BakeStorage::Uniform ? " as a texture" : ""));
                 continue;
             }
-            auto images = graph.Images | std::views::transform([&](const OpImage &image) { return DocumentImage(r, image.Read).Texture; }) | std::ranges::to<std::vector>();
+            auto images = graph.Images | std::views::transform([&](const OpImage &image) { return DocumentImage(r, image).Texture; }) | std::ranges::to<std::vector>();
             baking.push_back({input, compiled, {buffers.OpValues.Buffer.Slot, base + graph.Base}, std::move(images), grid, storage == gltf::BakeStorage::Uniform ? 1u : size, preview ? set.value_or(0u) : 0u, builtin, {}});
         }
         if (preview) return;
@@ -1740,7 +1775,8 @@ void RegisterMaterialGraphHandlers(state::Registry &r) {
     using state::On;
     r.Resources.emplace<MaterialPatterns>();
     auto &changes = r.Resources.emplace<MaterialGraphChanges>();
-    changes.Changed.bind(r)
+    // Removed materials still invalidate offsets in the shared pattern and image tables.
+    changes.Changed.bind(r, state::Clearing::Explicit)
         .on<MaterialGraph>(On::Create | On::Update | On::Destroy)
         .on<GraphNode>(On::Create | On::Update)
         .on<GraphNodes>(On::Create | On::Update)
@@ -1781,6 +1817,27 @@ void NoteMaterialValues(state::Registry &r, state::Entity node, uint16_t input) 
     auto &changes = r.Resources.get<MaterialGraphChanges>();
     if (changes.Displacement.contains({node, input})) r.Resources.get<MaterialPatterns>().DisplacementEdited = true;
     ++changes.Revision;
+}
+void NoteAttributeName(state::Registry &r) {
+    auto &changes = r.Resources.get<MaterialGraphChanges>();
+    changes.Meshes.emplace(state::Document);
+    ++changes.Revision;
+    r.Resources.get<MaterialPatterns>().DisplacementEdited = true;
+}
+void UpdateFrameImages(state::Registry &r) {
+    auto &changes = r.Resources.get<MaterialGraphChanges>();
+    auto &patterns = r.Resources.get<MaterialPatterns>();
+    const auto &textures = r.Resources.get<const TextureStore>();
+    bool changed = false;
+    for (auto reader : textures.Changed) {
+        const auto destinations = patterns.Frames.find(reader->first);
+        if (destinations == patterns.Frames.end()) continue;
+        for (auto offset : destinations->second) patterns.Records->Update(BytesOf(reader->second->Address()), offset);
+        changed = true;
+    }
+    if (!changed) return;
+    ++changes.Revision;
+    patterns.DisplacementEdited |= patterns.HasDisplacement;
 }
 void NotePatternImages(state::Registry &r, std::span<const state::Entity> images) {
     auto &changes = r.Resources.get<MaterialGraphChanges>().Changed;
@@ -1898,12 +1955,22 @@ void SyncPatternAttributes(state::Registry &r, bool slots_changed) {
 
     ForEachPattern(r, [&](state::Entity, const MaterialCode &program, uint32_t index, const MaterialProgram &) {
         if (program.Attributes.empty()) return;
-        const auto width = uint32_t(program.Attributes.size());
+        std::span<const ops::Attribute> attributes = program.Attributes;
+        std::vector<ops::Attribute> current;
+        if (!program.AttributeInputs.empty()) {
+            current = program.Attributes;
+            for (const auto &[i, e] : program.AttributeInputs) {
+                const auto &op = ShadingRegistry(r).get<const Op>(e);
+                if (auto name = TextInputOf(ShadingRegistry(r), op, "geomprop")) current[i].Name = *name;
+            }
+            attributes = current;
+        }
+        const auto width = uint32_t(attributes.size());
         const auto first = buffer.Append(width);
         auto *out = reinterpret_cast<OpAttributeRef *>(append(buffer.UsedSize, (1u + rows.size()) * width * sizeof(OpAttributeRef)));
         out = std::fill_n(out, width, OpAttributeRef{});
         for (const auto &[mesh, range] : rows)
-            out = std::ranges::copy(MaterialAttributes(store, mesh, ops::Domain::Surface, program.Attributes, std::span{sources}.subspan(range.Offset, range.Count)), out).out;
+            out = std::ranges::copy(MaterialAttributes(store, mesh, ops::Domain::Surface, attributes, std::span{sources}.subspan(range.Offset, range.Count)), out).out;
         auto &pattern = buffer.GetMutableSpan<MaterialPattern>({index, 1})[0];
         pattern.Program.Attributes = {buffer.Slot, first};
         pattern.BindingOffset = slots;
@@ -1958,7 +2025,7 @@ void ShowNodeValue(state::Registry &r, state::Registry &borrower, state::Entity 
         const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Surface);
         ops::LinkCompiled(drivers);
         if (compiled.Program) {
-            value.emplace(material, MaterialProgram{{.Program = *compiled.Index, .Needs = compiled.Program->Needs, .Inputs = PbrInputBit(PbrInput::BaseColor), .Words = 3u, .Base = graph.Base, .Images = graph.Images | std::views::transform(&OpImage::Read) | std::ranges::to<std::vector>(), .Attributes = compiled.Program->Attributes}});
+            value.emplace(material, MaterialProgram{{.Program = *compiled.Index, .Needs = compiled.Program->Needs, .Inputs = PbrInputBit(PbrInput::BaseColor), .Words = 3u, .Base = graph.Base, .Images = graph.Images, .Attributes = compiled.Program->Attributes}});
         }
     }
     if (WritePatterns(borrower)) borrower.Resources.get<RenderChanges>().Materials.emplace(state::Document);

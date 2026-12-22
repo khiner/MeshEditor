@@ -58,8 +58,13 @@ void KeyDecorator(const state::Registry &r, state::Entity entity, const ChannelT
         if (d.KeyAtFrame) draw->AddQuadFilled(top, right, bottom, left, color);
         else draw->AddQuad(top, right, bottom, left, color, 1.5f);
     }
-    Describe("Keyframe", d.KeyAtFrame ? "Delete the keyframe at the current frame." : d.HasChannel ? "Insert a keyframe at the current frame." :
-                                                                                                     "Insert a keyframe and start animating this property.");
+    Describe("Keyframe", d.KeyAtFrame ? "Delete the keyframe at the current frame. Right-click a scalar key to edit its curve in the timeline." : d.HasChannel ? "Insert a keyframe at the current frame. Right-click a scalar key to edit its curve in the timeline." :
+                                                                                                                                                                 "Insert a keyframe and start animating this property.");
+    if (interactive && d.HasChannel && target.Count == 1 && !target.Held() && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+        auto &panels = const_cast<state::Registry &>(r).Resources.get<PanelsState>();
+        panels.Curve = {entity, target};
+        panels.Timeline.Visible = true;
+    }
     if (clicked && interactive) {
         const action::animation::KeyScope keys{entity == FindActiveEntity(r) ? action::Target{action::OnActive{}} : action::Target{entity}, target};
         if (d.KeyAtFrame) action::Emit(action::animation::DeleteKey{keys});

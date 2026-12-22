@@ -403,17 +403,6 @@ struct Loader {
     }
 };
 
-PrimitiveParameters ParametersOf(const Shape &shape) {
-    switch (shape.Type) {
-        case ShapeType::Cube: return primitive::Cube{.HalfExtents = vec3{shape.Size, shape.Size, shape.Size} / 2.f};
-        case ShapeType::Sphere: return primitive::UVSphere{.Radius = shape.Radius, .Slices = ShapeSegments, .Stacks = ShapeSegments / 2u};
-        case ShapeType::Cylinder: return primitive::Cylinder{.Radius = shape.Radius, .Height = shape.Height, .TopRadius = shape.TopRadius, .Slices = ShapeSegments};
-        case ShapeType::Cone: return primitive::Cylinder{.Radius = shape.Radius, .Height = shape.Height, .TopRadius = 0.f, .Slices = ShapeSegments};
-        case ShapeType::Capsule: return primitive::Capsule{.Radius = shape.Radius, .Height = shape.Height, .Slices = ShapeSegments, .Rings = ShapeSegments / 4u};
-        case ShapeType::Plane: return primitive::Plane{.HalfExtents = vec2{shape.Width, shape.Length} / 2.f};
-    }
-    return primitive::Cube{};
-}
 LinkCollection ToLinkCollection(const Link &link, std::span<const state::Entity> objects) {
     LinkCollection collection{.IncludeRoot = link.IncludeRoot, .Expression = link.Expression, .ExplicitOnly = link.ExplicitOnly};
     for (const auto &[nodes, include] : link.Rules) {
@@ -726,15 +715,19 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             } else if (const auto source = shape_sources.find(node.GeometrySource); source != shape_sources.end()) {
                 e = AddMeshObject(r, source->second.first, mesh_info);
             } else {
-                const auto [mesh_entity, object] = AddMeshPrimitive(r, ParametersOf(*shape), mesh_info);
+                const auto [mesh_entity, object] = AddMeshPrimitive(r, shape->Parameters, mesh_info);
                 e = object;
+                if (!shape->Tracks.empty()) {
+                    const auto generator = graph::NodesOf(r, mesh_entity).front();
+                    for (auto &channel : shape->Tracks) loader.Channels.emplace_back(generator, std::move(channel));
+                }
                 const auto &o = shape->Orientation;
                 if (o[0] != vec3{1, 0, 0} || o[1] != vec3{0, 1, 0} || o[2] != vec3{0, 0, 1}) {
                     const auto node_entity = loader.AppendNode(mesh_entity, graph::KindOf<graph::TransformElements>);
                     const mat3 rotation{o[0], o[1], o[2]};
                     r.patch<graph::TransformElements>(node_entity, [&](auto &t) { t.Delta.R = Normalize(ToQuat(rotation)); });
                 }
-                if (shape->Type != ShapeType::Cube && shape->Type != ShapeType::Plane) {
+                if (!std::holds_alternative<primitive::Cube>(shape->Parameters) && !std::holds_alternative<primitive::Plane>(shape->Parameters)) {
                     const auto shade = loader.AppendNode(mesh_entity, graph::KindOf<graph::Shade>);
                     r.patch<graph::Shade>(shade, [](auto &s) { s.Mode = graph::ShadeMode::ByAngle; });
                 }
@@ -1245,7 +1238,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
             auto saved = incoming.Transforms.find(node.Path);
             if (!moved || saved != incoming.Transforms.end()) {
                 node.Local = std::move(moved ? saved->second : local);
-                node.Tracks.clear();
+                std::erase_if(node.Tracks, [](const auto &ch) { return ch.Target.Component == state::Key<PosedLocal>(); });
             }
         }
         if (toggled) {

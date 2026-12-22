@@ -16,14 +16,14 @@ std::optional<UvTransform> UvTransformOf(const std::array<float, 6> &m) {
     return UvTransform{.Offset = {m[2] - shift, lift - m[5]}, .Scale = {sx, sy}, .Rotation = rotation};
 }
 
-std::string_view AddressMode(TextureWrap wrap) {
-    switch (wrap) {
-        case TextureWrap::ClampToEdge: return "clamp";
-        case TextureWrap::ClampToBlack: return "constant";
-        case TextureWrap::MirroredRepeat: return "mirror";
-        case TextureWrap::Repeat: return "periodic";
-    }
-    std::unreachable();
+TextureSampling ImageSampling(std::string_view u, std::string_view v, std::string_view filter, bool srgb) {
+    const auto wrap = [](std::string_view mode) {
+        if (mode.empty()) return TextureWrap::Repeat;
+        const auto it = std::ranges::find(AddressModes, mode);
+        return it == AddressModes.end() ? TextureWrap::ClampToEdge : TextureWrap(it - AddressModes.begin());
+    };
+    const auto [mag, min, mip] = FiltertypeFilters(filter);
+    return {wrap(u), wrap(v), mag, min, mip, srgb};
 }
 
 std::tuple<TextureFilter, TextureFilter, MipFilter> FiltertypeFilters(std::string_view filtertype) {

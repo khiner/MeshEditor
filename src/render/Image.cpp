@@ -8,7 +8,74 @@
 
 #include "state/Registry.h"
 
+#include <charconv>
 #include <format>
+
+namespace {
+struct FrameToken {
+    size_t Start, End;
+    unsigned Width;
+};
+std::optional<FrameToken> FindFrame(std::string_view file) {
+    for (auto start = file.find('{'); start != file.npos; start = file.find('{', start + 1)) {
+        auto pos = start + 1;
+        unsigned width = 0;
+        while (pos < file.size() && file[pos] >= '0' && file[pos] <= '9') {
+            width = std::min(64u, width * 10 + unsigned(file[pos] - '0'));
+            ++pos;
+        }
+        if (file.substr(pos).starts_with("frame}")) return FrameToken{start, pos + 6, width};
+    }
+    return {};
+}
+} // namespace
+// Decode untagged 8-bit RGB and RGBA images from sRGB.
+bool AutoSrgb(std::span<const std::byte> bytes) {
+    const auto *u8 = reinterpret_cast<const uint8_t *>(bytes.data());
+    switch (SniffMimeType(bytes)) {
+        case MimeType::PNG: return bytes.size() > 25 && u8[24] == 8u && (u8[25] == 2u || u8[25] == 3u || u8[25] == 6u);
+        case MimeType::JPEG:
+            for (size_t i = 2; i + 9 < bytes.size();) {
+                if (u8[i] != 0xFF) return false;
+                const auto marker = u8[i + 1];
+                if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) return u8[i + 4] == 8u && (u8[i + 9] == 3u || u8[i + 9] == 4u);
+                i += 2u + (size_t(u8[i + 2]) << 8u | u8[i + 3]);
+            }
+            return false;
+        case MimeType::WEBP: return true;
+        default: return false;
+    }
+}
+
+bool IsSequence(std::string_view file) { return FindFrame(file).has_value(); }
+std::string FrameFile(std::string_view file, int64_t frame) {
+    std::string result;
+    while (auto token = FindFrame(file)) {
+        result += file.substr(0, token->Start);
+        result += token->Width ? std::format("{:0{}}", frame, token->Width) : std::to_string(frame);
+        file.remove_prefix(token->End);
+    }
+    result += file;
+    return result;
+}
+std::optional<int64_t> ImageFrame(double frame, int offset, std::string_view range, std::string_view action) {
+    const int64_t n = int64_t(std::floor(frame)) + offset;
+    if (range.empty()) return n;
+    int lo, hi;
+    const auto end = range.data() + range.size();
+    const auto first = std::from_chars(range.data(), end, lo);
+    if (first.ec != std::errc{} || first.ptr == end || *first.ptr != '-') return {};
+    const auto last = std::from_chars(first.ptr + 1, end, hi);
+    if (last.ec != std::errc{} || last.ptr != end || hi < lo) return {};
+    if (n >= lo && n <= hi) return n;
+    if (action == "clamp") return std::clamp<int64_t>(n, lo, hi);
+    if (action != "mirror" && action != "periodic") return {};
+    if (lo == hi) return lo;
+    const int64_t width = int64_t(hi) - lo;
+    const auto period = action == "mirror" ? 2 * width : width + 1;
+    const auto i = ((n - lo) % period + period) % period;
+    return lo + (i > width ? period - i : i);
+}
 
 void Reset(EmbeddedImageNames &names, state::Registry &) { names = {}; }
 
@@ -44,13 +111,13 @@ std::expected<state::Entity, std::string> AddImageFile(state::Registry &r, const
 }
 
 bool IsDocumentImage(const state::Registry &r, state::Entity e, bool tiled) {
-    if (const auto *image = r.try_get<const Image>(e)) return !image->Tile;
+    if (const auto *image = r.try_get<const Image>(e)) return !image->Tile && (tiled || image->Slot != InvalidSlot);
     return tiled && r.all_of<Udim>(e);
 }
 void AppendDocumentImages(const state::Registry &r, std::vector<state::Entity> &images, bool tiled) {
     if (tiled) images.append_range(r.view<const Udim>());
     for (const auto [e, image] : r.view<const Image>().each())
-        if (!image.Tile) images.push_back(e);
+        if (IsDocumentImage(r, e, tiled)) images.push_back(e);
 }
 
 std::string ImageFile(const state::Registry &r, state::Entity entity) {

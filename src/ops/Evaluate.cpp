@@ -86,6 +86,7 @@ store::Hash128 ShapeOf(const Graph &graph, Domain domain) {
                 overloaded{
                     [&](const Literal &literal) {
                         put(literal.Type);
+                        put(literal.Binding);
                         if (const auto *text = std::get_if<std::string>(&literal.Value)) put_text(*text);
                         else shape.append_range(std::as_bytes(std::span{std::get<std::vector<uint32_t>>(literal.Value)}));
                     },

@@ -1,6 +1,10 @@
 #include "usd/Skel.h"
 
 #include "Parallel.h"
+#include "animation/Fields.h"
+#include "animation/MorphWeights.h"
+#include "armature/Armature.h"
+#include "armature/ArmatureComponents.h"
 
 #include <format>
 
@@ -20,18 +24,22 @@ std::vector<int32_t> JointMap(std::span<const std::string> joints, std::span<con
     return joints | std::views::transform([&](const std::string &joint) { const auto found = index.find(joint); return found == index.end() ? -1 : found->second; }) | std::ranges::to<std::vector>();
 }
 
+// Skip channels padded with the rest value to fill a USD array.
+bool AtRest(std::span<const float> values, std::span<const float> rest) {
+    for (size_t i = 0; i < values.size(); ++i)
+        if (values[i] != rest[i % rest.size()]) return false;
+    return true;
+}
+
 // UsdSkel requires translation, rotation and scale channels together.
 void ReadJointChannels(Prim animation, SceneSkeleton &skeleton, const Conversion &C, const StageTime &time, const std::function<void(std::string)> &problem) {
     const auto joints = Tokens(animation, "joints");
     const auto joint_of = JointMap(joints, skeleton.Joints);
     const auto translations = AttributeOf(animation, "translations"), rotations = AttributeOf(animation, "rotations"), scales = AttributeOf(animation, "scales");
     if (!translations || !rotations || !scales || !IsAuthored(*translations) || !IsAuthored(*rotations) || !IsAuthored(*scales)) return;
-    // Use custom attributes for full-precision rest-relative keys.
-    const auto held = [&](std::string_view name) {
-        const auto attribute = AttributeOf(animation, std::format("mesheditor:{}", name));
-        return attribute && IsAuthored(*attribute) ? attribute : std::nullopt;
-    };
-    const auto read = [&]<typename T>(Attribute attribute, ChannelField field, bool rest_relative, auto &&convert) {
+    const auto read = [&]<typename T, auto M>(Attribute attribute, std::string_view name, bool relative, auto convert) {
+        using Words = std::array<float, sizeof(Transform{}.*M) / sizeof(float)>;
+        const auto target = animation::Target<&BoneDelta::Value, M>();
         auto times = TimeSamples(attribute);
         const bool sampled = !times.empty();
         if (!sampled) times = {time.Start};
@@ -43,35 +51,35 @@ void ReadJointChannels(Prim animation, SceneSkeleton &skeleton, const Conversion
                 problem("Skeletal animation samples whose arrays do not match their joints are left out");
                 continue;
             }
-            kept.push_back(t);
-            for (uint32_t a = 0; a < joints.size(); ++a) convert(array->Elements[a], values[a]);
+            kept.push_back(time.Seconds(t));
+            for (uint32_t a = 0; a < joints.size(); ++a) values[a].append_range(std::bit_cast<Words>(convert(array->Elements[a])));
         }
-        // Preserve explicit keys at rest.
-        const auto at_rest = Tokens(animation, std::format("mesheditor:keyedAtRest:{}", field == ChannelField::Translation ? "translations" : field == ChannelField::Rotation ? "rotations" :
-                                                                                                                                                                                "scales"));
+        if (kept.empty()) return;
+        const auto keyed = Tokens(animation, std::format("mesheditor:keyedAtRest:{}", name));
         for (uint32_t a = 0; a < joints.size(); ++a) {
-            if (joint_of[a] < 0) continue;
-            // Use rest transforms when samples match at attribute precision.
-            const auto &rest = skeleton.Rest[joint_of[a]];
-            const auto r = Normalize(rest.R);
-            const auto rest_values = rest_relative ? field == ChannelField::Rotation ? std::vector{0.f, 0.f, 0.f, 1.f} : std::vector(3u, field == ChannelField::Scale ? 1.f : 0.f) :
-                field == ChannelField::Translation ? std::vector{rest.P.x, rest.P.y, rest.P.z} :
-                field == ChannelField::Rotation    ? std::vector{r.x, r.y, r.z, r.w} :
-                                                     std::vector{float(Half(rest.S.x)), float(Half(rest.S.y)), float(Half(rest.S.z))};
-            if (auto channel = MakeChannel(uint32_t(joint_of[a]), field, kept, time, std::move(values[a]), rest_values, std::ranges::contains(at_rest, joints[a]))) {
-                channel->RestRelative = rest_relative;
-                skeleton.Channels.push_back(std::move(*channel));
-            }
+            const auto j = joint_of[a];
+            if (j < 0) continue;
+            auto rest = relative ? Transform{}.*M : skeleton.Rest[j].*M;
+            if constexpr (std::same_as<T, Quatf>) rest = Normalize(rest);
+            if constexpr (std::same_as<T, Half3>)
+                for (unsigned i = 0; i < 3; ++i) rest[i] = float(Half(rest[i]));
+            if (AtRest(values[a], std::bit_cast<Words>(rest)) && !std::ranges::contains(keyed, joints[a])) continue;
+            if (skeleton.Tracks.empty()) skeleton.Tracks.resize(skeleton.Joints.size());
+            auto &ch = skeleton.Tracks[j].emplace_back(AnimationChannel{.Target = target, .Times = kept, .Keys = std::move(values[a])});
+            if (!relative) ConvertBoneChannel(ch, skeleton.Rest[j], true);
         }
     };
-    const auto point = [&](const Float3 &t, std::vector<float> &out) { const auto p = C.Point(t); out.append_range(std::array{p.x, p.y, p.z}); };
-    const auto scale = [&](const Float3 &s, std::vector<float> &out) { const auto f = C.ScaleFactors(s); out.append_range(std::array{f.x, f.y, f.z}); };
-    if (const auto held_translations = held("translations")) read.template operator()<Float3>(*held_translations, ChannelField::Translation, true, point);
-    else read.template operator()<Float3>(*translations, ChannelField::Translation, false, point);
-    if (const auto held_rotations = held("rotations")) read.template operator()<Quatf>(*held_rotations, ChannelField::Rotation, true, [&](const Quatf &r, std::vector<float> &out) { const auto q = C.Rotation(r); out.append_range(std::array{q.x, q.y, q.z, q.w}); });
-    else read.template operator()<Quatf>(*rotations, ChannelField::Rotation, false, [&](const Quatf &r, std::vector<float> &out) { const auto q = Normalize(C.Rotation(r)); out.append_range(std::array{q.x, q.y, q.z, q.w}); });
-    if (const auto held_scales = held("scales")) read.template operator()<Float3>(*held_scales, ChannelField::Scale, true, scale);
-    else read.template operator()<Half3>(*scales, ChannelField::Scale, false, [&](const Half3 &s, std::vector<float> &out) { scale({float(s[0]), float(s[1]), float(s[2])}, out); });
+    // MeshEditor exports full-precision rest-relative keys alongside the USD arrays.
+    const auto held = [&](std::string_view name) {
+        const auto attr = AttributeOf(animation, std::format("mesheditor:{}", name));
+        return attr && IsAuthored(*attr) ? attr : std::nullopt;
+    };
+    const auto p = held("translations"), r = held("rotations"), s = held("scales");
+    read.template operator()<Float3, &Transform::P>(p.value_or(*translations), "translations", bool(p), [&](auto v) { return C.Point(v); });
+    read.template operator()<Quatf, &Transform::R>(r.value_or(*rotations), "rotations", bool(r), [&](auto v) { return r ? C.Rotation(v) : Normalize(C.Rotation(v)); });
+    const auto scale = [&](auto v) { return C.ScaleFactors({float(v[0]), float(v[1]), float(v[2])}); };
+    if (s) read.template operator()<Float3, &Transform::S>(*s, "scales", true, scale);
+    else read.template operator()<Half3, &Transform::S>(*scales, "scales", false, scale);
 }
 
 void ReadBlendShapes(const Stage &stage, const SkinTarget &target, MeshRef mesh, std::set<uint32_t> &shaped, uint32_t skeleton_index, const Conversion &C, SceneAnimation &animation, const std::function<void(std::string)> &problem) {
@@ -170,9 +178,10 @@ void ReadBlendShapes(const Stage &stage, const SkinTarget &target, MeshRef mesh,
         std::vector<double> times;
         std::vector<float> values;
         for (const auto t : TimeSamples(*weights_attribute)) {
-            if (weights_at(t, values)) times.push_back(t);
+            if (weights_at(t, values)) times.push_back(animation.Time.Seconds(t));
         }
-        shapes.Weights = MakeChannel(mesh.Mesh, ChannelField::Weights, times, animation.Time, std::move(values), shapes.Targets.DefaultWeights);
+        if (!AtRest(values, shapes.Targets.DefaultWeights))
+            shapes.Weights = AnimationChannel{.Target = {state::Key<MorphWeightRange>(), 0, uint16_t(count)}, .Times = std::move(times), .Keys = std::move(values)};
     }
     animation.BlendShapes.push_back(std::move(shapes));
 }

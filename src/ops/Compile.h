@@ -29,6 +29,7 @@ constexpr Domain StoringDomain(Domain domain) { return Weighted(domain) ? Domain
 struct Literal {
     mx::Type Type;
     mx::Value Value;
+    uint32_t Binding{~0u}; // A named attribute selected by a graph input
     bool operator==(const Literal &) const = default;
 };
 // Offset counts words from the value block's start.
@@ -43,7 +44,7 @@ struct Link {
 };
 struct Image {
     uint32_t Slot;
-    bool Tiled{};
+    bool Tiled{}, Dynamic{};
     bool operator==(const Image &) const = default;
 };
 using Source = std::variant<Literal, Word, Link, Image>;
@@ -121,6 +122,7 @@ struct Attribute {
     std::string Name;
     mx::Type Type;
     std::optional<Split> Source{};
+    uint32_t Binding{~0u};
 };
 // Share ProgramFunction across graphs with the same shape.
 struct Program {

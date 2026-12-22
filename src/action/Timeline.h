@@ -11,12 +11,12 @@ struct EnterPresentation {
 
 // Record Frame to reproduce the stop position and use Reverse only at playback start.
 struct TogglePlay {
-    int Frame;
+    double Frame;
     bool Reverse{false};
 };
 struct CancelPlay {};
 struct SetFrame {
-    int Frame;
+    double Frame;
 };
 struct SetStartFrame {
     int Frame;

@@ -1,5 +1,6 @@
 #include "graph/Cook.h"
 #include "animation/AnimationChanges.h"
+#include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "animation/Keying.h"
 #include "graph/GeometryCache.h"
@@ -7,6 +8,7 @@
 #include "graph/OpNodes.h"
 #include "graph/PointOperations.h"
 #include "render/MeshletBoundsRefit.h"
+#include "render/Textures.h"
 #include "scene/Instance.h"
 #include "timeline/Timeline.h"
 #include "viewport/InteractionComponents.h"
@@ -501,12 +503,12 @@ std::function<void()> RecordDrawnRefresh(state::Registry &r, mtl::ComputeChain &
         CoalesceRanges(own);
         own = meshes.LiveVertexRanges(record, own);
         // A restore's blocks refresh without ranges.
-        if (!ranged || !own.empty()) changes.push_back({edits->Entity, own});
+        if (!ranged || !own.empty()) changes.push_back({edits->Entity, own, {}, retessellate});
         if (any_moved && !own.empty()) moved.push_back(edits->Entity);
         if (auto update = RestoredSelection(meshes, record, edits->Restored)) restored.push_back(std::move(*update));
         edits->Restored = {};
     }
-    auto repair = RefreshEditedPositions(r, chain, changes, retessellate);
+    auto repair = RefreshEditedPositions(r, chain, changes);
     // Refit meshlets before replacing any during triangle repair.
     if (!moved.empty()) PublishEditedPositions(r, chain, moved);
     if (!restored.empty()) meshes.UpdateSelection(r, chain, restored);
@@ -1845,9 +1847,13 @@ Operand OperandOf(const CookPlan &plan, std::span<const SocketValue> values, std
     return {.Constant = NumericValue{source.Value, source.Type}};
 }
 // Clamp to the parameter range and interpret MaterialX integers as signed.
-template<typename K> K Parameters(const state::Registry &r, const CookPlan &plan, std::span<const SocketValue> values, uint32_t node) {
+template<typename K> K Parameters(const state::Registry &r, const CookPlan &plan, std::span<const SocketValue> values, uint32_t node, std::optional<double> seconds = {}) {
     const auto &[entity, kind, parent, in_builtin_subgraph] = plan.Nodes[node];
     auto p = Authored(r, plan.Nodes[node]).get<const K>(entity);
+    // Sample the generator's own settings before applying any overrides from connected ports.
+    if constexpr (Generator<K>)
+        if (seconds && !in_builtin_subgraph)
+            for (const auto &ch : ChannelsOf(animation::ActiveClip(r, entity))) animation::ApplyChannel(p, ch, seconds);
     if constexpr (field::Walkable<K>) {
         const auto [first, end] = ParameterRange(kind);
         for (auto s = first; s < end; ++s) {
@@ -1953,6 +1959,7 @@ struct OpPass {
     std::map<state::Entity, std::vector<bool>> Reset; // Nodes with reset faults by mesh
     double Frame;
     float Time;
+    std::optional<double> SampleTime;
     std::map<state::Entity, uint32_t> Records; // Object Info uses these records instead of drawn records at other frames
     std::optional<MaskArenas> Masks;
 };
@@ -2210,7 +2217,7 @@ void ApplyFaults(state::Registry &r, OpCook &cook, const CookPlan &plan, const O
 }
 // Prefer the node output over the input's document texture.
 ImageValue ImageOf(const state::Registry &r, const CookPlan &plan, std::span<const SocketValue> values, const OpImage &image) {
-    if (image.From == NoNode) return DocumentImage(r, image.Read);
+    if (image.From == NoNode) return DocumentImage(r, image);
     const auto &value = values[plan.SocketFirst[image.From] + image.Socket];
     return value.Type == DataType::Image ? value.Image : NoImage;
 }
@@ -2478,7 +2485,7 @@ std::optional<std::vector<OpAttributeRef>> ResolveReads(state::Registry &r, cons
     }
     for (size_t slot = 0; slot < read_attributes.size(); ++slot) {
         if (stored[slot]) continue;
-        const auto &[name, type, split] = read_attributes[slot];
+        const auto &[name, type, split, _] = read_attributes[slot];
         if (split) {
             const auto evaluated = EvaluateSplit(r, plan, values, id, cook, program, *split, work);
             if (evaluated) attributes[slot] = ConvertedTo(meshes, id, work, *evaluated, program.Domain, true);
@@ -3215,18 +3222,18 @@ bool TexcoordsRead(const state::Registry &r, state::Entity mesh, std::span<const
     }
     return false;
 }
-std::optional<MeshSource> GeneratedSourceOf(const state::Registry &r, state::Entity mesh, const CookPlan &plan, std::span<const SocketValue> values, uint32_t node) {
+std::optional<MeshSource> GeneratedSourceOf(const state::Registry &r, state::Entity mesh, const CookPlan &plan, std::span<const SocketValue> values, uint32_t node, std::optional<double> seconds = {}) {
     std::optional<MeshSource> source;
     VisitKind(plan.Nodes[node].Kind, [&]<typename K> {
-        if constexpr (Generator<K>) source = primitive::CreateMesh(Parameters<K>(r, plan, values, node), Writes(r.try_get<const TexcoordWriters>(mesh), PathOf(plan, node)));
+        if constexpr (Generator<K>) source = primitive::CreateMesh(Parameters<K>(r, plan, values, node, seconds), Writes(r.try_get<const TexcoordWriters>(mesh), PathOf(plan, node)));
     });
     return source;
 }
-void WriteGeneratedOutputs(state::Registry &r, const CookPlan &plan, std::span<const SocketValue> values, uint32_t node, uint32_t id) {
+void WriteGeneratedOutputs(state::Registry &r, const CookPlan &plan, std::span<const SocketValue> values, uint32_t node, uint32_t id, std::optional<double> seconds = {}) {
     const auto kind = plan.Nodes[node].Kind;
     if (kind != KindOf<primitive::Cylinder>) return;
     auto &meshes = r.Resources.get<MeshStore>();
-    const auto parts = primitive::CylinderParts(Parameters<primitive::Cylinder>(r, plan, values, node));
+    const auto parts = primitive::CylinderParts(Parameters<primitive::Cylinder>(r, plan, values, node, seconds));
     for (uint16_t i = 0u; i < parts.size(); ++i) {
         const auto socket = FieldOutput(kind, i);
         if (!Linked(plan, node, socket)) continue;
@@ -3944,6 +3951,72 @@ struct SurfaceBatch {
     MeshStore &Store;
     std::optional<mtl::ComputeChain> Chain;
     std::vector<std::vector<RefinePointsJob>> Levels;
+    std::vector<PrimitivePointsJob> Primitives;
+    bool RepositionPrimitive(state::Registry &r, state::Entity mesh, const CookPlan &plan, state::Entity generator) {
+        const auto *live = r.try_get<const EvaluatedMesh>(mesh);
+        if (!live || !Store.TryGet(live->StoreId) || plan.Order.empty() || !plan.Subgraphs.empty() || r.all_of<GraphPlacements>(mesh)) return false;
+        const auto first = plan.Order.front();
+        if (plan.Nodes[first].Entity != generator || !std::ranges::equal(live->Tip, PathOf(plan, plan.Order.back()))) return false;
+        PrimitivePointsJob job{.Rotation = mat3{1}};
+        const auto id = live->StoreId;
+        const auto &vertices = Store.Arenas().Vertices;
+        const auto set = Store.Get(id).Vertices;
+        job.Slot = vertices.Buffer.Slot;
+        job.Table = vertices.TableRef(set);
+        job.Count = Mesh{Store, id}.VertexCount();
+        const auto &kind = plan.Nodes[first].Kind;
+        for (auto i : plan.Order) {
+            if (i == first) continue;
+            const auto &n = plan.Nodes[i];
+            if (r.any_of<NodeBypassed, InlineSelection>(n.Entity)) return false;
+            if (n.Kind == KindOf<TransformElements>) {
+                const auto &p = r.get<const TransformElements>(n.Entity);
+                if (p.Delta.P != vec3{0} || p.Delta.S != vec3{1} || p.Mirror != vec3{0} || p.Pivot != vec3{0} || p.Shape || p.Frame != Affine{}) return false;
+                job.Rotation = ToMat3(p.Delta.R) * job.Rotation;
+            } else if (n.Kind != KindOf<Shade>) return false;
+            if (std::ranges::any_of(NodeLinks(plan, i).subspan(1), [](const auto &link) { return link.FromNode != NoNode || link.Constant; })) return false;
+        }
+        if (std::ranges::any_of(NodeLinks(plan, first), [](const auto &link) { return link.FromNode != NoNode || link.Constant; })) return false;
+        if (kind == KindOf<primitive::UVSphere>) {
+            const auto &s = r.get<const primitive::UVSphere>(generator);
+            job.Form = PrimitiveForm::Sphere;
+            job.Size.x = s.Radius;
+            job.Slices = s.Slices;
+            job.Rows = s.Stacks;
+            if (job.Count != 2 + s.Slices * (s.Stacks - 1)) return false;
+        } else if (kind == KindOf<primitive::Cube>) {
+            job.Form = PrimitiveForm::Box;
+            job.Size = r.get<const primitive::Cube>(generator).HalfExtents;
+            if (job.Count != 8) return false;
+        } else if (kind == KindOf<primitive::Plane>) {
+            const auto &p = r.get<const primitive::Plane>(generator);
+            job.Form = PrimitiveForm::Plane;
+            job.Size = {p.HalfExtents.x, 0, p.HalfExtents.y};
+            job.Slices = p.Subdivisions.x;
+            job.Rows = p.Subdivisions.y;
+            if (job.Count != (job.Slices + 1) * (job.Rows + 1)) return false;
+        } else if (kind == KindOf<primitive::Cylinder>) {
+            const auto &c = r.get<const primitive::Cylinder>(generator);
+            job.Form = PrimitiveForm::Cylinder;
+            job.Size = {c.Radius, c.Height, c.TopRadius.value_or(c.Radius)};
+            job.Slices = c.Slices;
+            if (c.Radius <= 0 || c.Cap == primitive::FillType::Fan || job.Count != c.Slices + (job.Size.z > 0 ? c.Slices : 1)) return false;
+        } else if (kind == KindOf<primitive::Capsule>) {
+            const auto &c = r.get<const primitive::Capsule>(generator);
+            job.Form = PrimitiveForm::Capsule;
+            job.Size = {c.Radius, c.Height, c.TopRadius.value_or(c.Radius)};
+            job.Slices = c.Slices;
+            job.Rows = c.Rings;
+            if (job.Count != 2 + c.Slices * 2 * c.Rings || job.Size.x <= 0 || job.Size.z <= 0) return false;
+        } else return false;
+        if (!Chain) Chain.emplace(Store.BufferContext());
+        vertices.Buffer.CaptureWriteElements(vertices.Entries(set), MeshElementBlockSize * sizeof(Vertex));
+        Primitives.push_back(job);
+        for (auto i : plan.Order) Drop<NodeResult, NodeTopology>(r, PathOf(plan, i));
+        // Resizing these primitives preserves the triangulation of every ring and cap.
+        Move(mesh, id, nullptr, {}, false);
+        return true;
+    }
     SlotOffset Cage;
 
     const graph::SurfaceMotion *Find(const graph::CookPass &pass, state::Entity mesh, uint32_t id) const {
@@ -3989,18 +4062,19 @@ struct SurfaceBatch {
     std::vector<MeshVertexChanges> Changes;
     std::vector<state::Entity> Moved;
 
-    void Move(state::Entity entity, uint32_t id, const SurfaceMotion *motion, SlotOffset table = {}) {
+    void Move(state::Entity entity, uint32_t id, const SurfaceMotion *motion, SlotOffset table = {}, bool retessellate = true) {
         const auto &vertices = Store.Arenas().Vertices;
         const auto limit = motion ? Refine(*motion, id, vertices.Buffer.Slot, table) : LimitSamples{};
         const auto span = vertices.LiveBound(Store.Get(id).Vertices);
         auto &ranges = Ranges.emplace_back(Store.LiveVertexRanges(id, std::array{Range{0, span}}));
         if (ranges.empty()) return;
-        Changes.push_back({entity, ranges, limit});
+        Changes.push_back({entity, ranges, limit, retessellate});
         Moved.push_back(entity);
     }
     void Submit(state::Registry &r) {
         if (Levels.empty() && Bounds.empty() && Changes.empty()) return;
         if (!Chain) Chain.emplace(Store.BufferContext());
+        if (!Primitives.empty()) mtl::GatherPass(*Chain, GetMeshPipelines(r)[MeshPass::PrimitivePoints], std::span{Primitives}, &PrimitivePointsJob::Count);
         for (auto &jobs : Levels) mtl::GatherPass(*Chain, GetMeshPipelines(r)[MeshPass::RefinePoints], std::span{jobs}, &RefinePointsJob::Count);
         RefitCanonicalMeshletBounds(r, *Chain, Bounds);
         auto repair = RefreshEditedPositions(r, *Chain, Changes);
@@ -4366,7 +4440,7 @@ void RunGenerated(state::Registry &r, CookRound &round, std::vector<GeneratedNod
     for (size_t i = 0u; i < created.size(); ++i) {
         auto &[cook, node, _] = generated[i];
         cook->Values[cook->Plan->SocketFirst[node] + InputCount[cook->Plan->Nodes[node].Kind]].Record = cook->Created.emplace_back(created[i]);
-        WriteGeneratedOutputs(r, *cook->Plan, cook->Values, node, created[i]);
+        WriteGeneratedOutputs(r, *cook->Plan, cook->Values, node, created[i], cook->Ops.Pass.SampleTime);
     }
     generated.clear();
 }
@@ -4459,7 +4533,7 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         else fail(NodeFault::NoMesh);
         return;
     }
-    if (auto source = GeneratedSourceOf(r, cook.Mesh, plan, values, node)) {
+    if (auto source = GeneratedSourceOf(r, cook.Mesh, plan, values, node, cook.Ops.Pass.SampleTime)) {
         step.Generated.push_back({&cook, node, std::move(*source)});
         return;
     }
@@ -5105,11 +5179,11 @@ void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Ent
     auto pass = PassAt(r, frame);
     pass.Shutter = shutter;
     for (auto e : prototypes) pass.Records.emplace(e, InvalidOffset);
-    const bool animated = mode == RunMode::Transient && !r.Resources.get<const AnimationChanges>().GraphInputs.empty();
     const auto seconds = animation::FrameSeconds(r, frame);
+    if (mode == RunMode::Transient && !r.Resources.get<const AnimationChanges>().GraphInputs.empty()) pass.SampleTime = seconds;
     for (const auto &[channel, words] : ports) guard.Sample(*channel, seconds, words);
     for (const auto [mesh, plan] : plans) {
-        if (animated) guard.SampleInputs(pass, mesh, *plan, seconds);
+        if (pass.SampleTime) guard.SampleInputs(pass, mesh, *plan, seconds);
         PrepareOpPrograms(r, pass, mesh, *plan);
     }
     if (!pass.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
@@ -5546,10 +5620,22 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     std::map<state::Entity, state::Entity> groups;
     const bool selecting = !r.view<const PlacementSelection>().empty();
     SurfaceBatch batch_points{store};
+    auto &dimensions = r.Resources.get<AnimationChanges>().Dimensions;
+    SortUnique(dimensions);
     // Only a time change on an unmodified source may reuse the live connectivity.
     // Submit all refreshed bounds and normals before a dependent graph reads the mesh.
     for (const auto e : order) {
         const auto &plan = r.get<const CookPlan>(e);
+        if (!dimensions.empty() && !plan.Order.empty() && !std::ranges::binary_search(planned, e) && !changes.Inputs.contains(e)) {
+            const auto root = plan.Nodes[plan.Order.front()].Entity;
+            auto it = changed.find(e);
+            if (std::ranges::binary_search(dimensions, root) && it != changed.end() && std::ranges::count(it->second, true) == 1 &&
+                batch_points.RepositionPrimitive(r, e, plan, root)) {
+                skip.insert(e);
+                refreshed.emplace_back(e, true);
+                continue;
+            }
+        }
         const auto *reads = r.try_get<const TimeReads>(e);
         if (!reads) continue;
         for (const auto node : CacheNodes(*reads, plan)) {
@@ -5656,6 +5742,7 @@ void SettleChanges(state::Registry &r, EventPass pass) {
 void SettleGeometryGraphs(state::Registry &r, EventPass pass) {
     graph::CacheReadBatch batch{r.Resources.get<graph::CacheReaders>()};
     SettleChanges(r, pass);
+    r.Resources.get<AnimationChanges>().Dimensions.clear();
     // Defer later writes in the same event pass until the next evaluation.
     auto &changes = r.Resources.get<graph::CookChanges>();
     for (auto *changed : {&changes.Graph, &changes.Inputs, &changes.HandleInputs, &changes.Created}) changed->clear();
@@ -5668,17 +5755,20 @@ std::vector<state::Entity> TimeDependentMeshes(const state::Registry &r) {
         if (!reads.Frame.empty() || !ActiveTimeReads(r, plan, reads).empty()) meshes.push_back(mesh);
     }
     std::vector<state::Entity> definitions;
-    for (const auto e : r.Resources.get<const AnimationChanges>().GraphInputs) {
+    const auto add = [&](state::Entity e) {
         const auto graph = r.all_of<GraphNode>(e) ? GraphOf(r, e) : e;
         if (r.all_of<GeometryGraph>(graph)) meshes.push_back(graph);
         else if (r.all_of<Subgraph, GraphNodes>(graph)) definitions.push_back(graph);
-    }
+    };
+    for (const auto e : r.Resources.get<const AnimationChanges>().GraphInputs) add(e);
+    const auto &textures = r.Resources.get<const TextureStore>();
+    for (auto it : textures.Animated) add(it->first.Owner);
     if (!definitions.empty()) {
         SortUnique(definitions);
         for (const auto [mesh, plan] : r.view<const CookPlan>().each())
             if (std::ranges::any_of(plan.Subgraphs, [&](state::Entity d) { return std::ranges::binary_search(definitions, d); })) meshes.push_back(mesh);
     }
-    if (!r.Resources.get<const AnimationChanges>().GraphInputs.empty()) SortUnique(meshes);
+    if (!textures.Animated.empty() || !r.Resources.get<const AnimationChanges>().GraphInputs.empty()) SortUnique(meshes);
     const auto &readers = r.Resources.get<const CookChanges>().Readers;
     for (size_t i = 0; i < meshes.size(); ++i) {
         const auto [first, last] = std::ranges::equal_range(readers, meshes[i], {}, &std::pair<state::Entity, state::Entity>::first);
@@ -5751,7 +5841,10 @@ FrameReader::FrameReader(state::Registry &r, std::span<const state::Entity> mesh
 }
 void FrameReader::Read(double frame, const std::function<void(std::span<const uint32_t>)> &read, ShutterSample *shutter) const {
     using namespace graph;
+    // Shutter evaluations already have their binding table from ProcessComponentEvents.
+    const bool sampled = !shutter && SyncImageFrames(R, frame, false, false, true);
     EvaluateAndRestore(R, Plans, frame, RunMode::Transient, [&](const auto &records) { read(Meshes | std::views::transform([&](state::Entity e) { return records.at(e); }) | std::ranges::to<std::vector>()); }, shutter, Prototypes, Ports);
+    if (sampled) SyncImageFrames(R, R.get<const TimelinePlayback>(state::Document).CurrentFrame, false, false, true);
 }
 
 state::Entity SurfaceMesh(const state::Registry &r, state::Entity mesh) {

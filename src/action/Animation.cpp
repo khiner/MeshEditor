@@ -123,8 +123,33 @@ void Apply(state::Registry &r, const Action &action) {
         overloaded{
             [&](const InsertKey &a) { ::animation::InsertKeys(r, Targets(r, a.Keys), ::animation::CurrentSeconds(r)); },
             [&](const DeleteKey &a) {
-                const double seconds = ::animation::CurrentSeconds(r);
+                const double seconds = a.Seconds.value_or(::animation::CurrentSeconds(r));
                 ForEachKeyOwner(r, a.Keys.Target, [&](auto e) { ::animation::DeleteKeys(r, e, a.Keys.Channel, seconds); });
+            },
+            [&](const EditCurve &a) {
+                const auto &[owner, target, index, knot, settings] = *a.Edit;
+                auto *clips = r.try_edit<AnimationClips>(owner);
+                auto *clip = clips ? clips->Find(r.get<const Animations>(state::Document).Active) : nullptr;
+                auto *ch = clip ? clip->Find(target) : nullptr;
+                if (!ch || target.Count != 1 || target.Held() || ch->Interp == AnimationInterpolation::CubicSpline) return;
+                if (index && *index >= ch->Times.size()) return;
+                usd::Curve curve;
+                if (auto *source = ch->Curve()) curve = *source;
+                else {
+                    std::vector<usd::Knot> keys;
+                    keys.reserve(ch->Times.size());
+                    for (size_t i = 0; i < ch->Times.size(); ++i) {
+                        const double value = ch->Wide() ? (*ch->Wide())[i] : ch->Values()[i];
+                        // USD holds the preceding sample until a block starts.
+                        const bool held = ch->Interp == AnimationInterpolation::Step || ch->Blocked(i + 1);
+                        keys.push_back({.Time = ch->Times[i], .Value = value, .Interpolation = ch->Blocked(i) ? 0 : (held ? 1 : 2)});
+                    }
+                    curve = usd::MakeCurve(keys);
+                }
+                if (settings) curve = usd::ChangeSettings(curve, *settings);
+                if (knot) curve = usd::ChangeKnot(curve, index ? std::optional{ch->Times[*index]} : std::nullopt, &*knot);
+                ch->SetCurve(std::move(curve));
+                r.patch<AnimationClips>(owner);
             },
             [&](const EditShape &a) { ChangeShape(r, a); },
             [&](const SetWeight &a) {
@@ -161,7 +186,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (a.Index != animations.Active) ::animation::RestoreRest(r, animations.Active, a.Index);
                 r.patch<Animations>(state::Document, [&](auto &animations) { animations.Active = a.Index; });
                 const double end = ::animation::LastKeySeconds(r, a.Index);
-                r.patch<TimelineRange>(state::Document, [&](auto &range) { range.EndFrame = std::max(range.StartFrame, int(std::ceil(end * range.Fps))); });
+                r.patch<TimelineRange>(state::Document, [&](auto &range) { range.EndFrame = std::max(range.StartFrame, 1 + int(std::ceil(end * range.Fps - 1e-8))); });
                 JumpToStartFrame(r);
             },
         },

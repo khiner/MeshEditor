@@ -4,6 +4,7 @@
 #include "action/Errors.h"
 #include "action/Nodes.h"
 #include "animation/Clips.h"
+#include "animation/Fields.h"
 #include "animation/Keying.h"
 #include "graph/MaterialGraphs.h"
 #include "materialx/Flatten.h"
@@ -101,6 +102,7 @@ std::optional<OpDefinition> Define(std::string_view node) {
         if (HasValues(declaration)) definition.Domains |= domains;
         else if (std::ranges::any_of(declaration.Outputs, [](const auto &p) { return mx::Distribution(p.Type); })) definition.Domains |= ops::DomainBit(ops::Domain::Surface);
     }
+    if (node == "UsdUVTexture") definition.Texts.emplace_back("sourceColorSpace", mx::Type::String);
     const auto signature = [&](uint32_t d) {
         std::vector<std::pair<std::string_view, mx::Type>> types;
         for (const auto &port : lib.Declarations[d].Inputs) types.emplace_back(port.Name, port.Type);
@@ -112,6 +114,7 @@ std::optional<OpDefinition> Define(std::string_view node) {
         const auto &outputs = lib.Declarations[declarations[i]].Outputs;
         if (outputs.size() == 1u && !std::ranges::contains(definition.OutputTypes, outputs[0].Type)) definition.OutputTypes.push_back(outputs[0].Type);
     }
+    definition.StoresOutput &= !definition.OutputTypes.empty();
     for (const auto &port : inputs) {
         definition.Sockets.push_back({.Types = port.Types, .Direction = SocketDirection::In, .Varies = !port.Single, .Name = port.Name, .Selection = port.Selection});
         definition.ReadsUnset.push_back(port.Reads);
@@ -268,7 +271,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
         }
         if (reads_fault) continue;
         for (const auto &[name, text] : op.Texts)
-            if (const auto type = TextType(*definition, name)) given.push_back({name, *type});
+            if (const auto type = TextType(*definition, name); type && name != "sourceColorSpace") given.push_back({name, *type});
         const auto resolution = ops::Resolve(lib, op.Node, given, op.Output);
         if (!resolution || !HasResults(lib.Declarations[resolution->Declaration])) continue;
         const auto &declaration = lib.Declarations[resolution->Declaration];
@@ -532,8 +535,19 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
             if (definition->Sockets[s].Types == TypeBit(DataType::Image)) {
                 auto &source = graph.Images.emplace_back();
                 if (link.FromNode != NoNode) source = {.From = link.FromNode, .Socket = link.FromSocket};
-                else if (const auto read = op.Images.find(name); read != op.Images.end()) source.Read = read->second;
-                node.Inputs.push_back({name, ops::Image{uint32_t(graph.Images.size() - 1), r.all_of<Udim>(source.Read.ImageEntity)}});
+                else if (const auto *read = ImageInputOf(r, op, name)) source.Read = *read;
+                const auto owner = plan.Nodes[n].Entity;
+                if (link.FromNode == NoNode && !plan.Nodes[n].InBuiltinSubgraph && IndirectImage(r, owner, op)) {
+                    source.Frame = FrameInput(owner, op, s);
+                    if (const auto *slot = slot_of("frameoffset", false)) {
+                        const auto offset = slot->Source(r, plan);
+                        if (offset.FromNode != state::Null) {
+                            source.Frame.Offset = offset.FromNode;
+                            source.Frame.OffsetSocket = offset.FromSocket;
+                        }
+                    }
+                }
+                node.Inputs.push_back({name, ops::Image{uint32_t(graph.Images.size() - 1), r.all_of<Udim>(source.Read.ImageEntity), source.Frame.Owner != state::Null}});
                 continue;
             }
             if (link.FromNode != NoNode) {
@@ -560,7 +574,10 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
         // Ignore filter text when sampling its output.
         if (!filter) {
             for (const auto &[name, text] : op.Texts)
-                if (const auto type = TextType(*definition, name)) node.Inputs.push_back({name, ops::Literal{*type, text}});
+                if (const auto type = TextType(*definition, name); type && name != "sourceColorSpace") {
+                    const auto *linked = op.Shared.empty() ? nullptr : TextInputOf(r, op, name);
+                    node.Inputs.push_back({name, ops::Literal{*type, linked ? *linked : text}});
+                }
         }
         index[n] = uint32_t(graph.Graph.Nodes.size());
         graph.Graph.Nodes.push_back(std::move(node));
@@ -580,8 +597,118 @@ void KeepFaults(state::Registry &r, const CookPlan &plan, const OpGraph &graph, 
 }
 
 OpImageTexture ImageTextureOf(MTL::Texture *texture) { return {texture->gpuResourceID()._impl}; }
-ImageValue DocumentImage(const state::Registry &r, const ImageRead &read) {
+SocketLink ChoiceSource(const Op &op, state::Entity owner, std::string_view name, uint16_t socket) {
+    const auto linked = op.Shared.find(name);
+    return linked == op.Shared.end() ? SocketLink{owner, socket} : linked->second;
+}
+std::string_view ChoiceName(const Op &op, uint16_t socket) {
+    const auto &definition = *DefinitionOf(op.Node);
+    return socket < definition.Inputs ? definition.Sockets[socket].Name : definition.Texts[socket - definition.Inputs].first;
+}
+static const auto *ChoiceOf(const state::Registry &r, const Op &op, std::string_view name, auto field) {
+    const auto *source = &op;
+    if (const auto link = op.Shared.find(name); link != op.Shared.end()) {
+        source = &r.get<const Op>(link->second.FromNode);
+        name = ChoiceName(*source, link->second.FromSocket);
+    }
+    const auto &values = source->*field;
+    const auto found = values.find(name);
+    return found == values.end() ? nullptr : &found->second;
+}
+const ImageRead *ImageInputOf(const state::Registry &r, const Op &op, std::string_view name) { return ChoiceOf(r, op, name, &Op::Images); }
+const std::string *TextInputOf(const state::Registry &r, const Op &op, std::string_view name) { return ChoiceOf(r, op, name, &Op::Texts); }
+
+// If the source leaves the graph, keep its current value and keys on each surviving reader.
+void DetachChoices(state::Registry &r, state::Entity e, const std::function<bool(state::Entity)> &removed) {
+    const auto *op = r.try_get<const Op>(e);
+    if (!op || std::ranges::none_of(op->Shared, [&](auto &item) { return removed(item.second.FromNode); })) return;
+    const auto &definition = *DefinitionOf(op->Node);
+    r.patch<Op>(e, [&](Op &edited) {
+        std::erase_if(edited.Shared, [&](const auto &item) {
+            const auto &[name, link] = item;
+            if (!removed(link.FromNode)) return false;
+            if (auto read = ImageInputOf(r, edited, name)) edited.Images[name] = *read;
+            if (auto text = TextInputOf(r, edited, name)) edited.Texts[name] = *text;
+            if (const auto *clips = r.try_get<const AnimationClips>(link.FromNode))
+                for (const auto &clip : clips->Clips)
+                    for (const auto &channel : clip.Channels)
+                        if (channel.Target.Offset == link.FromSocket && channel.Target.Discrete())
+                            r.get_or_emplace<AnimationClips>(e).Ensure(clip.Animation).Channels.emplace_back(channel).Target.Offset = *ChoiceSocket(definition, name);
+            return true;
+        });
+    });
+    if (r.all_of<AnimationClips>(e)) r.patch<AnimationClips>(e);
+}
+bool IndirectImage(const state::Registry &r, state::Entity e, const Op &op) {
+    if (!op.Shared.empty() || op.Texts.contains("sourceColorSpace")) return true;
+    if (const auto *clips = r.try_get<const AnimationClips>(e))
+        for (const auto &clip : clips->Clips)
+            for (const auto &ch : clip.Channels)
+                if (ch.Target.Discrete()) return true;
+    if (auto layer = op.Texts.find("layer"); layer != op.Texts.end() && !layer->second.empty()) return true;
+    for (const auto &[_, read] : op.Images)
+        if (const auto *image = r.try_get<const Image>(read.ImageEntity))
+            if (const auto *file = std::get_if<std::string>(&image->Source); file && (image->Slot == InvalidSlot || IsSequence(*file))) return true;
+    return false;
+}
+ImageInput FrameInput(state::Entity e, const Op &op, uint16_t socket) {
+    ImageInput input{e, socket};
+    if (auto offset = InputSocket(*DefinitionOf(op.Node), "frameoffset"); offset && op.Literals.contains("frameoffset")) {
+        input.Offset = e;
+        input.OffsetSocket = *offset;
+    }
+    return input;
+}
+ImageReader::ImageReader(const state::Registry &r, ImageInput input, std::optional<double> seconds)
+    : R{r}, Input{input}, Seconds{seconds}, Operation{r.get<const Op>(input.Owner)} {}
+const ImageRead *ImageReader::Image() const {
+    if (Seconds)
+        if (auto *channel = InputChannel(R, {Input.Owner, Input.Socket})) return std::get_if<ImageRead>(&channel->Choice(Seconds));
+    return ImageInputOf(R, Operation, ChoiceName(Operation, Input.Socket));
+}
+std::string_view ImageReader::Text(std::string_view name, std::string_view fallback) const {
+    if (Seconds)
+        if (auto *channel = ChoiceChannel(R, Input.Owner, Operation, name)) return std::get<std::string>(channel->Choice(Seconds));
+    if (const auto *value = TextInputOf(R, Operation, name)) return *value;
+    return fallback;
+}
+int ImageReader::Offset() const {
+    if (Input.Offset == state::Null) return 0;
+    if (Seconds)
+        if (auto *channel = InputChannel(R, {Input.Offset, Input.OffsetSocket})) return int(animation::SampleDouble(*channel, Seconds));
+    const auto words = SocketWords(R, Input.Offset, Input.OffsetSocket);
+    return words.empty() ? 0 : int32_t(words.front());
+}
+std::optional<int64_t> ImageReader::Member(double frame) const {
+    return ImageFrame(frame, Offset(), Text("framerange"), Text("frameendaction"));
+}
+bool ImageReader::Animated() const {
+    for (const auto &ch : ChannelsOf(animation::ActiveClip(R, Input.Owner)))
+        if (ch.Target.Discrete()) return true;
+    for (const auto &[_, source] : Operation.Shared)
+        if (InputChannel(R, source)) return true;
+    return UsesSequence();
+}
+bool ImageReader::UsesSequence() const {
+    const auto sequence = [&](const ImageRead &read) {
+        const auto *image = R.try_get<const ::Image>(read.ImageEntity);
+        const auto *path = image ? std::get_if<std::string>(&image->Source) : nullptr;
+        return path && IsSequence(*path);
+    };
+    if (const auto *files = InputChannel(R, {Input.Owner, Input.Socket}))
+        return std::ranges::any_of(files->Choices(), [&](const auto &choice) { return sequence(std::get<ImageRead>(choice)); });
+    const auto *read = Image();
+    return read && sequence(*read);
+}
+ImageValue DocumentImage(const state::Registry &r, const OpImage &source) {
     const auto &store = r.Resources.get<const TextureStore>();
+    if (source.Frame.Owner != state::Null) {
+        const auto current = store.Inputs.find(source.Frame);
+        if (current == store.Inputs.end()) return NoImage;
+        const auto &f = *current->second;
+        return {{f.Address()}, f.Extent.Width, f.Extent.Height, 4};
+    }
+    const auto &read = source.Read;
     if (const auto it = store.TileAddresses.find({read.ImageEntity, read.Srgb}); it != store.TileAddresses.end()) return {{it->second}, 0u, 0u, 4u};
     auto *texture = TextureOf(store, read);
     return texture ? ImageValue{ImageTextureOf(texture), uint32_t(texture->width()), uint32_t(texture->height()), 4u} : NoImage;
@@ -613,13 +740,26 @@ uint32_t Rebase(ops::Graph &graph) {
 }
 
 const AnimationChannel *InputChannel(const state::Registry &r, SocketLink source) {
+    if (const auto *op = r.try_get<const Op>(source.FromNode); op && !op->Shared.empty())
+        source = ChoiceSource(*op, source.FromNode, ChoiceName(*op, source.FromSocket), source.FromSocket);
     if (source.FromNode != state::Null)
         for (const auto &ch : ChannelsOf(animation::ActiveClip(r, source.FromNode)))
             if (ch.Target.Offset == source.FromSocket) return &ch;
     return nullptr;
 }
 
+const AnimationChannel *ChoiceChannel(const state::Registry &r, state::Entity e, const Op &op, std::string_view name) {
+    const auto socket = ChoiceSocket(*DefinitionOf(op.Node), name);
+    return socket ? InputChannel(r, {e, *socket}) : nullptr;
+}
+std::optional<uint16_t> ChoiceSocket(const OpDefinition &def, std::string_view name) {
+    if (const auto s = InputSocket(def, name)) return s;
+    for (uint16_t i = 0; i < def.Texts.size(); ++i)
+        if (def.Texts[i].first == name) return def.Inputs + i;
+    return {};
+}
 ChannelTarget InputTarget(uint16_t socket, mx::Type type) {
+    if (type == mx::Type::String || type == mx::Type::Filename) return {state::Key<Op>(), socket, 0, type == mx::Type::String ? ValueKind::Text : ValueKind::Image};
     return {state::Key<Op>(), socket, uint16_t(mx::Words(type)), type == mx::Type::Boolean ? ValueKind::Bool : type == mx::Type::Integer ? ValueKind::Integer :
                                                                                                                                            ValueKind::Float};
 }
@@ -777,12 +917,13 @@ void Apply(state::Registry &r, const SetOpInput &a) {
                     listed |= std::ranges::contains(port->EnumNames, text);
                 }
                 if (chooses && !listed) return Fail(r, "Set the input to one of its choices");
-                r.patch<Op>(a.Node, [&](Op &edited) { edited.Texts.insert_or_assign(a.Input, text); });
+                r.patch<Op>(a.Node, [&](Op &edited) { edited.Shared.erase(a.Input); edited.Texts.insert_or_assign(a.Input, text); });
             },
             [&](const ImageRead &read) {
                 if (!socket || !(definition.Sockets[*socket].Types & TypeBit(DataType::Image))) return Fail(r, "The op has no image input of this name");
                 if (read.ImageEntity != state::Null && (!r.valid(read.ImageEntity) || !IsDocumentImage(r, read.ImageEntity, !definition.Filter))) return Fail(r, "Choose an image of the document");
                 r.patch<Op>(a.Node, [&](Op &edited) {
+                    edited.Shared.erase(a.Input);
                     if (read.ImageEntity == state::Null) edited.Images.erase(a.Input);
                     else edited.Images.insert_or_assign(a.Input, read);
                 });
@@ -806,6 +947,7 @@ void Apply(state::Registry &r, const ChangeOp &a) {
     if (!definition || definition->Sockets.size() == definition->Inputs) return Fail(r, "Name a MaterialX node with a value output");
     const auto *prior = DefinitionOf(op->Node);
     const auto graph = GraphOf(r, a.Node);
+    for (const auto e : NodesOf(r, graph)) DetachChoices(r, e, [&](state::Entity source) { return source == a.Node; });
     const auto &lib = mx::Libraries();
     Op changed{.Node = a.Op};
     if (definition->StoresOutput) changed.Output = op->Output && std::ranges::contains(definition->OutputTypes, *op->Output) ? *op->Output : lib.Declarations[mx::NodeDeclarations(lib, a.Op).front()].Outputs.front().Type;

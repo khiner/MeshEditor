@@ -38,7 +38,7 @@ const StartPivot &StartPivotOf(state::Registry &r) {
 
 // Gizmo deltas are absolute from the grab. Reset just the edited locals, sampling animation at the live frame.
 void BeginLocalStep(state::Registry &r, state::Entity e, double seconds) {
-    const int frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    const double frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     auto *start = r.try_edit<StartLocal>(e);
     if (!start) {
         auto &s = r.emplace<StartLocal>(e);

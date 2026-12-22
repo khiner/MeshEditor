@@ -19,7 +19,7 @@ inline ChannelTarget WeightTarget(uint32_t index) { return {state::Key<MorphWeig
 inline AnimationChannel WeightComponent(const AnimationChannel &packed, uint32_t i) {
     AnimationChannel out{.Target = WeightTarget(packed.Target.Offset / sizeof(float) + i), .Interp = packed.Interp, .Times = packed.Times, .Blocks = packed.Blocks};
     if (i < packed.Rest.size()) out.Rest.push_back(packed.Rest[i]);
-    out.Values.reserve(packed.Values.size() / packed.Target.Count);
-    for (size_t k = i; k < packed.Values.size(); k += packed.Target.Count) out.Values.push_back(packed.Values[k]);
+    out.Values().reserve(packed.Values().size() / packed.Target.Count);
+    for (size_t k = i; k < packed.Values().size(); k += packed.Target.Count) out.Values().push_back(packed.Values()[k]);
     return out;
 }

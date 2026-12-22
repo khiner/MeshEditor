@@ -246,18 +246,18 @@ MeshSource Generate(const IcoSphere &p, bool texcoords) {
 // `ring(k)` returns the polar angle divided by π and height, with ring radius equal to `radius` times the sine of the angle.
 // U increases east from the slice nearest −X and V increases from bottom to top.
 // Assign slices i and i + 1 to column (seam − 1 − i) mod n and center pole corners in their columns.
-MeshSource PolarRings(float radius, float pole, uint32_t n_slices, uint32_t rows, auto &&ring, bool texcoords) {
+MeshSource PolarRings(float bottom, float pole, uint32_t n_slices, uint32_t rows, auto &&ring, bool texcoords) {
     std::vector<vec3> vertices;
     vertices.reserve(2u + n_slices * rows);
     vertices.emplace_back(0, pole, 0);
     for (uint32_t k = 0; k < rows; ++k) {
-        const auto [pp, y] = ring(k);
+        const auto [r, y] = ring(k);
         for (uint32_t j = 0; j < n_slices; ++j) {
             const float tt = 2.f * j / n_slices;
-            vertices.emplace_back(__sinpi(pp) * __cospi(tt) * radius, y, __sinpi(pp) * __sinpi(tt) * radius);
+            vertices.emplace_back(r * __cospi(tt), y, r * __sinpi(tt));
         }
     }
-    vertices.emplace_back(0, -pole, 0);
+    vertices.emplace_back(0, bottom, 0);
     const uint32_t n_stacks = rows + 1u, seam = n_slices / 2u;
     const auto column = [&](uint32_t i) { return float((seam + n_slices - 1u - i) % n_slices); };
     const auto uv = [&](float u_steps, uint32_t stack) { return StoredUv(u_steps / float(n_slices), 1.f - float(stack) / float(n_stacks)); };
@@ -286,9 +286,9 @@ MeshSource PolarRings(float radius, float pole, uint32_t n_slices, uint32_t rows
 
 MeshSource Generate(const UVSphere &p, bool texcoords) {
     const auto [radius, n_slices, n_stacks] = p;
-    return PolarRings(radius, radius, n_slices, n_stacks - 1u, [&](uint32_t k) {
+    return PolarRings(-radius, radius, n_slices, n_stacks - 1u, [&](uint32_t k) {
         const float pp = float(k + 1u) / float(n_stacks);
-        return std::pair{pp, __cospi(pp) * radius}; }, texcoords);
+        return std::pair{__sinpi(pp)*radius, __cospi(pp) * radius}; }, texcoords);
 }
 
 MeshSource Generate(const QuadSphere &p, bool texcoords) {
@@ -372,13 +372,16 @@ MeshSource Generate(const Torus &p, bool texcoords) {
 }
 
 MeshSource Generate(const Capsule &p, bool texcoords) {
-    const auto [radius, height, n_slices, n_rings] = p;
-    // Order rings from the top pole to its equator, then from the lower equator to the bottom pole.
-    const uint32_t n_ring_rows = 2u * n_rings;
-    return PolarRings(radius, radius + height / 2, n_slices, n_ring_rows, [&](uint32_t k) {
-        const bool top = k < n_rings;
-        const float pp = float(top ? k + 1u : k) / float(n_ring_rows);
-        return std::pair{pp, __cospi(pp) * radius + (top ? height / 2 : -height / 2)}; }, texcoords);
+    const float b = p.Radius, t = p.TopRadius.value_or(b), h = p.Height;
+    // The cap centers are offset from the end planes by the slope times the end radius.
+    const float m = h > 0 ? (b - t) / h : 0, scale = std::hypot(1.f, m), angle = std::atan(m) / std::numbers::pi_v<float>;
+    const auto top = t > 0 ? p.Rings : 0u, bottom = b > 0 ? p.Rings : 0u;
+    if (!top && !bottom) return {};
+    return PolarRings(-h / 2 - b * (m + scale), h / 2 + t * (scale - m), p.Slices, top + bottom, [&](uint32_t k) {
+        const bool upper=k<top;
+        const float radius=upper?t:b;
+        const float a=upper ? (0.5f-angle)*float(k+1)/p.Rings : (0.5f-angle)+(0.5f+angle)*float(k-top)/p.Rings;
+        return std::pair{__sinpi(a)*radius*scale, (upper?h/2:-h/2)+radius*(__cospi(a)*scale-m)}; }, texcoords);
 }
 
 MeshSource Generate(const Cylinder &p, bool texcoords) {
@@ -391,7 +394,10 @@ MeshSource Generate(const Cylinder &p, bool texcoords) {
     const auto ring = [&](float r, float y) {
         for (uint32_t i = 0; i < slices; ++i) data.Positions.emplace_back(r * __cospi(2.f * i / slices), y, r * __sinpi(2.f * i / slices));
     };
-    ring(radius, -height / 2);
+    const bool bottom_tip = radius <= 0.f;
+    if (tip && bottom_tip) return {};
+    if (bottom_tip) data.Positions.emplace_back(0, -height / 2, 0);
+    else ring(radius, -height / 2);
     if (tip) data.Positions.emplace_back(0, height / 2, 0);
     else ring(top_radius, height / 2);
 
@@ -403,13 +409,16 @@ MeshSource Generate(const Cylinder &p, bool texcoords) {
     const auto disc = [&](vec2 center, uint32_t i) { return StoredUv(center.x + disc_radius * __cospi(2.f * i / slices), center.y - disc_radius * __sinpi(2.f * i / slices)); };
     const auto discs = [&](vec2 center, auto &&indices) { return texcoords ? indices | transform([&](uint32_t i) { return disc(center, i); }) | to<std::vector>() : std::vector<vec2>{}; };
 
-    const uint32_t ring_top = slices;
-    Close(data, uvs, cap, iota_view{0u, slices} | to<std::vector>(), discs(bottom_center, iota_view{0u, slices}), {0, -height / 2, 0}, StoredUv(bottom_center.x, bottom_center.y));
+    const uint32_t ring_top = bottom_tip ? 1 : slices;
+    if (!bottom_tip) Close(data, uvs, cap, iota_view{0u, slices} | to<std::vector>(), discs(bottom_center, iota_view{0u, slices}), {0, -height / 2, 0}, StoredUv(bottom_center.x, bottom_center.y));
     for (uint32_t i = 0; i < slices; ++i) {
         const uint32_t j = (i + 1) % slices;
         if (tip) {
             data.AddFace(std::array{i, ring_top, j});
             if (texcoords) uvs.append_range(std::array{disc(top_center, i), StoredUv(top_center.x, top_center.y), disc(top_center, j)});
+        } else if (bottom_tip) {
+            data.AddFace(std::array{0u, ring_top + i, ring_top + j});
+            if (texcoords) uvs.append_range(std::array{StoredUv(top_center.x, top_center.y), disc(top_center, i), disc(top_center, j)});
         } else {
             data.AddFace(std::array{i, ring_top + i, ring_top + j, j});
             const float u0 = 1.f - float(i) / float(slices), u1 = 1.f - float(i + 1u) / float(slices);
@@ -430,7 +439,9 @@ std::array<CylinderPart, 3> CylinderParts(const Cylinder &p) {
     const uint32_t caps = cap == FillType::None ? 0u : cap == FillType::Face ? 1u :
                                                                                slices;
     const auto end = [&](uint32_t faces, uint32_t first_face, uint32_t first_vertex, uint32_t vertices) { return faces ? CylinderPart{Element::Face, first_face, faces} : CylinderPart{Element::Vertex, first_vertex, vertices}; };
-    return {end(tip ? 0u : caps, caps + slices, slices, tip ? 1u : slices), end(caps, 0u, 0u, slices), CylinderPart{Element::Face, caps, slices}};
+    if (tip && radius <= 0) return {};
+    const uint32_t base = radius <= 0 ? 0 : caps, vertices = radius <= 0 ? 1 : slices;
+    return {end(tip ? 0u : caps, base + slices, vertices, tip ? 1u : slices), end(base, 0u, 0u, vertices), CylinderPart{Element::Face, base, slices}};
 }
 
 MeshSource CreateMesh(const PrimitiveParameters &shape, bool texcoords) {

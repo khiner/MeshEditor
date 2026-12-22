@@ -1,7 +1,10 @@
 #pragma once
 
 #include "animation/AnimationSchema.h"
+#include "animation/Curve.h"
 #include "numeric/quat.h"
+#include "render/ImageRead.h"
+#include <variant>
 
 #include <algorithm>
 #include <span>
@@ -17,6 +20,8 @@ enum class ValueKind : uint8_t {
     Choice,
     Double,
     Integer,
+    Text,
+    Image,
 };
 
 enum class AnimationInterpolation : uint8_t {
@@ -35,7 +40,8 @@ struct ChannelTarget {
     uint16_t Count{0};
     ValueKind Kind{ValueKind::Float};
 
-    bool Held() const { return Kind == ValueKind::Bool || Kind == ValueKind::Choice || Kind == ValueKind::Integer; }
+    bool Discrete() const { return Kind == ValueKind::Text || Kind == ValueKind::Image; }
+    bool Held() const { return Discrete() || Kind == ValueKind::Bool || Kind == ValueKind::Choice || Kind == ValueKind::Integer; }
     bool WideScalar() const { return Kind == ValueKind::Double || Kind == ValueKind::Integer; }
     bool operator==(const ChannelTarget &) const = default;
 };
@@ -50,23 +56,46 @@ inline void StoreQuat(float *v, quat q) { std::memcpy(v, &q, sizeof q); }
 
 // Store key times in seconds and Count values per key, with incoming and outgoing tangents around each cubic value.
 // Restore the initial field value when animation stops driving it.
+using InputChoice = std::variant<std::string, ImageRead>;
 struct AnimationChannel {
     ChannelTarget Target;
     AnimationInterpolation Interp{AnimationInterpolation::Linear};
+    ChannelDefault Default{};
+    bool Token{};
     std::vector<double> Times;
-    std::vector<float> Values;
+    // Choices start with their default. Numeric keys use the precision of the authored samples.
+    std::variant<std::vector<float>, std::vector<double>, std::vector<InputChoice>, usd::Curve> Keys;
     std::vector<float> Rest;
-    // Double fields, signed integers and double operations use Wide instead of Values. Blocks holds the indices of keys without resolved values.
-    std::vector<double> Wide;
-    std::vector<uint32_t> Blocks;
+    std::vector<uint32_t> Blocks; // Indices of keys without resolved values.
     double WideRest{};
-    bool NoDefault{}; // Numeric samples can exist without a default-time value.
+    double CurveFallback{}; // A value-block segment uses the input declaration, independent of the keyed field's rest value.
 
+    auto &Values(this auto &self) { return std::get<std::vector<float>>(self.Keys); }
+    auto *Wide(this auto &self) { return std::get_if<std::vector<double>>(&self.Keys); }
+    auto &Choices(this auto &self) { return std::get<std::vector<InputChoice>>(self.Keys); }
+    const usd::Curve *Curve() const { return std::get_if<usd::Curve>(&Keys); }
+    // Held values extend to the left of the first key.
+    size_t KeyIndex(double seconds) const {
+        const size_t end = std::ranges::upper_bound(Times, seconds) - Times.begin();
+        return end ? end - 1 : 0;
+    }
+    const InputChoice &Choice(std::optional<double> seconds) const { return Choices()[seconds && !Times.empty() ? 1 + KeyIndex(*seconds) : 0]; }
+    void SetCurve(usd::Curve curve) {
+        if (!curve) return;
+        Times = usd::CurveTimes(curve);
+        Keys = std::move(curve);
+        Blocks.clear();
+        Interp = AnimationInterpolation::Linear;
+    }
     bool Blocked(size_t i) const { return std::ranges::binary_search(Blocks, uint32_t(i)); }
     size_t ValueOffset(size_t i) const { return (Interp == AnimationInterpolation::CubicSpline ? 3 * i + 1 : i) * Target.Count; }
     std::span<const double> Key(size_t i, std::span<double> scratch) const {
-        if (!Wide.empty()) return std::span{Wide}.subspan(ValueOffset(i), Target.Count);
-        std::copy_n(Values.data() + ValueOffset(i), Target.Count, scratch.begin());
+        if (auto *curve = Curve()) {
+            if (!usd::SampleCurve(*curve, Times[i], scratch[0])) scratch[0] = CurveFallback;
+            return scratch.first(1);
+        }
+        if (auto *wide = Wide()) return std::span{*wide}.subspan(ValueOffset(i), Target.Count);
+        std::copy_n(Values().data() + ValueOffset(i), Target.Count, scratch.begin());
         return scratch.first(Target.Count);
     }
 

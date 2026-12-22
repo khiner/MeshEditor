@@ -1479,7 +1479,7 @@ struct BenchmarkDriver {
             }
             case BenchAction::Animation: {
                 const auto &range = r.get<const TimelineRange>(state::Document);
-                action::Emit(action::timeline::SetFrame{range.StartFrame + int(Frame + 1u) % std::max(1, range.EndFrame - range.StartFrame + 1)});
+                action::Emit(action::timeline::SetFrame{double(range.StartFrame) + int(Frame + 1u) % std::max(1, range.EndFrame - range.StartFrame + 1)});
                 break;
             }
             case BenchAction::Material:

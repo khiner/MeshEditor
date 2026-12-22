@@ -1,8 +1,10 @@
 #include "animation/Fields.h"
 #include "action/Dispatch.h"
+#include "animation/AnimationChanges.h"
 #include "animation/Clips.h"
 
 #include "animation/MorphWeights.h"
+#include "graph/MaterialGraphs.h"
 #include "graph/OpNodes.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBufferOps.h"
@@ -13,7 +15,7 @@
 
 namespace animation {
 namespace {
-using ChannelComponents = TypeList<PosedLocal, BoneDelta, CameraOptics, SceneLight, ImageLight, Visibility, graph::GeometryCache>;
+using ChannelComponents = decltype(Concat(TypeList<PosedLocal, BoneDelta, CameraOptics, SceneLight, ImageLight, Visibility, graph::GeometryCache>{}, primitive::AnimatedShapes{}));
 
 bool ForChannelComponent(state::TypeKey key, auto &&f) {
     return [&]<typename... Cs>(TypeList<Cs...>) {
@@ -59,7 +61,28 @@ bool IsChannelStore(state::TypeKey key) {
     return key == state::Key<Material>() || key == state::Key<graph::Op>() || key == state::Key<graph::SubgraphInterface>() || key == state::Key<MorphWeightRange>() || ForChannelComponent(key, []<typename> {});
 }
 
+InputChoice ReadChoice(const state::Registry &r, state::Entity e, const ChannelTarget &target) {
+    const auto &op = r.get<const graph::Op>(e);
+    const auto name = graph::ChoiceName(op, target.Offset);
+    if (target.Kind == ValueKind::Image) {
+        const auto *read = graph::ImageInputOf(r, op, name);
+        return read ? *read : ImageRead{};
+    }
+    if (auto *text = graph::TextInputOf(r, op, name)) return *text;
+    if (name == "sourceColorSpace") {
+        const auto *read = graph::ImageInputOf(r, op, "file");
+        return std::string{!read || read->Auto ? "auto" : read->Srgb ? "sRGB" :
+                                                                       "raw"};
+    }
+    const auto &lib = mx::Libraries();
+    for (const auto d : mx::NodeDeclarations(lib, op.Node))
+        for (const auto &port : lib.Declarations[d].Inputs)
+            if (port.Name == name)
+                if (const auto *s = std::get_if<std::string>(&port.Default)) return *s;
+    return std::string{};
+}
 std::string FieldLabel(const state::Registry &r, state::Entity e, const ChannelTarget &target) {
+    if (target.Discrete()) return std::string{graph::ChoiceName(r.get<const graph::Op>(e), target.Offset)};
     if (target.Component == state::Key<graph::Op>()) return graph::SocketOf(r, e, target.Offset).Name;
     if (target.Component == state::Key<graph::SubgraphInterface>()) return graph::PortOf(r, e, target.Offset)->Name;
     if (target.Component == state::Key<Material>()) {
@@ -67,6 +90,7 @@ std::string FieldLabel(const state::Registry &r, state::Entity e, const ChannelT
         return "Material: " + action::FieldAt<PBRMaterial>(target.Offset).Path;
     }
     if (target.Component == state::Key<MorphWeightRange>()) return "Morph weights";
+    if (target.Component == state::Key<primitive::Plane>()) return primitive::PlaneDimensions[target.Offset / sizeof(float)];
     std::string label;
     ForChannelComponent(target.Component, [&]<typename C> {
         const auto &field = action::FieldAt<C>(target.Offset);
@@ -79,25 +103,28 @@ const std::byte *FieldData(const state::Registry &r, state::Entity e, const Chan
     if (!target.Count) return nullptr;
     if (target.Component == state::Key<graph::Op>() || target.Component == state::Key<graph::SubgraphInterface>())
         return std::as_bytes(graph::SocketWords(r, e, target.Offset, &target)).data();
-    const void *record = nullptr;
+    const std::byte *field = nullptr;
+    const auto read = [&](const auto *record) {
+        if (record) WithField(*record, target, [&](const void *p) { field = static_cast<const std::byte *>(p); });
+    };
     if (target.Component == state::Key<Material>()) {
-        if (const auto *m = r.try_get<const Material>(e)) record = &GetMaterials(r)[m->Index];
+        if (const auto *m = r.try_get<const Material>(e)) read(&GetMaterials(r)[m->Index]);
     } else if (target.Component == state::Key<MorphWeightRange>()) {
         const auto *weights = r.try_get<const MorphWeightRange>(e);
         if (weights && target.Offset / sizeof(float) + target.Count <= weights->Weights.Count)
-            record = r.Resources.get<const GpuBuffers>().MorphWeightBuffer.Get(weights->Weights).data();
+            read(r.Resources.get<const GpuBuffers>().MorphWeightBuffer.Get(weights->Weights).data());
     } else ForChannelComponent(target.Component, [&]<class C> {
         if constexpr (std::same_as<C, graph::GeometryCache>)
             if (target.Offset != offsetof(C, SourceTime)) return;
-        record = r.try_get<const C>(e);
+        read(r.try_get<const C>(e));
         if constexpr (std::same_as<C, PosedLocal>)
-            if (!record) record = r.try_get<const Transform>(e);
+            if (!field) read(r.try_get<const Transform>(e));
         if constexpr (std::same_as<C, Visibility>) {
             static constexpr uint32_t visible[]{1, 0};
-            if (!record) record = &visible[r.all_of<Hidden>(e)];
+            if (!field) read(&visible[r.all_of<Hidden>(e)]);
         }
     });
-    return record ? static_cast<const std::byte *>(record) + target.Offset : nullptr;
+    return field;
 }
 
 bool ReadField(const state::Registry &r, state::Entity e, const ChannelTarget &target, std::span<float> out) {
@@ -116,76 +143,71 @@ double SampleDouble(const AnimationChannel &ch, std::optional<double> seconds) {
     return value;
 }
 
-namespace {
-// Share native field conversion between playback, restore, shutter samples and both exporters.
-struct FieldSample {
-    double Scalar;
-    uint32_t Flag;
-    float Local[4];
-
-    std::span<const std::byte> Get(const AnimationChannel &ch, std::optional<double> seconds, std::vector<float> &scratch) {
-        if (ch.Target.Kind == ValueKind::Integer) {
-            Flag = uint32_t(int32_t(SampleDouble(ch, seconds)));
-            return std::as_bytes(std::span{&Flag, 1});
-        }
-        if (ch.Target.Kind == ValueKind::Double) {
-            Scalar = SampleDouble(ch, seconds);
-            return std::as_bytes(std::span{&Scalar, 1});
-        }
-        std::span<const float> value = ch.Rest;
-        if (seconds) {
-            const auto n = ch.Target.Count;
-            if (n > std::size(Local)) scratch.resize(n);
-            std::span<float> sample{n > std::size(Local) ? scratch.data() : Local, n};
-            EvaluateChannel(ch, *seconds, sample);
-            value = sample;
-        }
-        if (value.size() != ch.Target.Count) return {};
-        if (ch.Target.Kind == ValueKind::Choice) Flag = uint32_t(value.front());
-        else if (ch.Target.Kind == ValueKind::Bool) Flag = value.front() != 0;
-        else return std::as_bytes(value);
-        return std::as_bytes(std::span{&Flag, 1});
+// Convert numeric samples to the field's storage type before comparing or writing bytes.
+static void WithSample(const AnimationChannel &ch, std::optional<double> seconds, std::vector<float> *scratch, auto visit) {
+    const auto &target = ch.Target;
+    if (target.Kind == ValueKind::Integer) return visit(BytesOf(int32_t(SampleDouble(ch, seconds))));
+    if (target.Kind == ValueKind::Double) return visit(BytesOf(SampleDouble(ch, seconds)));
+    float local[4];
+    std::vector<float> large;
+    std::span<const float> values = ch.Rest;
+    if (seconds) {
+        auto &storage = scratch ? *scratch : large;
+        if (target.Count > std::size(local)) storage.resize(target.Count);
+        std::span<float> sample{target.Count > std::size(local) ? storage.data() : local, target.Count};
+        EvaluateChannel(ch, *seconds, sample);
+        values = sample;
     }
-};
-} // namespace
+    if (values.size() != target.Count) return;
+    if (target.Kind == ValueKind::Choice) return visit(BytesOf(uint32_t(values.front())));
+    if (target.Kind == ValueKind::Bool) return visit(BytesOf(uint32_t(values.front() != 0)));
+    visit(BytesOf(values));
+}
 
 void SampleField(const AnimationChannel &ch, std::optional<double> seconds, void *out) {
-    FieldSample sample;
-    std::vector<float> scratch;
-    const auto data = sample.Get(ch, seconds, scratch);
-    if (!data.empty()) std::memcpy(out, data.data(), data.size());
+    WithSample(ch, seconds, nullptr, [&](auto data) { std::memcpy(out, data.data(), data.size()); });
 }
 
 void WriteField(state::Registry &r, state::Entity e, const AnimationChannel &ch, std::optional<double> seconds, std::vector<float> *scratch) {
     const auto &target = ch.Target;
     if (target.Component == state::Key<PosedLocal>()) return;
-    FieldSample sample;
-    std::vector<float> local;
-    const auto data = sample.Get(ch, seconds, scratch ? *scratch : local);
-    if (data.empty()) return;
-    const auto *field = FieldData(r, e, target);
-    if (!field || std::memcmp(field, data.data(), data.size()) == 0) return;
-    if (target.Component == state::Key<graph::Op>()) {
-        auto &buffer = r.Resources.get<GpuBuffers>().OpValues.Buffer;
-        buffer.Update(data, field - buffer.Contents().data());
-        graph::NoteOpInput(r, e, target.Offset);
-    } else if (target.Component == state::Key<graph::SubgraphInterface>()) {
-        auto value = *graph::PortLiteral(r, e, target.Offset);
-        std::memcpy(value.Words.data(), data.data(), data.size());
-        graph::SetParameterDefault(r, e, target.Offset, value);
-    } else if (target.Component == state::Key<Material>()) {
-        const auto offset = uint64_t(r.get<const Material>(e).Index) * sizeof(PBRMaterial) + target.Offset;
-        r.Resources.get<MaterialRecords>().Update(data, offset);
-        r.Resources.get<RenderChanges>().Materials.emplace(e);
-    } else if (target.Component == state::Key<MorphWeightRange>()) {
-        auto &buffer = r.Resources.get<GpuBuffers>().MorphWeightBuffer;
-        const auto weights = r.get<const MorphWeightRange>(e).Weights;
-        std::ranges::copy(data, std::as_writable_bytes(buffer.GetMutable(weights)).begin() + target.Offset);
-        r.Resources.get<RenderChanges>().MorphWeights.emplace(e);
-    } else ForChannelComponent(target.Component, [&]<class C> {
-        if constexpr (std::same_as<C, Visibility>) r.get_or_emplace<C>(e);
-        r.patch<C>(e, [&](C &patched) { std::ranges::copy(data, reinterpret_cast<std::byte *>(&patched) + target.Offset); });
-        if constexpr (std::same_as<C, Visibility>) ApplyVisibility(r, e);
+    if (target.Discrete()) {
+        const auto &choice = ch.Choice(seconds);
+        if (ReadChoice(r, e, target) == choice) return;
+        auto &op = r.edit<graph::Op>(e);
+        const std::string name{graph::ChoiceName(op, target.Offset)};
+        if (const auto *read = std::get_if<ImageRead>(&choice)) op.Images.insert_or_assign(name, *read);
+        else op.Texts.insert_or_assign(name, std::get<std::string>(choice));
+        if (op.Node == "geompropvalue" && r.all_of<graph::MaterialGraph>(graph::GraphOf(r, e))) graph::NoteAttributeName(r);
+        else if (op.Node != "image" && op.Node != "UsdUVTexture" && op.Node != "tiledimage") r.patch<graph::Op>(e);
+        return;
+    }
+    WithSample(ch, seconds, scratch, [&](std::span<const std::byte> data) {
+        const auto *field = FieldData(r, e, target);
+        if (!field || std::memcmp(field, data.data(), data.size()) == 0) return;
+        if (target.Component == state::Key<graph::Op>()) {
+            auto &buffer = r.Resources.get<GpuBuffers>().OpValues.Buffer;
+            buffer.Update(data, field - buffer.Contents().data());
+            graph::NoteOpInput(r, e, target.Offset);
+        } else if (target.Component == state::Key<graph::SubgraphInterface>()) {
+            auto value = *graph::PortLiteral(r, e, target.Offset);
+            std::memcpy(value.Words.data(), data.data(), data.size());
+            graph::SetParameterDefault(r, e, target.Offset, value);
+        } else if (target.Component == state::Key<Material>()) {
+            const auto offset = uint64_t(r.get<const Material>(e).Index) * sizeof(PBRMaterial) + target.Offset;
+            r.Resources.get<MaterialRecords>().Update(data, offset);
+            r.Resources.get<RenderChanges>().Materials.emplace(e);
+        } else if (target.Component == state::Key<MorphWeightRange>()) {
+            auto &buffer = r.Resources.get<GpuBuffers>().MorphWeightBuffer;
+            const auto weights = r.get<const MorphWeightRange>(e).Weights;
+            std::ranges::copy(data, std::as_writable_bytes(buffer.GetMutable(weights)).begin() + target.Offset);
+            r.Resources.get<RenderChanges>().MorphWeights.emplace(e);
+        } else ForChannelComponent(target.Component, [&]<class C> {
+            if constexpr (std::same_as<C, Visibility>) r.get_or_emplace<C>(e);
+            if constexpr (graph::Generator<C>) r.Resources.get<AnimationChanges>().Dimensions.push_back(e);
+            r.patch<C>(e, [&](C &patched) { WithField(patched, target, [&](void *out) { std::memcpy(out, data.data(), data.size()); }); });
+            if constexpr (std::same_as<C, Visibility>) ApplyVisibility(r, e);
+        });
     });
 }
 

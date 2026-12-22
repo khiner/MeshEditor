@@ -12,8 +12,8 @@ struct TimelineRange {
 // Playback changes preserve the physics cache.
 // Reverse wraps to the end frame and CancelPlay restores PlayStartFrame.
 struct TimelinePlayback {
-    int CurrentFrame{1};
-    int PlayStartFrame{1};
+    double CurrentFrame{1};
+    double PlayStartFrame{1};
     bool Playing{false};
     bool Reverse{false};
 };
@@ -43,7 +43,7 @@ struct PlaybackFrame {
 
 // Frame used to evaluate the current armature, morph, and node poses.
 struct LastEvaluatedFrame {
-    int Value{-1};
+    double Value{-1};
     uint32_t Animation{UINT32_MAX};
 };
 

@@ -28,12 +28,13 @@ struct MeshVertexChanges {
     state::Entity Entity;
     std::span<const Range> Ranges;
     LimitSamples Limit{};
+    bool Retessellate{true};
 };
 // Refresh normals, triangulation and edit work for vertex ranges while preserving positions.
 // Submit once for stale footprints before normal capture and retessellation on the host.
 // Run the optional repair for changed triangles after the next submit.
 // History restoration already restores triangle pages and their render ownership.
-std::function<void()> RefreshEditedPositions(state::Registry &, mtl::ComputeChain &, std::span<const MeshVertexChanges>, bool retessellate = true);
+std::function<void()> RefreshEditedPositions(state::Registry &, mtl::ComputeChain &, std::span<const MeshVertexChanges>);
 // Update selection and bounds and invalidate LODs on publication.
 void PublishEditedPositions(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity>);
 

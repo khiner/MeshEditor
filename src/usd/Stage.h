@@ -2,6 +2,7 @@
 
 // Use borrowed handles only on the stage thread and fetched arrays on any thread.
 
+#include "animation/Curve.h"
 #include "usd/Storage.h"
 
 #include <filesystem>
@@ -124,6 +125,14 @@ struct Stage {
     std::vector<std::string> ExpandedInstances{};
 };
 
+struct StageTime {
+    double Start, End, TimeCodesPerSecond, FramesPerSecond;
+    bool HasRange{}; // Includes an explicitly authored single frame.
+
+    double Seconds(double time) const { return (time - Start) / TimeCodesPerSecond; }
+};
+StageTime TimeOf(const Stage &);
+
 template<UsdObjectKind K> struct [[gsl::Pointer(Stage)]] Object {
     static constexpr UsdObjectKind Kind{K};
     const Stage *Owner;
@@ -225,7 +234,15 @@ bool IsCustom(Relationship);
 bool IsAuthored(Attribute);
 bool IsAuthored(Relationship);
 bool HasDefault(Attribute);
+ChannelDefault DefaultOf(Attribute);
+double ScalarFallback(Attribute);
 bool HasSpline(Attribute);
+bool HasTimeSamplesOrSpline(Attribute);
+Curve ReadCurve(Attribute, double start, double rate, double scale = 1);
+Curve OutputCurve(const Curve &, double start, double rate, double scale, const std::string &type);
+uint8_t CurveVersion(const Curve &);
+std::string CurveText(const Curve &, size_t indent);
+std::vector<uint8_t> CurveBinary(const Curve &, std::map<double, Value> &data);
 bool Brackets(Attribute, double time, double &lower, double &upper);
 std::set<std::string> CacheLayers(const Stage &);
 void BeginSample(const Stage &, bool held);
@@ -234,7 +251,7 @@ bool Reload(Stage &);
 std::vector<double> TimeSamples(Attribute);
 std::vector<std::string> Connections(Attribute);
 // Resolve the default asset path relative to its authoring layer.
-std::optional<std::string> AnchoredAssetPath(Attribute);
+std::optional<std::string> AnchoredAssetPath(Attribute, Time = {});
 std::vector<std::string> Targets(Relationship);
 
 namespace detail {

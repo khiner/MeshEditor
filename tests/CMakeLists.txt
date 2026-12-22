@@ -25,7 +25,7 @@ if(EXISTS "${MESHEDITOR_USD_ORACLE}/python/bin/python3.13")
     # Match the reader's clip evaluation and schemas. Blender supplies numpy and the MaterialX file format.
     set(usd_core "${usd_oracle_dir}/usd-core-26.11")
     add_custom_command(OUTPUT "${usd_core}/pxr/__init__.py"
-        COMMAND "${oracle_python}" -I -m pip install --only-binary=:all: --no-deps --target "${usd_core}" usd-core==26.11
+        COMMAND "${oracle_python}" -I -m pip install --upgrade --only-binary=:all: --no-deps --target "${usd_core}" usd-core==26.11
         VERBATIM)
     file(GLOB usd_oracle_libraries LIST_DIRECTORIES true "${MESHEDITOR_USD_ORACLE}/*/lib")
     list(JOIN usd_oracle_libraries ":" usd_oracle_library_path)

@@ -1,26 +1,35 @@
 #include "render/Textures.h"
 #include "metal/AutoreleaseScope.h"
 #include "render/Photometry.h"
+#include <future>
 #include <set>
 
 #include "File.h"
 #include "Parallel.h"
 #include "Variant.h"
+#include "animation/Fields.h"
+#include "animation/Keying.h"
 #include "gpu/Bc6hEncodePushConstants.h"
 #include "gpu/CubeFacePushConstants.h"
 #include "gpu/PrefilterPushConstants.h"
 #include "gpu/RayEnvironment.h"
+#include "graph/MaterialGraphs.h"
+#include "graph/MaterialImport.h"
 #include "materialx/Library.h"
 #include "metal/MetalCpp.h"
 #include "metal/Mipmaps.h"
 #include "metal/PassChain.h"
 #include "numeric/VectorMath.h"
+#include "ops/TextureGraph.h"
 #include "render/GpuBuffers.h"
 #include "render/HdriRefs.h"
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
+#include "render/MaterialPatterns.h"
 #include "render/MaterialTextureSchema.h"
 #include "render/Pipelines.h"
+#include "timeline/Timeline.h"
+#include "usd/Package.h"
 
 #include "project/Assets.h"
 #include "state/Registry.h"
@@ -484,27 +493,6 @@ void HalveTexture(DecodedTexture &decoded) {
     decoded.Height = height;
 }
 
-// Decode or transcode retained levels on the calling thread.
-// Preserve linear values in half floats for floating-point inputs and use RGBA8 with sRGB storage for sRGB reads otherwise.
-std::expected<DecodedTexture, std::string> DecodeTextureSource(const state::Registry &r, const Image &source, ImageUse use, uint32_t drop) {
-    std::vector<std::byte> storage;
-    const auto bytes = EncodedImageBytes(r, source, storage);
-    if (!bytes) return std::unexpected{bytes.error()};
-    const auto half = [](DecodedImageF16 &&image) { return DecodedTexture{.Data = std::move(image.Pixels), .Format = MTL::PixelFormatRGBA16Float, .Width = image.Width, .Height = image.Height, .BytesPerPixel = 4u * sizeof(_Float16)}; };
-    // An OpenEXR file's stored mip level loads in place of the levels the budget drops.
-    if (auto level = drop > 0 ? DecodeExrLevelRgba16f(*bytes, drop) : std::nullopt) return half(std::move(*level));
-    auto decoded = [&]() -> std::expected<DecodedTexture, std::string> {
-        switch (SniffMimeType(*bytes)) {
-            case MimeType::KTX2: return TranscodeKtx2(r.Resources.get<const mtl::Context>(), *bytes, use.Srgb, drop, source.Name);
-            case MimeType::EXR:
-            case MimeType::HDR: return DecodeImageRgba16f(*bytes, source.Name).transform(half);
-            default: return DecodeImageRgba8(*bytes, source.Name).transform([&](DecodedImage &&image) { return DecodedTexture{.Data = std::move(image.Pixels), .Format = use.Srgb ? MTL::PixelFormatRGBA8Unorm_sRGB : MTL::PixelFormatRGBA8Unorm, .Width = image.Width, .Height = image.Height, .BytesPerPixel = 4u}; });
-        }
-    }();
-    for (uint32_t level = 0; decoded && decoded->Mips.empty() && level < drop; ++level) HalveTexture(*decoded);
-    return decoded;
-}
-
 uint32_t TexelBits(const mtl::Context &ctx, MimeType mime) {
     if (mime == MimeType::EXR || mime == MimeType::HDR) return 64u;
     if (mime == MimeType::KTX2) return SelectKtx2Format(ctx, false).Format == MTL::PixelFormatBC7_RGBAUnorm ? 8u : 32u;
@@ -527,6 +515,59 @@ uint32_t DropFor(mtl::Extent2D extent, uint32_t limit) {
     uint32_t drop = 0;
     while (std::max(extent.Width, extent.Height) >> drop > limit) ++drop;
     return drop;
+}
+
+TextureSource SourceOf(const state::Registry &r, state::Entity e, bool srgb, bool automatic = false, std::string_view layer = {}) {
+    const auto *image = r.try_get<const Image>(e);
+    const bool embedded = !image || std::holds_alternative<std::vector<std::byte>>(image->Source);
+    return {ImageFile(r, e), std::string{layer}, embedded ? e : state::Null, srgb, automatic};
+}
+
+std::span<const std::byte> EmbeddedBytes(const state::Registry &r, const TextureSource &source) {
+    if (source.Embedded == state::Null) return {};
+    return std::get<std::vector<std::byte>>(r.get<const Image>(source.Embedded).Source);
+}
+
+// Static slots have a common mip limit. Streaming members share the remaining budget.
+std::expected<DecodedTexture, std::string> DecodeTexture(const mtl::Context &ctx, const TextureSource &source, std::span<const std::byte> bytes, std::optional<uint64_t> budget, uint32_t drop = 0) {
+    std::vector<std::byte> storage;
+    const auto member = usd::MapPackageMember(source.File);
+    if (source.Embedded == state::Null) {
+        if (member) bytes = member->Bytes;
+        else {
+            auto file = File::Read(source.File);
+            if (!file) return std::unexpected{std::move(file.error())};
+            storage = std::move(*file);
+            bytes = storage;
+        }
+    }
+    const bool srgb = source.Auto ? AutoSrgb(bytes) : source.Srgb;
+    if (budget) {
+        if (auto head = ReadImageHeader(bytes, source.File)) {
+            const mtl::Extent2D extent{head->Width, head->Height};
+            const auto bits = TexelBits(ctx, SniffMimeType(bytes));
+            while (drop < DropFor(extent, 1) && TextureBytes(extent, bits, {.Mips = true}, drop, false) > *budget) ++drop;
+        }
+    }
+    const auto half = [](DecodedImageF16 &&image) { return DecodedTexture{.Data = std::move(image.Pixels), .Format = MTL::PixelFormatRGBA16Float, .Width = image.Width, .Height = image.Height, .BytesPerPixel = 4u * sizeof(_Float16)}; };
+    // Prefer the stored mip. For scanline EXRs, downsample the requested layer.
+    const auto *layer = source.Layer.empty() ? nullptr : source.Layer.c_str();
+    if (drop)
+        if (auto level = DecodeExrLevelRgba16f(bytes, drop, layer)) return half(std::move(*level));
+    auto decoded = [&]() -> std::expected<DecodedTexture, std::string> {
+        if (layer) {
+            if (auto image = DecodeExrLevelRgba16f(bytes, 0, layer)) return half(std::move(*image));
+            return std::unexpected{std::format("Image has no layer '{}'", layer)};
+        }
+        switch (SniffMimeType(bytes)) {
+            case MimeType::KTX2: return TranscodeKtx2(ctx, bytes, srgb, drop, source.File);
+            case MimeType::EXR:
+            case MimeType::HDR: return DecodeImageRgba16f(bytes, source.File).transform(half);
+            default: return DecodeImageRgba8(bytes, source.File).transform([&](DecodedImage &&image) { return DecodedTexture{.Data = std::move(image.Pixels), .Format = srgb ? MTL::PixelFormatRGBA8Unorm_sRGB : MTL::PixelFormatRGBA8Unorm, .Width = image.Width, .Height = image.Height, .BytesPerPixel = 4u}; });
+        }
+    }();
+    for (uint32_t level = 0; decoded && decoded->Mips.empty() && level < drop; ++level) HalveTexture(*decoded);
+    return decoded;
 }
 
 // Use BC6H only for half-float sources with no required alpha channel.
@@ -584,7 +625,7 @@ void UploadTexture(const mtl::Context &ctx, TextureUploadBatch &batch, mtl::Bind
     // Use the existing texture when the requested encoding has no separate texture.
     auto *const encoded = view ? *view : *texture;
     const bool srgb_storage = decoded.Format == MTL::PixelFormatRGBA8Unorm_sRGB || decoded.Format == MTL::PixelFormatBC7_RGBAUnorm_sRGB;
-    slots.SetTextureViews(entry.Slot, srgb_storage ? encoded : *texture, srgb_storage ? *texture : encoded);
+    if (entry.Slot != InvalidSlot) slots.SetTextureViews(entry.Slot, srgb_storage ? encoded : *texture, srgb_storage ? *texture : encoded);
 }
 
 // Share the temporary HDR cube and submit all newly referenced maps together.
@@ -719,6 +760,51 @@ MTL::Texture *TextureOf(const TextureStore &textures, const ImageRead &read) {
     return entry.View && read.Srgb != entry.Use.Srgb ? *entry.View : *entry.Texture;
 }
 
+// Both document textures and sequence members decode in parallel and submit their mip work together.
+static void UploadBatch(state::Registry &r, uint32_t count, auto entry, auto decode) {
+    const auto &ctx = r.Resources.get<const mtl::Context>();
+    const auto &pipelines = GetPipelines(r);
+    auto &slots = r.Resources.get<mtl::BindlessSet>();
+    TextureUploadBatch batch{.Ctx = ctx, .Downsample = pipelines.MipDownsample, .Encode = pipelines.Bc6hEncode};
+    std::mutex upload_mutex;
+    ParallelFor(count, [&](uint32_t i) {
+        auto &upload = entry(i);
+        const auto decoded = decode(i, upload);
+        if (!decoded) return;
+        if (!upload.Compressed) {
+            const std::lock_guard lock{upload_mutex};
+            UploadTexture(ctx, batch, slots, upload, *decoded);
+            return;
+        }
+        // Use signed blocks for negative colors and unsigned blocks otherwise for twice the precision.
+        const auto &pixels = std::get<std::vector<_Float16>>(decoded->Data);
+        bool negative = false;
+        for (size_t p = 0; p < pixels.size() && !negative; p += 4u) negative = pixels[p] < 0 || pixels[p + 1] < 0 || pixels[p + 2] < 0;
+        const mtl::Extent2D extent{decoded->Width, decoded->Height};
+        const uint32_t mip_levels = upload.Use.Mips ? mtl::MipLevelCount(extent.Width, extent.Height) : 1u;
+        PendingTexture pending;
+        auto &texture = upload.Texture;
+        { // Transfer pixels to the source outside the lock before batching.
+            const std::lock_guard lock{upload_mutex};
+            const mtl::AutoreleaseScope native_scope;
+            pending.Source = mtl::CreateTexture2D(ctx, MTL::PixelFormatRGBA16Float, extent, mip_levels > 1 ? MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite : MTL::TextureUsageShaderRead, mip_levels, MTL::StorageModeShared);
+            texture = mtl::CreateTexture2D(ctx, negative ? MTL::PixelFormatBC6H_RGBFloat : MTL::PixelFormatBC6H_RGBUfloat, extent, MTL::TextureUsageShaderRead, mip_levels);
+            pending.Chain = mtl::CreateMipChain(pending.Source);
+            pending.Compressed = *texture;
+            pending.Blocks = mtl::ResidentBuffer{ctx, TextureBytes(extent, 64u, upload.Use, 0u, true)};
+        }
+        mtl::Upload(pending.Source, 0, std::as_bytes(std::span{pixels}), decoded->Width * decoded->BytesPerPixel);
+        const std::lock_guard lock{upload_mutex};
+        const mtl::AutoreleaseScope native_scope;
+        batch.StagedBytes += uint64_t((*pending.Source)->allocatedSize()) + pending.Blocks.Length();
+        batch.Pending.push_back(std::move(pending));
+        slots.SetTextureViews(upload.Slot, *texture, *texture);
+        // Release compression sources and blocks after GPU completion.
+        if (batch.StagedBytes >= StagedBytesPerSubmit) SubmitTextureUploadBatch(batch);
+    });
+    FinishTextureUploadBatch(batch);
+}
+
 static TextureSync UploadTextures(state::Registry &r, std::unordered_map<uint32_t, ImageUse> &uses) {
     auto &textures = r.Resources.get<TextureStore>();
     TextureSync sync;
@@ -781,50 +867,13 @@ static TextureSync UploadTextures(state::Registry &r, std::unordered_map<uint32_
 
     auto &slots = r.Resources.get<mtl::BindlessSet>();
     std::vector<std::string> errors(uploads.size());
-    {
-        const auto &pipelines = GetPipelines(r);
-        TextureUploadBatch batch{.Ctx = ctx, .Downsample = pipelines.MipDownsample, .Encode = pipelines.Bc6hEncode};
-        std::mutex upload_mutex;
-        ParallelFor(uint32_t(uploads.size()), [&](uint32_t i) {
-            auto &upload = uploads[i];
-            const auto decoded = DecodeTextureSource(r, r.get<const Image>(upload.ImageEntity), upload.Use, upload.Drop);
-            if (!decoded) {
-                errors[i] = decoded.error();
-                return;
-            }
-            if (!upload.Compressed) {
-                const std::lock_guard lock{upload_mutex};
-                UploadTexture(ctx, batch, slots, upload, *decoded);
-                return;
-            }
-            // Use signed blocks for negative colors and unsigned blocks otherwise for twice the precision.
-            const auto &pixels = std::get<std::vector<_Float16>>(decoded->Data);
-            bool negative = false;
-            for (size_t p = 0; p < pixels.size() && !negative; p += 4u) negative = pixels[p] < 0 || pixels[p + 1] < 0 || pixels[p + 2] < 0;
-            const mtl::Extent2D extent{decoded->Width, decoded->Height};
-            const uint32_t mip_levels = upload.Use.Mips ? mtl::MipLevelCount(extent.Width, extent.Height) : 1u;
-            PendingTexture pending;
-            auto &texture = upload.Texture;
-            { // Transfer pixels to the source outside the lock before batching.
-                const std::lock_guard lock{upload_mutex};
-                const mtl::AutoreleaseScope native_scope;
-                pending.Source = mtl::CreateTexture2D(ctx, MTL::PixelFormatRGBA16Float, extent, mip_levels > 1 ? MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite : MTL::TextureUsageShaderRead, mip_levels, MTL::StorageModeShared);
-                texture = mtl::CreateTexture2D(ctx, negative ? MTL::PixelFormatBC6H_RGBFloat : MTL::PixelFormatBC6H_RGBUfloat, extent, MTL::TextureUsageShaderRead, mip_levels);
-                pending.Chain = mtl::CreateMipChain(pending.Source);
-                pending.Compressed = *texture;
-                pending.Blocks = mtl::ResidentBuffer{ctx, TextureBytes(extent, 64u, upload.Use, 0u, true)};
-            }
-            mtl::Upload(pending.Source, 0, std::as_bytes(std::span{pixels}), decoded->Width * decoded->BytesPerPixel);
-            const std::lock_guard lock{upload_mutex};
-            const mtl::AutoreleaseScope native_scope;
-            batch.StagedBytes += uint64_t((*pending.Source)->allocatedSize()) + pending.Blocks.Length();
-            batch.Pending.push_back(std::move(pending));
-            slots.SetTextureViews(upload.Slot, *texture, *texture);
-            // Release compression sources and blocks after GPU completion.
-            if (batch.StagedBytes >= StagedBytesPerSubmit) SubmitTextureUploadBatch(batch);
-        });
-        FinishTextureUploadBatch(batch);
-    }
+    const auto decode = [&](uint32_t i, const TextureEntry &upload) {
+        const auto source = SourceOf(r, upload.ImageEntity, upload.Use.Srgb);
+        auto decoded = DecodeTexture(ctx, source, EmbeddedBytes(r, source), {}, upload.Drop);
+        if (!decoded) errors[i] = std::move(decoded.error());
+        return decoded;
+    };
+    UploadBatch(r, uint32_t(uploads.size()), [&](uint32_t i) -> auto & { return uploads[i]; }, decode);
     for (uint32_t i = 0; i < uploads.size(); ++i) {
         auto &entry = uploads[i];
         sync.Changed.push_back(entry.ImageEntity);
@@ -839,11 +888,263 @@ static TextureSync UploadTextures(state::Registry &r, std::unordered_map<uint32_
     return sync;
 }
 
-TextureSync SyncTextures(state::Registry &r, const std::unordered_map<state::Entity, ImageUse> &op_reads) {
-    std::unordered_map<uint32_t, ImageUse> uses;
+// Resolve the authored file first. Range and offset belong to the reader, so two uses
+// of one image can select different members while sharing the same resident pixels.
+struct ImageFrames {
+    using Request = FramePixels::Request;
+    // Document slots are already resident and outside the streaming eviction policy.
+    std::map<TextureSource, MTL::Texture *> Document;
+    std::map<TextureSource, std::shared_ptr<FramePixels::Member>> Members;
+    std::map<Request, std::weak_ptr<FramePixels>> Bindings;
+    graph::TileDirectories Directories;
+    using Decodes = std::map<TextureSource, std::expected<DecodedTexture, std::string>>;
+    Decodes Next;
+    std::future<void> Pending;
+    uint64_t Clock{}, Budget{}, Resident{};
+    std::optional<int64_t> Prefetched;
+    std::atomic_bool Stopped{};
+    ~ImageFrames() {
+        Stopped = true;
+        if (Pending.valid()) Pending.wait();
+    }
+    // Keep space for incoming frames and their staging pixels. Render poses hold
+    // references to their members and always survive eviction.
+    void Trim() {
+        Resident = 0;
+        std::vector<decltype(Members)::iterator> idle;
+        for (auto it = Members.begin(); it != Members.end(); ++it) {
+            if (auto &t = it->second->Entry.Texture) Resident += (*t)->allocatedSize();
+            if (it->second.use_count() == 1) idle.push_back(it);
+        }
+        std::ranges::sort(idle, {}, [](auto it) { return it->second->LastUse; });
+        for (auto it : idle) {
+            if (Resident <= Budget / 2 && Clock - it->second->LastUse <= 8) break;
+            if (auto &t = it->second->Entry.Texture) Resident -= (*t)->allocatedSize();
+            Members.erase(it);
+        }
+    }
+    void EachMember(const Request &request, const state::Registry &r, auto add) {
+        const auto &source = request.Image;
+        if (!(request.Flags & 8u)) add(UdimFirst, source);
+        else if (source.Embedded != state::Null) {
+            for (const auto &[tile, e] : r.get<const Udim>(source.Embedded).Tiles) add(tile, SourceOf(r, e, source.Srgb, source.Auto, source.Layer));
+        } else {
+            for (auto &[tile, path, type] : graph::UdimTiles(source.File, &Directories)) add(tile, TextureSource{std::move(path), source.Layer, state::Null, source.Srgb, source.Auto});
+        }
+    }
+};
+
+static ImageFrames::Request FrameRequest(const state::Registry &r, const ImageInput &input, double frame, bool predict = false) {
+    const graph::ImageReader reader{r, input, predict ? std::optional{animation::FrameSeconds(r, frame)} : std::nullopt};
+    const auto *read = reader.Image();
+    if (!read || !r.valid(read->ImageEntity)) return {};
+    auto source = SourceOf(r, read->ImageEntity, read->Srgb, read->Auto, reader.Text("layer"));
+    if (IsSequence(source.File)) {
+        const auto n = reader.Member(frame);
+        if (!n) return {};
+        source.File = FrameFile(source.File, *n);
+    }
+    const bool usd = reader.Operation.Node == "UsdUVTexture";
+    if (usd)
+        if (const auto space = reader.Text("sourceColorSpace"); !space.empty()) {
+            source.Srgb = space == "sRGB";
+            source.Auto = space != "raw" && !source.Srgb;
+        }
+    const auto u = usd ? ops::AddressMode(reader.Text("wrapS", "constant")) : reader.Text("uaddressmode", "periodic");
+    const auto v = usd ? ops::AddressMode(reader.Text("wrapT", "constant")) : reader.Text("vaddressmode", "periodic");
+    const auto filter = reader.Text("filtertype");
+    // Clamp at the edge and let the shader supply the authored border color.
+    const auto sampling = ops::ImageSampling(u == "constant" ? "clamp" : u, v == "constant" ? "clamp" : v, filter);
+    const uint32_t flags = (u == "constant") | (v == "constant") << 1u | (filter == "cubic") << 2u | (source.File.contains(UdimToken) || r.all_of<Udim>(read->ImageEntity)) << 3u | usd << 4u;
+    return {std::move(source), PackSampling(sampling), flags};
+}
+
+bool CanCaptureFrames(const TextureStore &textures, uint32_t samples) {
+    const auto &cache = *textures.Frames;
+    return cache.Resident <= cache.Budget / (samples + 1);
+}
+
+bool WaitingForImageFrame(const TextureStore &textures) {
+    const auto *cache = textures.Frames.get();
+    return cache && cache->Pending.valid() && cache->Pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+}
+
+static void Prefetch(state::Registry &r, double frame) {
+    const auto &textures = r.Resources.get<const TextureStore>();
+    auto &cache = *textures.Frames;
+    if (textures.Animated.empty() || WaitingForImageFrame(textures)) return;
+    const auto &range = r.get<const TimelineRange>(state::Document);
+    auto next = int64_t(std::floor(frame)) + (r.get<const TimelinePlayback>(state::Document).Reverse ? -1 : 1);
+    if (next > range.EndFrame) next = range.StartFrame;
+    if (next < range.StartFrame) next = range.EndFrame;
+    if (cache.Prefetched == next) return;
+    cache.Prefetched = next;
+    cache.Next.clear();
+    for (auto it : textures.Animated) {
+        auto request = FrameRequest(r, it->first, double(next), true);
+        if (request.Image.File.empty() || request.Image.Embedded != state::Null) continue;
+        cache.EachMember(request, r, [&](uint32_t, const auto &source) {
+            if (!cache.Members.contains(source) && !cache.Document.contains(source)) cache.Next.try_emplace(source);
+        });
+    }
+    if (cache.Next.empty() || cache.Budget <= cache.Resident) {
+        cache.Next.clear();
+        return;
+    }
+    const uint64_t budget = (cache.Budget - cache.Resident) / 2 / cache.Next.size();
+    const auto &ctx = r.Resources.get<const mtl::Context>();
+    std::vector<ImageFrames::Decodes::iterator> jobs;
+    for (auto i = cache.Next.begin(); i != cache.Next.end(); ++i) jobs.push_back(i);
+    auto work = std::make_shared<std::packaged_task<void()>>([&cache, &ctx, budget, jobs = std::move(jobs)] {
+        ParallelFor(uint32_t(jobs.size()), [&](uint32_t i) {
+            if (!cache.Stopped) jobs[i]->second = DecodeTexture(ctx, jobs[i]->first, {}, budget);
+        });
+    });
+    cache.Pending = work->get_future();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ (*work)(); });
+}
+
+bool SyncImageFrames(state::Registry &r, double frame, bool rebuild, bool prefetch, bool transient) {
+    auto &store = r.Resources.get<TextureStore>();
+    const bool layout = !transient && std::exchange(store.FrameInputsDirty, false);
+    if (!layout && !rebuild && store.Animated.empty()) return false;
+    const auto &ctx = r.Resources.get<const mtl::Context>();
+    store.Changed.clear();
+    if (rebuild || layout) {
+        decltype(store.Inputs) inputs;
+        for (const auto &[input, _] : r.Resources.get<const MaterialPatterns>().Frames) inputs.try_emplace(input);
+        for (const auto &input : store.GeometryInputs) inputs.try_emplace(input);
+        if (!rebuild)
+            for (auto &[input, binding] : inputs)
+                if (auto previous = store.Inputs.find(input); previous != store.Inputs.end()) binding = std::move(previous->second);
+        store.Animated.clear();
+        store.Inputs = std::move(inputs);
+        if (store.Inputs.empty()) {
+            store.Frames.reset();
+            return false;
+        }
+        if (rebuild || !store.Frames) {
+            auto &cache = *(store.Frames = std::make_shared<ImageFrames>());
+            cache.Budget = ctx.Device->recommendedMaxWorkingSetSize() / TextureBudgetDivisor;
+            for (const auto &t : store.Textures) {
+                cache.Budget -= std::min(cache.Budget, TextureBytes(t.Extent, t.TexelBits, t.Use, t.Drop, t.Compressed));
+                if (!t.Texture || !t.Use.Mips || (t.Compressed && t.Alpha)) continue;
+                for (bool srgb : {false, true}) {
+                    if (!(srgb ? t.Use.Srgb : t.Use.Linear)) continue;
+                    cache.Document.emplace(SourceOf(r, t.ImageEntity, srgb), TextureOf(store, {t.ImageEntity, srgb}));
+                }
+            }
+        }
+    }
+    auto &cache = *store.Frames;
+    std::vector<FramePixels *> build;
+    std::vector<std::pair<const TextureSource *, FramePixels::Member *>> loads;
+    const bool predict = transient && frame != r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    ++cache.Clock;
+    const auto update = [&](auto it) {
+        auto &[input, current] = *it;
+        const bool material = r.all_of<graph::MaterialGraph>(graph::GraphOf(r, input.Owner));
+        if (transient && material) return;
+        auto request = FrameRequest(r, input, frame, predict);
+        if (current && current->Key == request) return;
+        store.Changed.push_back(it);
+        if (!transient && !material) InvalidateNode(r, input.Owner);
+        auto &shared = cache.Bindings[request];
+        current = shared.lock();
+        if (current) return;
+        auto binding = std::make_shared<FramePixels>();
+        current = binding;
+        shared = binding;
+        binding->Key = std::move(request);
+        if (binding->Key.Image.File.empty()) return;
+        build.push_back(binding.get());
+        cache.EachMember(binding->Key, r, [&](uint32_t number, TextureSource source) {
+            auto [item, inserted] = cache.Members.try_emplace(std::move(source));
+            auto &member = item->second;
+            if (inserted) {
+                member = std::make_shared<FramePixels::Member>();
+                if (auto doc = cache.Document.find(item->first); doc != cache.Document.end()) member->Shared = doc->second;
+                else loads.emplace_back(&item->first, member.get());
+            }
+            member->LastUse = cache.Clock;
+            binding->Members.emplace_back(number, member);
+        });
+    };
+    if (layout || rebuild) {
+        for (auto it = store.Inputs.begin(); it != store.Inputs.end(); ++it) {
+            if (graph::ImageReader{r, it->first}.Animated()) store.Animated.push_back(it);
+            update(it);
+        }
+    } else
+        for (auto it : store.Animated) update(it);
+    if (store.Changed.empty()) {
+        if (prefetch) Prefetch(r, frame);
+        return false;
+    }
+    std::erase_if(cache.Bindings, [](auto &item) { return item.second.expired(); });
+    if (!loads.empty()) {
+        if (cache.Pending.valid() && std::ranges::any_of(loads, [&](const auto &load) { return cache.Next.contains(*load.first); })) cache.Pending.get();
+        const auto available = cache.Budget - std::min(cache.Resident, cache.Budget);
+        const auto budget = available / 2 / loads.size();
+        const auto decode = [&](uint32_t i, TextureEntry &entry) {
+            const auto &source = *loads[i].first;
+            entry.Slot = InvalidSlot;
+            entry.Use.Add(true, source.Srgb, true);
+            if (auto next = cache.Next.find(source); next != cache.Next.end()) return std::move(next->second);
+            return DecodeTexture(ctx, source, EmbeddedBytes(r, source), budget);
+        };
+        UploadBatch(r, uint32_t(loads.size()), [&](uint32_t i) -> auto & { return loads[i].second->Entry; }, decode);
+    }
+    for (auto *pixels : build) {
+        if (pixels->Members.empty()) continue;
+        const auto &key = pixels->Key;
+        const bool tiled = key.Flags & 8u;
+        if (!tiled && !pixels->Members.front().second->Get()) continue;
+        pixels->Binding = mtl::ResidentBuffer{ctx, (3 + (tiled ? UdimCount : 0)) * sizeof(uint64_t)};
+        auto *words = reinterpret_cast<uint64_t *>(pixels->Binding.Contents().data());
+        words[0] = pixels->Binding.Address() + 24;
+        words[1] = store.Samplers[key.Sampler]->gpuResourceID()._impl;
+        words[2] = key.Flags;
+        if (tiled) std::fill_n(words + 3, UdimCount, 0);
+        for (auto &[number, member] : pixels->Members)
+            if (auto *texture = member->Get()) {
+                words[tiled ? 3 + number - UdimFirst : 0] = texture->gpuResourceID()._impl;
+                pixels->Extent = {uint32_t(texture->width()), uint32_t(texture->height())};
+            }
+    }
+    cache.Trim();
+    if (!WaitingForImageFrame(store)) {
+        cache.Next.clear();
+        cache.Prefetched.reset();
+    }
+    if (prefetch) Prefetch(r, frame);
+    ++store.FrameRevision;
+    return true;
+}
+
+TextureSync SyncTextures(state::Registry &r) {
     auto &textures = r.Resources.get<TextureStore>();
+    std::unordered_map<state::Entity, ImageUse> reads;
+    textures.GeometryInputs.clear();
+    for (const auto [e, op] : r.view<const graph::Op>().each()) {
+        if (op.Images.empty() && op.Shared.empty() && !r.all_of<AnimationClips>(e)) continue;
+        const auto *node = r.try_get<const graph::GraphNode>(e);
+        const bool material = node && r.all_of<graph::MaterialGraph>(node->Graph);
+        if (!graph::IndirectImage(r, e, op)) {
+            for (const auto &[_, read] : op.Images) reads[read.ImageEntity].Add(true, read.Srgb, !material);
+        } else if (node && !material) {
+            const auto &def = *graph::DefinitionOf(op.Node);
+            for (uint16_t s = 0; s < def.Inputs; ++s)
+                if (def.Sockets[s].Types == graph::TypeBit(graph::DataType::Image)) textures.GeometryInputs.push_back(graph::FrameInput(e, op, s));
+        }
+    }
+    for (const auto [_, program] : r.view<const graph::MaterialProgram>().each())
+        for (const auto e : program.AlphaImages)
+            if (const auto it = reads.find(e); it != reads.end()) it->second.Alpha = true;
+
+    std::unordered_map<uint32_t, ImageUse> uses;
     decltype(textures.TileAddresses) sets;
-    for (const auto &[e, read] : op_reads) {
+    for (const auto &[e, read] : reads) {
         if (!r.valid(e)) continue;
         if (const auto *set = r.try_get<const Udim>(e)) {
             for (const auto &[_, tile] : set->Tiles) uses.emplace(r.get<const Image>(tile).Slot, read);
@@ -886,7 +1187,8 @@ TextureSync SyncTextures(state::Registry &r, const std::unordered_map<state::Ent
 void ReserveImageSlots(state::Registry &r) {
     auto &slots = r.Resources.get<mtl::BindlessSet>();
     slots.Clear(SlotType::Texture);
-    for (const auto [_, image] : r.view<const Image>().each()) slots.Reserve({SlotType::Texture, image.Slot});
+    for (const auto [_, image] : r.view<const Image>().each())
+        if (image.Slot != InvalidSlot) slots.Reserve({SlotType::Texture, image.Slot});
     auto &textures = r.Resources.get<TextureStore>();
     std::erase_if(textures.Textures, [&](const TextureEntry &entry) {
         const auto *image = r.valid(entry.ImageEntity) ? r.try_get<const Image>(entry.ImageEntity) : nullptr;
@@ -1060,6 +1362,11 @@ HdriRefs GetHdriRefs(state::Registry &r, std::string_view selected) {
 }
 
 void Reset(TextureStore &textures, state::Registry &r) {
+    textures.Frames.reset();
+    textures.Animated.clear();
+    textures.Changed.clear();
+    textures.GeometryInputs.clear();
+    textures.Inputs.clear();
     textures.Textures.clear();
     textures.Index.clear();
     textures.TileAddresses.clear();

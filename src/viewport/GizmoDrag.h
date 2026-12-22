@@ -7,7 +7,7 @@ struct StartLocal {
     Transform Rest;
     std::optional<TransformStack> Stack;
     std::optional<UnkeyedPose> Pending;
-    int Frame;
+    double Frame;
 };
 
 struct StartBone {

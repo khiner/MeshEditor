@@ -124,6 +124,8 @@ struct AddMaterial {
 };
 struct AddImage {
     std::filesystem::path Path;
+    state::Entity Replace{state::Null};
+    bool Sequence{}, Tiled{};
 };
 struct SetUdim {
     std::filesystem::path Path;

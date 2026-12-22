@@ -463,11 +463,16 @@ NodeCopies CopyNodes(state::Registry &r, const state::Registry &from, std::span<
             if constexpr (std::same_as<T, SubgraphNode>) {
                 for (auto &port : copied.Ports) port.Source = mapped(port.Source);
             }
+            if constexpr (std::same_as<T, Op>)
+                for (auto &[_, source] : copied.Shared)
+                    if (auto owner = copies(source.FromNode); owner != state::Null) source.FromNode = owner;
             if constexpr (std::same_as<T, CacheLink>) copied.Controller = copies(copied.Controller);
             r.emplace<T>(copy, std::move(copied));
         };
         VisitKind(from.get<const GraphNode>(node).Kind, copy_component);
         [&]<typename... T>(TypeList<T...>) { (copy_component.template operator()<T>(), ...); }(TypeList<SourceState, CacheLink, AnimationClips, InlineSelection, NodeBypassed, PublishSelection>{});
+        if (const auto *op = from.try_get<const Op>(node); op && !op->Shared.empty())
+            DetachChoices(r, copy, [&](state::Entity owner) { return std::ranges::any_of(op->Shared, [&](auto &item) { return item.second.FromNode == owner; }); });
     }
     return copies;
 }

@@ -205,17 +205,17 @@ std::expected<DecodedImageF16, std::string> DecodeImageRgba16f(std::span<const s
     return DecodeImageIO<DecodedImageF16, _Float16>(encoded, image_name);
 }
 
-std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> encoded, uint32_t level) {
+std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> encoded, uint32_t level, const char *layer) {
     if (SniffMimeType(encoded) != MimeType::EXR) return {};
     axr_error_t error{};
     const OsOwned<axr_data_t> data{axr_data_create(encoded.data(), encoded.size(), &error, axr_flags_default, nullptr)};
     if (!data || level >= axr_data_get_level_count(data.get(), 0)) return {};
     const auto size = axr_data_get_level_size(data.get(), 0, level);
     // Match ImageIO by mapping RGB and luminance/chroma to RGBA and single channels to gray.
-    OsOwned<axr_decoder_t> decoder{axr_decoder_create_rgba(data.get(), nullptr, 0, level, axr_flags_default)};
+    OsOwned<axr_decoder_t> decoder{axr_decoder_create_rgba(data.get(), layer, 0, level, axr_flags_default)};
     const uint32_t channels = decoder ? 4u : 1u;
     if (!decoder) {
-        if (axr_data_get_channel_count(data.get(), 0) != 1u) return {};
+        if (layer || axr_data_get_channel_count(data.get(), 0) != 1u) return {};
         decoder.reset(axr_decoder_create(data.get(), 0, level, axr_flags_default));
         if (axr_decoder_clear_channel_list(decoder.get()) != axr_error_success || axr_decoder_append_channel(decoder.get(), 0, axr_flags_default) != axr_error_success) return {};
     }

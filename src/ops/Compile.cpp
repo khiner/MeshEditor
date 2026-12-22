@@ -104,8 +104,8 @@ struct Arg {
     Source Recipe;
 };
 
-Arg LiteralArg(mx::Type type, const mx::Value &value) {
-    if (const auto *text = std::get_if<std::string>(&value)) return {.Text = *text, .Recipe = Literal{type, value}};
+Arg LiteralArg(mx::Type type, const mx::Value &value, uint32_t binding = ~0u) {
+    if (const auto *text = std::get_if<std::string>(&value)) return {.Text = *text, .Recipe = Literal{type, value, binding}};
     const auto &words = std::get<std::vector<uint32_t>>(value);
     if (words.empty()) return {.Recipe = Literal{type, value}};
     return {.Code = ValueCode(type, [&](uint32_t i) { return std::format("0x{:08x}u", words[i]); }), .Recipe = Literal{type, value}};
@@ -200,7 +200,7 @@ std::vector<std::string> NeighborCodes(Emitter &e, uint32_t n, uint32_t axis) {
     std::vector<Arg> in;
     for (const auto &input : e.Recipe.Nodes[n].Inputs) {
         in.push_back(std::visit(overloaded{
-                                    [&](const Literal &literal) { return LiteralArg(literal.Type, literal.Value); },
+                                    [&](const Literal &literal) { return LiteralArg(literal.Type, literal.Value, literal.Binding); },
                                     [](Word) -> Arg { std::unreachable(); }, // Access words through point-independent dot nodes
                                     [&](Link link) { return Arg{.Code = NeighborCodes(e, link.Node, axis)[link.Output], .Recipe = link}; },
                                     [](ops::Image image) { return Arg{.Recipe = image}; },
@@ -238,12 +238,14 @@ std::string ImageSampler(Emitter &e, const Arg &file, const Arg *fallback, mx::T
     const auto image = slot ? std::format("&{}.Images[{}u]", e.Point, slot->Slot) : std::string{"nullptr"};
     const auto present = slot ? std::format("OpImagePresent({}.Images, {}u)", e.Point, slot->Slot) : std::string{"false"};
     std::string tiled;
-    if (slot && slot->Tiled) {
-        tiled = ", true, float4(" + fallback->Code;
+    if (slot && (slot->Tiled || slot->Dynamic || filter == "cubic")) {
+        tiled = std::string{slot->Tiled ? ", true, float4(" : ", false, float4("} + fallback->Code;
         for (auto n = mx::Words(type); n < 4; ++n) tiled += ", 0.f";
-        tiled += ")";
+        tiled += filter == "cubic" ? "), 4u" : ")";
     }
-    e.Body += std::format("    const OpImageSampler img{}{{{}, smp{}, {}{}}};\n", t, image, t, present, tiled);
+    if (slot && slot->Dynamic)
+        e.Body += std::format("    const OpImageSampler img{} = FrameSampler(OpImageSampler{{{}, smp{}, {}{}}});\n", t, image, t, present, tiled);
+    else e.Body += std::format("    const OpImageSampler img{}{{{}, smp{}, {}{}}};\n", t, image, t, present, tiled);
     return std::format("img{}", t);
 }
 void AddFunction(Emitter &e, uint32_t declaration) { e.Definitions.append_range(std::get<mx::Native>(e.Lib.Implementations[declaration]).Definitions); }
@@ -281,8 +283,8 @@ void EmitImage(Emitter &e, uint32_t declaration, auto &&input, const std::string
     }
     auto present = std::format("{}.Present", image);
     const auto *slot = std::get_if<Image>(&input("file")->Recipe);
-    if (!(slot && slot->Tiled) && text("uaddressmode") == "constant") present += std::format(" && {0}.x >= 0.0f && {0}.x <= 1.0f", uv);
-    if (!(slot && slot->Tiled) && text("vaddressmode") == "constant") present += std::format(" && {0}.y >= 0.0f && {0}.y <= 1.0f", uv);
+    if (!(slot && (slot->Tiled || slot->Dynamic)) && text("uaddressmode") == "constant") present += std::format(" && {0}.x >= 0.0f && {0}.x <= 1.0f", uv);
+    if (!(slot && (slot->Tiled || slot->Dynamic)) && text("vaddressmode") == "constant") present += std::format(" && {0}.y >= 0.0f && {0}.y <= 1.0f", uv);
     e.Body += std::format("    {} = {} ? {}{} : {};\n", result, present, lookup, Channels(d.Outputs[0].Type), input("default")->Code);
 }
 // Pass each input with its neighbor values and each image with its sampler.
@@ -365,8 +367,10 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
             return std::format("OpColor({}, {}){}", p, input("index")->Code, Channels(type));
         }
         if (node == "geompropvalue") {
-            const Attribute attribute{input("geomprop")->Text, type};
-            const auto it = std::ranges::find_if(e.Attributes, [&](const Attribute &a) { return a.Name == attribute.Name && a.Type == attribute.Type; });
+            const auto *property = input("geomprop");
+            const auto *literal = std::get_if<Literal>(&property->Recipe);
+            const Attribute attribute{.Name = property->Text, .Type = type, .Binding = literal ? literal->Binding : ~0u};
+            const auto it = std::ranges::find_if(e.Attributes, [&](const Attribute &a) { return a.Binding == attribute.Binding && a.Name == attribute.Name && a.Type == attribute.Type; });
             const auto slot = uint32_t(it - e.Attributes.begin());
             if (it == e.Attributes.end()) e.Attributes.push_back(attribute);
             return std::format("{}({}, {}u, {})", read, p, slot, input("default")->Code);
@@ -546,7 +550,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
             if (given[i]) {
                 const auto arg = std::visit(
                     overloaded{
-                        [](const Literal &literal) { return LiteralArg(literal.Type, literal.Value); },
+                        [](const Literal &literal) { return LiteralArg(literal.Type, literal.Value, literal.Binding); },
                         read_word,
                         [&](Link link) { return (*node_outputs[link.Node])[link.Output]; },
                         [](Image image) { return Arg{.Recipe = image}; },

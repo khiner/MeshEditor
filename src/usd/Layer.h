@@ -47,6 +47,7 @@ struct Spec {
     std::map<std::string, std::string> VariantSelections{};
     std::optional<Datum> Default{};
     std::map<double, Datum> Samples{};
+    Curve Spline{};
     // Connections or targets, as an explicit list.
     std::optional<std::vector<std::string>> Paths{};
     std::map<std::string, Value> Metadata{};

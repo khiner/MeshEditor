@@ -10,6 +10,13 @@ namespace animation {
 // Linear destinations need the previous value up to the instant of a held change.
 template<class T> void AppendTimes(std::vector<T> &times, const AnimationChannel &channel) {
     times.append_range(channel.Times);
+    if (auto *curve = channel.Curve()) {
+        for (size_t i = 1; i < channel.Times.size(); ++i) {
+            const auto prior = usd::GetKnot(*curve, channel.Times[i - 1]);
+            const auto now = usd::GetKnot(*curve, channel.Times[i]);
+            if (now.Jump || prior.Interpolation <= 1 || now.Interpolation == 0) times.push_back(std::nextafter(T(now.Time), T(prior.Time)));
+        }
+    }
     if (channel.Interp == AnimationInterpolation::Step || channel.Target.Held())
         for (size_t i = 1; i < channel.Times.size(); ++i) times.push_back(std::nextafter(T(channel.Times[i]), T(channel.Times[i - 1])));
 }
@@ -53,5 +60,29 @@ template<class T> bool Refine(std::vector<T> &times, auto sample, auto emit) {
         x = y;
     }
     return refined;
+}
+
+// Only formats without scalar splines need an approximation.
+template<class T> void RefineCurve(const AnimationChannel &source, double end, auto emit, std::optional<double> fallback = {}) {
+    std::vector<T> times;
+    AppendTimes(times, source);
+    if (end > times.back() || times.front() > 0) {
+        times.push_back(T(0));
+        times.push_back(T(end));
+        times.append_range(usd::CurveTimes(*source.Curve(), end));
+    }
+    const auto sample = [&](T t) {
+        double value;
+        if (usd::SampleCurve(*source.Curve(), t, value)) return float(value);
+        return float(fallback.value_or(source.CurveFallback));
+    };
+    Refine(times, sample, emit);
+}
+template<class T> AnimationChannel LinearCurve(const AnimationChannel &source, double end, std::optional<double> fallback = {}) {
+    AnimationChannel result{.Target = source.Target};
+    RefineCurve<T>(source, end, [&](T t, float v) {
+        result.Times.push_back(t);
+        result.Values().push_back(v); }, fallback);
+    return result;
 }
 } // namespace animation

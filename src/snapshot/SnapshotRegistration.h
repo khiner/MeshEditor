@@ -10,7 +10,25 @@
 #include "state/EntityReferences.h"
 #include "state/Registry.h"
 
+#include "animation/Curve.h"
+namespace usd {
+auto serialize(const Curve &) -> zpp::bits::members<1>;
+auto serialize(auto &ar, const Curve &v) { return ar(v ? EncodeCurve(v) : std::string{}); }
+auto serialize(auto &ar, Curve &v) {
+    if constexpr (std::remove_cvref_t<decltype(ar)>::kind() == zpp::bits::kind::out) return serialize(ar, std::as_const(v));
+    else {
+        std::string bytes;
+        auto result = ar(bytes);
+        if (!bytes.empty()) v = DecodeCurve(bytes);
+        return result;
+    }
+}
+} // namespace usd
 namespace snapshot::detail {
+template<> struct NativeAllocation<usd::Curve> {
+    static uint64_t Extra(const usd::Curve &) { return 0; }
+};
+
 using Comparator = bool (*)(const void *, const void *);
 struct Tables {
     SnapshotEntries Snapshots{};

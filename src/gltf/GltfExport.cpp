@@ -162,8 +162,8 @@ AnimationChannel LayerTrack(std::span<const BlendShape> shapes, uint32_t count, 
             const auto &shape = shapes[j];
             if (shape.Inbetweens.empty()) continue;
             const auto i0 = source.ValueOffset(k - 1) + j, i1 = source.ValueOffset(k) + j;
-            const double p = source.Values[i0], diff = source.Values[i1] - p;
-            const double v = cubic ? source.Values[i0 + width] * dt : diff, u = cubic ? source.Values[i1 - width] * dt : diff;
+            const double p = source.Values()[i0], diff = source.Values()[i1] - p;
+            const double v = cubic ? source.Values()[i0 + width] * dt : diff, u = cubic ? source.Values()[i1 - width] * dt : diff;
             const double a = cubic ? v + u - 2 * diff : 0, b = cubic ? 3 * diff - 2 * v - u : 0;
             const auto eval = [&](double t) { return ((a * t + b) * t + v) * t + p; };
             std::array<double, 4> cuts{0, 1};
@@ -198,14 +198,14 @@ AnimationChannel LayerTrack(std::span<const BlendShape> shapes, uint32_t count, 
         }
     }
     SortUnique(out.Times);
-    out.Values.resize(out.Times.size() * (cubic ? 3 : 1) * count);
+    out.Values().resize(out.Times.size() * (cubic ? 3 : 1) * count);
     std::vector<float> values(width);
     const auto sample = [&](double seconds, std::span<float> weights) {
         animation::EvaluateChannel(source, seconds, values);
         std::ranges::fill(weights, 0.f);
         ResolveShapes(shapes, values, [&](auto l, float w) { weights[l] = w; });
     };
-    for (size_t k = 0; k < out.Times.size(); ++k) sample(out.Times[k], std::span{out.Values}.subspan(out.ValueOffset(k), count));
+    for (size_t k = 0; k < out.Times.size(); ++k) sample(out.Times[k], std::span{out.Values()}.subspan(out.ValueOffset(k), count));
     if (cubic) {
         // Recover independent endpoint derivatives from the two interior samples of each cubic segment.
         std::vector<float> x(count), y(count);
@@ -215,9 +215,9 @@ AnimationChannel LayerTrack(std::span<const BlendShape> shapes, uint32_t count, 
             sample(t + 2 * dt / 3, y);
             for (size_t i = 0; i < count; ++i) {
                 const auto a = out.ValueOffset(k - 1) + i, b = out.ValueOffset(k) + i;
-                const double p = out.Values[a], q = out.Values[b];
-                out.Values[a + count] = float((-11 * p + 18 * x[i] - 9 * y[i] + 2 * q) / (2 * dt));
-                out.Values[b - count] = float((11 * q - 18 * y[i] + 9 * x[i] - 2 * p) / (2 * dt));
+                const double p = out.Values()[a], q = out.Values()[b];
+                out.Values()[a + count] = float((-11 * p + 18 * x[i] - 9 * y[i] + 2 * q) / (2 * dt));
+                out.Values()[b - count] = float((11 * q - 18 * y[i] + 9 * x[i] - 2 * p) / (2 * dt));
             }
         }
     }
@@ -249,7 +249,7 @@ float LightColorScale(const state::Registry &r, state::Entity entity, SceneLight
             varies |= clip.Find(animation::Target<&SceneLight::UseTemperature>()) || (peak.UseTemperature && clip.Find(animation::Target<&SceneLight::Temperature>()));
             if (const auto *rgb = clip.Find(animation::Target<&SceneLight::Color>())) {
                 for (size_t i = 0; i < rgb->Times.size(); ++i) {
-                    const auto *v = rgb->Values.data() + rgb->ValueOffset(i);
+                    const auto *v = rgb->Values().data() + rgb->ValueOffset(i);
                     peak.Color = Max(peak.Color, vec3{v[0], v[1], v[2]});
                 }
             }
@@ -1285,6 +1285,8 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         asset.animations.reserve(animation_names.size());
         for (const auto &name : animation_names) asset.animations.emplace_back(fastgltf::Animation{.name = name});
         std::vector<float> times;
+        const auto &range = r.get<const TimelineRange>(state::Document);
+        const auto duration = (range.EndFrame - 1.) / range.Fps;
         const TransformExport::Write push_channel = [&](size_t animation, fastgltf::AnimationChannel target, const AnimationChannel &channel) {
             times.assign_range(channel.Times);
             const uint32_t t_acc = AddDataAccessor(std::span<const float>{times});
@@ -1300,10 +1302,10 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             uint32_t v_acc;
             if (channel.Target.Kind == ValueKind::Bool) {
                 std::vector<uint8_t> flags;
-                flags.reserve(channel.Values.size());
-                for (auto v : channel.Values) flags.push_back(v != 0.f);
+                flags.reserve(channel.Values().size());
+                for (auto v : channel.Values()) flags.push_back(v != 0.f);
                 v_acc = values(flags, fastgltf::ComponentType::UnsignedByte);
-            } else v_acc = values(channel.Values, fastgltf::ComponentType::Float);
+            } else v_acc = values(channel.Values(), fastgltf::ComponentType::Float);
             auto &anim = asset.animations[animation];
             anim.samplers.emplace_back(fastgltf::AnimationSampler{.inputAccessor = t_acc, .outputAccessor = v_acc, .interpolation = FromInterp(channel.Interp)});
             target.samplerIndex = anim.samplers.size() - 1;
@@ -1314,7 +1316,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             const auto e = nodes[i].Entity;
             if (e == state::Null || nodes[i].Placed || r.all_of<ArmatureModifier>(e)) continue;
             if (auto *s = r.try_get<const TransformStack>(e)) {
-                nodes[i].Root = transforms.Add(i, r.get<const Transform>(e), *s, r.try_get<const AnimationClips>(e), r.get<const TimelineRange>(state::Document).Fps, push_channel);
+                nodes[i].Root = transforms.Add(i, r.get<const Transform>(e), *s, r.try_get<const AnimationClips>(e), range.Fps, duration, push_channel);
             }
         }
         const auto pointer_channel = [](const gltf::PointerRow &row, size_t index, size_t element = 0) {
@@ -1343,9 +1345,9 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                     AnimationChannel out{.Target = target};
                     animation::Refine(keys, sample, [&](float t, auto v) {
                         out.Times.push_back(t);
-                        if constexpr (std::same_as<decltype(v), float>) out.Values.push_back(v);
+                        if constexpr (std::same_as<decltype(v), float>) out.Values().push_back(v);
                         else
-                            for (uint32_t i = 0; i < target.Count; ++i) out.Values.push_back(v[i]);
+                            for (uint32_t i = 0; i < target.Count; ++i) out.Values().push_back(v[i]);
                     });
                     converted.push_back(target);
                     uses_animation_pointer = true;
@@ -1377,8 +1379,9 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                     const auto negative = [&](ChannelTarget target) {
                         const auto *ch = clip.Find(target);
                         if (!ch) return false;
+                        if (ch->Curve()) return true;
                         for (size_t i = 0; i < ch->Times.size(); ++i)
-                            for (float v : std::span{ch->Values}.subspan(ch->ValueOffset(i), target.Count))
+                            for (float v : std::span{ch->Values()}.subspan(ch->ValueOffset(i), target.Count))
                                 if (v < 0) return true;
                         return false;
                     };
@@ -1391,11 +1394,14 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                         convert(light, index, outer, SpotAngle);
                     }
                 }
-                for (const auto &source : clip.Channels) {
-                    if (std::ranges::contains(converted, source.Target)) continue;
-                    if (StackChannel(source.Target) || source.Times.empty() || source.Target.Count == 0) continue;
-                    const auto *row = gltf::RowOf(source.Target, optics.Parallel);
+                for (const auto &input : clip.Channels) {
+                    if (std::ranges::contains(converted, input.Target)) continue;
+                    if (StackChannel(input.Target) || input.Times.empty() || input.Target.Count == 0) continue;
+                    const auto *row = gltf::RowOf(input.Target, optics.Parallel);
                     if (!row) continue;
+                    // In-between weights also need samples before splitting the track into layers.
+                    AnimationChannel sampled;
+                    const auto &source = input.Curve() ? (sampled = animation::LinearCurve<float>(input, duration)) : input;
                     std::optional<AnimationChannel> bone;
                     std::optional<fastgltf::AnimationChannel> target;
                     switch (row->Space) {

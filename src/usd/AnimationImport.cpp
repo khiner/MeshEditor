@@ -90,30 +90,41 @@ void SkinMeshes(state::Registry &r, const Scene &scene, std::span<const state::E
     }
 }
 
-void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity> objects, std::vector<std::pair<state::Entity, AnimationChannel>> material_channels, std::string name, bool splice) {
+void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity> objects, std::vector<std::pair<state::Entity, AnimationChannel>> resolved, std::string name, bool splice) {
     auto &animation = scene.Animation;
-    std::vector<std::pair<state::Entity, AnimationChannel>> resolved;
-    const auto add = [&](state::Entity e, ChannelTarget target, ChannelField field, std::vector<float> times, std::vector<float> values, const Transform *bone_rest) {
-        AnimationChannel out{.Target = target, .Interp = field == ChannelField::Visible ? AnimationInterpolation::Step : AnimationInterpolation::Linear, .Times = {times.begin(), times.end()}, .Values = std::move(values)};
-        if (bone_rest) ConvertBoneChannel(out, *bone_rest, true);
-        out.Rest.resize(target.Count);
-        if (target.Count == 0 || out.Values.size() != out.Times.size() * target.Count || !animation::ReadField(r, e, target, out.Rest)) return;
-        resolved.emplace_back(e, std::move(out));
-    };
-    const auto target_of = [&](state::Entity e, ChannelField field) -> ChannelTarget {
-        switch (field) {
-            case ChannelField::Translation: return animation::TransformTargets(r, e)[0];
-            case ChannelField::Rotation: return animation::TransformTargets(r, e)[1];
-            case ChannelField::Scale: return animation::TransformTargets(r, e)[2];
-            case ChannelField::Visible: return ::animation::Target<&Visibility::Visible>();
-            case ChannelField::Weights: return animation::WeightsTarget(r, e);
+    for (auto &skeleton : animation.Skeletons) {
+        const auto e = objects[skeleton.Node];
+        if (e == state::Null || skeleton.Tracks.empty()) continue;
+        if (const auto *armature = r.try_get<const ArmatureObject>(e))
+            for (auto [bone, tracks] : std::views::zip(armature->BoneEntities, skeleton.Tracks))
+                for (auto &ch : tracks) resolved.emplace_back(bone, std::move(ch));
+    }
+    for (auto &shapes : animation.BlendShapes)
+        if (shapes.Weights && objects[shapes.Node] != state::Null) resolved.emplace_back(objects[shapes.Node], std::move(*shapes.Weights));
+
+    // Graph inputs, primitive dimensions, bone deltas and weights restore their installed values.
+    std::erase_if(resolved, [&](auto &entry) {
+        auto &[e, ch] = entry;
+        if (ch.Target.Discrete()) ch.Choices().front() = animation::ReadChoice(r, e, ch.Target);
+        else if (ch.Target.WideScalar()) {
+            const auto *field = animation::FieldData(r, e, ch.Target);
+            if (!field) return true;
+            ch.WideRest = animation::WideField(ch.Target, field);
+        } else {
+            ch.Rest.resize(ch.Target.Count);
+            return !animation::ReadField(r, e, ch.Target, ch.Rest);
         }
-        return {};
-    };
+        return false;
+    });
     for (size_t i = 0; i < scene.Nodes.size(); ++i) {
         auto &node = scene.Nodes[i];
         auto e = objects[i];
-        if (e == state::Null || r.all_of<ArmatureModifier>(e)) continue;
+        if (e == state::Null) continue;
+        // Skinned geometry follows the skeleton in place of its authored transform.
+        const bool skinned = r.all_of<ArmatureModifier>(e);
+        for (auto &ch : node.Tracks)
+            if (!skinned || ch.Target.Component != state::Key<PosedLocal>()) resolved.emplace_back(e, std::move(ch));
+        if (skinned) continue;
         if (node.Local.Reset) r.emplace_or_replace<ResetTransform>(e);
         if (node.Local.Stack) r.emplace_or_replace<TransformStack>(e, std::move(*node.Local.Stack));
         if (!node.Local.Clips.empty()) {
@@ -122,45 +133,7 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
                 clips.Ensure(clip.Animation).Channels.append_range(clip.Channels | std::views::as_rvalue);
             r.patch<AnimationClips>(e);
         }
-        for (auto &ch : node.Tracks) resolved.emplace_back(e, std::move(ch));
     }
-    for (auto &channel : animation.Channels) {
-        if (const auto e = objects[channel.Owner]; e != state::Null) add(e, target_of(e, channel.Field), channel.Field, std::move(channel.Times), std::move(channel.Values), nullptr);
-    }
-    for (auto &skeleton : animation.Skeletons) {
-        const auto armature_object = objects[skeleton.Node];
-        const auto *object = armature_object == state::Null ? nullptr : r.try_get<const ArmatureObject>(armature_object);
-        if (!object) continue;
-        const auto &armature = r.get<const Armature>(object->Entity);
-        std::vector<uint32_t> bone_of_joint(skeleton.Joints.size(), NoIndex);
-        for (uint32_t i = 0; i < armature.Bones.size(); ++i) {
-            if (const auto joint = armature.Bones[i].JointNodeIndex; joint && *joint < bone_of_joint.size()) bone_of_joint[*joint] = i;
-        }
-        for (auto &channel : skeleton.Channels) {
-            const auto bone = bone_of_joint[channel.Owner];
-            if (bone == NoIndex) continue;
-            const auto e = object->BoneEntities[bone];
-            add(e, target_of(e, channel.Field), channel.Field, std::move(channel.Times), std::move(channel.Values), channel.RestRelative ? nullptr : &armature.Bones[bone].RestLocal);
-        }
-    }
-    for (auto &shapes : animation.BlendShapes) {
-        const auto object = objects[shapes.Node];
-        if (!shapes.Weights || object == state::Null) continue;
-        auto &weights = *shapes.Weights;
-        add(object, animation::WeightsTarget(r, object), weights.Field, std::move(weights.Times), std::move(weights.Values), nullptr);
-    }
-    for (auto &[material, channel] : material_channels) {
-        if (channel.Target.WideScalar()) {
-            const auto field = animation::FieldData(r, material, channel.Target);
-            if (!field) continue;
-            channel.WideRest = animation::WideField(channel.Target, field);
-        } else {
-            channel.Rest.resize(channel.Target.Count);
-            if (!animation::ReadField(r, material, channel.Target, channel.Rest)) continue;
-        }
-        resolved.emplace_back(material, std::move(channel));
-    }
-
     const auto &time = animation.Time;
     if (!resolved.empty()) {
         auto &animations = r.get_or_emplace<Animations>(state::Document);

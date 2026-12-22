@@ -106,6 +106,7 @@ struct MeshletCullOutput {
 
 struct RenderArenas;
 
+struct FramePixels;
 struct GpuBuffers {
     static constexpr uint32_t MaxSelectableObjects{1u << 20};
     // Motion-blur steps use separate dynamic view-UBO offsets in one submission.
@@ -184,6 +185,8 @@ struct GpuBuffers {
 
     struct RenderPose {
         std::shared_ptr<mtl::Buffer> Transforms, ArmatureDeform, MorphWeights, Materials, Sources, Lights, Links, Patterns;
+        std::vector<std::shared_ptr<const FramePixels>> Frames;
+        uint64_t AttributeRevision{};
         bool operator==(const RenderPose &) const = default;
 
         void ApplyTo(::SceneViewUBO &view) const {

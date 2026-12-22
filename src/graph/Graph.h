@@ -327,6 +327,8 @@ struct Op {
     std::map<std::string, mx::Type, std::less<>> Literals;
     std::map<std::string, std::string, std::less<>> Texts;
     std::map<std::string, ImageRead, std::less<>> Images;
+    // Multiple readers can use the same animated node graph input. Editing a reader gives it a local value.
+    std::map<std::string, SocketLink, std::less<>> Shared;
 };
 
 // A node's kind is its parameter component's index in this list.

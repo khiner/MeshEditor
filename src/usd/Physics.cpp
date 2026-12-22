@@ -152,22 +152,19 @@ struct Reader {
         const auto &content = Out.Nodes[node].Content;
         PhysicsCollider collider{.Node = node};
         if (const auto *shape = std::get_if<Shape>(&content)) {
-            switch (shape->Type) {
-                case ShapeType::Cube: collider.Shape = physics::Box{vec3{shape->Size}}; break;
-                case ShapeType::Sphere: collider.Shape = physics::Sphere{shape->Radius}; break;
-                case ShapeType::Capsule: collider.Shape = physics::Capsule{std::max(shape->Height, physics::MinShapeHeight), shape->TopRadius.value_or(shape->Radius), shape->Radius}; break;
-                case ShapeType::Cylinder: collider.Shape = physics::Cylinder{std::max(shape->Height, physics::MinShapeHeight), shape->TopRadius.value_or(shape->Radius), shape->Radius}; break;
-                case ShapeType::Cone: collider.Shape = physics::Cylinder{std::max(shape->Height, physics::MinShapeHeight), 0.f, shape->Radius}; break;
-                case ShapeType::Plane: {
-                    // Custom attributes preserve infinite plane extents.
-                    const auto side = [&](std::string_view name, float size) {
-                        const auto held = AuthoredValue<double>(prim, name);
-                        return held && std::isinf(*held) ? std::nullopt : std::optional{size};
-                    };
-                    collider.Shape = physics::Plane{side("mesheditor:width", shape->Width), side("mesheditor:length", shape->Length), shape->Slot.DoubleSided};
-                    break;
-                }
-            }
+            const auto &p = shape->Parameters;
+            if (auto *box = std::get_if<primitive::Cube>(&p)) collider.Shape = physics::Box{box->HalfExtents * 2.f};
+            else if (auto *sphere = std::get_if<primitive::UVSphere>(&p)) collider.Shape = physics::Sphere{sphere->Radius};
+            else if (auto *c = std::get_if<primitive::Capsule>(&p)) collider.Shape = physics::Capsule{std::max(c->Height, physics::MinShapeHeight), c->TopRadius.value_or(c->Radius), c->Radius};
+            else if (auto *c = std::get_if<primitive::Cylinder>(&p)) collider.Shape = physics::Cylinder{std::max(c->Height, physics::MinShapeHeight), c->TopRadius.value_or(c->Radius), c->Radius};
+            else if (auto *plane = std::get_if<primitive::Plane>(&p)) {
+                // Custom attributes preserve infinite plane extents.
+                const auto side = [&](std::string_view name, float half) {
+                    const auto held = AuthoredValue<double>(prim, name);
+                    return held && std::isinf(*held) ? std::nullopt : std::optional{2 * half};
+                };
+                collider.Shape = physics::Plane{side("mesheditor:width", plane->HalfExtents.x), side("mesheditor:length", plane->HalfExtents.y), shape->Slot.DoubleSided};
+            } else return {};
             const auto &o = shape->Orientation;
             if (o[0] != vec3{1, 0, 0} || o[1] != vec3{0, 1, 0} || o[2] != vec3{0, 0, 1}) collider.Rotation = Normalize(numeric::ToQuat(mat3{o[0], o[1], o[2]}));
             return std::pair{collider, VolumeOf(collider.Shape)};

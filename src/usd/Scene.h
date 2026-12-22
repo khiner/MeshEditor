@@ -4,6 +4,7 @@
 #include "gpu/Vertex.h"
 #include "mesh/MeshAttributes.h"
 #include "mesh/MeshData.h"
+#include "mesh/PrimitiveType.h"
 #include "mesh/Subdivision.h"
 #include "render/LightComponents.h"
 #include "scene/VariantSet.h"
@@ -81,21 +82,12 @@ struct SceneMesh {
 
 inline constexpr std::array ShapeTypes{"Cube", "Sphere", "Cylinder", "Cone", "Capsule", "Plane", "Cylinder_1", "Capsule_1"};
 std::optional<CustomAttribute> ShapeAttribute(const Primvar &);
-enum class ShapeType : uint8_t {
-    Cube,
-    Sphere,
-    Cylinder,
-    Cone,
-    Capsule,
-    Plane,
-};
 struct Shape {
-    ShapeType Type;
-    float Size{}, Radius{}, Height{}, Width{}, Length{}; // In meters
-    std::optional<float> TopRadius{}; // A Cylinder_1 or Capsule_1 radius at the axis's positive end, in meters
+    PrimitiveParameters Parameters;
     // Generator basis in prim space with Y along the shape axis.
     std::array<vec3, 3> Orientation{vec3{1, 0, 0}, vec3{0, 1, 0}, vec3{0, 0, 1}};
     MaterialSlot Slot;
+    std::vector<AnimationChannel> Tracks;
     std::vector<CustomAttribute> Attributes;
 };
 

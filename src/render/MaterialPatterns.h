@@ -3,7 +3,9 @@
 #include "gpu/MaterialPattern.h"
 #include "metal/Buffer.h"
 #include "metal/Program.h"
+#include "render/ImageRead.h"
 #include "render/RenderSchema.h"
+#include <map>
 
 struct GpuBuffers;
 struct PBRMaterial;
@@ -25,8 +27,9 @@ struct MaterialPatterns {
     std::unique_ptr<mtl::Buffer> Records;
     store::Hash128 Hash{};
     uint32_t Count{}, AttributeStart{InvalidOffset};
-    bool DisplacementEdited{};
+    bool DisplacementEdited{}, AnimatedNames{};
     bool HasDisplacement{}; // A second table of Count records follows the surface table.
+    std::map<ImageInput, std::vector<uint32_t>> Frames;
     std::vector<Range> Values;
     struct AnimatedBlock {
         uint32_t Material;

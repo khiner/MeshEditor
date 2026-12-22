@@ -635,6 +635,7 @@ void Apply(state::Registry &r, const Action &action) {
                 };
                 for (const auto node : nodes) {
                     if (is_removed(node)) continue;
+                    DetachChoices(r, node, is_removed);
                     if (const auto *use = r.try_get<const SubgraphNode>(node)) {
                         const auto ports = use->Ports;
                         for (const auto &port : ports) {

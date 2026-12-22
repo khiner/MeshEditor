@@ -66,10 +66,18 @@ inline double WideField(const ChannelTarget &t, const std::byte *p) {
 }
 double SampleDouble(const AnimationChannel &, std::optional<double>);
 void SampleField(const AnimationChannel &, std::optional<double> seconds, void *out);
+// Use the same storage rules for live components and parameters sampled into local copies.
+template<class C> void WithField(C &record, const ChannelTarget &target, auto visit) {
+    using Byte = std::conditional_t<std::is_const_v<C>, const std::byte, std::byte>;
+    auto *field = reinterpret_cast<Byte *>(&record) + target.Offset;
+    if constexpr (requires { WithDimension(record, field, target.Count, visit); }) WithDimension(record, field, target.Count, visit);
+    else visit(field);
+}
 template<class C> void ApplyChannel(C &record, const AnimationChannel &channel, std::optional<double> seconds = {}) {
-    if (channel.Target.Component == StoreOf<C>()) SampleField(channel, seconds, reinterpret_cast<std::byte *>(&record) + channel.Target.Offset);
+    if (channel.Target.Component == StoreOf<C>()) WithField(record, channel.Target, [&](void *out) { SampleField(channel, seconds, out); });
 }
 bool IsChannelStore(state::TypeKey);
+InputChoice ReadChoice(const state::Registry &, state::Entity, const ChannelTarget &);
 std::string FieldLabel(const state::Registry &, state::Entity, const ChannelTarget &);
 
 // Read the current value, using Transform for a missing pose, and return false for absent fields.

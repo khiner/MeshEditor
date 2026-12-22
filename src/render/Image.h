@@ -3,7 +3,7 @@
 #include "image/ImageDecode.h"
 #include "image/MimeType.h"
 #include "numeric/vec2.h"
-#include "state/Entity.h"
+#include "render/ImageRead.h"
 
 #include <map>
 #include <variant>
@@ -23,18 +23,16 @@ struct EmbeddedImageNames {
 };
 void Reset(EmbeddedImageNames &, state::Registry &);
 
+bool AutoSrgb(std::span<const std::byte>);
+bool IsSequence(std::string_view);
+std::string FrameFile(std::string_view, int64_t frame);
+std::optional<int64_t> ImageFrame(double frame, int offset, std::string_view range, std::string_view action);
 inline constexpr std::string_view UdimToken{"<UDIM>"};
 inline constexpr uint32_t UdimFirst = 1001, UdimCount = 100;
 // A tiled read shares the document's images and their texture slots.
 struct Udim {
     std::string Name, Pattern;
     std::map<uint32_t, state::Entity> Tiles;
-};
-
-struct ImageRead {
-    state::Entity ImageEntity{state::Null};
-    bool Srgb{};
-    bool operator==(const ImageRead &) const = default;
 };
 
 // Fail the document without assigning a slot if Metal's binding limit is exceeded.

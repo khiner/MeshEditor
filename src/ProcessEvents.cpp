@@ -472,46 +472,26 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         auto &pf = r.edit<PlaybackFrame>(state::Document).Value;
         const double step = frame_state.FixedFrameStep ? 1.f : frame_state.DeltaTime * range.Fps;
         pf += playback.Reverse ? -step : step;
-        if (pf > float(range.EndFrame)) pf = double(range.StartFrame);
-        else if (pf < float(range.StartFrame)) pf = double(range.EndFrame);
-        const auto new_frame = int(std::floor(pf));
-        if (new_frame != playback.CurrentFrame) r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = new_frame; });
+        // The final frame occupies a full interval, including when the refresh rate exceeds the frame rate.
+        const double period = double(range.EndFrame) - range.StartFrame + 1;
+        if (period > 0) pf -= std::floor((pf - range.StartFrame) / period) * period;
+        const double new_frame = std::min(pf, double(range.EndFrame));
+        if (new_frame != playback.CurrentFrame && (frame_state.FixedFrameStep || !WaitingForImageFrame(r.Resources.get<const TextureStore>()))) r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = new_frame; });
     }
     // Restore only poses because history supplies the other animated fields.
     const auto &playback = r.get<const TimelinePlayback>(state::Document);
     auto &pf = r.edit<PlaybackFrame>(state::Document).Value;
     if (pass == EventPass::Restore || (!rendering && !playback.Playing)) pf = double(playback.CurrentFrame);
     auto &last = r.edit<LastEvaluatedFrame>(state::Document);
-    const int evaluated_from = last.Value;
+    const double evaluated_from = last.Value;
     const auto active = r.get<const Animations>(state::Document).Active;
     const bool advance = playback.CurrentFrame != evaluated_from || last.Animation != active;
-    if (!rendering) last = {playback.CurrentFrame, active};
     // Display frames start at one and motion blur uses fractional frames.
-    const double eval_seconds = sampling ? (pf - 1.) / r.get<const TimelineRange>(state::Document).Fps : animation::FrameSeconds(r, playback.CurrentFrame);
+    const double eval_seconds = animation::FrameSeconds(r, sampling ? pf : playback.CurrentFrame);
     // Only the shading owner updates textures, environments and sampler anisotropy.
     const bool owns_shading = OwnsShading(r);
-    // Upload textures after compilation identifies the sampled channels and before geometry evaluation samples them.
-    const auto sync_textures = [&] {
-        if (!owns_shading || (pass != EventPass::Restore && render_changes.Textures.empty() && !AnyChanged(render_changes.Materials))) return;
-        std::unordered_map<state::Entity, ImageUse> reads;
-        for (const auto [e, op] : r.view<const graph::Op>().each()) {
-            if (op.Images.empty()) continue;
-            const auto *node = r.try_get<const graph::GraphNode>(e);
-            const bool alpha = !node || !r.all_of<graph::MaterialGraph>(node->Graph);
-            for (const auto &[_, read] : op.Images) reads[read.ImageEntity].Add(true, read.Srgb, alpha);
-        }
-        for (const auto [_, program] : r.view<const graph::MaterialProgram>().each())
-            for (const auto e : program.AlphaImages)
-                if (const auto it = reads.find(e); it != reads.end()) it->second.Alpha = true;
-        auto sync = SyncTextures(r, reads);
-        for (auto &failure : sync.Failures) action::Fail(r, std::move(failure));
-        for (auto &warning : sync.Warnings) action::Warn(r, std::move(warning));
-        if (!sync.Changed.empty()) {
-            NoteImageTextures(r, sync.Changed);
-            graph::NotePatternImages(r, sync.Changed);
-            request();
-        }
-    };
+    if (owns_shading && textures.Frames && last.Animation != active) textures.FrameInputsDirty = true;
+    if (!rendering) last = {playback.CurrentFrame, active};
     // Geometry evaluation reads drawn materials, including pending assignments and active variants.
     // Defer assignments for new meshes until their first evaluation creates the draw records.
     std::vector<state::Entity> uncooked_assignments;
@@ -561,7 +541,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         for (const auto [e, clips] : r.view<const AnimationClips>(state::Stored).each()) {
             const auto channels = ChannelsOf(animation::ActiveClip(r, clips));
             if (channels.empty()) continue;
-            if (r.any_of<graph::Op, graph::SubgraphNode, graph::SubgraphInterface>(e)) animation_changes.GraphInputs.push_back(e);
+            if (r.any_of<graph::GraphNode, graph::SubgraphInterface>(e)) animation_changes.GraphInputs.push_back(e);
             if (!animation_changes.SceneAnimated)
                 animation_changes.SceneAnimated = std::ranges::any_of(channels, [](const auto &ch) { return ch.Target.Component != state::Key<CameraOptics>(); });
         }
@@ -595,8 +575,39 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     armature_changes.BonePose.clear();
     // Resolve sampled attributes before geometry evaluation and refresh attribute tables for the resulting records afterward.
     // Publish instances once generated objects and animated port defaults are available.
+    if (owns_shading && pass != EventPass::Restore)
+        for (const auto e : animation_changes.Edited.Documents()) {
+            if (!r.valid(e) || !r.all_of<graph::Op>(e)) continue;
+            const auto &op = r.get<const graph::Op>(e);
+            if (op.Images.empty() && op.Texts.empty() && !graph::IndirectImage(r, e, op)) continue;
+            r.Resources.get<RenderChanges>().Textures.emplace(e);
+            graph::NotePatternImages(r, {&e, 1});
+        }
     graph::SettleMaterialGraphs(r);
-    sync_textures();
+    // Upload textures after compilation identifies readers and before geometry samples them.
+    bool refresh_images = pass == EventPass::Restore || !render_changes.Textures.empty();
+    if (owns_shading && (refresh_images || AnyChanged(render_changes.Materials))) {
+        auto sync = SyncTextures(r);
+        for (auto &failure : sync.Failures) action::Fail(r, std::move(failure));
+        for (auto &warning : sync.Warnings) action::Warn(r, std::move(warning));
+        if (!sync.Changed.empty()) {
+            refresh_images |= bool(textures.Frames);
+            NoteImageTextures(r, sync.Changed);
+            graph::NotePatternImages(r, sync.Changed);
+            request();
+        }
+    }
+    if (const float requested = ClampMaxAnisotropy(ToMaxAnisotropy(r.get<const AnisotropicFilter>(state::Document).Value));
+        owns_shading && requested != r.Resources.get<const ActiveSamplerAnisotropy>().Value) {
+        r.Resources.get<ActiveSamplerAnisotropy>().Value = requested;
+        BuildSamplers(ctx, slots, textures, requested);
+        refresh_images = true;
+        request();
+    }
+    if (owns_shading && SyncImageFrames(r, sampling ? pf : playback.CurrentFrame, refresh_images, playback.Playing && !rendering)) {
+        graph::UpdateFrameImages(r);
+        redraw();
+    }
     SettleGeometryGraphs(r, pass);
     graph::SettleMaterialGraphs(r);
     if (owns_shading) state::ForEachMarked(r.view<const Material>(), render_changes.Materials, [&](state::Entity material) { graph::UpdateSurfaceModes(r, material); });
@@ -1016,12 +1027,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         scene_state.OverlayJobsDirty = true;
         request();
     }
-    if (const float requested = ClampMaxAnisotropy(ToMaxAnisotropy(r.get<const AnisotropicFilter>(state::Document).Value));
-        owns_shading && requested != r.Resources.get<const ActiveSamplerAnisotropy>().Value) {
-        r.Resources.get<ActiveSamplerAnisotropy>().Value = requested;
-        BuildSamplers(ctx, slots, textures, requested);
-        request();
-    }
     const bool mode_changed = !viewport_changes.InteractionMode.empty();
     if (mode_changed) {
         for (const auto [_, geometry, __] : r.view<const ObjectGeometry, const ArmatureModifier>().each()) r.emplace_or_replace<MeshLayoutDirty>(geometry.Entity);
@@ -1422,7 +1427,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     auto &animation = r.Resources.emplace<AnimationChanges>();
     animation.Edited.bind(r).on<AnimationClips>(On::Create | On::Update).on<Animations>(On::Update);
     // Managed sets forget destroyed owners. Invalidate the active channel list even when the whole node goes away.
-    r.on_destroy<AnimationClips, [](state::Registry &r, state::Entity) { r.Resources.get<AnimationChanges>().Edited.emplace(state::Document); }>();
+    r.on_destroy<AnimationClips, [](state::Registry &r, state::Entity e) { r.Resources.get<AnimationChanges>().Edited.emplace(e); }>();
     animation.KeyframeSources.bind(r).on<TimelineRange>(On::Create | On::Update).on<MeshMaterialSlotSelection>(On::Create | On::Update | On::Destroy).on<graph::MaterialProgram>(On::Create | On::Update | On::Destroy);
     // Nodes tracks item titles and references and graph labels.
     // Pages tracks page membership and subgraph use counts.

@@ -13,7 +13,6 @@
 #include "render/MaterialTextureSchema.h"
 #include "render/SurfaceFields.h"
 #include "state/Registry.h"
-#include "usd/Animation.h"
 #include "usd/Kept.h"
 #include "usd/Package.h"
 
@@ -25,11 +24,12 @@ struct SampledInput {
     std::vector<double> Times; // Time codes
     mx::Type Type;
     std::string ColorSpace;
-    bool NoDefault, Resampled;
+    bool Spline;
     bool OpacityMode;
     std::span<const uint32_t> Fallback;
     uint32_t Uses{}, Constant{NoNode};
     std::vector<ChannelTarget> UvChannels;
+    SocketLink Choice;
 };
 struct ShadeNetwork {
     std::string Name;
@@ -126,8 +126,8 @@ std::optional<Words> WordsOf(const usd::Value &value, mx::Type type) {
 // Treat values other than sRGB and raw as auto.
 std::string ColorSpaceOf(usd::Prim shader, bool usd_texture, usd::Attribute attribute) {
     if (const auto space = usd::ColorSpaceOf(attribute); !space.empty()) return mx::SpaceName(space);
-    if (!usd_texture) return "";
     const auto source = usd::AttributeOf(shader, "inputs:sourceColorSpace");
+    if (!usd_texture && !source) return "";
     const auto token = source ? usd::Get<usd::Token>(*source) : std::nullopt;
     if (token && token->Text == "sRGB") return std::string{mx::SrgbTexture};
     return token && token->Text == "raw" ? "raw" : "auto";
@@ -140,7 +140,7 @@ bool Exists(const std::string &path) {
 
 } // namespace
 
-std::vector<TileFile> UdimTiles(std::string_view file) {
+std::vector<TileFile> UdimTiles(std::string_view file, TileDirectories *directories) {
     std::vector<TileFile> tiles;
     const auto at = file.find(UdimToken);
     if (at == std::string_view::npos) return {};
@@ -150,15 +150,25 @@ std::vector<TileFile> UdimTiles(std::string_view file) {
     if (const auto name = path.filename().string(); !file.ends_with(']') && path.is_absolute() && name.contains(UdimToken)) {
         const auto name_at = name.find(UdimToken);
         const auto prefix = std::string_view{name}.substr(0, name_at), suffix = std::string_view{name}.substr(name_at + UdimToken.size());
-        std::error_code error;
-        for (const auto &entry : std::filesystem::directory_iterator{path.parent_path(), error}) {
-            const auto entry_name = entry.path().filename().string();
-            if (entry_name.size() != prefix.size() + 4u + suffix.size() || !entry_name.starts_with(prefix) || !entry_name.ends_with(suffix)) continue;
+        const auto dir = path.parent_path();
+        const auto match = [&](std::string_view entry_name) {
+            if (entry_name.size() != prefix.size() + 4u + suffix.size() || !entry_name.starts_with(prefix) || !entry_name.ends_with(suffix)) return;
             uint32_t tile{0};
-            const auto digits = std::string_view{entry_name}.substr(prefix.size(), 4u);
-            if (std::from_chars(digits.data(), digits.data() + digits.size(), tile).ptr != digits.data() + digits.size() || tile < UdimFirst || tile >= UdimFirst + UdimCount) continue;
-            tiles.emplace_back(tile, entry.path().string());
-        }
+            const auto digits = entry_name.substr(prefix.size(), 4u);
+            if (std::from_chars(digits.data(), digits.data() + digits.size(), tile).ptr != digits.data() + digits.size() || tile < UdimFirst || tile >= UdimFirst + UdimCount) return;
+            tiles.emplace_back(tile, (dir / entry_name).string());
+        };
+        std::error_code error;
+        if (directories) {
+            auto [it, fresh] = directories->try_emplace(dir);
+            auto &names = it->second;
+            if (fresh) {
+                for (const auto &entry : std::filesystem::directory_iterator{dir, error}) names.push_back(entry.path().filename().string());
+                std::ranges::sort(names);
+            }
+            for (auto i = std::ranges::lower_bound(names, prefix); i != names.end() && i->starts_with(prefix); ++i) match(*i);
+        } else
+            for (const auto &entry : std::filesystem::directory_iterator{dir, error}) match(entry.path().filename().string());
         std::ranges::sort(tiles, {}, &TileFile::Number);
         return tiles;
     }
@@ -170,10 +180,10 @@ std::vector<TileFile> UdimTiles(std::string_view file) {
 
 namespace {
 // Anchor relative UDIM names to the authoring layer when asset resolution fails.
-std::string FileOf(usd::Attribute attribute, const usd::Value &value) {
+std::string FileOf(usd::Attribute attribute, const usd::Value &value, usd::Time time = {}) {
     if (!value.Resolved.empty() && !value.Resolved.front().empty()) return value.Resolved.front();
-    if (const auto &text = value.Texts.front(); text.contains(UdimToken) && !std::filesystem::path{text}.is_absolute()) {
-        if (auto anchored = usd::AnchoredAssetPath(attribute)) return std::move(*anchored);
+    if (const auto &text = value.Texts.front(); !text.empty() && !std::filesystem::path{text}.is_absolute()) {
+        if (auto anchored = usd::AnchoredAssetPath(attribute, time)) return std::move(*anchored);
     }
     return value.Texts.front();
 }
@@ -198,6 +208,7 @@ std::optional<Words> InputWords(const usd::Value &value, mx::Type type, bool opa
 }
 
 mx::TypedInput ShaderInput(const mx::Declaration &d, uint32_t port) {
+    if (port == d.Inputs.size() && d.Node == "UsdUVTexture") return {"sourceColorSpace", mx::Type::String};
     return port < d.Inputs.size() ? mx::TypedInput{d.Inputs[port].Name, d.Inputs[port].Type} : mx::ExtensionInputs(d.Node)[port - d.Inputs.size()];
 }
 
@@ -233,11 +244,18 @@ struct NetworkReader {
         std::vector<mx::GraphInput> inputs, extension_inputs;
         // Read MeshEditor extension inputs from attributes with matching names.
         const auto extensions = mx::ExtensionInputs(d.Node);
-        for (uint32_t p = 0; p < d.Inputs.size() + extensions.size(); ++p) {
+        for (uint32_t p = 0; p < d.Inputs.size() + extensions.size() + (d.Node == "UsdUVTexture"); ++p) {
             const bool extension = p >= d.Inputs.size();
             const auto port = ShaderInput(d, p);
             if (terminal == mx::Type::SurfaceShader && d.Node == "UsdPreviewSurface" && port.Name == "displacement") continue;
-            const auto name = extension ? std::format("{}{}", usd::MeshEditorNamespace, port.Name) : std::format("inputs:{}", port.Name);
+            // MaterialX carries a fixed encoding on the filename. USD can independently key the decoding mode.
+            const bool encoding = extension && d.Node == "UsdUVTexture";
+            if (encoding) {
+                const auto file = usd::SourceOf(shader, "inputs:file");
+                if (auto *src = std::get_if<usd::Property>(&file))
+                    if (auto a = usd::AttributeOf(src->Owner, src->Name); a && !usd::ColorSpaceOf(*a).empty()) continue;
+            }
+            const auto name = extension && !encoding ? std::format("{}{}", usd::MeshEditorNamespace, port.Name) : std::format("inputs:{}", port.Name);
             const auto source = usd::SourceOf(shader, name);
             std::optional<mx::Source> read;
             std::string color_space;
@@ -255,51 +273,54 @@ struct NetworkReader {
             } else if (const auto *property = std::get_if<usd::Property>(&source)) {
                 const auto attribute = usd::AttributeOf(property->Owner, property->Name);
                 const auto value = usd::GetValue(*attribute);
-                if (port.Type == mx::Type::Filename && value) {
-                    if (!value->Texts.empty()) {
+                const bool mode = port.Name == "opacityMode" && id->Text == "UsdPreviewSurface";
+                std::string space;
+                if (port.Type == mx::Type::Filename) {
+                    if (value && !value->Texts.empty()) {
                         auto file = FileOf(*attribute, *value);
                         Net.Images.try_emplace(file, usd::HeldImageOf(shader));
                         read = mx::Value{std::move(file)};
                     }
                     color_space = ColorSpaceOf(shader, usd_texture, *attribute);
                     if (color_space.empty() && std::ranges::any_of(d.Outputs, [](const mx::Port &output) { return output.Type == mx::Type::Color3 || output.Type == mx::Type::Color4; })) color_space = DocumentColorSpace;
-                } else if (port.Type == mx::Type::String && value) {
-                    if (!value->Texts.empty()) read = mx::Value{value->Texts.front()};
+                } else if (port.Type == mx::Type::String) {
+                    if (value && !value->Texts.empty()) read = mx::Value{value->Texts.front()};
                 } else if (mx::Words(port.Type)) {
-                    std::string space;
                     if (port.Type == mx::Type::Color3 || port.Type == mx::Type::Color4) {
                         const auto source = usd::ColorSpaceOf(*attribute);
                         space = source.empty() ? std::string{DocumentColorSpace} : mx::SpaceName(source);
                     }
-                    const bool mode = port.Name == "opacityMode" && id->Text == "UsdPreviewSurface";
                     if (value)
                         if (auto words = InputWords(*value, port.Type, mode, space, Net)) read = mx::Value{std::move(*words)};
-                    bool resampled = false;
-                    if (auto times = usd::SampleTimes(std::array{attribute}, Net.Time, resampled); !times.empty()) {
-                        const auto path = std::format("{}.{}", usd::Path(property->Owner), property->Name);
-                        Net.SampledPorts.emplace(std::pair{index, p}, path);
-                        const auto *fallback = extension ? nullptr : std::get_if<Words>(&d.Inputs[p].Default);
-                        const auto defaults = fallback ? std::span<const uint32_t>{*fallback} : std::span<const uint32_t>{};
-                        auto [it, inserted] = Net.Sampled.try_emplace(path, *attribute, std::move(times), port.Type, std::move(space), !value, resampled, mode, defaults);
-                        ++it->second.Uses;
-                        if (!read) read = mx::Value{defaults.empty() ? Words(mx::Words(port.Type)) : *fallback};
+                } else continue;
+                const bool spline = usd::HasSpline(*attribute);
+                if (auto times = usd::TimeSamples(*attribute); spline || !times.empty()) {
+                    const auto path = std::format("{}.{}", usd::Path(property->Owner), property->Name);
+                    Net.SampledPorts.emplace(std::pair{index, p}, path);
+                    const auto *fallback = extension ? nullptr : std::get_if<Words>(&d.Inputs[p].Default);
+                    const auto defaults = fallback ? std::span<const uint32_t>{*fallback} : std::span<const uint32_t>{};
+                    auto it = Net.Sampled.try_emplace(path, *attribute, std::move(times), port.Type, port.Type == mx::Type::Filename ? color_space : std::move(space), spline, mode, defaults).first;
+                    ++it->second.Uses;
+                    if (!read) {
+                        if (!mx::Words(port.Type)) read = extension ? mx::Value{std::string{}} : d.Inputs[p].Default;
+                        else read = mx::Value{defaults.empty() ? Words(mx::Words(port.Type)) : *fallback};
                     }
                 }
             }
             if (usd_texture && (port.Name == "wrapS" || port.Name == "wrapT")) {
                 const auto *text = read ? std::get_if<std::string>(&std::get<mx::Value>(*read)) : nullptr;
                 const std::string wrap = text ? *text : "useMetadata";
-                read = mx::Value{wrap == "repeat" ? "periodic" : wrap == "black" || wrap == "useMetadata" ? "constant" :
-                                                                                                            wrap};
+                read = mx::Value{std::string{ops::AddressMode(wrap)}};
             }
             // UsdShade defaults to zero coordinates and MaterialX to UV set zero.
             if (usd_texture && port.Name == "st" && !read) read = mx::Value{Words{0u, 0u}};
+            if (encoding && !Net.SampledPorts.contains({index, p})) continue;
             if (read && extension) extension_inputs.push_back({uint32_t(p - d.Inputs.size()), std::move(*read), std::move(color_space)});
             else if (read) inputs.push_back({p, std::move(*read), std::move(color_space)});
         }
         // MaterialX uses the same default for missing files and borders.
         // Use a transparent black border for resolved UsdUVTexture files and the fallback for missing files.
-        if (usd_texture && !Net.SampledPorts.contains({index, uint32_t(mx::PortOf(d, "fallback"))})) {
+        if (usd_texture && !Net.Animated(index)) {
             const auto file = std::ranges::find(inputs, mx::PortOf(d, "file"), &mx::GraphInput::Input);
             const auto *value = file == inputs.end() ? nullptr : std::get_if<mx::Value>(&file->Source);
             const auto *path = value ? std::get_if<std::string>(value) : nullptr;
@@ -553,7 +574,7 @@ struct Analysis {
             const auto *text = std::get_if<Text>(&file);
             const auto *value = std::get_if<Number>(&fallback);
             if (!text || !value) return Unknown{};
-            if (text->V.contains(UdimToken)) return Unknown{};
+            if (text->V.contains(UdimToken) || IsSequence(text->V)) return Unknown{};
             if (text->V.empty()) return *value;
             if (!Exists(text->V)) {
                 MissingFiles.insert(text->V);
@@ -566,6 +587,7 @@ struct Analysis {
                 const auto mode = Get<Text>(in(name));
                 return mode ? mode->V : std::string{};
             };
+            if (!address("layer").empty() || address("filtertype") == "cubic") return Unknown{};
             ImageSample sample{text->V, text->ColorSpace, at ? *at : Coordinates{transform->Set}, address("uaddressmode"), address("vaddressmode"), address("filtertype"), value->V};
             sample.Transform = transform;
             for (const auto &extension : node.Extensions) {
@@ -864,25 +886,22 @@ struct Analysis {
 };
 
 std::optional<TextureInfo> TextureOf(const ImageSample &sample, uint32_t texcoord, uint32_t slot, std::span<const uint32_t> channels, bool srgb) {
-    const auto wrap = [&](std::string_view mode) -> std::optional<TextureWrap> {
-        if (mode.empty() || mode == "periodic") return TextureWrap::Repeat;
-        if (mode == "clamp") return TextureWrap::ClampToEdge;
-        if (mode == "mirror") return TextureWrap::MirroredRepeat;
-        // Constant wrapping matches a transparent black border only for a zero default.
-        if (mode == "constant" && std::ranges::all_of(channels, [&](uint32_t c) { return c >= sample.Default.size() || sample.Default[c] == 0.f; })) return TextureWrap::ClampToBlack;
-        return {};
-    };
-    const auto s = wrap(sample.AddressU), t = wrap(sample.AddressV);
-    if (!s || !t || (sample.Filter != "" && sample.Filter != "linear" && sample.Filter != "closest")) return {};
+    for (auto mode : {std::string_view{sample.AddressU}, std::string_view{sample.AddressV}})
+        if (!mode.empty() && !std::ranges::contains(ops::AddressModes, mode)) return {};
+    if (!sample.Filter.empty() && sample.Filter != "linear" && sample.Filter != "closest") return {};
+    auto sampling = ops::ImageSampling(sample.AddressU, sample.AddressV, sample.Filter, srgb);
+    // Constant wrapping matches a transparent black border only for a zero default.
+    if (sampling.WrapS == TextureWrap::ClampToBlack || sampling.WrapT == TextureWrap::ClampToBlack)
+        for (uint32_t c : channels)
+            if (c < sample.Default.size() && sample.Default[c] != 0.f) return {};
     // Prefer filter extensions over filtertype.
-    auto [mag, min, mip] = ops::FiltertypeFilters(sample.Filter);
     const auto named = [&](auto names, std::string_view name, auto &filter) {
         if (const auto found = std::ranges::find(names, name); found != names.end()) filter = std::remove_cvref_t<decltype(filter)>(found - names.begin());
     };
-    named(ops::TextureFilterNames, sample.Filters[0], mag);
-    named(ops::TextureFilterNames, sample.Filters[1], min);
-    named(ops::MipFilterNames, sample.Filters[2], mip);
-    TextureInfo info{.Slot = slot, .TexCoord = uint16_t(texcoord), .Sampling = PackSampling({*s, *t, mag, min, mip, srgb})};
+    named(ops::TextureFilterNames, sample.Filters[0], sampling.MagFilter);
+    named(ops::TextureFilterNames, sample.Filters[1], sampling.MinFilter);
+    named(ops::MipFilterNames, sample.Filters[2], sampling.Mip);
+    TextureInfo info{.Slot = slot, .TexCoord = uint16_t(texcoord), .Sampling = PackSampling(sampling)};
     // Flip V before and after scale, rotation and translation.
     if (!sample.Transform && sample.At.M == std::array<float, 6>{1, 0, 0, 0, 1, 0}) return info;
     const auto transform = sample.Transform ? std::optional{sample.Transform->Value} : ops::UvTransformOf(sample.At.M);
@@ -891,24 +910,6 @@ std::optional<TextureInfo> TextureOf(const ImageSample &sample, uint32_t texcoor
     info.UvScale = transform->Scale;
     info.UvRotation = transform->Rotation;
     return info;
-}
-
-// Decode untagged 8-bit RGB and RGBA images from sRGB.
-bool AutoSrgb(std::span<const std::byte> bytes) {
-    const auto *u8 = reinterpret_cast<const uint8_t *>(bytes.data());
-    switch (SniffMimeType(bytes)) {
-        case MimeType::PNG: return bytes.size() > 25 && u8[24] == 8u && (u8[25] == 2u || u8[25] == 3u || u8[25] == 6u);
-        case MimeType::JPEG:
-            for (size_t i = 2; i + 9 < bytes.size();) {
-                if (u8[i] != 0xFF) return false;
-                const auto marker = u8[i + 1];
-                if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) return u8[i + 4] == 8u && (u8[i + 9] == 3u || u8[i + 9] == 4u);
-                i += 2u + (size_t(u8[i + 2]) << 8u | u8[i + 3]);
-            }
-            return false;
-        case MimeType::WEBP: return true;
-        default: return false;
-    }
 }
 
 ImageHead HeadOf(const std::string &path) {
@@ -923,6 +924,7 @@ bool Linear(std::string_view space) { return space.empty() || space == "lin_rec7
 bool Floating(const ImageHead &head) { return head.Type == MimeType::EXR || head.Type == MimeType::HDR; }
 
 void ReadHeads(ImportedImage &image, const std::string &file) {
+    if (file.empty() || IsSequence(file)) return;
     if (!file.contains(UdimToken)) {
         image.Head = HeadOf(file);
         return;
@@ -959,16 +961,33 @@ state::Entity ReadTiles(state::Registry &r, const std::string &file, const std::
 }
 } // namespace
 
-std::expected<state::Entity, std::string> LinkUdim(state::Registry &r, const std::filesystem::path &path, state::Entity set) {
-    auto name = path.filename().string();
+static bool SubstituteNumber(std::string &name, bool tile) {
     for (auto end = name.size(); end;) {
         const auto pos = name.find_last_of("0123456789", end - 1);
         if (pos == std::string::npos) break;
         end = name.find_last_not_of("0123456789", pos) + 1;
-        if (pos + 1 - end != 4) continue;
+        const auto width = pos + 1 - end;
+        if (!tile) {
+            name.replace(end, width, width == 1 ? "{frame}" : std::format("{{0{}frame}}", width));
+            return true;
+        }
+        if (width != 4) continue;
         const auto number = std::stoul(name.substr(end, 4));
         if (number < UdimFirst || number >= UdimFirst + UdimCount) continue;
         name.replace(end, 4, UdimToken);
+        return true;
+    }
+    return false;
+}
+std::expected<std::filesystem::path, std::string> SequencePattern(const std::filesystem::path &path, bool tiled) {
+    auto name = path.stem().string();
+    if (tiled && !name.contains(UdimToken) && !SubstituteNumber(name, true)) return std::unexpected{"Choose a frame with a UDIM number from 1001 to 1100"};
+    if (!IsSequence(name) && !SubstituteNumber(name, false)) return std::unexpected{"Choose a numbered image sequence"};
+    return path.parent_path() / (name + path.extension().string());
+}
+std::expected<state::Entity, std::string> LinkUdim(state::Registry &r, const std::filesystem::path &path, state::Entity set) {
+    auto name = path.filename().string();
+    if (SubstituteNumber(name, true)) {
         const auto file = project::ResolveAsset(r, path.parent_path() / name).string();
         ImportedImage image;
         ReadHeads(image, file);
@@ -984,7 +1003,7 @@ const ImportedImage &ImportImage(state::Registry &r, MaterialImport &context, co
     if (image.Image != state::Null) return image;
     if (fresh) ReadHeads(image, file);
     const auto name = held.Name.value_or(Filename(file));
-    if (file.contains(UdimToken)) image.Image = ReadTiles(r, file, name, std::exchange(image.Tiles, {}), held.Embedded);
+    if (file.contains(UdimToken) && !IsSequence(file)) image.Image = ReadTiles(r, file, name, std::exchange(image.Tiles, {}), held.Embedded);
     else image.Image = ReadImage(r, file, image.Head.Type, name, held.Embedded, false);
     return image;
 }
@@ -1103,19 +1122,31 @@ struct Builder {
         const auto held = Net.Images.find(file);
         return ImportImage(R, Context, file, held == Net.Images.end() ? usd::HeldImage{} : held->second);
     }
-    bool Srgb(const ImageSample &sample) {
-        const auto &head = ImageOf(sample.File).Head;
-        return !Floating(head) && (sample.ColorSpace == "auto" ? head.AutoSrgb : sample.ColorSpace == mx::SrgbTexture);
+    ImageRead ReadImage(const std::string &file, std::string_view space) {
+        const auto &image = ImageOf(file);
+        const bool srgb = !Floating(image.Head) && (space == "auto" ? image.Head.AutoSrgb : space == mx::SrgbTexture);
+        return {image.Image, srgb, IsSequence(file) && space == "auto"};
+    }
+    // Sparse file keys can reference thousands of assets. Only an active member needs pixels.
+    ImageRead FileKey(const std::string &file, std::string_view space) {
+        if (file.empty()) return {};
+        if (Context.Images.contains(file)) return ReadImage(file, space);
+        auto [it, fresh] = Context.Keyed.try_emplace(file);
+        if (fresh) {
+            it->second = R.create();
+            R.emplace<::Image>(it->second, project::AssetReference(R, file).string(), MimeType::None, Filename(file), InvalidSlot);
+        }
+        return {it->second, space == mx::SrgbTexture, space == "auto"};
     }
     PBRMaterial RecordValue{.DoubleSided = 1u};
     // Require an exact factor and zero bias for direct texture reads.
     std::optional<TextureInfo> Read(const Texels &texels, const TextureInfo &destination) {
         const auto &sample = A.Samples[texels.Sample];
-        const bool linear = Linear(sample.ColorSpace), srgb = !linear && Srgb(sample);
-        if (!linear && !srgb && sample.ColorSpace != "auto") return {};
         const auto set = SetIndex(sample.At.Set);
         if (!set) return {};
-        const auto texture = TextureOf(sample, *set, R.get<const ::Image>(ImageOf(sample.File).Image).Slot, std::span{texels.Channel}.first(texels.Count), srgb);
+        const auto read = ReadImage(sample.File, sample.ColorSpace);
+        if (!read.Srgb && !Linear(sample.ColorSpace) && sample.ColorSpace != "auto") return {};
+        const auto texture = TextureOf(sample, *set, R.get<const ::Image>(read.ImageEntity).Slot, std::span{texels.Channel}.first(texels.Count), read.Srgb);
         if (texture && sample.Transform) {
             const auto targets = animation::TextureTransformTargets(RecordValue, destination);
             for (const auto &[path, target] : std::views::zip(sample.Transform->SampledPaths, targets)) {
@@ -1363,7 +1394,7 @@ struct Builder {
                     const auto &d = Lib.Declarations[node.Declaration];
                     const auto vector_color = [](mx::Type a, mx::Type b) { return (a == mx::Type::Vector3 && b == mx::Type::Color3) || (a == mx::Type::Vector4 && b == mx::Type::Color4); };
                     if (d.Node == "convert" && (scope != Network || !Net.SampledPorts.contains({output.Node, 0})) && node.Inputs.size() == 1u && (vector_color(d.Inputs[0].Type, d.Outputs[0].Type) || vector_color(d.Outputs[0].Type, d.Inputs[0].Type))) return Emit(scope, node.Inputs[0].Source, d.Inputs[0].Type);
-                    const bool inline_graph = A.InlinesGraph(scope, output.Node) && !OpSelects(node.Declaration) && !(scope == Network && Net.ShaderMetadata.contains(output.Node));
+                    const bool inline_graph = A.InlinesGraph(scope, output.Node) && (Lib.Declarations[node.Declaration].Node == "UsdUVTexture" || !OpSelects(node.Declaration)) && !(scope == Network && (Net.ShaderMetadata.contains(output.Node) || Net.Animated(output.Node)));
                     if ((scope == Network && Net.Inlined[output.Node]) || inline_graph) {
                         const auto inner = A.InnerScope(scope, output.Node);
                         return Emit(inner, A.Scopes[inner].Graph->Outputs[output.Output], type);
@@ -1423,12 +1454,8 @@ struct Builder {
                         return;
                     }
                     if (text.V.empty()) return;
-                    if (!text.V.contains(UdimToken) && !Exists(text.V)) {
-                        A.MissingFiles.insert(text.V);
-                        return;
-                    }
-                    ImageSample sample{.File = text.V, .ColorSpace = text.ColorSpace};
-                    const ImageRead read{ImageOf(text.V).Image, Srgb(sample)};
+                    if (!text.V.contains(UdimToken) && !IsSequence(text.V) && !Exists(text.V)) A.MissingFiles.insert(text.V);
+                    const auto read = ReadImage(text.V, text.ColorSpace);
                     if (const auto *set = R.try_get<const Udim>(read.ImageEntity); set && set->Tiles.empty()) A.MissingFiles.insert(text.V);
                     R.patch<Op>(op, [&](Op &edited) { edited.Images.insert_or_assign(port.Name, read); });
                 },
@@ -1527,6 +1554,10 @@ struct Builder {
                 found = Ops.emplace(std::pair{scope, node_index}, NodeOps{state::Null, Transform2d(d, inputs)}).first;
             } else {
                 const auto op = DeclaredOp(node.Declaration, inputs);
+                if (d.Node == "UsdUVTexture" && !node.Extensions.empty()) {
+                    if (auto *v = std::get_if<mx::Value>(&node.Extensions.front().Source))
+                        R.patch<Op>(op, [&](Op &edited) { edited.Texts["sourceColorSpace"] = std::get<std::string>(*v); });
+                }
                 found = Ops.emplace(std::pair{scope, node_index}, NodeOps{op, image ? std::optional{ToWorkingSpace({{op, OutputSocket(d, 0u)}, d.Outputs[0].Type}, *file)} : std::nullopt}).first;
             }
             if (scope == Network) {
@@ -1905,6 +1936,7 @@ void BindSources(Builder &b) {
         const auto [index, port] = key;
         const auto &d = b.Lib.Declarations[net.Nodes[index].Declaration];
         const auto name = ShaderInput(d, port).Name;
+        if (!mx::Words(input.Type)) return false;
         const bool adapted = d.Node == "standard_surface" || SpecTransform(d) || d.Node == "normalmap" ||
             (index == net.Surface && (name == "tangent" || name == "geometry_tangent" || name == "geometry_coat_tangent")) ||
             (d.Node == "surface_unlit" && (name == "emission" || name == "emission_color")) ||
@@ -1933,40 +1965,74 @@ void BindSources(Builder &b) {
 
 auto KeyInputs(Builder &b) {
     std::vector<std::pair<state::Entity, AnimationChannel>> channels;
-    const auto &net = b.Net;
+    auto &net = b.Net;
     for (const auto &[key, path] : net.SampledPorts) {
         const auto [index, port] = key;
         const auto &d = b.Lib.Declarations[net.Nodes[index].Declaration];
         const auto name = ShaderInput(d, port).Name;
-        const auto &input = net.Sampled.at(path);
-        if (input.Resampled) b.Problems.push_back(std::format("sampled the spline on '{}' at the display rate", path));
+        auto &input = net.Sampled.at(path);
+
         const auto before = channels.size();
         const auto bind = [&](state::Entity owner, ChannelTarget target, unsigned start = 0, float scale = 1.f, bool invert = false) {
-            AnimationChannel channel{.Target = target, .NoDefault = input.NoDefault};
-            if (input.Type == mx::Type::Boolean || input.Type == mx::Type::Integer) channel.Interp = AnimationInterpolation::Step;
+            if (target.Discrete() && input.Uses > 1) {
+                const SocketLink socket{owner, uint16_t(target.Offset)};
+                if (input.Choice.FromNode != state::Null) {
+                    if (input.Choice != socket) b.R.patch<Op>(owner, [&](Op &op) {
+                        op.Shared.emplace(name, input.Choice);
+                        if (input.Type == mx::Type::String) op.Texts.try_emplace(std::string{name});
+                    });
+                    return;
+                }
+                input.Choice = socket;
+            }
+            AnimationChannel channel{.Target = target, .Default = usd::DefaultOf(input.Attribute)};
+            if (target.Discrete() || input.Type == mx::Type::Boolean || input.Type == mx::Type::Integer) channel.Interp = AnimationInterpolation::Step;
+            if (target.Count == 1 && !target.Held() && start < input.Fallback.size()) channel.CurveFallback = std::bit_cast<float>(input.Fallback[start]) * scale;
+            if (input.Spline) {
+                channel.SetCurve(usd::ReadCurve(input.Attribute, net.Time.Start, net.Time.TimeCodesPerSecond, scale));
+                if (channel.Curve()) channels.emplace_back(owner, std::move(channel));
+                return;
+            }
             channel.Times.reserve(input.Times.size());
-            if (target.WideScalar()) channel.Wide.reserve(input.Times.size());
-            else channel.Values.reserve(input.Times.size() * target.Count);
+            if (target.Discrete()) {
+                channel.Token = usd::TypeName(input.Attribute) == "token";
+                channel.Keys.emplace<std::vector<InputChoice>>().reserve(1 + input.Times.size());
+                channel.Choices().emplace_back();
+            } else if (target.WideScalar()) channel.Keys.emplace<std::vector<double>>().reserve(input.Times.size());
+            else channel.Values().reserve(input.Times.size() * target.Count);
             for (const double t : input.Times) {
+                channel.Times.push_back(net.Time.Seconds(t));
                 const auto value = usd::GetValue(input.Attribute, t);
+                if (target.Discrete()) {
+                    const bool missing = !value || value->Texts.empty();
+                    if (missing) channel.Blocks.push_back(channel.Times.size() - 1);
+                    if (input.Type == mx::Type::Filename) {
+                        auto file = missing ? std::string{} : FileOf(input.Attribute, *value, t);
+                        channel.Choices().emplace_back(b.FileKey(file, input.ColorSpace));
+                    } else {
+                        std::string text = missing ? (name == "sourceColorSpace" ? "auto" : std::get<std::string>(d.Inputs[port].Default)) : value->Texts.front();
+                        if (d.Node == "UsdUVTexture" && (name == "wrapS" || name == "wrapT")) text = ops::AddressMode(text);
+                        channel.Choices().emplace_back(std::move(text));
+                    }
+                    continue;
+                }
                 const auto words = value ? InputWords(*value, input.Type, input.OpacityMode, input.ColorSpace, b.Net) : std::nullopt;
                 if (words && words->size() < start + target.Count) return;
-                if (!words) channel.Blocks.push_back(channel.Times.size());
-                channel.Times.push_back(net.Time.Seconds(t));
+                if (!words) channel.Blocks.push_back(channel.Times.size() - 1);
                 for (uint32_t c = start; c < start + target.Count; ++c) {
-                    const auto w = words ? (*words)[c] : c < input.Fallback.size() ? input.Fallback[c] :
-                                                                                     0u;
-                    if (target.Kind == ValueKind::Integer) channel.Wide.push_back(int32_t(w));
-                    else if (invert) channel.Values.push_back(float(!w));
-                    else if (target.Held()) channel.Values.push_back(float(w));
-                    else channel.Values.push_back(std::bit_cast<float>(w) * scale);
+                    const auto w = words ? (*words)[c] : (c < input.Fallback.size() ? input.Fallback[c] : 0u);
+                    if (target.Kind == ValueKind::Integer) channel.Wide()->push_back(int32_t(w));
+                    else if (invert) channel.Values().push_back(float(!w));
+                    else if (target.Held()) channel.Values().push_back(float(w));
+                    else channel.Values().push_back(std::bit_cast<float>(w) * scale);
                 }
             }
             channels.emplace_back(owner, std::move(channel));
         };
         if (const auto it = b.Ops.find({Network, index}); it != b.Ops.end() && it->second.Op != state::Null) {
             const auto *def = DefinitionOf(d.Node);
-            if (const auto socket = InputSocket(*def, name)) bind(it->second.Op, InputTarget(*socket, input.Type));
+            if (const auto socket = ChoiceSocket(*def, name)) bind(it->second.Op, InputTarget(*socket, input.Type));
+            if (!mx::Words(input.Type)) continue;
         }
         for (const auto &target : input.UvChannels) bind(b.Material, target);
         if (net.Displacement == index && name == "displacement") {

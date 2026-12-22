@@ -1151,8 +1151,8 @@ state::Entity AnimatedAssembly(GraphFixture &f) {
     const auto light = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
     for (const auto child : {operand, f.Object(result), light}) f.Do(action::object::SetParent{child, root});
     f.R.patch<Animations>(state::Document, [](auto &a) { a.Names = {"Animation"}; a.Active = 0; });
-    f.R.emplace<AnimationClips>(root, std::vector<AnimationClip>{{0, {{animation::Target<&Transform::P>(), AnimationInterpolation::Linear, {0, 1}, {0, 0, 0, 2, 0, 0}, {0, 0, 0}}}}});
-    f.R.emplace<AnimationClips>(light, std::vector<AnimationClip>{{0, {{animation::Target<&SceneLight::Intensity>(), AnimationInterpolation::Linear, {0, 1}, {2, 8}, {2}}}}});
+    f.R.emplace<AnimationClips>(root, std::vector<AnimationClip>{{0, {{.Target = animation::Target<&Transform::P>(), .Times = {0, 1}, .Keys = std::vector<float>{0, 0, 0, 2, 0, 0}, .Rest = {0, 0, 0}}}}});
+    f.R.emplace<AnimationClips>(light, std::vector<AnimationClip>{{0, {{.Target = animation::Target<&SceneLight::Intensity>(), .Times = {0, 1}, .Keys = std::vector<float>{2, 8}, .Rest = {2}}}}});
     f.Commit("Animate assembly");
     return root;
 }
@@ -1227,7 +1227,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             const auto mode = r.get<const Interaction>(state::Document).Mode;
             std::array<std::vector<std::byte>, 2> images;
             for (int frame = 0; frame < 2; ++frame) {
-                f.Do(action::timeline::SetFrame{1 + frame * 30});
+                f.Do(action::timeline::SetFrame{1. + frame * 30});
                 expect_shown();
                 if (frame == 1 && mode != InteractionMode::Object) f.Do(action::view::SetInteractionMode{InteractionMode::Object});
                 if (Render) images[frame] = f.Image();
@@ -1269,7 +1269,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             f.Do(action::selection::Select{active});
             f.Do(action::selection::DeselectAll{});
             for (int frame = 1; frame >= 0; --frame) {
-                f.Do(action::timeline::SetFrame{1 + frame * 30});
+                f.Do(action::timeline::SetFrame{1. + frame * 30});
                 // Check new sound vertices in Excite mode.
                 if (const auto shown = frame == 1 ? InteractionMode::Object : mode; r.get<const Interaction>(state::Document).Mode != shown) f.Do(action::view::SetInteractionMode{shown});
                 if (Render) expect(f.Image() == images[frame]);

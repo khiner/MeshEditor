@@ -39,7 +39,7 @@ struct ActionInputs {
     state::Entity Scene{state::Null};
     float DeltaTime{};
     double PlaybackFrame{};
-    int CurrentFrame{1};
+    double CurrentFrame{1};
     bool FixedFrameStep{};
     EventPass Pass{EventPass::Frame};
     vec2 FramebufferScale{1, 1};

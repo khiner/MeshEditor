@@ -3,7 +3,7 @@
 #include "animation/AnimationData.h"
 #include "gpu/MaterialPattern.h"
 #include "graph/Cook.h"
-#include "ops/Compile.h"
+#include "graph/OpNodes.h"
 #include "render/Image.h"
 
 #include <deque>
@@ -26,8 +26,9 @@ struct MaterialCode {
     uint32_t Needs{};
     uint64_t Inputs{};
     uint32_t Words{}, Base{};
-    std::vector<ImageRead> Images;
+    std::vector<OpImage> Images;
     std::vector<ops::Attribute> Attributes;
+    std::vector<std::pair<uint32_t, state::Entity>> AttributeInputs;
 };
 struct MaterialProgram : MaterialCode {
     std::unique_ptr<MaterialCode> Displacement;
@@ -54,6 +55,8 @@ void UpdateSurfaceModes(state::Registry &, state::Entity material);
 void NoteMaterialValues(state::Registry &, state::Entity, uint16_t);
 void NoteSharedInput(state::Registry &, state::Entity, uint16_t);
 // Refresh pattern image tables after texture changes.
+void UpdateFrameImages(state::Registry &);
+void NoteAttributeName(state::Registry &);
 void NotePatternImages(state::Registry &, std::span<const state::Entity> images);
 // Track graph, material record and texture changes visible in previews.
 uint64_t MaterialsRevision(const state::Registry &);
@@ -67,7 +70,8 @@ void ShowNodeValue(state::Registry &, state::Registry &borrower, state::Entity m
 // Clear Created on success. An abandoned export removes only the files it added.
 struct ImageExport {
     std::filesystem::path Directory;
-    bool Package{};
+    bool Package{}, Animated{};
+    static bool PackageExtension(const std::filesystem::path &);
     std::set<std::filesystem::path> Created;
     std::map<state::Entity, std::string> Patterns;
     std::map<std::string, state::Entity> ByFile;
@@ -91,6 +95,7 @@ struct MaterialXAuthoring {
     };
     using Input = std::pair<uint32_t, std::string_view>;
     std::map<Input, Field> Samples;
+    std::map<uint32_t, ImageInput> Readers;
     std::map<uint32_t, const usd::KeptPrim *> ShaderMetadata;
 };
 // Export a MaterialX graph using surface, surface_unlit, open_pbr_surface, gltf_pbr or UsdPreviewSurface.

@@ -57,6 +57,7 @@ struct OpDefinition {
     bool Filter{}; // Filter an image or a sampled UV field into a new image
 };
 const OpDefinition *DefinitionOf(std::string_view node);
+std::optional<uint16_t> ChoiceSocket(const OpDefinition &, std::string_view name);
 std::optional<uint16_t> InputSocket(const OpDefinition &, std::string_view name);
 // Exclude stored-field ops and sample filter images.
 bool IsInlineOp(const state::Registry &, const CookPlan &, uint32_t node);
@@ -138,6 +139,7 @@ struct OpImage {
     uint32_t From{NoNode}; // Image producer in the plan
     uint16_t Socket{};
     ImageRead Read{};
+    ImageInput Frame{};
 };
 struct ImageValue {
     OpImageTexture Texture;
@@ -146,7 +148,30 @@ struct ImageValue {
 inline constexpr ImageValue NoImage{{}, 0u, 0u, 0u};
 OpImageTexture ImageTextureOf(MTL::Texture *);
 // Document images supply four components.
-ImageValue DocumentImage(const state::Registry &, const ImageRead &);
+ImageValue DocumentImage(const state::Registry &, const OpImage &);
+std::string_view ChoiceName(const Op &, uint16_t socket);
+const AnimationChannel *ChoiceChannel(const state::Registry &, state::Entity, const Op &, std::string_view);
+SocketLink ChoiceSource(const Op &, state::Entity, std::string_view, uint16_t);
+const ImageRead *ImageInputOf(const state::Registry &, const Op &, std::string_view);
+const std::string *TextInputOf(const state::Registry &, const Op &, std::string_view);
+void DetachChoices(state::Registry &, state::Entity, const std::function<bool(state::Entity)> &);
+bool IndirectImage(const state::Registry &, state::Entity, const Op &);
+ImageInput FrameInput(state::Entity, const Op &, uint16_t socket);
+
+// A live read includes unkeyed edits. Supply seconds to sample the same reader off the playhead.
+struct ImageReader {
+    const state::Registry &R;
+    ImageInput Input;
+    std::optional<double> Seconds{};
+    const Op &Operation;
+    ImageReader(const state::Registry &, ImageInput, std::optional<double> seconds = {});
+    const ImageRead *Image() const;
+    std::string_view Text(std::string_view name, std::string_view fallback = {}) const;
+    int Offset() const;
+    std::optional<int64_t> Member(double frame) const;
+    bool UsesSequence() const;
+    bool Animated() const;
+};
 // Clamp samples to image edges and return zero for missing images.
 ops::Node ImageLookup(mx::Type, uint32_t image);
 

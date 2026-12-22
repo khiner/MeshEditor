@@ -120,6 +120,7 @@ void Apply(state::Registry &r, const Action &action) {
                 graph::ImageExport images{a.Path.parent_path()};
                 const auto saved = graph::WriteMaterialX(r, a.Material, &images).and_then([&](const std::string &text) { return File::WriteAtomic(a.Path, std::as_bytes(std::span{text})); });
                 if (!saved) return Fail(r, std::format("Error saving MaterialX file '{}': {}", a.Path.string(), saved.error()));
+                if (images.Animated) Warn(r, std::format("Standalone MaterialX saves the material at frame {}. Save USD to keep the keyframes.", r.get<const TimelinePlayback>(state::Document).CurrentFrame));
                 images.Created.clear();
             },
             [&](const LoadGltf &a) { LoadGltfFile(r, a.Path); },

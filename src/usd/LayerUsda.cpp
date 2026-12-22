@@ -242,6 +242,12 @@ struct Printer {
             PathList(*spec.Paths);
             Out.push_back('\n');
         }
+        if (spec.Spline) {
+            head();
+            Out.append(".spline = {\n").append(CurveText(spec.Spline, Depth));
+            Indent();
+            Out.append("}\n");
+        }
         if (!spec.Samples.empty()) {
             head();
             Out.append(".timeSamples = {\n");
@@ -325,7 +331,10 @@ bool WriteUsda(const Layer &layer, const std::filesystem::path &path) {
     return bool(File::WriteAtomic(path, [&](std::ostream &stream) {
         Printer t{stream};
         // Keep the header on a separate line before metadata.
-        t.Out.append("#usda 1.0\n");
+        unsigned version = 0;
+        for (const auto &spec : layer.Specs)
+            if (spec.Spline) version = std::max(version, std::array{0u, 0u, 1u, 3u, 4u}[CurveVersion(spec.Spline)]);
+        t.Out.append(std::format("#usda 1.{}\n", version));
         const auto &root = layer.Specs.front();
         t.MetadataBlock([&] { t.Metadata(root.Metadata); });
         t.Out.push_back('\n');

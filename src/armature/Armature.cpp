@@ -308,9 +308,9 @@ void ConvertBoneChannel(AnimationChannel &channel, const Transform &rest, bool t
     const uint32_t n = channel.Target.Count;
     const bool cubic = channel.Interp == AnimationInterpolation::CubicSpline;
     const auto rotation = to_delta ? Conjugate(rest.R) : rest.R;
-    for (size_t i = 0; i < channel.Values.size(); i += n) {
+    for (size_t i = 0; i < channel.Values().size(); i += n) {
         const bool tangent = cubic && (i / n) % 3 != 1;
-        float *v = channel.Values.data() + i;
+        float *v = channel.Values().data() + i;
         if (n == 4) {
             const quat q = rotation * LoadQuat(v);
             StoreQuat(v, tangent ? q : Normalize(q));

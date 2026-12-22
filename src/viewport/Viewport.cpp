@@ -24,6 +24,7 @@
 #include "physics/PhysicsSystem.h"
 #include "project/Project.h"
 #include "render/GpuSceneState.h"
+#include "render/MaterialPatterns.h"
 #include "render/RenderStores.h"
 #include "render/SceneUpdates.h"
 #include "render/Textures.h"
@@ -403,12 +404,15 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     const auto &ctx = r.Resources.get<const mtl::Context>();
     // Shader values and animated placement attributes can change the grouping of poses during a shutter.
     const auto &scene = r.Resources.get<const GpuSceneState>();
-    const int current_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    const double current_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     const bool settled = schedule.Lo == current_frame && schedule.Hi == current_frame;
     auto timed = settled ? std::vector<state::Entity>{} : TimeDependentMeshes(r);
     std::erase_if(timed, [&](state::Entity e) { return !r.any_of<EvaluatedMesh, graph::GraphPlacements>(e); });
-    const bool sample_material = (!timed.empty() && !r.view<const MeshDisplacement>().empty()) || scene.AnimatedDisplacement || (scene.DisplacementNeeds & (OpNeedsTime | OpNeedsWorld));
-    if (schedule.Fast && sample_material) {
+    const auto &textures = r.Resources.get<const TextureStore>();
+    const auto &patterns = r.Resources.get<const MaterialPatterns>();
+    const bool animated_images = !textures.Animated.empty();
+    const bool sample_material = ((animated_images || patterns.AnimatedNames) && patterns.HasDisplacement) || (!timed.empty() && !r.view<const MeshDisplacement>().empty()) || scene.AnimatedDisplacement || (scene.DisplacementNeeds & (OpNeedsTime | OpNeedsWorld));
+    if (schedule.Fast && (animated_images || patterns.AnimatedNames || sample_material)) {
         schedule.Fast = false;
         schedule.Count = MotionBlurSteps(group.front().View.Display);
     }
@@ -466,8 +470,8 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     };
 
     // Bind the live scene throughout an aperture sweep. Only the small view records vary.
-    const bool sample_fields = !settled && sample_material;
-    const bool stationary = settled || (!sample_fields && timed.empty() && r.view<const PhysicsBodyHandle>().empty() && !r.Resources.get<const AnimationChanges>().SceneAnimated);
+    const bool sample_fields = !settled && (sample_material || (animated_images && !CanCaptureFrames(textures, count)));
+    const bool stationary = settled || (!animated_images && !sample_fields && timed.empty() && r.view<const PhysicsBodyHandle>().empty() && !r.Resources.get<const AnimationChanges>().SceneAnimated);
     // Each output coalesces identical views independently. Distinct aperture positions can share a pose.
     const auto append = [&](uint32_t i, const GpuBuffers::RenderPose *pose, bool same_pose, const ShutterGeometry *geometry = nullptr) {
         for (auto &request : group) {
@@ -553,6 +557,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     restore_frame();
     buffers.BlurPoses.erase(buffers.BlurPoses.begin() + captured, buffers.BlurPoses.end());
     render(fast ? RenderPhase::BlurFast : RenderPhase::BlurAccumulate);
+    for (auto &pose : buffers.BlurPoses) pose.Frames.clear();
 }
 } // namespace
 

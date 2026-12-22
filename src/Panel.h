@@ -1,6 +1,7 @@
 #pragma once
 
 #include "action/Nodes.h"
+#include "animation/AnimationData.h"
 #include "viewport/ViewportSchema.h"
 
 struct TabSelection {
@@ -137,6 +138,16 @@ struct PanelsState {
         Debug{"Debug", &PanelVisibility::Debug, false};
     HistoryPanel History{{"History", &PanelVisibility::History}};
     NodesPanel Nodes{{"Nodes", &PanelVisibility::Nodes}};
+    struct CurveView {
+        state::Entity Owner{state::Null};
+        ChannelTarget Target{};
+        size_t Selected{};
+        int Handle{};
+        double Bottom{}, Top{}, Start{}, Duration{};
+        std::weak_ptr<const usd::CurveData> Source;
+        std::vector<usd::Knot> Knots;
+        std::vector<double> Samples;
+    } Curve;
     std::string PendingIni;
     std::vector<TabSelection> PendingTabs;
     std::vector<PendingPanelState> PendingPanels;
