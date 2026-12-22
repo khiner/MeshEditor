@@ -260,6 +260,8 @@ An object without recordings still loads its mesh, microphone positions, and imp
 - `MeshEditorMslCompileTest`, `MeshEditorTransparencyTest`, `MeshEditorPipelineCacheTest`
 - `MeshEditorProjectBench`, `MeshEditorEditBench`
 
+`script/Test` runs the test programs of a build folder at once, the long ones as several processes that divide their tests between them.
+
 `MeshEditorUsdTest` compares imports against independent OpenUSD Python dumps.
 Set `MESHEDITOR_USD_ORACLE` to Blender's macOS library directory if it is outside `../blender/lib/macos_arm64`.
 This test target installs the matching `usd-core` wheel under the build directory and uses Blender's OpenUSD for stages that need its MaterialX plug-in.

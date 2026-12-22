@@ -1,0 +1,38 @@
+#!/bin/bash
+
+# Run a build folder's test programs concurrently, sharding the long ones across several processes.
+# Usage: script/Test [build folder]. SHARDS sets the process count of the longest program.
+
+ScriptDir="$(cd "$(dirname "${0}")" && pwd)"
+ProjectRootDir="$(dirname "${ScriptDir}")"
+BuildDir="$(cd "${1:-${ProjectRootDir}/build}" && pwd)" || exit 1
+# Each process of a long program uses gigabytes of GPU memory.
+shards="${SHARDS:-6}"
+
+programs="tests/MeshEditorProjectTest:${shards} tests/MeshEditorTests:$(((shards + 1) / 2)) tests/MeshEditorGeometryTest:$(((shards + 3) / 4))
+    tests/MeshEditorStoreTest:1 tests/MeshEditorAudioTest:1 tests/MeshEditorPhysicsTest:1 tests/MeshEditorMaterialXTest:1 MeshEditorTransparencyTest:1"
+# The USD test needs reference dumps, which the build makes only where OpenUSD's Python build is installed.
+[ -d "${BuildDir}/usd-oracle" ] && programs="${programs} tests/MeshEditorUsdTest:1"
+
+Output="$(mktemp -d)"
+trap 'rm -rf "${Output}"' EXIT
+# Test fixture paths are relative to the source root.
+cd "${ProjectRootDir}" || exit 1
+for program in ${programs}; do
+    claims="${Output}/$(basename "${program%:*}")"
+    mkdir "${claims}"
+    for ((shard = 0; shard < ${program#*:}; ++shard)); do
+        log="${claims}.${shard}.log"
+        # Only a failed process leaves its log.
+        (MESHEDITOR_TEST_SHARDS="${claims}" "${BuildDir}/${program%:*}" > "${log}" 2>&1 && rm "${log}") &
+    done
+done
+wait
+
+failed=0
+for claims in "${Output}"/*/; do
+    result="passed"
+    cat "${claims%/}".*.log 2> /dev/null && result="FAILED" && failed=1
+    echo "$(basename "${claims}"): ${result}"
+done
+exit ${failed}

@@ -4,6 +4,8 @@ function(mesheditor_test target source)
     target_link_libraries(${target} PRIVATE Boost::ut ${ARGN})
     target_compile_definitions(${target} PRIVATE MESHEDITOR_FULL_ACTION)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    # Include the runner in every test source before it defines a test.
+    target_compile_options(${target} PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/Shard.h)
 endfunction()
 
 mesheditor_test(MeshEditorTests RoundtripTest.cpp MeshEditorEditor
