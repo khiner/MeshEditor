@@ -18,13 +18,15 @@ CFURLRef FileUrl(const std::filesystem::path &path) {
 struct WavWriter::Impl {
     ExtAudioFileRef File{nullptr};
     uint64_t FramesWritten{0};
+    uint32_t Channels{1};
 };
 
-WavWriter::WavWriter(const std::filesystem::path &path, uint32_t sample_rate) : State{std::make_unique<Impl>()} {
-    if (!sample_rate) return;
+WavWriter::WavWriter(const std::filesystem::path &path, uint32_t sample_rate, uint32_t channels) : State{std::make_unique<Impl>()} {
+    if (!sample_rate || !channels) return;
+    State->Channels = channels;
     CFURLRef url = FileUrl(path);
     if (!url) return;
-    const auto format = MonoFloatAudioFormat(sample_rate);
+    const auto format = FloatAudioFormat(sample_rate, channels);
     const OSStatus status = ExtAudioFileCreateWithURL(url, kAudioFileWAVEType, &format, nullptr, kAudioFileFlags_EraseFile, &State->File);
     CFRelease(url);
     if (status != noErr) State->File = nullptr;
@@ -38,23 +40,34 @@ bool WavWriter::IsOpen() const { return State->File != nullptr; }
 
 bool WavWriter::Write(std::span<const float> frames) {
     if (!State->File) return false;
-    while (!frames.empty()) {
-        constexpr size_t MaxFramesPerWrite = std::numeric_limits<UInt32>::max() / sizeof(float);
-        const auto count = UInt32(std::min(frames.size(), MaxFramesPerWrite));
+    const auto channels = State->Channels;
+    while (frames.size() >= channels) {
+        const size_t most = std::numeric_limits<UInt32>::max() / sizeof(float) / channels;
+        const auto count = UInt32(std::min(frames.size() / channels, most));
         const AudioBufferList buffers{
             .mNumberBuffers = 1,
-            .mBuffers = {{.mNumberChannels = 1, .mDataByteSize = count * UInt32(sizeof(float)), .mData = const_cast<float *>(frames.data())}},
+            .mBuffers = {{.mNumberChannels = channels, .mDataByteSize = count * channels * UInt32(sizeof(float)), .mData = const_cast<float *>(frames.data())}},
         };
         if (ExtAudioFileWrite(State->File, count, &buffers) != noErr) return false;
         State->FramesWritten += count;
-        frames = frames.subspan(count);
+        frames = frames.subspan(size_t(count) * channels);
     }
     return true;
 }
 
 uint64_t WavWriter::FramesWritten() const { return State->FramesWritten; }
 
-std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint32_t sample_rate) {
+std::vector<float> MixChannels(std::vector<float> frames, uint32_t from, uint32_t to) {
+    if (from == to) return frames;
+    std::vector<float> mixed(frames.size() / from * to);
+    for (size_t i = 0; i < mixed.size(); ++i) {
+        const auto frame = std::span{frames}.subspan(i / to * from, from);
+        mixed[i] = to == 1 ? std::ranges::fold_left(frame, 0.f, std::plus{}) / float(from) : frame[std::min<size_t>(i % to, from - 1u)];
+    }
+    return mixed;
+}
+
+std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint32_t sample_rate, uint32_t *channels) {
     CFURLRef url = FileUrl(file_path);
     ExtAudioFileRef file{nullptr};
     if (!url || ExtAudioFileOpenURL(url, &file) != noErr) {
@@ -73,7 +86,8 @@ std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint3
     UInt32 property_size = sizeof(source_format);
     if (ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileDataFormat, &property_size, &source_format) != noErr) return fail("read");
     if (!sample_rate) sample_rate = uint32_t(std::lround(source_format.mSampleRate));
-    const auto client_format = MonoFloatAudioFormat(sample_rate);
+    const UInt32 own = std::max<UInt32>(source_format.mChannelsPerFrame, 1u);
+    const auto client_format = FloatAudioFormat(sample_rate, own);
     if (ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof(client_format), &client_format) != noErr) return fail("configure");
 
     SInt64 source_frames = 0;
@@ -81,20 +95,49 @@ std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint3
     std::vector<float> frames;
     if (ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileLengthFrames, &property_size, &source_frames) == noErr && source_frames > 0 && source_format.mSampleRate > 0) {
         const double converted = std::ceil(double(source_frames) * double(sample_rate) / source_format.mSampleRate);
-        if (converted < double(frames.max_size())) frames.reserve(size_t(converted));
+        if (converted * own < double(frames.max_size())) frames.reserve(size_t(converted) * own);
     }
 
-    std::array<float, 4096> chunk{};
+    std::vector<float> chunk(size_t{4096} * own);
     for (;;) {
-        UInt32 count = chunk.size();
+        UInt32 count = 4096;
         AudioBufferList buffers{
             .mNumberBuffers = 1,
-            .mBuffers = {{.mNumberChannels = 1, .mDataByteSize = count * UInt32(sizeof(float)), .mData = chunk.data()}},
+            .mBuffers = {{.mNumberChannels = own, .mDataByteSize = UInt32(chunk.size() * sizeof(float)), .mData = chunk.data()}},
         };
         if (ExtAudioFileRead(file, &count, &buffers) != noErr) return fail("decode");
-        frames.insert(frames.end(), chunk.begin(), chunk.begin() + count);
+        frames.insert(frames.end(), chunk.begin(), chunk.begin() + size_t(count) * own);
         if (count == 0) break;
     }
     ExtAudioFileDispose(file);
+    if (!channels) return MixChannels(std::move(frames), own, 1u);
+    *channels = own;
     return frames;
+}
+
+std::function<std::vector<float>(std::span<const float>)> MakeResampler(uint32_t from, uint32_t to) {
+    const auto source = FloatAudioFormat(from), target = FloatAudioFormat(to);
+    AudioConverterRef made{};
+    AudioConverterNew(&source, &target, &made);
+    return [converter = std::shared_ptr<OpaqueAudioConverter>{made, AudioConverterDispose}, ratio = double(to) / from](std::span<const float> frames) {
+        struct Input {
+            std::span<const float> Frames;
+            OSStatus Empty; // An error with no frames keeps the converter open for more.
+        } input{frames, frames.empty() ? noErr : -1};
+        const auto read = [](AudioConverterRef, UInt32 *count, AudioBufferList *data, AudioStreamPacketDescription **, void *context) -> OSStatus {
+            auto &[frames, empty] = *static_cast<Input *>(context);
+            const auto given = frames.first(std::min<size_t>(*count, frames.size()));
+            frames = frames.subspan(given.size());
+            *count = given.size();
+            data->mBuffers[0] = {1, UInt32(given.size_bytes()), const_cast<float *>(given.data())};
+            return given.empty() ? empty : noErr;
+        };
+        // Leave room for earlier input the converter held back.
+        std::vector<float> out(size_t(double(frames.size() + 8192u) * ratio));
+        UInt32 count = out.size();
+        AudioBufferList buffers{.mNumberBuffers = 1, .mBuffers = {{1, UInt32(out.size() * sizeof(float)), out.data()}}};
+        AudioConverterFillComplexBuffer(converter.get(), read, &input, &count, &buffers, nullptr);
+        out.resize(count);
+        return out;
+    };
 }

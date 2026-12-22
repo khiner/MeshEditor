@@ -6,7 +6,7 @@ namespace ml {
 namespace {
 using numeric::dvec3;
 
-// The padding token of the image model, from MeshEditorML's models/flux2-klein-4b/export.py
+// The padding token of the image and music models, from MeshEditorML's models/flux2-klein-4b/export.py and models/ace-step-15/export.py
 constexpr int64_t PadToken{151643};
 
 // The array reads `texels` in place, so they must outlive it.
@@ -135,5 +135,78 @@ std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt,
         const auto *first = reinterpret_cast<const std::byte *>(bytes.data<uint8_t>());
         return std::vector(first, first + bytes.size());
     }, MediumCacheBytes);
+}
+
+std::vector<float> TextMusic(std::string_view description, uint32_t seconds, int32_t seed) {
+    // From MeshEditorML's models/ace-step-15/export.py
+    constexpr int MusicTokens{192}, MusicFrames{25}, MusicChannels{64};
+    const auto tokens = Tokens("text2music", description, "{seconds}", std::to_string(seconds));
+    if (tokens.empty()) return {};
+    return Run([&] {
+        auto inputs = TokenRows(tokens, {1, MusicTokens}, PadToken);
+        // Match the Python pipeline's noise. Its length selects the function's trace.
+        inputs.push_back(mx::random::normal({1, int(seconds) * MusicFrames, MusicChannels}, mx::float32, mx::random::key(uint64_t(seed))));
+        return Values(FunctionOf("text2music.mlx")(inputs)[0]);
+    }, CacheBytes, false);
+}
+
+std::vector<float> TextSound(std::string_view description, uint32_t seconds, int32_t seed) {
+    // From MeshEditorML's models/stable-audio-3-small-sfx/native.py
+    constexpr int SoundTokens{256}, SoundSteps{8}, SoundChannels{256}, SoundFrame{4096};
+    // The model's tokenizer reads special token names as plain text.
+    const auto tokens = Tokens("text2audio", description, {}, {}, false);
+    if (tokens.empty()) return {};
+    return Run([&] {
+        // Match the model's own program: each later step's noise comes from the key of seed + 1, split once per step.
+        const mx::Shape shape{1, SoundChannels, (int(seconds * SoundRate) + SoundFrame - 1) / SoundFrame};
+        std::vector<mx::array> noises{mx::random::normal(shape, mx::float16, 0.f, 1.f, mx::random::key(uint64_t(seed)))};
+        auto key = mx::random::key(uint64_t(seed) + 1u);
+        for (int step = 1; step < SoundSteps; ++step) {
+            auto [next, drawn] = mx::random::split(key);
+            noises.push_back(mx::random::normal(shape, mx::float16, 0.f, 1.f, drawn));
+            key = next;
+        }
+        auto inputs = TokenRows(tokens, {1, SoundTokens}, int32_t{0});
+        inputs.push_back(mx::concatenate(noises, 0));
+        return Values(FunctionOf("text2audio.mlx")(inputs)[0]);
+    }, CacheBytes, false);
+}
+
+std::vector<float> SeparateAudio(std::span<const float> stereo) {
+    // From MeshEditorML's models/htdemucs/model.py
+    constexpr size_t Segment{343'980}, Channels{2u * StemCount};
+    const size_t frames = stereo.size() / 2u;
+    if (frames == 0u) return {};
+    // The model was trained on tracks normalized to zero mean and unit deviation of their mono mix.
+    double sum{}, squares{};
+    for (size_t i = 0u; i < frames; ++i) {
+        const double mono = .5 * (double(stereo[2u * i]) + double(stereo[2u * i + 1u]));
+        sum += mono;
+        squares += mono * mono;
+    }
+    const float mean = float(sum / double(frames));
+    const float deviation = float(std::sqrt(std::max(squares / double(frames) - double(mean) * double(mean), 0.))) + 1e-8f;
+
+    std::vector<float> stems(Channels * frames), total(frames), segment(2u * Segment);
+    for (size_t start = 0u; start < frames; start += Segment / 4u * 3u) {
+        const size_t count = std::min(Segment, frames - start);
+        std::ranges::fill(segment, 0.f);
+        for (size_t i = 0u; i < 2u * count; ++i) segment[i % 2u * Segment + i / 2u] = (stereo[2u * start + i] - mean) / deviation;
+        // One segment per task, so other nodes' models can run in between
+        if (!Run([&] {
+            // Output layout: stem, then channel, then sample
+            const auto separate = Floats(FunctionOf("audio-separate.mlx")({View<float>(segment, {1, 2, int(Segment)})})[0], Channels * Segment);
+            const float *values = separate.data<float>();
+            for (size_t i = 0u; i < count; ++i) {
+                // Triangular window
+                const float weight = float(std::min(i + 1u, Segment - i)) / float(Segment / 2u);
+                total[start + i] += weight;
+                for (size_t channel = 0u; channel < Channels; ++channel) stems[(start + i) * Channels + channel] += weight * values[channel * Segment + i];
+            }
+            return true;
+        }, LargeCacheBytes)) return {};
+    }
+    for (size_t i = 0u; i < stems.size(); ++i) stems[i] = stems[i] / total[i / Channels] * deviation + mean;
+    return stems;
 }
 } // namespace ml

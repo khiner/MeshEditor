@@ -15,7 +15,7 @@ using Function = std::function<std::vector<mx::array>(const std::vector<mx::arra
 
 // MLX's buffer cache adds to the app's memory, and most models gain little from it.
 // Models whose steps free and reallocate gigabytes use more: with 1 GB the image model takes 2.0 s instead of 2.2 s.
-constexpr size_t CacheBytes{256ull << 20u}, MediumCacheBytes{1ull << 30u};
+constexpr size_t CacheBytes{256ull << 20u}, MediumCacheBytes{1ull << 30u}, LargeCacheBytes{2ull << 30u};
 
 // Run `task` on the thread that runs every model. The functions below are for that thread only.
 // `often` ends a GPU batch at 1 MB of arrays, which frees step inputs sooner: 0.5 to 2.7 GB less peak memory for up to 5% more time.
@@ -40,6 +40,10 @@ mx::array Floats(const mx::array &array, size_t count);
 inline bool Copied(const mx::array &array, std::span<float> out) {
     std::memcpy(out.data(), Floats(array, out.size()).data<float>(), out.size_bytes());
     return true;
+}
+inline std::vector<float> Values(const mx::array &array) {
+    const auto values = Floats(mx::astype(array, mx::float32), array.size());
+    return {values.data<float>(), values.data<float>() + values.size()};
 }
 // The values must outlive the array.
 template<typename T> mx::array View(std::span<const T> values, mx::Shape shape) { return mx::array{const_cast<T *>(values.data()), std::move(shape), mx::TypeToDtype<T>(), [](void *) {}}; }

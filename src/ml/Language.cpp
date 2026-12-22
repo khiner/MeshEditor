@@ -2,9 +2,11 @@
 
 #include "File.h"
 
+#include <ggml-backend.h>
 #include <llama-cpp.h>
 #include <mtmd-helper.h>
 #include <mtmd.h>
+#include <whisper.h>
 
 #include <cstdlib>
 #include <map>
@@ -28,12 +30,15 @@ struct Loaded {
     std::filesystem::path File;
     Clock::time_point Used{};
 };
-std::mutex Lock;
+std::mutex Lock, HearingLock;
 Loaded Language;
+std::unique_ptr<whisper_context, decltype([](whisper_context *context) { whisper_free(context); })> Hearing;
+Clock::time_point HearingUsed{};
 // The libraries' GPU device aborts if a model is still loaded when the process exits.
 // The first model load creates the device, so register this after the load, for it to run before the device's own handler.
 void FreeAtExit() {
     Language = {};
+    Hearing.reset();
 }
 
 void Silent(ggml_log_level, const char *, void *) {}
@@ -139,18 +144,40 @@ std::optional<std::string> Answer(std::string_view node, std::string_view prompt
     return Trimmed(answer);
 }
 
-std::vector<int32_t> Tokens(std::string_view node, std::string_view prompt) {
-    const auto text = PromptFor(node, prompt, {}, {});
+std::vector<int32_t> Tokens(std::string_view node, std::string_view prompt, std::string_view key, std::string_view value, bool special) {
+    const auto text = PromptFor(node, prompt, key, value);
     if (!text) return {};
     const std::scoped_lock lock{Lock};
     // Never freed: a vocabulary is a few megabytes.
     static auto &vocabularies = *new std::map<std::filesystem::path, llama_model_ptr>;
     auto &vocabulary = vocabularies[FileOf(node, ".vocab.gguf")];
     if (!vocabulary) vocabulary = ModelOf(FileOf(node, ".vocab.gguf"), true);
-    return vocabulary ? Tokenized(vocabulary, *text, false, true) : std::vector<int32_t>{};
+    return vocabulary ? Tokenized(vocabulary, *text, false, special) : std::vector<int32_t>{};
+}
+
+std::optional<std::string> HeardText(std::span<const float> samples) {
+    const std::scoped_lock lock{HearingLock};
+    if (!Hearing) {
+        whisper_log_set(Silent, nullptr);
+        // The library's devices, including the GPU, are separate libraries.
+        ggml_backend_load_all();
+        Hearing.reset(whisper_init_from_file_with_params(FileOf("speech2text", ".ggml").c_str(), whisper_context_default_params()));
+        if (!Hearing) return {};
+        [[maybe_unused]] static const int registered = std::atexit(FreeAtExit);
+    }
+    auto params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    params.print_progress = params.print_realtime = params.print_timestamps = params.print_special = false;
+    params.language = "auto";
+    params.suppress_nst = true;
+    if (whisper_full(Hearing.get(), params, samples.data(), int(samples.size())) != 0) return {};
+    std::string text;
+    for (int segment = 0; segment < whisper_full_n_segments(Hearing.get()); ++segment) text += whisper_full_get_segment_text(Hearing.get(), segment);
+    HearingUsed = Clock::now();
+    return Trimmed(text);
 }
 
 void ReleaseIdleModels() {
     if (const std::unique_lock lock{Lock, std::try_to_lock}; lock && Clock::now() - Language.Used > IdleTime) Language = {};
+    if (const std::unique_lock lock{HearingLock, std::try_to_lock}; lock && Clock::now() - HearingUsed > IdleTime) Hearing.reset();
 }
 } // namespace ml

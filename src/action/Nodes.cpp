@@ -2,6 +2,7 @@
 #include "TransformMath.h"
 #include "action/Dispatch.h"
 #include "action/Errors.h"
+#include "graph/AudioGraphs.h"
 #include "graph/Cook.h"
 #include "graph/GeometryCache.h"
 #include "graph/ModelResults.h"
@@ -245,15 +246,20 @@ SetDisplay DisplayOf(state::Entity mesh_entity, const NodePath &path, SocketLink
 }
 } // namespace
 
+bool IsAudio(const NodeSpec &node) {
+    const auto *kind = std::get_if<KindNode>(&node);
+    return kind && kind->Kind < KindCount && KindSpecs[kind->Kind].Group == KindGroup::Audio;
+}
+
 void Apply(state::Registry &r, const Action &action) {
     const auto graph_of = [&](state::Entity graph) {
-        if (!IsNodeGraph(r, graph)) Fail(r, "The graph is not a geometry graph, a subgraph or a material's graph");
+        if (!IsNodeGraph(r, graph)) Fail(r, "The graph is not a geometry graph, a subgraph, a material's graph or the audio graph");
         return IsNodeGraph(r, graph);
     };
-    // Reject removal of a material's Surface node.
-    const auto holds_surface = [&](std::span<const state::Entity> nodes) {
-        if (std::ranges::none_of(nodes, [&](state::Entity node) { return r.get<const GraphNode>(node).Kind == KindOf<Surface>; })) return false;
-        Fail(r, "A material's graph keeps its Surface node");
+    // Reject removal of a material's Surface node or the audio graph's Audio Output node.
+    const auto holds_sink = [&](std::span<const state::Entity> nodes) {
+        if (std::ranges::none_of(nodes, [&](state::Entity node) { return r.get<const GraphNode>(node).Kind == KindOf<Surface> || r.get<const GraphNode>(node).Kind == KindOf<AudioOutput>; })) return false;
+        Fail(r, "A material's graph keeps its Surface node, and the audio graph its Audio Output node");
         return true;
     };
     const auto kind_of = [&](state::Entity node) { return r.get<const GraphNode>(node).Kind; };
@@ -261,6 +267,7 @@ void Apply(state::Registry &r, const Action &action) {
         overloaded{
             [&](const AddNode &a) {
                 if (!graph_of(a.Graph)) return;
+                if (IsAudio(a.Node) != r.all_of<AudioGraph>(a.Graph)) return Fail(r, "The audio graph holds audio nodes, and no other graph does");
                 const auto fail = [&](std::string message) {
                     Fail(r, std::move(message));
                     return state::Null;
@@ -275,7 +282,7 @@ void Apply(state::Registry &r, const Action &action) {
                                 added = Kind<K>.Added || std::same_as<K, DefineShape>;
                                 if constexpr (Operated<K>) operable |= spec.Operation && std::ranges::contains(field::EnumValues<decltype(K::Operation)>, decltype(K::Operation)(*spec.Operation));
                             });
-                            if (!added) return fail("Add an op node by its MaterialX node, and a Surface node with a material's graph");
+                            if (!added) return fail("Add an op node by its MaterialX node, a Surface node with a material's graph, and an Audio Output node with the audio graph");
                             if (!operable) return fail("Operation is not one of the node kind's operations");
                             if (spec.Kind == KindOf<SubgraphNode>) return CreateSubgraphNode(r, a.Graph, CreateSubgraph(r, "Subgraph"));
                             const auto created = CreateNode(r, spec.Kind);
@@ -583,7 +590,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const DuplicateNodes &a) {
                 if (!graph_of(a.Graph)) return;
                 if (a.Nodes.empty() || !ListsNodes(r, a.Graph, a.Nodes)) return Fail(r, "A duplicate lists distinct nodes of the graph");
-                if (holds_surface(a.Nodes)) return;
+                if (holds_sink(a.Nodes)) return;
                 // Capture pending Source geometry before copying its state reference.
                 FinishSourceStates(r);
                 std::vector<state::Entity> originals;
@@ -599,7 +606,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const DeleteNodes &a) {
                 if (!graph_of(a.Graph)) return;
                 if (a.Nodes.empty() || !ListsNodes(r, a.Graph, a.Nodes)) return Fail(r, "A delete lists distinct nodes of the graph");
-                if (holds_surface(a.Nodes)) return;
+                if (holds_sink(a.Nodes)) return;
                 const auto nodes = NodesOf(r, a.Graph);
                 auto removed_sorted = a.Nodes;
                 std::ranges::sort(removed_sorted);
@@ -760,6 +767,31 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto surface = CreateNode(r, KindOf<Surface>);
                 AddToGraph(r, a.Material, {surface, KindOf<Surface>}, std::vector<SocketLink>(InputCount[KindOf<Surface>]));
                 Select(r, a.Material, std::array{surface}, surface);
+            },
+            [&](const AddAudioGraph &) {
+                if (AudioGraphOf(r) != state::Null) return Fail(r, "The document already has an audio graph");
+                const auto graph = r.create();
+                r.emplace<AudioGraph>(graph);
+                r.emplace<GraphNodes>(graph);
+                const auto output = CreateNode(r, KindOf<AudioOutput>);
+                AddToGraph(r, graph, {output, KindOf<AudioOutput>}, std::vector<SocketLink>(InputCount[KindOf<AudioOutput>]));
+                Select(r, graph, std::array{output}, output);
+            },
+            [&](const SetTextParameter &a) {
+                bool set = false;
+                if (const auto *held = r.valid(a.Node) ? r.try_get<const GraphNode>(a.Node) : nullptr) {
+                    VisitKind(held->Kind, [&]<typename K> {
+                        if constexpr (Parameterized<K>) field::ForEachIndex<K>([&]<size_t I> {
+                            using F = field::At<K, I>::Field;
+                            if constexpr (TextParameter<F>) {
+                                const auto *value = I == a.Field ? std::get_if<F>(&a.Value) : nullptr;
+                                if (value) r.patch<K>(a.Node, [&](K &kind) { field::Get<field::At<K, I>{}>(kind) = *value; });
+                                set |= value != nullptr;
+                            }
+                        });
+                    });
+                }
+                if (!set) Fail(r, "The node has no parameter of the value's type at the field");
             },
             [&](const ApplyModelResult &a) {
                 const auto *node = r.valid(a.Node) ? r.try_get<const GraphNode>(a.Node) : nullptr;

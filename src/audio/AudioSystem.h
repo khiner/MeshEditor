@@ -13,7 +13,7 @@ struct Recording {
     }
 };
 
-// Render far-field pressure in Pa at the listener.
+// Render far-field pressure in Pa at the listener as `frame_count` frames of OutputChannels samples each.
 // Enable monitoring for device output to map 20 Pa to full scale and soft-limit higher pressures.
 void ProcessAudio(state::Registry &, float *output, uint32_t frame_count, bool monitor = false);
 
@@ -37,5 +37,10 @@ double ModalDensityRatio(const state::Registry &, state::Entity sound_entity);
 
 uint32_t DeviceSampleRate(const state::Registry &);
 
-// Return CoreAudio-decoded mono float frames at `sample_rate` or an empty vector on failure.
-std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint32_t sample_rate);
+// Return CoreAudio-decoded float frames at `sample_rate`, or an empty vector on failure.
+// Frames are mono, or with `channels` interleave the file's own channels and set their count.
+std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint32_t sample_rate, uint32_t *channels = nullptr);
+// Average the channels for mono, otherwise copy the first channels and repeat the last.
+std::vector<float> MixChannels(std::vector<float> frames, uint32_t from, uint32_t to);
+// Convert consecutive runs of a mono stream. An empty run ends the stream and returns its last frames.
+std::function<std::vector<float>(std::span<const float>)> MakeResampler(uint32_t from, uint32_t to);

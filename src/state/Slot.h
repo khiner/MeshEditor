@@ -35,7 +35,7 @@ template<typename T> consteval std::string_view CanonicalName() { return {Canoni
 inline constexpr TypeId ActionCount = 41;
 inline constexpr TypeId AnimationCount = 4;
 inline constexpr TypeId ArmatureCount = 15;
-inline constexpr TypeId AudioCount = 32;
+inline constexpr TypeId AudioCount = 33;
 inline constexpr TypeId AudioSurfaceCount = 2;
 inline constexpr TypeId EditorCount = 2;
 inline constexpr TypeId GizmoCount = 1;
@@ -46,7 +46,7 @@ inline constexpr TypeId MetalCount = 6;
 inline constexpr TypeId ObjectCount = 2;
 inline constexpr TypeId OpsCount = 1;
 inline constexpr TypeId PhysicsCount = 24;
-inline constexpr TypeId GraphCount = 94;
+inline constexpr TypeId GraphCount = 108;
 inline constexpr TypeId ProjectCount = 2;
 inline constexpr TypeId RenderCount = 45;
 inline constexpr TypeId SceneCount = 26; // Scene domain and the root camera and path types

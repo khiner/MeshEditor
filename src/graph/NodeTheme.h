@@ -37,12 +37,15 @@ struct NodeThemeColors {
     vec4 MathTitle{Rgba8(53, 96, 131)};
     vec4 GeneratorsTitle{Rgba8(50, 110, 60)};
     vec4 InstancesTitle{Rgba8(40, 80, 140)};
+    vec4 AudioTitle{Rgba8(130, 80, 40)};
     vec4 DisplayedTitle{Rgba8(170, 80, 70)};
 
     vec4 GeometrySocket{Rgba8(0, 214, 163)};
     vec4 InstancesSocket{Rgba8(59, 140, 220)};
     vec4 ImageSocket{Rgba8(99, 56, 99)};
+    vec4 AudioSocket{Rgba8(230, 120, 60)};
     vec4 StringSocket{Rgba8(112, 178, 255)};
+    vec4 ClipSocket{Rgba8(244, 190, 92)};
     vec4 FloatSocket{Rgba8(222, 170, 80)};
     vec4 IntegerSocket{Rgba8(89, 140, 92)};
     vec4 BooleanSocket{Rgba8(204, 166, 214)};

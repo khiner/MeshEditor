@@ -211,6 +211,7 @@ set_source_files_properties(src/physics/PhysicsSystem.cpp src/physics/RbpShape.c
 mesheditor_library(MeshEditorAudio
     src/audio/AudioDevice.cpp
     src/audio/AudioFile.cpp
+    src/audio/AudioGraphRender.cpp
     src/audio/AudioOutputConfig.cpp
     src/audio/AudioRender.cpp
     src/audio/AudioStores.cpp
@@ -272,6 +273,7 @@ mesheditor_library(MeshEditorEditor
     src/graph/BuiltinSubgraphs.cpp
     src/graph/MaterialGraphs.cpp
     src/graph/MaterialImport.cpp
+    src/graph/AudioGraphs.cpp
     src/graph/ModelResults.cpp
     src/graph/ItemGraph.cpp
     src/graph/OpNodes.cpp
@@ -333,20 +335,22 @@ else()
     target_sources(MeshEditorUi PRIVATE src/audio/SurfaceUiAbsent.cpp)
 endif()
 
-mesheditor_library(MeshEditorModels src/ml/Folders.cpp)
+mesheditor_library(MeshEditorModels src/ml/Folders.cpp src/ml/VoiceIsolation.cpp)
+target_link_libraries(MeshEditorModels PRIVATE "-framework AudioToolbox")
 if(MESHEDITOR_ML)
     find_package(MLX CONFIG REQUIRED)
-    foreach(library llama mtmd)
+    foreach(library llama mtmd espeak-ng whisper ggml)
         find_library(${library}_LIBRARY ${library} REQUIRED)
         target_link_libraries(MeshEditorModels PRIVATE ${${library}_LIBRARY})
     endforeach()
     find_path(LLAMA_INCLUDE_DIR llama.h REQUIRED)
-    target_sources(MeshEditorModels PRIVATE src/ml/Compiled.cpp src/ml/Denoise.cpp src/ml/Language.cpp src/ml/Mask.cpp src/ml/Models.cpp src/ml/Subject.mm)
+    find_path(WHISPER_INCLUDE_DIR whisper.h REQUIRED)
+    target_sources(MeshEditorModels PRIVATE src/ml/AudioModels.cpp src/ml/Compiled.cpp src/ml/Denoise.cpp src/ml/Language.cpp src/ml/Mask.cpp src/ml/Models.cpp src/ml/Speech.cpp src/ml/Subject.mm)
     target_sources(MeshEditorMetal PRIVATE src/metal/Upscale.cpp)
     target_link_libraries(MeshEditorMetal PRIVATE "-framework MetalFX")
     # MLX's compile needs RTTI for the function it receives, which this file creates.
     set_source_files_properties(src/ml/Compiled.cpp PROPERTIES COMPILE_OPTIONS -frtti)
-    target_include_directories(MeshEditorModels SYSTEM PRIVATE ${MLX_INCLUDE_DIRS} ${LLAMA_INCLUDE_DIR})
+    target_include_directories(MeshEditorModels SYSTEM PRIVATE ${MLX_INCLUDE_DIRS} ${LLAMA_INCLUDE_DIR} ${WHISPER_INCLUDE_DIR})
     target_link_libraries(MeshEditorModels PRIVATE mlx simdjson::simdjson "-framework Accelerate" "-framework Vision" "-framework CoreImage" "-framework CoreVideo" "-framework Foundation")
 endif()
 
@@ -358,7 +362,7 @@ target_link_libraries(MeshEditorScene PUBLIC MeshEditorMesh)
 target_link_libraries(MeshEditorRender PUBLIC MeshEditorScene PRIVATE MeshEditorMaterialX meshoptimizer mesheditor_image_codecs basisu_transcoder)
 target_link_libraries(MeshEditorPhysics PUBLIC MeshEditorScene PRIVATE rbp)
 target_include_directories(MeshEditorPhysics PRIVATE ${PROJECT_SOURCE_DIR}/lib/RigidBodyPhysics/tools)
-target_link_libraries(MeshEditorAudio PUBLIC MeshEditorScene PRIVATE mesheditor_serialization FastFEM::FastFEM "-framework Accelerate" "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio")
+target_link_libraries(MeshEditorAudio PUBLIC MeshEditorScene PRIVATE MeshEditorModels mesheditor_serialization FastFEM::FastFEM "-framework Accelerate" "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio")
 target_link_libraries(MeshEditorAssets PUBLIC MeshEditorRender PRIVATE "-framework Accelerate" meshoptimizer MeshEditorAudio fastgltf::fastgltf simdjson::simdjson tinyobjloader tinyply mesheditor_image_codecs)
 target_include_directories(MeshEditorAssets SYSTEM PRIVATE lib/tinyobjloader lib/tinyply/source)
 target_include_directories(MeshEditorEditor SYSTEM PUBLIC lib/readerwriterqueue)

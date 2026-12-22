@@ -57,6 +57,20 @@ struct NodeInputs;
 struct GeometryGraph;
 struct GraphNodes;
 struct MaterialGraph;
+struct AudioGraph;
+struct AudioGraphChanges;
+struct Tone;
+struct Noise;
+struct Clip;
+struct SeparateStems;
+struct Distort;
+struct IsolateVoice;
+struct AudioOutput;
+struct Speech;
+struct Answer;
+struct Transcript;
+struct Sound;
+struct Music;
 struct HeldResults;
 struct ModelResults;
 struct MaterialGraphChanges;
@@ -101,7 +115,7 @@ struct TimeReads;
 struct TexcoordWriters;
 } // namespace graph
 
-using GraphSchema = state::Schema<state::GraphBase, state::GraphCount, graph::CookChanges, graph::GraphChanges, graph::CookPass, graph::PendingSources, graph::CookTime, graph::OccurrenceImages, CookCount, TimeCooks, graph::NodeTheme, graph::Source, graph::GeometryCache, graph::CacheLink, graph::CacheReaders, graph::Join, graph::Boolean, graph::StoreNamedAttribute, graph::Capture, graph::SetPosition, graph::TransformElements, graph::ToSphere, graph::PushPull, graph::Shear, graph::Warp, graph::Bend, graph::VertexSlide, graph::EdgeSlide, graph::Flatten, graph::MarkSharp, graph::Knife, graph::Shade, graph::StoreSelection, graph::Bake, action::mesh::SetRadius, action::mesh::ReverseCurves, action::mesh::SubdivideCurve, graph::CurveToPoints, graph::CurveToMesh, graph::PointsToCurves, action::mesh::SetCurveTangent, graph::MeshToPoints, graph::InstanceOnPoints, graph::RealizeInstances, graph::ObjectInfo, graph::GraphNode, graph::NodeInputs, graph::GeometryGraph, graph::GraphNodes, graph::GraphActive, graph::NodeBypassed, graph::GraphLayout, graph::ItemNode, graph::SubgraphItems, graph::SubgraphNode, graph::SubgraphInterface, graph::Subgraph, graph::GraphPlacements, graph::GraphOwnedMesh, graph::InlineSelection, graph::PublishSelection, graph::NodeError, graph::NodeErrors, graph::SourceState, graph::NodeResult, graph::NodeResults, graph::NodeTopology, graph::NodeTopologies, graph::NodeHandle, graph::NodeHandles, graph::OperationHandle, graph::SelectionEditing, graph::BooleanPlacement, graph::BooleanPlacements, graph::StagedNode, graph::CookPlan, graph::TimeReads, graph::TexcoordWriters, graph::Extrude, graph::Bisect, graph::Minkowski, graph::Project, graph::SubdivisionSurface, graph::LevelSet, graph::SmoothSurface, graph::Op, graph::OpValueBlock, graph::BuiltinSubgraphLiterals, graph::Surface, graph::MaterialGraph, graph::MaterialGraphChanges, graph::MaterialProgram, graph::DefineShape, graph::Unwrap, graph::HeldResults, graph::ModelResults>;
+using GraphSchema = state::Schema<state::GraphBase, state::GraphCount, graph::CookChanges, graph::GraphChanges, graph::CookPass, graph::PendingSources, graph::CookTime, graph::OccurrenceImages, CookCount, TimeCooks, graph::NodeTheme, graph::Source, graph::GeometryCache, graph::CacheLink, graph::CacheReaders, graph::Join, graph::Boolean, graph::StoreNamedAttribute, graph::Capture, graph::SetPosition, graph::TransformElements, graph::ToSphere, graph::PushPull, graph::Shear, graph::Warp, graph::Bend, graph::VertexSlide, graph::EdgeSlide, graph::Flatten, graph::MarkSharp, graph::Knife, graph::Shade, graph::StoreSelection, graph::Bake, action::mesh::SetRadius, action::mesh::ReverseCurves, action::mesh::SubdivideCurve, graph::CurveToPoints, graph::CurveToMesh, graph::PointsToCurves, action::mesh::SetCurveTangent, graph::MeshToPoints, graph::InstanceOnPoints, graph::RealizeInstances, graph::ObjectInfo, graph::GraphNode, graph::NodeInputs, graph::GeometryGraph, graph::GraphNodes, graph::GraphActive, graph::NodeBypassed, graph::GraphLayout, graph::ItemNode, graph::SubgraphItems, graph::SubgraphNode, graph::SubgraphInterface, graph::Subgraph, graph::GraphPlacements, graph::GraphOwnedMesh, graph::InlineSelection, graph::PublishSelection, graph::NodeError, graph::NodeErrors, graph::SourceState, graph::NodeResult, graph::NodeResults, graph::NodeTopology, graph::NodeTopologies, graph::NodeHandle, graph::NodeHandles, graph::OperationHandle, graph::SelectionEditing, graph::BooleanPlacement, graph::BooleanPlacements, graph::StagedNode, graph::CookPlan, graph::TimeReads, graph::TexcoordWriters, graph::Extrude, graph::Bisect, graph::Minkowski, graph::Project, graph::SubdivisionSurface, graph::LevelSet, graph::SmoothSurface, graph::Op, graph::OpValueBlock, graph::BuiltinSubgraphLiterals, graph::Surface, graph::MaterialGraph, graph::MaterialGraphChanges, graph::MaterialProgram, graph::DefineShape, graph::Unwrap, graph::HeldResults, graph::ModelResults, graph::AudioGraph, graph::AudioGraphChanges, graph::Tone, graph::Noise, graph::Clip, graph::Distort, graph::AudioOutput, graph::Speech, graph::Answer, graph::Transcript, graph::Sound, graph::Music, graph::SeparateStems, graph::IsolateVoice>;
 template<typename T>
     requires GraphSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = GraphSchema::Of<T>();

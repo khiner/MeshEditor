@@ -5,6 +5,7 @@
 #include "action/Audio.h"
 #include "action/Errors.h"
 #include "audio/AudioDevice.h"
+#include "audio/AudioGraphRender.h"
 #include "audio/AudioOutputConfig.h"
 #include "audio/AudioQueries.h"
 #include "audio/ContactScene.h"
@@ -810,11 +811,15 @@ void InitAudioSystem(state::Registry &r) {
     // A second call would connect every tracker twice.
     if (r.Resources.find<ModalAudio>()) return;
     r.Resources.emplace<ModalAudio>();
+    r.Resources.emplace<AudioGraphRender>();
     r.Resources.emplace<MonitorLimiter>();
     RegisterAudioComponentHandlers(r);
 }
 
-void DeinitAudioSystem(state::Registry &r) { r.Resources.erase<ModalAudio>(); }
+void DeinitAudioSystem(state::Registry &r) {
+    r.Resources.erase<AudioGraphRender>();
+    r.Resources.erase<ModalAudio>();
+}
 
 void RemoveAudioComponents(state::Registry &r, state::Entity e) {
     CancelModalSolves(r, e);

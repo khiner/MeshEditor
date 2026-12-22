@@ -126,16 +126,15 @@ OSStatus DataCallback(
         const float to = res.TargetGain.load(std::memory_order_relaxed);
         if (from != to) {
             const float step = (to - from) / float(frame_count);
-            float gain = from;
-            for (UInt32 i = 0; i < frame_count; ++i) frames[i] *= gain += step;
+            for (UInt32 i = 0; i < frame_count * OutputChannels; ++i) frames[i] *= from + step * float(i / OutputChannels + 1);
             res.RenderGain = to;
         } else if (to == 0.f) {
-            std::fill_n(frames, frame_count, 0.f);
+            std::fill_n(frames, frame_count * OutputChannels, 0.f);
         } else if (to != 1.f) {
-            for (UInt32 i = 0; i < frame_count; ++i) frames[i] *= to;
+            for (UInt32 i = 0; i < frame_count * OutputChannels; ++i) frames[i] *= to;
         }
     } catch (...) {
-        std::fill_n(frames, frame_count, 0.f);
+        std::fill_n(frames, frame_count * OutputChannels, 0.f);
         if (flags) *flags |= kAudioUnitRenderAction_OutputIsSilence;
     }
     return noErr;
@@ -185,8 +184,8 @@ void OpenUnit(AudioDeviceResource &res, AudioDeviceInfo &info, uint32_t sample_r
         Check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &disabled, sizeof(disabled)), "disabling input");
         Check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, sizeof(device)), "selecting the output device");
 
-        const auto format = MonoFloatAudioFormat(sample_rate);
-        Check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, sizeof(format)), "setting the mono float stream format");
+        const auto format = FloatAudioFormat(sample_rate, OutputChannels);
+        Check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, sizeof(format)), "setting the float stream format");
 
         const AURenderCallbackStruct callback{.inputProc = DataCallback, .inputProcRefCon = &res};
         Check(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Global, 0, &callback, sizeof(callback)), "installing the render callback");

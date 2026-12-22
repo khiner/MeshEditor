@@ -17,10 +17,15 @@ constexpr struct {
     std::string_view Node;
     std::initializer_list<std::string_view> Extensions;
 } Needed[]{
+    {"audio-distort", {".mlmodelc"}},
     {"image-edit", {".mlx", ".prompt", ".vocab.gguf"}},
     {"image2mask", {".mlx", ".vocab"}},
     {"image2text", {".gguf", ".prompt"}},
+    {"speech2text", {".ggml"}},
+    {"text2audio", {".mlx", ".prompt", ".vocab.gguf"}},
     {"text2image", {".mlx", ".prompt", ".vocab.gguf"}},
+    {"text2music", {".mlx", ".prompt", ".vocab.gguf"}},
+    {"text2speech", {".text.mlx", ".speech.mlx", ".vocab"}},
     {"text2text", {".gguf", ".prompt"}},
 };
 } // namespace

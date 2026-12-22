@@ -1,5 +1,7 @@
 #include "VideoRecorder.h"
 
+#include "audio/AudioSamples.h"
+#include "audio/CoreAudioTypes.h"
 #include "audio/WavWriter.h"
 #include "gpu/VideoYuvPushConstants.h"
 #include "metal/AutoreleaseScope.h"
@@ -154,7 +156,7 @@ struct VideoRecorder::Encoder {
         VTSessionSetProperty(Session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_sRGB);
         VTSessionSetProperty(Session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
         if (SampleRate) {
-            const AudioStreamBasicDescription pcm{.mSampleRate = double(SampleRate), .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, .mBytesPerPacket = 4, .mFramesPerPacket = 1, .mBytesPerFrame = 4, .mChannelsPerFrame = 1, .mBitsPerChannel = 32};
+            const auto pcm = FloatAudioFormat(double(SampleRate), OutputChannels);
             CMAudioFormatDescriptionCreate(nullptr, &pcm, 0, nullptr, 0, nullptr, nullptr, &AudioFormat);
         }
         return {};
@@ -173,7 +175,7 @@ struct VideoRecorder::Encoder {
             AudioInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
                                                             outputSettings:@{AVFormatIDKey : @(kAudioFormatMPEG4AAC),
                                                                              AVSampleRateKey : @(SampleRate),
-                                                                             AVNumberOfChannelsKey : @1,
+                                                                             AVNumberOfChannelsKey : @(OutputChannels),
                                                                              AVEncoderBitRateKey : @192000}];
             AudioInput.expectsMediaDataInRealTime = NO;
             [File addInput:AudioInput];
@@ -190,10 +192,10 @@ struct VideoRecorder::Encoder {
         CMBlockBufferCreateWithMemoryBlock(nullptr, nullptr, bytes, nullptr, nullptr, 0, bytes, kCMBlockBufferAssureMemoryNowFlag, &block);
         CMBlockBufferReplaceDataBytes(frames.data(), block, 0, bytes);
         CMSampleBufferRef sample = nullptr;
-        CMAudioSampleBufferCreateReadyWithPacketDescriptions(nullptr, block, AudioFormat, CMItemCount(frames.size()), CMTimeMake(int64_t(AudioFrames), int32_t(SampleRate)), nullptr, &sample);
+        CMAudioSampleBufferCreateReadyWithPacketDescriptions(nullptr, block, AudioFormat, CMItemCount(frames.size() / OutputChannels), CMTimeMake(int64_t(AudioFrames), int32_t(SampleRate)), nullptr, &sample);
         CFRelease(block);
         Sounds.push_back(sample);
-        AudioFrames += frames.size();
+        AudioFrames += frames.size() / OutputChannels;
     }
 
     // Append available samples and, when finishing, wait for both inputs to drain before returning.
@@ -250,7 +252,7 @@ VideoRecorder::VideoRecorder(
             Fail("{} needs audio, so nothing records.", output_path.string());
             return;
         }
-        Wav = std::make_unique<WavWriter>(output_path, audio_sample_rate);
+        Wav = std::make_unique<WavWriter>(output_path, audio_sample_rate, OutputChannels);
         if (!Wav->IsOpen()) {
             Wav.reset();
             Fail("could not open {}, so nothing records.", output_path.string());

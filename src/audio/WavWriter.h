@@ -1,9 +1,9 @@
 #pragma once
 
-// Streams mono float frames into a 32-bit float wav file.
+// Streams float frames of interleaved channels into a 32-bit float wav file.
 struct WavWriter {
     // Writes have no effect after an open failure.
-    WavWriter(const std::filesystem::path &, uint32_t sample_rate);
+    WavWriter(const std::filesystem::path &, uint32_t sample_rate, uint32_t channels = 1);
     ~WavWriter();
 
     WavWriter(const WavWriter &) = delete;

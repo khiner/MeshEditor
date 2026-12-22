@@ -7,6 +7,7 @@
 #include "TypeList.h"
 #include "action/Core.h"
 #include "action/Mesh.h"
+#include "audio/AudioSamples.h"
 #include "gpu/Transform.h"
 #include "graph/BuiltinSubgraphs.h"
 #include "graph/NumericValue.h"
@@ -258,6 +259,63 @@ struct ObjectInfo {
     state::Entity Object{state::Null};
 };
 
+struct Tone {
+    float Frequency{220.f};
+    float Level{.25f};
+};
+struct Noise {
+    float Level{.1f};
+};
+struct Clip {
+    std::filesystem::path File;
+    std::optional<float> Duration;
+    bool Loop{false};
+    float Level{1.f};
+};
+struct SeparateStems {
+    std::filesystem::path File;
+};
+enum class SpeechVoice : uint8_t { Heart,
+                                   Michael,
+                                   Emma,
+                                   George };
+struct Speech {
+    std::string Text;
+    SpeechVoice Voice{};
+};
+struct Music {
+    std::string Description;
+    float Seconds{20.f};
+    uint32_t Seed{};
+};
+struct Sound {
+    std::string Description;
+    float Seconds{5.f};
+    uint32_t Seed{};
+};
+struct Answer {
+    std::string Prompt;
+    std::string Context;
+    uint32_t Seed{};
+};
+struct Transcript {
+    std::filesystem::path File;
+};
+enum class Pedal : uint8_t { BluesDriver,
+                             TubeScreamer,
+                             Rat };
+struct Distort {
+    graph::Pedal Pedal{};
+    float Level{1.f};
+};
+struct IsolateVoice {
+    bool HighQuality{false};
+    float Mix{1.f};
+};
+struct AudioOutput {
+    float Level{1.f};
+};
+
 // Surface inputs follow gltf_pbr in PbrInput order.
 // Links replace the material's combined factor and texture at each surface point.
 struct Surface {};
@@ -292,6 +350,8 @@ constexpr AttributeType StorageOf(DataType type) {
         case DataType::Vdf:
         case DataType::Edf:
         case DataType::String:
+        case DataType::Audio:
+        case DataType::Clip:
         case DataType::Reference: break;
     }
     std::unreachable();
@@ -352,7 +412,13 @@ using NodeKinds = TypeList<
     action::mesh::ConvexHull, action::mesh::Simplify, action::mesh::RecalculateNormals, action::mesh::ConnectVertices, action::mesh::Fill, action::mesh::BridgeEdgeLoops, action::mesh::GridFill,
     action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Unwrap,
     StoreNamedAttribute, Capture, StoreSelection, Bake, SetPosition,
-    SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface, DefineShape>;
+    SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface, DefineShape,
+    Tone, Noise, Clip, Distort, AudioOutput, Speech, Answer, Music, Transcript, Sound, SeparateStems, IsolateVoice>;
+// Kinds whose fields are parameters
+template<typename K>
+concept Parameterized = field::Walkable<K> && !InTypeList<K, TypeList<GeometryCache, Op, SubgraphNode>>;
+template<typename F>
+concept TextParameter = std::same_as<F, std::string> || std::same_as<F, std::filesystem::path>;
 template<typename K>
 concept Operated = requires { requires std::is_enum_v<decltype(K::Operation)>; };
 
@@ -374,6 +440,7 @@ struct Socket {
     bool Multi{}; // Ordered links
     bool Selection{}; // Default to the inline selection
     bool Called{}; // Evaluate the program at each moved vertex
+    DataTypes Converts{}; // Types the input takes by conversion
     constexpr bool Carries(uint8_t field, uint8_t member) const { return Field == field && Member == member; }
     bool operator==(const Socket &) const = default;
 };
@@ -383,7 +450,7 @@ using enum SocketDirection;
 inline constexpr bool Single{false}, Varying{true};
 
 inline constexpr DataTypes Bool{TypeBit(DataType::Bool)}, Int{TypeBit(DataType::Int)}, Float{TypeBit(DataType::Float)}, Vec3{TypeBit(DataType::Vec3)}, Vec4{TypeBit(DataType::Vec4)};
-inline constexpr DataTypes Geometry{TypeBit(DataType::Geometry)}, Instances{TypeBit(DataType::Instances)}, Image{TypeBit(DataType::Image)}, String{TypeBit(DataType::String)};
+inline constexpr DataTypes Geometry{TypeBit(DataType::Geometry)}, Instances{TypeBit(DataType::Instances)}, Image{TypeBit(DataType::Image)}, String{TypeBit(DataType::String)}, Audio{TypeBit(DataType::Audio)}, Clip{TypeBit(DataType::Clip)};
 inline constexpr DataTypes ImageValues = Float | TypeBit(DataType::Vec2) | Vec3 | Vec4 | TypeBit(DataType::Color3) | TypeBit(DataType::Color4);
 
 constexpr Socket Many(Socket socket) {
@@ -422,6 +489,14 @@ inline constexpr Socket InstanceSockets[]{{Geometry, In, Single, false, "Points"
 inline constexpr Socket RealizeSockets[]{{Instances, In, Single, true}, {Geometry, Out}};
 // Broadcast a scalar to all color components and copy color components to normals.
 inline constexpr DataTypes Color3{Float | Vec3 | TypeBit(DataType::Color3)}, Normal3{Vec3 | TypeBit(DataType::Color3)};
+inline constexpr Socket AudioSourceSockets[]{{Audio, Out}};
+inline constexpr Socket AudioInput{.Types = Audio | Clip, .Direction = In, .Converts = Clip};
+inline constexpr Socket ClipSockets[]{{Clip, Out}};
+// In the model's stem order
+inline constexpr Socket SeparateSockets[]{{Clip, Out, Single, false, "Drums"}, {Clip, Out, Single, false, "Bass"}, {Clip, Out, Single, false, "Other"}, {Clip, Out, Single, false, "Vocals"}};
+inline constexpr Socket AudioEffectSockets[]{AudioInput, {Audio, Out}};
+inline constexpr Socket AudioOutputSockets[]{Many(AudioInput)};
+inline constexpr Socket StringSockets[]{{String, Out}};
 inline constexpr Socket SurfaceSockets[]{
 #define SURFACE_INPUT(id, shape, gltf, open, usd, ...) {(std::string_view{usd} == "displacement" ? Float | Vec3 : shape), In, Varying, false, sizeof(gltf) > 1 ? gltf : sizeof(open) > 1 ? open : \
                                                                                                                                                                                            usd},
@@ -440,13 +515,15 @@ enum class KindGroup : uint8_t { Sources,
                                  Attributes,
                                  Math,
                                  Generators,
-                                 Instances };
+                                 Instances,
+                                 Audio };
 // Evaluate linked selections on the operator's domain.
 struct KindSpec {
     std::span<const Socket> Sockets{detail::OperatorSockets};
     KindGroup Group{KindGroup::Operators};
     Element Natural{Element::Vertex};
     bool Added{true};
+    bool Model{false}; // Runs a model MeshEditorML installs
     const char *Help{};
 };
 template<typename K> inline constexpr KindSpec Kind{};
@@ -541,6 +618,19 @@ template<> inline constexpr KindSpec Kind<ObjectInfo>{.Sockets = detail::SourceS
 template<> inline constexpr KindSpec Kind<SubgraphNode>{.Sockets = {}, .Help = "Uses a subgraph, whose ports are its inputs and outputs"};
 template<> inline constexpr KindSpec Kind<Op>{.Sockets = {}, .Group = KindGroup::Math, .Added = false, .Help = "Evaluates a MaterialX node on its inputs"};
 template<> inline constexpr KindSpec Kind<Surface>{.Sockets = detail::SurfaceSockets, .Added = false, .Help = "Computes the material's linked inputs at each surface point, and the material's own values set the rest. Linked values override the corresponding controls."};
+template<> inline constexpr KindSpec Kind<Tone>{.Sockets = detail::AudioSourceSockets, .Group = KindGroup::Audio, .Help = "Generates a sine tone"};
+template<> inline constexpr KindSpec Kind<Noise>{.Sockets = detail::AudioSourceSockets, .Group = KindGroup::Audio, .Help = "Generates white noise"};
+template<> inline constexpr KindSpec Kind<Clip>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Help = "Trims, loops and scales an audio file or a linked clip"};
+template<> inline constexpr KindSpec Kind<SeparateStems>{.Sockets = detail::SeparateSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Separates a clip into drums, bass, other and vocals, with a model"};
+template<> inline constexpr KindSpec Kind<Speech>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Speaks a text, with a model"};
+template<> inline constexpr KindSpec Kind<Music>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Makes music for a description, with a model"};
+template<> inline constexpr KindSpec Kind<Sound>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Makes a sound effect for a description, with a model"};
+template<> inline constexpr KindSpec Kind<Answer>{.Sockets = detail::StringSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Answers a prompt, followed by a context, with a language model"};
+template<> inline constexpr KindSpec Kind<Transcript>{.Sockets = detail::StringSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Transcribes the words spoken in a clip, with a model"};
+template<> inline constexpr KindSpec Kind<Distort>{.Sockets = detail::AudioEffectSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Runs its input through a model of an overdrive pedal"};
+template<> inline constexpr KindSpec Kind<IsolateVoice>{.Sockets = detail::AudioEffectSockets, .Group = KindGroup::Audio, .Help = "Isolates the voice in its input, with the system's sound isolation"};
+template<> inline constexpr KindSpec Kind<AudioOutput>{.Sockets = detail::AudioOutputSockets, .Group = KindGroup::Audio, .Added = false, .Help = "Plays the sum of its inputs through the output device"};
+inline constexpr auto KindSpecs = []<typename... Ks>(TypeList<Ks...>) { return std::array{Kind<Ks>...}; }(NodeKinds{});
 
 namespace detail {
 template<typename F> constexpr DataTypes TypesOf() {
@@ -599,20 +689,19 @@ template<typename K> inline constexpr auto KindSocketTable = [] {
     for (const auto &socket : fixed) {
         if (socket.Direction == In) all[n++] = socket;
     }
-    if constexpr (field::Walkable<K> && !std::same_as<K, GeometryCache> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) {
-        K value{};
-        field::ForEach(value, [&]<size_t I>(auto &member, std::integral_constant<size_t, I>) {
-            using F = std::remove_cvref_t<decltype(member)>;
-            constexpr auto types = TypesOf<F>();
-            if constexpr (types != 0u) {
+    if constexpr (Parameterized<K>) {
+        field::ForEachIndex<K>([&]<size_t I> {
+            using F = field::At<K, I>::Field;
+            constexpr auto types = std::same_as<F, std::string> ? String : TypesOf<F>();
+            if constexpr (std::same_as<F, std::filesystem::path>) {
+                all[n++] = {.Types = Clip | String, .Direction = In, .Name = field::Label<K, I>.c_str(), .Field = uint8_t(I), .Converts = String};
+            } else if constexpr (types != 0u) {
                 constexpr auto per_element = PerElement<K>.ByIndex[I];
                 all[n++] = {.Types = per_element ? per_element : types, .Direction = In, .Varies = per_element != 0, .Name = field::Label<K, I>.c_str(), .Field = uint8_t(I), .Called = per_element != 0 && EditsPositions<K>};
             } else if constexpr (field::Walkable<F>) {
-                field::ForEach(member, [&]<size_t J>(auto &nested, std::integral_constant<size_t, J>) {
-                    constexpr auto nested_types = TypesOf<std::remove_cvref_t<decltype(nested)>>();
-                    if constexpr (nested_types != 0u) {
-                        all[n++] = {nested_types, In, Single, false, NestedLabel<K, I, F, J>.c_str(), uint8_t(I), uint8_t(J)};
-                    }
+                field::ForEachIndex<F>([&]<size_t J> {
+                    constexpr auto nested_types = TypesOf<typename field::At<F, J>::Field>();
+                    if constexpr (nested_types != 0u) all[n++] = {nested_types, In, Single, false, NestedLabel<K, I, F, J>.c_str(), uint8_t(I), uint8_t(J)};
                 });
             }
         });
@@ -667,6 +756,15 @@ inline constexpr auto Sockets = []<typename... Ks>(TypeList<Ks...>) {
 
 constexpr std::span<const Socket> KindSockets(uint16_t kind) { return std::span{Sockets}.subspan(SocketFirst[kind], SocketCount[kind]); }
 
+template<typename P, size_t I, size_t J> inline constexpr auto NestedSpec = [] {
+    auto spec = Spec<typename field::At<P, I>::Field, J>;
+    if (!spec.Bounded()) {
+        spec.Min = Spec<P, I>.Min;
+        spec.Max = Spec<P, I>.Max;
+    }
+    if (!spec.Help) spec.Help = Spec<P, I>.Help;
+    return spec;
+}();
 // Visit (value, spec) and inherit missing bounds or help from the enclosing field.
 constexpr void VisitSocketParameter(auto &parameters, Socket socket, auto &&visit) {
     using P = std::remove_cvref_t<decltype(parameters)>;
@@ -679,16 +777,7 @@ constexpr void VisitSocketParameter(auto &parameters, Socket socket, auto &&visi
             } else if constexpr (field::Walkable<F>) {
                 field::ForEach(member, [&]<size_t J>(auto &nested, std::integral_constant<size_t, J>) {
                     if constexpr (detail::TypesOf<std::remove_cvref_t<decltype(nested)>>() != 0u) {
-                        static constexpr auto spec = [] {
-                            auto spec = Spec<F, J>;
-                            if (!spec.Bounded()) {
-                                spec.Min = Spec<P, I>.Min;
-                                spec.Max = Spec<P, I>.Max;
-                            }
-                            if (!spec.Help) spec.Help = Spec<P, I>.Help;
-                            return spec;
-                        }();
-                        if (socket.Member == J) visit(nested, spec);
+                        if (socket.Member == J) visit(nested, NestedSpec<P, I, J>);
                     }
                 });
             }
@@ -714,7 +803,7 @@ constexpr std::pair<uint16_t, uint16_t> ParameterRange(uint16_t kind) {
 // Group uniform parameters in a tray only when there are several.
 constexpr bool InTray(uint16_t kind, uint16_t socket) {
     const auto sockets = KindSockets(kind).first(InputCount[kind]);
-    const auto setting = [](Socket s) { return s.Field != NoField && !s.Varies; };
+    const auto setting = [](Socket s) { return s.Field != NoField && !s.Varies && (s.Types & NumericTypes); };
     return socket < sockets.size() && setting(sockets[socket]) && std::ranges::count_if(sockets, setting) > 1;
 }
 
@@ -818,6 +907,7 @@ struct GraphNodes {
 struct Subgraph {};
 // A material graph requires exactly one Surface node.
 struct MaterialGraph {};
+struct AudioGraph {};
 // A model node's results: project assets, and the names of failed ones. A name holds the hash of the inputs.
 // Key zero is the node's own result.
 struct HeldResults {
@@ -1314,6 +1404,48 @@ template<> inline constexpr field::SpecTable<graph::CurveToMesh> Specs<graph::Cu
     {&graph::CurveToMesh::Sides, {.Min = 3, .Max = 128, .Help = "Sides of the circular profile"}},
 };
 template<> inline constexpr field::SpecTable<graph::PointsToCurves> Specs<graph::PointsToCurves>{{&graph::PointsToCurves::Cyclic, {.Help = "Close the strand by connecting its last point to its first"}}};
+template<> inline constexpr field::SpecTable<graph::SeparateStems> Specs<graph::SeparateStems>{{&graph::SeparateStems::File, {.Help = "Audio file to separate while no clip is linked. The outputs hold nothing until the model ends.", .Files = AudioFileExtensions}}};
+template<> inline constexpr field::SpecTable<graph::Transcript> Specs<graph::Transcript>{{&graph::Transcript::File, {.Help = "Audio file to transcribe while no clip is linked. The node holds no text until the model ends.", .Files = AudioFileExtensions}}};
+template<> inline constexpr field::SpecTable<graph::Tone> Specs<graph::Tone>{
+    {&graph::Tone::Frequency, {.Min = 20, .Max = 20000, .Unit = FieldUnit::Hertz, .Scale = FieldScale::Logarithmic}},
+    {&graph::Tone::Level, {.Min = 0, .Max = 1, .Help = "Peak of the tone, where one is the device's full scale"}},
+};
+template<> inline constexpr field::SpecTable<graph::Noise> Specs<graph::Noise>{{&graph::Noise::Level, {.Min = 0, .Max = 1, .Help = "Peak of the noise, where one is the device's full scale"}}};
+template<> inline constexpr field::SpecTable<graph::Clip> Specs<graph::Clip>{
+    {&graph::Clip::File, {.Help = "Audio file to play while no clip is linked", .Files = AudioFileExtensions}},
+    {&graph::Clip::Duration, {.Min = 0, .Initial = 1, .Unit = FieldUnit::Seconds, .Help = "Length to keep from the start. The clip keeps all of it when unset or beyond the end."}},
+    {&graph::Clip::Loop, {.Help = "Repeat the clip when it ends"}},
+    {&graph::Clip::Level, {.Min = 0, .Max = 4, .Help = "Gain on the clip's samples"}},
+};
+
+template<> inline constexpr field::SpecTable<graph::Speech> Specs<graph::Speech>{
+    {&graph::Speech::Text, {.Help = "Words to speak. A linked audio input plays each sentence as the model finishes it."}},
+    {&graph::Speech::Voice, {.Help = "Heart and Michael are American, and Emma and George British"}},
+};
+template<> inline constexpr field::SpecTable<graph::Sound> Specs<graph::Sound>{
+    {&graph::Sound::Description, {.Help = "What makes the sound, and where. The node holds no clip until the model ends."}},
+    {&graph::Sound::Seconds, {.Min = 1, .Max = 20, .Help = "Rounds to 1, 2, 5, 10 or 20 seconds"}},
+    {&graph::Sound::Seed, {.Help = "Each seed makes another sound"}},
+};
+template<> inline constexpr field::SpecTable<graph::Music> Specs<graph::Music>{
+    {&graph::Music::Description, {.Help = "Style, instruments and mood of the music. The node holds no clip until the model ends."}},
+    {&graph::Music::Seconds, {.Min = 10, .Max = 60, .Help = "Rounds to 10, 20, 30 or 60 seconds"}},
+    {&graph::Music::Seed, {.Help = "Each seed makes another piece"}},
+};
+template<> inline constexpr field::SpecTable<graph::Answer> Specs<graph::Answer>{
+    {&graph::Answer::Prompt, {.Help = "Question or instruction for the model. The node holds no text until the model ends."}},
+    {&graph::Answer::Context, {.Help = "Text appended to the prompt"}},
+    {&graph::Answer::Seed, {.Help = "Zero for the most likely answer, and any other seed for a sampled one"}},
+};
+template<> inline constexpr field::SpecTable<graph::IsolateVoice> Specs<graph::IsolateVoice>{
+    {&graph::IsolateVoice::HighQuality, {.Help = "Use the larger of the system's two networks, which delays the output by 93 ms rather than 56"}},
+    {&graph::IsolateVoice::Mix, {.Min = 0, .Max = 1, .Help = "Share of the isolated voice in the output"}},
+};
+template<> inline constexpr field::SpecTable<graph::Distort> Specs<graph::Distort>{
+    {&graph::Distort::Pedal, {.Help = "Pedal to emulate, each at one fixed setting"}},
+    {&graph::Distort::Level, {.Min = 0, .Max = 4, .Help = "Gain on the pedal's output"}},
+};
+template<> inline constexpr field::SpecTable<graph::AudioOutput> Specs<graph::AudioOutput>{{&graph::AudioOutput::Level, {.Min = 0, .Max = 1, .Help = "Gain on the sum of the inputs"}}};
 template<> inline constexpr field::SpecTable<graph::SetPosition> Specs<graph::SetPosition>{{&graph::SetPosition::Offset, {.Help = "Offset each selected vertex by the Position input instead of replacing its position"}}};
 template<> inline constexpr field::SpecTable<graph::TransformElements> Specs<graph::TransformElements>{
     {&graph::TransformElements::Delta, {.Help = "Translation, rotation, and scale applied to the selected vertices, all by default, around Pivot"}},

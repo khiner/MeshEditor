@@ -83,8 +83,8 @@ MODEL_FUNCTION(bool ImageMask(std::string_view prompt, std::span<const std::byte
 // Seed zero selects the most likely answer, and any other seed samples one.
 MODEL_FUNCTION(std::optional<std::string> Answer(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::byte> rgba = {}, Extent2D extent = {}));
 void ReleaseIdleModels();
-// The tokens of `NODE.prompt` with `{prompt}` replaced by the prompt. A special token named in the text becomes that token.
-std::vector<int32_t> Tokens(std::string_view node, std::string_view prompt);
+// The tokens of `NODE.prompt` with `key` replaced by `value`, then `{prompt}` by the prompt. With `special`, a special token named in the text becomes that token, and plain text otherwise.
+std::vector<int32_t> Tokens(std::string_view node, std::string_view prompt, std::string_view key = {}, std::string_view value = {}, bool special = true);
 
 inline constexpr uint32_t TextImageSide{1024};
 // With a picture, edit it as the prompt describes. Both are TextImageSide texels a side, and the image is opaque.
@@ -93,6 +93,41 @@ MODEL_FUNCTION(std::vector<std::byte> TextImage(std::string_view node, std::stri
 // The system's mask of a photo's subject: a float per texel, all zero without a subject
 MODEL_FUNCTION(bool SubjectMask(std::span<const std::byte> rgba, Extent2D extent, std::span<float> mask));
 
+inline constexpr uint32_t HearingRate{16000};
+// One channel at HearingRate
+MODEL_FUNCTION(std::optional<std::string> HeardText(std::span<const float> samples));
+
+inline uint32_t NearestLength(std::span<const uint32_t> lengths, float seconds) {
+    return *std::ranges::min_element(lengths, {}, [&](uint32_t length) { return std::abs(float(length) - seconds); });
+}
+inline constexpr uint32_t SoundRate{44100}, MusicRate{48000};
+inline constexpr std::array<uint32_t, 5> SoundSeconds{1, 2, 5, 10, 20};
+inline constexpr std::array<uint32_t, 4> MusicSeconds{10, 20, 30, 60};
+// `seconds` is one of the listed lengths. Interleaved stereo frames
+MODEL_FUNCTION(std::vector<float> TextSound(std::string_view description, uint32_t seconds, int32_t seed));
+MODEL_FUNCTION(std::vector<float> TextMusic(std::string_view description, uint32_t seconds, int32_t seed));
+
+inline constexpr uint32_t SpeechRate{24000};
+// Call `spoken` with each sentence or two, one channel at SpeechRate, as the model finishes it. A voice whose name starts with b is British, and any other American.
+MODEL_FUNCTION(bool Speak(std::string_view text, std::string_view voice, const std::function<void(std::span<const float>)> &spoken));
+
 // `color`, and `albedo` and `normal` where given, hold four linear floats per texel, of which the denoiser reads the first three. The result keeps the color's fourth.
 MODEL_FUNCTION(bool DenoiseImage(std::span<const float> color, Extent2D extent, std::span<const float> albedo, std::span<const float> normal, std::span<float> denoised));
+
+inline constexpr uint32_t StemRate{44'100}, StemCount{4};
+// Stereo frames, each of which becomes the drums, bass, other and vocals in stereo
+MODEL_FUNCTION(std::vector<float> SeparateAudio(std::span<const float> stereo));
+
+inline constexpr uint32_t PedalBlock{128}; // Frames per call
+// An effect on one mono stream
+struct EffectStream {
+    virtual ~EffectStream() = default;
+    // The main thread calls it, also while the audio thread runs blocks.
+    // `choice` is the pedal, or whether to use the larger of the unit's two voice networks. `mix` is the share of the isolated voice in the output, from 0 to 1.
+    virtual void Set(uint32_t choice, float mix) = 0;
+    virtual bool Run(std::span<const float, PedalBlock> in, std::span<float, PedalBlock> out) = 0;
+};
+MODEL_FUNCTION(std::shared_ptr<EffectStream> MakePedalStream());
+// The system's sound isolation unit, whose output is delayed by its latency
+std::shared_ptr<EffectStream> MakeVoiceStream(double rate);
 } // namespace ml

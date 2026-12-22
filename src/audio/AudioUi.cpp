@@ -328,7 +328,7 @@ void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity 
             if (n == 0) BeginDisabled();
             if (const auto assign_label = n > 1 ? std::format("Assign sample to {} vertices…", n) : std::string{with_sample ? "Replace sample…" : "Assign sample…"};
                 Button(assign_label.c_str())) {
-                FileDialog::ShowOpen("wav;mp3;flac;ogg;opus", [verts = op_vertices, e](const fs::path &path) mutable {
+                FileDialog::ShowOpen(AudioFileExtensions, [verts = op_vertices, e](const fs::path &path) mutable {
                     action::Emit(action::audio::AssignVertexSamples{std::make_unique<std::vector<uint32_t>>(std::move(verts)), path, e});
                 });
             }

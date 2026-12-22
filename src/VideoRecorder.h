@@ -9,7 +9,7 @@ struct ComputePipeline;
 } // namespace mtl
 struct WavWriter;
 
-// Record 10-bit 4:2:2 HEVC with optional mono AAC at a nonzero sample rate, or mono float audio for .wav.
+// Record 10-bit 4:2:2 HEVC with optional AAC of the master mix at a nonzero sample rate, or the master mix's float audio for .wav.
 // Video omits the last column of odd-width regions.
 // Identical inputs produce identical files.
 // IsActive remains false on startup failure.
@@ -27,6 +27,7 @@ struct VideoRecorder {
 
     void CaptureFrame(const mtl::Texture &);
 
+    // Interleaved frames of OutputChannels samples
     void CaptureAudio(std::span<const float>);
 
     bool IsActive() const { return Wav || Video; }

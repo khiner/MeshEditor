@@ -3,6 +3,7 @@
 #include "action/Emit.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
+#include "graph/AudioGraphs.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
 #include "graph/OpNodes.h"
@@ -65,8 +66,10 @@ fs::path HeldResultFile(const state::Registry &r, ResultHolder holder) {
 }
 
 bool TakesModelResult(const state::Registry &r, state::Entity node) {
-    const auto *op = r.try_get<const Op>(node);
-    return op && TakesModelResult(op->Node);
+    // The model of Distort runs on the audio thread.
+    if (const auto *op = r.try_get<const Op>(node)) return TakesModelResult(op->Node);
+    const auto kind = r.get<const GraphNode>(node).Kind;
+    return KindSpecs[kind].Model && kind != KindOf<Distort>;
 }
 bool TakesModelResult(const state::Registry &r, ResultHolder holder) {
     if (!r.valid(holder.Node) || !r.all_of<GraphNode>(holder.Node)) return false;
@@ -102,7 +105,10 @@ bool InvalidateMissingResults(state::Registry &r, bool opened) {
             any = true;
         }
     }
-    return any;
+    const auto audio = AudioGraphOf(r);
+    if (audio == state::Null || !std::ranges::any_of(NodesOf(r, audio), [&](state::Entity node) { return misses(r, node, node); })) return any;
+    InvalidateAudioGraph(r);
+    return true;
 }
 
 bool ComputingModelResults(const state::Registry &r, state::Entity node) {

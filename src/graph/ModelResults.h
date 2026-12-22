@@ -20,7 +20,7 @@ struct ResultHolder {
     bool operator==(const ResultHolder &) const = default;
 };
 // A result is a file in ml::ResultsFolder() named by the hash of its inputs, so any document on the machine reuses it without the model.
-// A node's cook requests the result for the current inputs and reads only the one a posted action stored on the node.
+// A node's cook, or the audio graph's settle, requests the result for the current inputs and reads only the one a posted action stored on the node.
 // A restore drops all requests, and node requests start only once a step is committed or a project opened, so replay computes nothing.
 struct ModelResults {
     struct Request {

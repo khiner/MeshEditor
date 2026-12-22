@@ -1,4 +1,5 @@
 #include "audio/AudioDevice.h"
+#include "audio/AudioGraphRender.h"
 #include "audio/AudioQueries.h"
 #include "audio/ContactScene.h"
 #include "scene/Entity.h"
@@ -71,7 +72,7 @@ uint32_t BeginAudioCapture(state::Registry &r) {
     const auto rate = info ? info->SampleRate : 0u;
     if (rate == 0) return 0;
     auto &capture = r.Resources.emplace<MasterCapture>();
-    capture.Ring.assign(size_t(rate) * 2, 0.f);
+    capture.Ring.assign(size_t(rate) * 2 * OutputChannels, 0.f);
     capture.Written.store(0, std::memory_order_relaxed);
     capture.Read.store(0, std::memory_order_relaxed);
     return rate;
@@ -81,7 +82,7 @@ void EndAudioCapture(state::Registry &r) { r.Resources.erase<MasterCapture>(); }
 
 void RenderAudioOffline(state::Registry &r, std::vector<float> &out, uint32_t frame_count) {
     const auto first = out.size();
-    out.resize(first + frame_count);
+    out.resize(first + size_t(frame_count) * OutputChannels);
     ProcessAudio(r, out.data() + first, frame_count);
 }
 
@@ -105,21 +106,24 @@ constexpr float FullScalePressure{20.f};
 void MonitorFrames(state::Registry &r, std::span<float> frames, MonitorLimiter &limiter) {
     const float release = std::exp(-1.f / (0.1f * float(DeviceSampleRate(r))));
     auto envelope = limiter.Envelope;
-    for (auto &frame : frames) {
-        const float x = frame / FullScalePressure;
-        envelope = std::max(std::abs(x), envelope * release);
-        frame = envelope > 1.f ? x / envelope : x;
+    for (; !frames.empty(); frames = frames.subspan(OutputChannels)) {
+        envelope *= release;
+        // One gain per frame preserves the balance between channels.
+        const auto frame = frames.first(OutputChannels);
+        for (auto &x : frame) envelope = std::max(envelope, std::abs(x /= FullScalePressure));
+        for (auto &x : frame) x /= std::max(envelope, 1.f);
     }
     limiter.Envelope = envelope;
 }
 
 void ProcessAudio(state::Registry &r, float *output, uint32_t frame_count, bool monitor) {
-    std::fill_n(output, frame_count, 0.f);
+    std::fill_n(output, frame_count * OutputChannels, 0.f);
     auto &m = r.Resources.get<ModalAudio>();
     // The frame handler reads camera state and updates listener gains during device playback.
     if (!monitor) {
         if (const auto listener = ListenerPosition(r)) UpdateListenerGains(r, LiveBank(m), *listener);
     }
+    // Mix the mono modal bank and recorded samples in the first frame_count floats.
     RenderModal(m, output, frame_count);
 
     const auto *controls = r.try_get<const ModalSoundControls>(state::Document);
@@ -142,11 +146,16 @@ void ProcessAudio(state::Registry &r, float *output, uint32_t frame_count, bool 
         }
     }
 
+    // Interleave in place from the last sample, so none is overwritten before it is read.
+    for (uint32_t i = frame_count * OutputChannels; i-- > 0;) output[i] = output[i / OutputChannels];
+    // Scale the audio graph's normalized samples to pressure at the monitor calibration.
+    if (auto *graph = r.Resources.find<AudioGraphRender>()) RenderAudioGraph(*graph, output, frame_count, FullScalePressure);
+
     if (auto *capture = r.Resources.find<MasterCapture>(); capture && !capture->Ring.empty()) {
         const auto capacity = uint64_t(capture->Ring.size());
         auto written = capture->Written.load(std::memory_order_relaxed);
         auto pos = size_t(written % capacity);
-        for (uint32_t i = 0; i < frame_count; ++i, ++written) {
+        for (uint32_t i = 0; i < frame_count * OutputChannels; ++i, ++written) {
             capture->Ring[pos] = output[i];
             if (++pos == capacity) pos = 0;
         }
@@ -154,5 +163,5 @@ void ProcessAudio(state::Registry &r, float *output, uint32_t frame_count, bool 
     }
 
     // Capture pressure before monitoring.
-    if (monitor) MonitorFrames(r, {output, frame_count}, r.Resources.get<MonitorLimiter>());
+    if (monitor) MonitorFrames(r, {output, size_t(frame_count) * OutputChannels}, r.Resources.get<MonitorLimiter>());
 }

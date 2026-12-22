@@ -92,6 +92,8 @@ struct CacheReadBatch {
 };
 std::expected<void, std::string> MakeCachesStatic(state::Registry &, std::span<const state::Entity>);
 inline void Reset(CacheReaders &readers, state::Registry &) { readers = {}; }
+// The hash of the file's bytes, computed again only for a changed file. Return none for an empty or unreadable file.
+std::optional<store::Hash128> FileIdentity(state::Registry &, const std::filesystem::path &);
 std::expected<void, std::string> CheckCache(state::Registry &, const CacheLink &, usd::Time time = {});
 std::expected<CacheReaders::Reader *, std::string> OpenReader(state::Registry &, const CacheLink &, CacheInterpolation, usd::Time time = {});
 std::expected<const usd::PointInstancer *, std::string> ReadInstances(state::Registry &, state::Entity node, double frame, std::optional<double> baseFrame = {});

@@ -16,8 +16,8 @@ enum class Type : uint8_t;
 namespace action::nodes {
 using numeric::uvec2;
 
-// Graph identifies a mesh, user subgraph or material.
-// Material graphs contain ops and one Surface node.
+// Graph identifies a mesh, user subgraph, material or the audio graph.
+// Material graphs contain ops and one Surface node, and the audio graph contains audio nodes and one Audio Output node.
 
 // Initialize Source with an empty record and subgraph nodes with an empty definition.
 // Operation overrides the default.
@@ -134,6 +134,7 @@ void Apply(state::Registry &, const RenamePort &);
 void Apply(state::Registry &, const RemovePort &);
 void Apply(state::Registry &, const MovePort &);
 bool SubgraphUsed(const state::Registry &, state::Entity subgraph);
+bool IsAudio(const NodeSpec &);
 
 // Select the subgraph entity for boundary nodes and preserve the active node if unspecified.
 struct SelectItems {
@@ -296,6 +297,14 @@ struct ChangeOp {
 struct AddMaterialGraph {
     state::Entity Material;
 };
+struct AddAudioGraph {};
+// Field indexes a file path or string field of the node's kind, and the project stores a path's file as an asset.
+struct SetTextParameter {
+    state::Entity Node;
+    uint8_t Field;
+    std::variant<std::string, std::filesystem::path> Value;
+};
+template<auto M> SetTextParameter TextParameterOf(state::Entity node, field::Type<M> value) { return {node, uint8_t(field::IndexOf<M>), std::move(value)}; }
 void Apply(state::Registry &, const SetOpInput &);
 void Apply(state::Registry &, const SetOpOutputType &);
 void Apply(state::Registry &, const ChangeOp &);
@@ -315,7 +324,7 @@ struct FailModelResult {
 struct RetryModelResults {
     state::Entity Node;
 };
-using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetAttributeName, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, EditCache, ApplyModelResult, FailModelResult, RetryModelResults>;
+using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetAttributeName, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, EditCache, ApplyModelResult, FailModelResult, RetryModelResults, AddAudioGraph, SetTextParameter>;
 
 void Apply(state::Registry &, const Action &);
 

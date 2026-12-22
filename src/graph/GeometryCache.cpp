@@ -14,8 +14,7 @@
 #include <sys/stat.h>
 
 namespace graph {
-namespace {
-std::optional<store::Hash128> Identity(state::Registry &r, const std::filesystem::path &path) {
+std::optional<store::Hash128> FileIdentity(state::Registry &r, const std::filesystem::path &path) {
     struct stat s{};
     if (stat(path.c_str(), &s) || !S_ISREG(s.st_mode) || s.st_size <= 0) return {};
     const auto stamp = [](timespec t) { return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec; };
@@ -32,7 +31,6 @@ std::optional<store::Hash128> Identity(state::Registry &r, const std::filesystem
     }
     return f.Hash;
 }
-} // namespace
 std::map<std::string, store::Hash128> CacheRevision(state::Registry &r, const usd::Stage &stage, const usd::Scene &scene) {
     auto files = usd::CacheLayers(stage);
     // The reader already expanded the schedules. Include unopened files as well as sampled layers.
@@ -42,7 +40,7 @@ std::map<std::string, store::Hash128> CacheRevision(state::Registry &r, const us
     std::map<std::string, store::Hash128> result;
     for (const auto &file : files) {
         const auto asset = project::AssetReference(r, file);
-        result.emplace(asset.string(), Identity(r, file).value_or(store::Hash128{}));
+        result.emplace(asset.string(), FileIdentity(r, file).value_or(store::Hash128{}));
     }
     return result;
 }
@@ -108,7 +106,7 @@ double CodeAt(const state::Registry &r, state::Entity node, const CacheLink &lin
 
 std::expected<void, std::string> CheckCache(state::Registry &r, const CacheLink &link, usd::Time time) {
     const auto check = [&](const std::string &asset, store::Hash128 hash) -> std::expected<void, std::string> {
-        const auto current = Identity(r, project::ResolveAsset(r, asset));
+        const auto current = FileIdentity(r, project::ResolveAsset(r, asset));
         if (!current) return std::unexpected{std::format("Missing cache {}", asset)};
         if (*current != hash) return std::unexpected{std::format("{} has changed. Reload to use this revision.", asset)};
         return {};

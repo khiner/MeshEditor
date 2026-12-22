@@ -120,6 +120,7 @@ bool Editable(std::span<const action::Action> recorded_actions) {
 std::filesystem::path *SourcePath(action::Action &a) {
     return action::VisitLeaf(a, []<typename A>(A &leaf) -> std::filesystem::path * {
         if constexpr (std::same_as<A, action::io::Load> || std::same_as<A, action::io::LoadGltf> || std::same_as<A, action::io::LoadRealImpact> || std::same_as<A, action::object::ImportMesh> || std::same_as<A, action::audio::AssignVertexSamples> || std::same_as<A, action::audio::ApplyModalModel> || std::same_as<A, action::nodes::ApplyModelResult>) return &leaf.Path;
+        else if constexpr (std::same_as<A, action::nodes::SetTextParameter>) return std::get_if<std::filesystem::path>(&leaf.Value);
         else return nullptr;
     });
 }

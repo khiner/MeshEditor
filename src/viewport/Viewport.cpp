@@ -14,6 +14,7 @@
 #include "audio/ContactModel.h"
 #include "audio/SurfaceContact.h"
 #include "gizmo/GizmoInteraction.h"
+#include "graph/AudioGraphs.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/NodeTheme.h"
@@ -635,6 +636,7 @@ void InitEngine(state::Registry &r, state::Registry *shading_owner) {
     RegisterMeshStoreHandlers(r);
     RegisterGraphHandlers(r);
     graph::RegisterMaterialGraphHandlers(r);
+    graph::RegisterAudioGraphHandlers(r);
     RegisterAudioStoreHandlers(r);
     RegisterPhysicsStoreHandlers(r);
     InitEntityNames(r);

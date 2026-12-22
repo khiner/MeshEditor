@@ -106,6 +106,7 @@ struct NodesPanel : Panel {
     uint16_t DragSocket{};
     bool Moved{false}; // The first move step passed the drag threshold.
     bool Hovered{false}; // Enable canvas shortcuts while the pointer is over the canvas
+    bool EnteringAudio{false}; // Enter the audio graph's page once the graph the Audio button added exists
     bool Linking{false}; // Limit Add to compatible sockets and connect the dropped wire to the selected socket
     std::array<char, 64> Search{};
     int SearchHighlight{}; // Enter adds this search result

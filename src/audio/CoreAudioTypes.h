@@ -2,15 +2,15 @@
 
 #include <AudioToolbox/AudioToolbox.h>
 
-inline AudioStreamBasicDescription MonoFloatAudioFormat(double sample_rate) {
+inline AudioStreamBasicDescription FloatAudioFormat(double sample_rate, UInt32 channels = 1) {
     return {
         .mSampleRate = sample_rate,
         .mFormatID = kAudioFormatLinearPCM,
         .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian,
-        .mBytesPerPacket = sizeof(float),
+        .mBytesPerPacket = channels * UInt32(sizeof(float)),
         .mFramesPerPacket = 1,
-        .mBytesPerFrame = sizeof(float),
-        .mChannelsPerFrame = 1,
+        .mBytesPerFrame = channels * UInt32(sizeof(float)),
+        .mChannelsPerFrame = channels,
         .mBitsPerChannel = 8 * sizeof(float),
     };
 }

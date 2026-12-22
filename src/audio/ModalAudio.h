@@ -2,6 +2,7 @@
 
 #include "SurfaceContact.h"
 #include "audio/AudioSchema.h"
+#include "audio/SeqPublished.h"
 #include "numeric/vec3.h"
 
 #include <atomic>
@@ -218,12 +219,8 @@ struct ModalRenderScratch {
 
 // After publication, the main thread frees the old bank only when ReaderSeq advances.
 // A torn coefficient read in a contracting one-pole affects one buffer.
-struct ModalAudio {
+struct ModalAudio : SeqPublished<ModalBank> {
     ModalAudio();
-
-    std::unique_ptr<ModalBank> Live; // Main-thread owner of the currently published bank
-    std::atomic<ModalBank *> Published; // The audio thread loads this once per callback
-    std::atomic<uint64_t> ReaderSeq{0}; // Audio-thread generation, odd while a callback renders
 
     std::atomic<float> ClickGain{1}; // Level of the rigid-body acceleration-noise click
     std::atomic<uint32_t> MaxImpacts{1024};

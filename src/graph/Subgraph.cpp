@@ -626,6 +626,7 @@ void Apply(state::Registry &r, const ExposeSocket &a) {
 void Apply(state::Registry &r, const Collapse &a) {
     const auto graph = a.Graph;
     if (!IsNodeGraph(r, graph)) return CollapseItems(r, a);
+    if (r.all_of<AudioGraph>(graph)) return Fail(r, "The audio graph holds no subgraphs");
     if (a.Nodes.empty()) return Fail(r, "Collapse one or more nodes");
     auto selected = a.Nodes;
     std::ranges::sort(selected);

@@ -11,6 +11,10 @@ namespace state {
 struct Registry;
 } // namespace state
 
+// Master mix frames are interleaved left then right.
+inline constexpr uint32_t OutputChannels{2};
+inline constexpr const char *AudioFileExtensions{"wav;aiff;aif;aifc;caf;mp3;m4a;aac;flac;ogg;opus"};
+
 // Decoded frames keyed by an audio file path or a synthetic source URI.
 using LoadedSample = std::pair<std::filesystem::path, std::vector<float>>;
 

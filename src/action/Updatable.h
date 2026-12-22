@@ -55,7 +55,8 @@ using UpdatableComponents = TypeList<
     graph::ToSphere, graph::PushPull, graph::Shear, graph::Warp, graph::Bend, graph::VertexSlide, graph::EdgeSlide, graph::Flatten,
     graph::TransformElements, graph::Boolean, graph::Minkowski, graph::LevelSet, graph::Unwrap,
     graph::StoreNamedAttribute, graph::Capture, graph::StoreSelection, graph::Bake, graph::SetPosition, action::mesh::SetRadius, action::mesh::SubdivideCurve, graph::CurveToPoints, graph::CurveToMesh, graph::PointsToCurves, action::mesh::SetCurveTangent, graph::GeometryCache, graph::InstanceOnPoints, graph::ObjectInfo,
-    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve>;
+    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve,
+    graph::Tone, graph::Noise, graph::Clip, graph::Distort, graph::IsolateVoice, graph::AudioOutput, graph::Speech, graph::Answer, graph::Music, graph::Sound>;
 
 template<typename C>
 concept Updatable = InTypeList<C, UpdatableComponents>;

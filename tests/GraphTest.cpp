@@ -3,9 +3,13 @@
 #include "animation/Fields.h"
 #include "animation/Keying.h"
 #include "armature/Armature.h"
+#include "audio/AudioGraphRender.h"
+#include "audio/AudioSystem.h"
 #include "audio/ModalModes.h"
+#include "audio/WavWriter.h"
 #include "editor/AudioIntegration.h"
 #include "editor/AudioJobs.h"
+#include "graph/AudioGraphs.h"
 #include "graph/ModelResults.h"
 #include "graph/OccurrenceImages.h"
 #include "mesh/Unsubdivide.h"
@@ -3026,8 +3030,138 @@ void CheckImage(GraphFixture &f, const ImageRow &row) {
     }
 }
 
+std::filesystem::path WriteWav(const std::filesystem::path &path, uint32_t rate, std::span<const float> frames, uint32_t channels = 1u) {
+    std::filesystem::create_directories(path.parent_path());
+    WavWriter writer{path, rate, channels};
+    expect(writer.Write(frames));
+    return path;
+}
+std::pair<state::Entity, state::Entity> AddAudioPage(GraphFixture &f) {
+    f.Do(action::nodes::AddAudioGraph{});
+    const auto graph = AudioGraphOf(f.R);
+    EnterGraph(f.Panels->Nodes, graph);
+    return {graph, NodesOf(f.R, graph).front()};
+}
+
+// The audio graph plays the sum of the streams linked into its Audio Output node, with a full-scale sample at the monitor's 20 Pa.
+void AudioPage(GraphFixture &f) {
+    using action::nodes::TextParameterOf;
+    constexpr float FullScale{20.f};
+    const auto [graph, output] = AddAudioPage(f);
+    f.Fails(action::nodes::AddAudioGraph{});
+    f.Fails(DeleteNodes{graph, {output}});
+    f.Fails(AddNode{graph, action::nodes::KindNode{KindOf<Join>}});
+    f.Fails(AddNode{graph, action::nodes::OpNode{"add"}});
+    f.Fails(AddNode{f.AddMesh(primitive::Plane{}), action::nodes::KindNode{KindOf<Tone>}});
+
+    const auto rate = DeviceSampleRate(f.R);
+    const auto render_mix = [&](uint32_t frames) {
+        std::vector<float> played;
+        RenderAudioOffline(f.R, played, frames);
+        expect(played.size() == size_t(frames) * OutputChannels);
+        return played;
+    };
+    const auto render = [&](uint32_t frames) {
+        const auto mix = render_mix(frames);
+        std::vector<float> played(frames);
+        for (uint32_t i = 0u; i < frames; ++i) {
+            played[i] = mix[i * OutputChannels];
+            expect(mix[i * OutputChannels + 1u] == played[i]) << i;
+        }
+        return played;
+    };
+    const auto silent = [&](uint32_t frames) { return std::ranges::all_of(render(frames), [](float frame) { return frame == 0.f; }); };
+    // Samples expected to be zero must be zero exactly.
+    const auto plays = [](std::span<const float> played, auto &&expected, float tolerance = 1e-4f) {
+        for (uint32_t i = 0u; i < played.size(); ++i) {
+            const float level = expected(i);
+            expect(level == 0.f ? played[i] == 0.f : std::abs(played[i] - FullScale * level) < tolerance) << i;
+        }
+    };
+    expect(silent(300u));
+
+    // A tone starts at a zero crossing and keeps its phase through a frequency change.
+    const auto tone = f.Append(graph, KindOf<Tone>);
+    expect(silent(300u));
+    f.Do(Link{graph, tone, f.Out(tone), output, 0u});
+    plays(render(3u * AudioBlock), [&](uint32_t i) { return .25f * std::sin(2.f * std::numbers::pi_v<float> * 220.f * float(i) / float(rate)); }, 1e-3f);
+    f.Do(UpdateOf<&Tone::Frequency>(tone, 880.f));
+    f.Do(UpdateOf<&Tone::Level>(tone, .5f));
+    const double phase = 2. * std::numbers::pi * 220. * double(3u * AudioBlock) / double(rate);
+    plays(render(AudioBlock), [&](uint32_t i) { return .5f * float(std::sin(phase + 2. * std::numbers::pi * 880. * double(i) / double(rate))); }, 1e-3f);
+    f.Do(UpdateOf<&AudioOutput::Level>(output, 0.f));
+    expect(silent(AudioBlock));
+    f.Do(UpdateOf<&AudioOutput::Level>(output, 1.f));
+
+    const auto noise = f.Append(graph, KindOf<Noise>);
+    f.Do(Link{graph, noise, f.Out(noise), output, 0u, 1u});
+    f.Do(UpdateOf<&Tone::Level>(tone, 0.f));
+    const auto [low, high] = std::ranges::minmax(render(4096u));
+    expect(low >= -.1f * FullScale && low < -.09f * FullScale && high <= .1f * FullScale && high > .09f * FullScale) << low << high;
+    f.Do(DeleteNodes{graph, {tone, noise}});
+    expect(silent(300u));
+
+    // Isolate Voice removes noise, which contains no voice, and passes it through at zero Mix.
+    const auto hiss = f.Append(graph, KindOf<Noise>);
+    const auto isolate = f.Append(graph, KindOf<IsolateVoice>);
+    f.Do(Link{graph, hiss, f.Out(hiss), isolate, 0u});
+    f.Do(Link{graph, isolate, f.Out(isolate), output, 0u});
+    expect(!f.Fault(isolate));
+    // Skip the first half for the unit's delay.
+    const auto power = [&](uint32_t frames) {
+        const auto heard = render(frames);
+        double sum = 0.;
+        for (const float frame : std::span{heard}.subspan(frames / 2u)) sum += double(frame) * frame;
+        return sum / double(frames / 2u);
+    };
+    // Uniform noise in ± its level has a mean square of level squared over 3.
+    const double noisy = double(.1f * FullScale) * double(.1f * FullScale) / 3.;
+    expect(power(400u * AudioBlock) < .1 * noisy);
+    f.Do(UpdateOf<&IsolateVoice::Mix>(isolate, 0.f));
+    expect(power(400u * AudioBlock) > .5 * noisy);
+    f.Do(DeleteNodes{graph, {hiss, isolate}});
+    expect(silent(300u));
+
+    static const TestDir files{"mesheditor-audio-page"};
+    std::vector<float> note(700u);
+    for (uint32_t i = 0u; i < note.size(); ++i) note[i] = .4f * std::sin(.05f * float(i)) * std::exp(-.004f * float(i));
+    // Render whole blocks because a setting reaches the program at a block's start.
+    const auto file = f.Append(graph, KindOf<Clip>);
+    f.Do(Link{graph, file, f.Out(file), output, 0u});
+    expect(silent(128u));
+    f.Do(TextParameterOf<&Clip::File>(file, WriteWav(files.Path / "note.wav", rate, note)));
+    expect(!f.Fault(file));
+    const auto once = [&](size_t length) { return [&note, length](uint32_t i) { return i < length ? note[i] : 0.f; }; };
+    plays(render(8u * AudioBlock), once(note.size()));
+    f.Do(UpdateOf<&Clip::Loop>(file, true));
+    plays(render(8u * AudioBlock), [&](uint32_t i) { return note[i % note.size()]; });
+    const uint32_t kept = 300u;
+    f.Do(UpdateOf<&Clip::Duration>(file, std::optional{float(kept) / float(rate)}));
+    f.Do(UpdateOf<&Clip::Level>(file, .5f));
+    plays(render(7u * AudioBlock), [&](uint32_t i) { return .5f * note[i % kept]; });
+    // A clip that reads another keeps the source's duration, multiplies its level and uses its own Loop setting.
+    const auto reader = f.Append(graph, KindOf<Clip>, {Set<&Clip::Level>(2.f)});
+    f.Do(action::nodes::Unlink{graph, output, 0u});
+    f.Do(Link{graph, file, f.Out(file), reader, ParameterSocket<&Clip::File>});
+    f.Do(Link{graph, reader, f.Out(reader), output, 0u});
+    plays(render(7u * AudioBlock), once(kept));
+    // A file replaced on disk plays its new samples.
+    std::vector<float> both;
+    for (const float sample : note) both.insert(both.end(), {sample, -.5f * sample});
+    f.Do(TextParameterOf<&Clip::File>(file, WriteWav(files.Path / "note.wav", rate, both, 2u)));
+    plays(render_mix(8u * AudioBlock), [&](uint32_t i) { return i < 2u * kept ? both[i] : 0.f; });
+    // A clip cannot read itself through its links.
+    f.Fails(Link{graph, reader, f.Out(reader), file, ParameterSocket<&Clip::File>});
+    f.Do(TextParameterOf<&Clip::File>(file, files.Path / "missing.wav"));
+    expect(f.Fault(file) == NodeFault::Parameter && !f.Fault(reader) && silent(128u));
+}
+
 #ifdef ML_MODELS
 // Smoke tests: model outputs are not checked, and a model that is not installed fails its line.
+
+template<auto M> NodeUpdate SetText(field::Type<M> value) {
+    return [value](GraphFixture &f, state::Entity node) { f.Do(action::nodes::TextParameterOf<M>(node, value)); };
+}
 
 // Read the installed models folder before the tests hide it.
 const std::string InstalledModels{ml::ModelsFolder().string()};
@@ -3042,6 +3176,14 @@ bool Await(GraphFixture &f, auto &&done) {
         std::this_thread::sleep_for(std::chrono::milliseconds{10});
     }
     return done();
+}
+bool AwaitResult(GraphFixture &f, state::Entity node) {
+    bool computing = false;
+    const auto done = [&] {
+        computing |= ComputingModelResults(f.R, node);
+        return f.R.all_of<HeldResults>(node) || f.Fault(node);
+    };
+    return Await(f, done) && computing && !f.Fault(node);
 }
 
 void ModelNodes(GraphFixture &f) {
@@ -3065,13 +3207,43 @@ void RestoredRequests(GraphFixture &f) {
         std::filesystem::create_directories(path.parent_path());
         expect(File::WriteAtomic(path, std::as_bytes(std::span{"result"})).has_value());
     };
-    for (const auto *name : {"text2image.mlx", "text2image.prompt", "text2image.vocab.gguf"}) write(files.Path / name);
+    for (const auto *name : {"text2text.gguf", "text2text.prompt", "text2image.mlx", "text2image.prompt", "text2image.vocab.gguf"}) write(files.Path / name);
     setenv("MESHML_NODES", files.Path.c_str(), 1);
+    const auto page = AddAudioPage(f).first;
+    const auto answer = f.Append(page, KindOf<Answer>);
     const auto holds = [&](state::Entity node, const std::filesystem::path &result) {
         const auto *held = r.try_get<const HeldResults>(node);
         return held && std::ranges::contains(held->Paths | std::views::values, result.filename(), &std::filesystem::path::filename);
     };
     auto &results = r.Resources.get<ModelResults>();
+    // The later prompts replace ones that have a result.
+    for (const uint32_t seed : {0u, 1u, 2u, 3u}) {
+        const auto prompt = std::to_string(seed);
+        const auto text = AnswerRequest("text2text", prompt, 0).Result;
+        for (const auto &[node, result, set] : std::to_array<std::tuple<state::Entity, std::filesystem::path, std::function<void()>>>({
+                 {answer, text, [&] { f.Do(action::nodes::TextParameterOf<&Answer::Prompt>(answer, prompt)); }},
+             })) {
+            // The result is there when the step requests it, so no model starts, and undo discards the posted step that sets it.
+            write(result);
+            set();
+            f.Undo();
+            std::filesystem::remove(result);
+            f.Redo();
+            const auto steps = f.P->History.Nodes.size();
+            for (uint32_t frame = 0u; frame < 3u; ++frame) f.P->Frame();
+            expect(results.Jobs.empty() && f.P->History.Nodes.size() == steps && !holds(node, result));
+            write(result);
+            if (seed % 3u == 0u) {
+                const auto dir = f.P->History.Dir;
+                expect(f.P->Save() && f.P->New(files.Path / "other") && f.P->Open(dir));
+            } else f.AddCube();
+            expect(Await(f, [&] { return holds(node, result); }));
+            f.ValidateReplay();
+            f.Undo();
+            f.ValidateReplay();
+            f.Redo();
+        }
+    }
     const auto picture = f.AddSourced(UvSquare(1)).first;
     // A result or failure posted for a node that the next step deletes adds no step and no error, and a new node takes it.
     const auto image = ModelResultName("text2image", "0\nkept", ".png");
@@ -3080,6 +3252,11 @@ void RestoredRequests(GraphFixture &f) {
                   const auto node = f.Append(picture, "text2image", {Text("prompt", "kept")});
                   // No display reads the image, so evaluate it as the Nodes page does.
                   OccurrenceImageOf(r, picture, std::array{node});
+                  return node;
+              }},
+             {AnswerRequest("text2text", "kept", 0).Result, [&] {
+                  const auto node = f.Append(page, KindOf<Answer>);
+                  f.Do(action::nodes::TextParameterOf<&Answer::Prompt>(node, "kept"));
                   return node;
               }},
          })) {
@@ -3103,6 +3280,40 @@ void RestoredRequests(GraphFixture &f) {
         results.Failed.clear();
     }
 }
+
+void ModelAudioNodes(GraphFixture &f) {
+    static const TestDir files{"mesheditor-model-audio-nodes"};
+    auto &r = f.R;
+    const auto [graph, output] = AddAudioPage(f);
+    const auto rate = DeviceSampleRate(r);
+    std::vector<float> tone(rate);
+    for (uint32_t i = 0u; i < rate; ++i) tone[i] = .4f * std::sin(.05f * float(i)) * std::exp(-3.f * float(i) / float(rate));
+    std::vector<float> played;
+    const auto reads = [graph](state::Entity from, uint16_t input, uint16_t result = 0u) -> NodeUpdate {
+        return [=](GraphFixture &f, state::Entity node) { f.Do(Link{graph, from, uint16_t(f.Out(from) + result), node, input}); };
+    };
+    const auto runs = [&](uint16_t kind, const std::vector<NodeUpdate> &updates) {
+        const auto node = f.Append(graph, kind, updates);
+        f.Do(Link{graph, node, f.Out(node), output, 0u});
+        RenderAudioOffline(r, played, AudioBlock);
+        // The pedal model runs on the audio thread and keeps no result.
+        const bool ran = kind == KindOf<Distort> || AwaitResult(f, node);
+        RenderAudioOffline(r, played, AudioBlock);
+        f.Do(action::nodes::Unlink{graph, output, 0u});
+        expect(ran && !f.Fault(node)) << kind;
+        return node;
+    };
+    const auto stems = runs(KindOf<SeparateStems>, {SetText<&SeparateStems::File>(WriteWav(files.Path / "tone.wav", rate, tone))});
+    runs(KindOf<Distort>, {reads(stems, 0u, 3u)});
+    runs(KindOf<Music>, {Set<&Music::Seconds>(10.f), SetText<&Music::Description>("A slow solo piano melody")});
+    runs(KindOf<Sound>, {Set<&Sound::Seconds>(1.f), SetText<&Sound::Description>("A heavy wooden door slams shut")});
+    const auto speech = runs(KindOf<Speech>, {SetText<&Speech::Text>("Hello there.")});
+    const auto clip = f.Append(graph, KindOf<Clip>, {reads(speech, ParameterSocket<&Clip::File>)});
+    const auto heard = f.Append(graph, KindOf<Transcript>, {reads(clip, ParameterSocket<&Transcript::File>)});
+    const auto answer = f.Append(graph, KindOf<Answer>, {SetText<&Answer::Prompt>("Say hello in three words."), reads(heard, ParameterSocket<&Answer::Context>)});
+    runs(KindOf<Speech>, {reads(answer, ParameterSocket<&Speech::Text>)});
+    expect(!f.Fault(heard) && !f.Fault(answer));
+}
 #endif
 
 } // namespace
@@ -3124,6 +3335,7 @@ void TestGraphs() {
     };
     smoke("ModelNodes", ModelNodes);
     smoke("RestoredRequests", RestoredRequests);
+    smoke("ModelAudioNodes", ModelAudioNodes);
 #endif
     OperatorKinds(f, other);
     for (const auto &row : DataGraphs) {
@@ -3150,6 +3362,7 @@ void TestGraphs() {
     Scenario(f, other, "StoredFields", StoredFields);
     Scenario(f, other, "DeleteImages", DeleteImages);
     for (const auto &row : ImageRows) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { CheckImage(f, row); });
+    Scenario(f, other, "AudioPage", AudioPage);
     for (const auto &row : TimedGraphs) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { Timed(f, row); });
     Scenario(f, other, "TimeCollider", [](GraphFixture &f) { TimeCollider(f, TimeMoves); });
     Scenario(f, other, "UntimedCollider", [](GraphFixture &f) { TimeCollider(f, DoubledPositions); });

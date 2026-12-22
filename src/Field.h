@@ -64,6 +64,7 @@ struct FieldSpec {
     const char *Label{}; // Overrides the spaced field name
     const char *Format{}; // Overrides the numeric format before the unit symbol
     const char *Help{};
+    const char *Files{}; // Semicolon-separated extensions for a file path field's picker
 
     constexpr bool HasMin() const { return Min > -std::numeric_limits<double>::infinity(); }
     constexpr bool HasMax() const { return Max < std::numeric_limits<double>::infinity(); }
@@ -255,6 +256,10 @@ concept Walkable = std::is_class_v<T> && std::is_aggregate_v<T> && !IsArray<T> &
 constexpr void ForEach(auto &value, auto &&f) {
     auto &[... members] = value;
     [&]<size_t... Is>(std::index_sequence<Is...>) { (..., f(members... [Is], std::integral_constant<size_t, Is> {})); }(std::make_index_sequence<sizeof...(members)>{});
+}
+// Call f.operator()<I>() per member index, which needs no value of T at compile time.
+template<typename T> constexpr void ForEachIndex(auto &&f) {
+    [&]<size_t... Is>(std::index_sequence<Is...>) { (..., f.template operator()<Is>()); }(std::make_index_sequence<detail::Count<T>()>{});
 }
 } // namespace field
 

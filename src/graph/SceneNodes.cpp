@@ -6,6 +6,7 @@
 #include "action/Physics.h"
 #include "action/Scene.h"
 #include "action/Selection.h"
+#include "graph/AudioGraphs.h"
 #include "graph/NodeEditor.h"
 #include "graph/NodeView.h"
 #include "physics/PhysicsUi.h"
@@ -58,8 +59,19 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
     const bool holds_items = r.all_of<SubgraphItems>(graph);
     const auto root = subgraphs.empty() ? graph : panel.Canvas.Root;
     if (Button("Document")) EnterGraph(panel, state::Document);
-    // User subgraphs and materials follow the document page.
-    if (!r.all_of<MaterialGraph>(root) && !r.all_of<Subgraph, GraphNodes>(root)) {
+    SameLine();
+    const auto audio = AudioGraphOf(r);
+    if (Button("Audio")) {
+        if (audio == state::Null) action::Emit(action::nodes::AddAudioGraph{});
+        panel.EnteringAudio = true;
+    }
+    ui::Describe("Audio", "Show the document's audio graph, which plays generators and files through effects.");
+    if (panel.EnteringAudio && audio != state::Null) {
+        panel.EnteringAudio = false;
+        EnterGraph(panel, audio);
+    }
+    // User subgraphs, materials and the audio graph follow the document page.
+    if (!r.any_of<MaterialGraph, AudioGraph>(root) && !r.all_of<Subgraph, GraphNodes>(root)) {
         SameLine();
         if (Button(SceneLabel(r, FrameScene(r)).c_str())) EnterGraph(panel, state::Null);
     }
@@ -72,7 +84,7 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
             if (Button(label.c_str())) EnterGraph(panel, entered, object, std::move(path));
             PopID();
         };
-        if (!holds_items || (owner != state::Document && owner != FrameScene(r))) button(owner, r.all_of<MaterialGraph>(owner) ? ItemName(r, owner) : GetName(r, object != state::Null ? object : owner), owner, {});
+        if (!holds_items || (owner != state::Document && owner != FrameScene(r))) button(owner, r.all_of<AudioGraph>(owner) ? std::string{"Audio graph"} : r.all_of<MaterialGraph>(owner) ? ItemName(r, owner) : GetName(r, object != state::Null ? object : owner), owner, {});
         for (size_t i = 0; i < subgraphs.size(); ++i) button(subgraphs[i], SubgraphNodeName(r, subgraphs[i]), owner, {subgraphs.begin(), subgraphs.begin() + i + 1});
         if (holds_items) {
             std::vector<state::Entity> path;

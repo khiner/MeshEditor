@@ -21,6 +21,7 @@
 #include "audio/SoundVertexChanges.h"
 #include "audio/SoundVertices.h"
 #include "editor/AudioIntegration.h"
+#include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/ModelResults.h"
@@ -819,6 +820,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (!rendering) {
         physics::ProcessChanges(r);
         ApplyCompletedModalSolves(r, pass);
+        graph::SettleAudioGraph(r, pass);
     }
 
     {

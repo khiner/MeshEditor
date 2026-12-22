@@ -1,4 +1,6 @@
 #include "graph/NodeEditor.h"
+#include "FileDialog.h"
+#include "graph/AudioGraphs.h"
 #include "materialx/Surface.h"
 #include "render/SurfaceFields.h"
 #include "scene/Entity.h"
@@ -43,13 +45,11 @@ constexpr float MinZoom{.25f}, MaxZoom{3.f};
 constexpr float TrackpadPoints{10.f}; // Trackpad points per scroll unit
 constexpr float ZoomStep{1.1f}, TrackpadStepPoints{100.f}; // One wheel notch or 100 trackpad points per step.
 
-constexpr const char *GroupNames[]{"Sources", "Operators", "Combine", "Attributes", "Math", "Generators", "Instances"};
+constexpr const char *GroupNames[]{"Sources", "Operators", "Combine", "Attributes", "Math", "Generators", "Instances", "Audio"};
 using C = NodeThemeColors;
-constexpr vec4 C::*GroupColors[]{&C::SourcesTitle, &C::OperatorsTitle, &C::CombineTitle, &C::AttributesTitle, &C::MathTitle, &C::GeneratorsTitle, &C::InstancesTitle};
-constexpr auto KindGroups{[]<typename... Ks>(TypeList<Ks...>) { return std::array{Kind<Ks>.Group...}; }(NodeKinds{})};
+constexpr vec4 C::*GroupColors[]{&C::SourcesTitle, &C::OperatorsTitle, &C::CombineTitle, &C::AttributesTitle, &C::MathTitle, &C::GeneratorsTitle, &C::InstancesTitle, &C::AudioTitle};
 constexpr auto KindTitles{[]<typename... Ks>(TypeList<Ks...>) { return std::array{field::TypeLabel<Ks>.c_str()...}; }(NodeKinds{})};
-constexpr auto KindHelp{[]<typename... Ks>(TypeList<Ks...>) { return std::array{Kind<Ks>.Help...}; }(NodeKinds{})};
-static_assert(std::ranges::none_of(KindHelp, [](const char *help) { return help == nullptr; }), "Every node kind needs a Help sentence.");
+static_assert(!std::ranges::contains(KindSpecs, nullptr, &KindSpec::Help), "Every node kind needs a Help sentence.");
 
 constexpr const char *FaultTexts[]{
     "The selection does not fit this operation.",
@@ -82,7 +82,7 @@ std::string FaultText(const state::Registry &a, state::Entity node, NodeFault fa
     return std::format("No attribute \"{}\" of this type. The node outputs its default.", name != texts.end() ? name->second : std::string{});
 }
 
-constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF", "VDF", "String"};
+constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF", "VDF", "String", "Audio", "Clip"};
 static_assert(std::size(DataTypeNames) == field::EnumCount<DataType>);
 const char *LabelOf(Socket socket) {
     if (socket.Name) return socket.Name;
@@ -90,7 +90,7 @@ const char *LabelOf(Socket socket) {
     if (socket.Types & NumericTypes) return socket.Varies ? "Attribute" : "Value";
     return DataTypeNames[std::countr_zero(socket.Types)];
 }
-constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket, &C::GeometrySocket, &C::ColorSocket, &C::VectorSocket, &C::StringSocket};
+constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket, &C::GeometrySocket, &C::ColorSocket, &C::VectorSocket, &C::StringSocket, &C::AudioSocket, &C::ClipSocket};
 static_assert(std::size(TypeColors) == field::EnumCount<DataType>);
 vec4 SocketColor(const C &colors, DataTypes types) { return std::has_single_bit(types) ? colors.*TypeColors[std::countr_zero(types)] : colors.MixedSocket; }
 
@@ -347,8 +347,14 @@ const char *SocketTypeText(Socket socket) {
 
 template<typename K> constexpr const char *FieldHelp(Socket socket) {
     const char *help{};
-    K value{};
-    VisitSocketParameter(value, socket, [&](auto &, const FieldSpec &spec) { help = spec.Help; });
+    if constexpr (Parameterized<K>) {
+        field::ForEachIndex<K>([&]<size_t I> {
+            if (socket.Field != I) return;
+            using F = field::At<K, I>::Field;
+            help = Spec<K, I>.Help;
+            if constexpr (field::Walkable<F>) field::ForEachIndex<F>([&]<size_t J> { if (socket.Member == J) help = NestedSpec<K, I, J>.Help; });
+        });
+    }
     return help;
 }
 constexpr auto SocketHelps{[]<typename... Ks>(TypeList<Ks...>) {
@@ -408,7 +414,7 @@ const char *LabelOf(const NodeView &view, uint32_t node, uint16_t socket) { retu
 void ResolveOps(const state::Registry &r, NodeView &view, std::span<const state::Entity> path, const CookPlan &source) {
     const auto &a = AuthoredOf(r, view);
     view.Declarations.assign(view.Nodes.size(), std::nullopt);
-    view.ShownTypes.assign_range(view.Sockets | std::views::transform(&Socket::Types));
+    view.ShownTypes.assign_range(view.Sockets | std::views::transform([](Socket socket) { return DataTypes(socket.Types & ~socket.Converts); }));
     if (std::ranges::none_of(view.Nodes, [](const EditorNode &node) { return node.Kind == KindOf<Op>; })) return;
     const auto &lib = mx::Libraries();
     const auto layout = LayoutOf(r, source);
@@ -1704,7 +1710,7 @@ const std::vector<AddEntry> &FixedEntries() {
         };
         for (uint8_t group = 0u; group < uint8_t(std::size(GroupNames)); ++group) {
             ForEachKind([&]<typename K> {
-                if constexpr (Kind<K>.Added) {
+                if constexpr (Kind<K>.Added && (ml::ModelNodesBuilt || !Kind<K>.Model)) {
                     if (Kind<K>.Group != KindGroup(group)) return;
                     add(action::nodes::KindNode{KindOf<K>}, KindTitles[KindOf<K>], GroupNames[group]);
                     if constexpr (Operated<K>) {
@@ -1726,11 +1732,11 @@ const std::vector<AddEntry> &FixedEntries() {
 }
 // Exclude recursive subgraph choices and restrict material or null graphs to ops.
 std::vector<const AddEntry *> AddableEntries(const state::Registry &r, state::Entity graph, std::vector<AddEntry> &own) {
-    const bool ops = graph == state::Null || r.all_of<MaterialGraph>(graph);
+    const bool ops = graph == state::Null || r.all_of<MaterialGraph>(graph), audio = graph != state::Null && r.all_of<AudioGraph>(graph);
     std::vector<const AddEntry *> entries;
     for (const auto &entry : FixedEntries())
-        if (!ops || IsOp(entry)) entries.push_back(&entry);
-    if (ops) return entries;
+        if (action::nodes::IsAudio(entry.Node) == audio && (!ops || IsOp(entry))) entries.push_back(&entry);
+    if (ops || audio) return entries;
     for (const auto subgraph : SortedEntities(r.view<const Subgraph, const GraphNodes>())) {
         if (!Uses(r, subgraph, graph)) own.push_back({action::nodes::UserSubgraphNode{subgraph}, r.get<const Name>(subgraph).Value, "Subgraphs", "Subgraphs >"});
     }
@@ -1877,14 +1883,14 @@ void DrawAddMenu(const state::Registry &r, NodesPanel &panel, const NodeView &vi
     const auto entries = AddableEntries(r, graph, own);
     if (panel.Linking && panel.DragNode < count) {
         const auto search = SearchField(panel);
-        const bool ops = r.all_of<MaterialGraph>(graph);
+        const bool ops = r.all_of<MaterialGraph>(graph), audio = r.all_of<AudioGraph>(graph);
         const auto held = NodeSockets(view, panel.DragNode)[panel.DragSocket];
         std::vector<LinkingEntry> own_sockets;
         for (const auto &entry : own) AppendSockets(r, entry, own_sockets);
         std::vector<const LinkingEntry *> sockets;
         for (const auto *offered : {&FixedSockets(), &std::as_const(own_sockets)}) {
             for (const auto &socket : *offered) {
-                if ((!ops || std::holds_alternative<action::nodes::OpNode>(socket.Node)) && Joins(held, socket.Shown) && Matches(socket.Label, search.Text)) sockets.push_back(&socket);
+                if ((!ops || std::holds_alternative<action::nodes::OpNode>(socket.Node)) && action::nodes::IsAudio(socket.Node) == audio && Joins(held, socket.Shown) && Matches(socket.Label, search.Text)) sockets.push_back(&socket);
             }
         }
         float width = GetFontSize() * 14.f;
@@ -1947,7 +1953,7 @@ void RecordHover(const state::Registry &r, const NodesPanel &panel, const NodePa
         const auto *builtin_subgraph = use ? std::get_if<BuiltinSubgraphId>(&use->SubgraphId) : nullptr;
         const auto *help = op ? OpDoc(op->Node, declaration) : builtin_subgraph ? BuiltinSubgraphs[size_t(*builtin_subgraph)].Help :
                                                                                   nullptr;
-        ui::Hovered = {.Label = view.Authored ? OperationTitle(*view.Authored, entity, kind) : type, .Path = type, .Type = type, .Help = help ? help : view.Authored ? KindHelp[kind] :
+        ui::Hovered = {.Label = view.Authored ? OperationTitle(*view.Authored, entity, kind) : type, .Path = type, .Type = type, .Help = help ? help : view.Authored ? KindSpecs[kind].Help :
                                                                                                                                                                        nullptr,
                        .Status = error || computing ? status.c_str() : nullptr};
     } else if (hit.Type == HitType::Parameters) {
@@ -2113,7 +2119,7 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         const float rounding = theme.Sizes.Rounding * zoom, pad = theme.Sizes.TitlePadding * zoom;
         draw.AddRectFilled(min, max, U32(expanded ? vec4{colors.Node.x, colors.Node.y, colors.Node.z, 1.f} : colors.Node), rounding);
         const float title_end = min.y + graph.Step - theme.Sizes.Margin * zoom;
-        draw.AddRectFilled(min, {max.x, title_end}, U32(n == view.DisplayNode ? colors.DisplayedTitle : colors.*GroupColors[view.Authored ? uint8_t(KindGroups[kind]) : uint8_t(KindGroup::Sources)]), rounding, ImDrawFlags_RoundTop);
+        draw.AddRectFilled(min, {max.x, title_end}, U32(n == view.DisplayNode ? colors.DisplayedTitle : colors.*GroupColors[view.Authored ? uint8_t(KindSpecs[kind].Group) : uint8_t(KindGroup::Sources)]), rounding, ImDrawFlags_RoundTop);
         draw_label({min.x + pad, (min.y + title_end - font_size) * .5f}, {max.x - pad, (min.y + title_end + font_size) * .5f}, node.Title.c_str(), colors.Title, false);
         const auto sockets = NodeSockets(view, n);
         const auto inputs = InputsOf(view, n);
@@ -2176,8 +2182,17 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
     const auto hovered_slot = over_input ? SlotOf(view, hit.Node, hit.Socket, hit.Index) : uint16_t{};
     ForEachWire(graph, [&](Wire wire, NodeLink link, uint32_t node, uint16_t slot) {
         const bool lit = (target && target->ToNode == node && target->ToSlot == slot) || (over_input && hit.Node == node && hovered_slot == slot) || (over_output && link == NodeLink{hit.Node, hit.Socket});
-        const auto color = lit ? colors.WireHighlight : SocketColor(colors, shown_types(link.FromNode, link.FromSocket));
+        const auto from = shown_types(link.FromNode, link.FromSocket);
+        const auto color = lit ? colors.WireHighlight : SocketColor(colors, from);
         DrawWire(draw, wire, U32(color), lit ? thickness * 1.5f : thickness);
+        // Mark a converted link's end.
+        const auto socket = SlotSocket(view, node, slot);
+        if (NodeSockets(view, node)[socket].Converts & from) {
+            const auto at = SlotAt(graph, node, slot);
+            const float radius = theme.Sizes.SocketRadius * zoom;
+            draw.AddCircleFilled(at, radius * .55f, U32(SocketColor(colors, from)));
+            draw.AddCircle(at, radius * 1.5f, U32(SocketColor(colors, shown_types(node, socket))), 0, thickness);
+        }
     });
     for (const auto &link : dock.Links) {
         if (panel.Drag == NodeDrag::None) break;
@@ -2264,7 +2279,7 @@ bool ReadsLink(std::span<const Socket> linked) {
 }
 
 template<typename F>
-concept LeafParameter = std::same_as<F, AttributeName> || std::same_as<F, state::Entity> || std::same_as<F, mat3> || std::same_as<F, mat4>;
+concept LeafParameter = std::same_as<F, AttributeName> || std::same_as<F, state::Entity> || std::same_as<F, mat3> || std::same_as<F, mat4> || TextParameter<F>;
 
 template<typename K, auto... Prefix>
 struct ParameterEdit : ui::FieldWidgets<Prefix...> {
@@ -2340,6 +2355,29 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
                 InputFloat4(row == 0 ? label : "##row", values.data(), "%.3f", ImGuiInputTextFlags_ReadOnly);
                 PopID();
             }
+        } else if constexpr (TextParameter<F>) {
+            static_assert(sizeof...(Prefix) == 0u, "A string or file path parameter is a field of its node kind");
+            const bool reads_link = ReadsLink<M>(Linked);
+            Status = reads_link ? "Linked" : nullptr;
+            BeginDisabled(reads_link);
+            if constexpr (std::same_as<F, std::string>) {
+                TextField(Panel, label, reads_link ? std::string_view{} : std::string_view{field::Get<M>(Value)}, [&](std::string edited) {
+                    if (Interactive) action::Emit(action::nodes::TextParameterOf<M>(Node, std::move(edited)));
+                });
+            } else {
+                static_assert(field::ChainSpecOf<M>.Files, "A file path parameter's spec names the picker's extensions");
+                const auto &file = field::Get<M>(Value);
+                BeginGroup();
+                PushID(label);
+                if (Button(reads_link ? "Linked" : file.empty() ? "Choose file..." : file.filename().c_str(), {CalcItemWidth(), 0.f}) && Interactive) {
+                    FileDialog::ShowOpen(field::ChainSpecOf<M>.Files, [node = Node](const std::filesystem::path &path) { action::Emit(action::nodes::TextParameterOf<M>(node, path)); });
+                }
+                PopID();
+                SameLine(0.f, GetStyle().ItemInnerSpacing.x);
+                TextUnformatted(label);
+                EndGroup();
+            }
+            EndDisabled();
         } else {
             Run<M>([&](state::Entity &v) { return ObjectChoice(R, label, v); });
         }
@@ -2347,7 +2385,7 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
             ui::Hovered = {
                 .Label = label,
                 .Path = field::ChainPath<Prefix..., M>.c_str(),
-                .Type = std::same_as<F, AttributeName> ? "string" : field::TypeName<F>.c_str(),
+                .Type = std::same_as<F, std::filesystem::path> ? "file path" : std::same_as<F, AttributeName> || TextParameter<F> ? "string" : field::TypeName<F>.c_str(),
                 .Help = field::ChainSpecOf<Prefix..., M>.Help,
                 .Status = Status,
             };
@@ -3025,6 +3063,12 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
         } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
     });
     if (kind == KindOf<Op>) DrawOp(a, panel, view, node, interactive && editable);
+    if (editable && (kind == KindOf<Answer> || kind == KindOf<Transcript>)) DrawNodeText(AudioNodeText(r, active), kind == KindOf<Answer> ? "The answer appears once the node has a prompt or a context, and its model ends." : "The words appear once the node has a file or a clip, and its model ends.");
+    if (editable && (kind == KindOf<Speech> || kind == KindOf<Music> || kind == KindOf<Sound> || kind == KindOf<SeparateStems>)) {
+        SeparatorText(kind == KindOf<SeparateStems> ? "Stems" : "Clip");
+        const bool exists = AudioNodeClipExists(r, active);
+        TextWrapped("%s", kind == KindOf<SeparateStems> ? (exists ? "The drums, bass, other and vocals are separated. Each output gives one stem as a clip." : "The stems appear once the node has a file or a clip, and its model ends.") : exists ? "The model has made the clip. An audio input linked to the output plays it." : kind == KindOf<Speech> ? "An audio input linked to the output plays the speech as the model speaks it. The clip is whole once the model ends." : "The clip appears once the node has a description, and its model ends.");
+    }
     if (editable && kind == KindOf<Bake>) DrawNodeImage(r, panel, page, active, "The image appears once the geometry and value bake.");
     const auto *op = editable && kind == KindOf<Op> && page.Mesh != state::Null ? &r.get<const Op>(active) : nullptr;
     if (const auto *filter = op ? DefinitionOf(op->Node) : nullptr; filter && filter->Filter) {

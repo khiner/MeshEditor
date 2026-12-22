@@ -252,17 +252,11 @@ void ModalRenderPool::Session::Run(void (*render)(void *, uint32_t), void *conte
     }
 }
 
-ModalAudio::ModalAudio() : Live{std::make_unique<ModalBank>()}, Published{Live.get()}, Surface{MakeSurfaceAudioState()} {}
+ModalAudio::ModalAudio() : Surface{MakeSurfaceAudioState()} {}
 
 void InstallModalBank(ModalAudio &m, ModalBank &next) {
-    const auto old = std::move(m.Live);
-    m.Live = std::make_unique<ModalBank>(std::move(next));
     m.FlushEvents.store(true, std::memory_order_relaxed); // Store before Published for visibility in the next callback.
-    m.Published.store(m.Live.get(), std::memory_order_seq_cst);
-    // Wait for the last callback before releasing the old bank on the main thread.
-    if (const auto seq = m.ReaderSeq.load(std::memory_order_seq_cst); seq & 1) {
-        while (m.ReaderSeq.load(std::memory_order_seq_cst) == seq) std::this_thread::yield();
-    }
+    m.Install(std::make_unique<ModalBank>(std::move(next)));
     m.ActiveVoices.store(0, std::memory_order_relaxed);
     SurfaceInstallBank(m);
 }
@@ -455,9 +449,8 @@ void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
 
     const auto render_start = std::chrono::steady_clock::now();
     // Mark the generation before loading the bank to defer reclamation through this callback.
-    const auto seq = m.ReaderSeq.load(std::memory_order_relaxed);
-    m.ReaderSeq.store(seq + 1, std::memory_order_seq_cst);
-    ModalBank &b = *m.Published.load(std::memory_order_seq_cst);
+    const SeqPublished<ModalBank>::Reader reading{m};
+    ModalBank &b = *reading.Value;
     // A newly published bank invalidates queued events that targeted the old slot layout.
     if (m.FlushEvents.exchange(false, std::memory_order_relaxed)) {
         m.EventRead.store(m.EventWrite.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -546,7 +539,6 @@ void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
     }
     m.ActiveVoices.store(SurfaceActiveVoices(m), std::memory_order_relaxed);
     m.ActiveImpacts.store(uint32_t(b.Impacts.size()), std::memory_order_relaxed);
-    m.ReaderSeq.store(seq + 2, std::memory_order_release);
 
     const float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - render_start).count();
     const float share = b.SampleRate > 0 ? seconds * b.SampleRate / float(frame_count) : 0.f;
