@@ -9,6 +9,7 @@
 #include "gltf/GltfScene.h"
 #include "graph/Graph.h"
 #include "graph/MaterialImport.h"
+#include "graph/ModelResults.h"
 #include "mesh/MeshClone.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
@@ -27,11 +28,76 @@
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
+#include "scene/TransformStack.h"
+#include "scene/WorldTransform.h"
 #include "selection/SelectionState.h"
 #include "usd/Kept.h"
 #include "viewport/InteractionComponents.h"
 
 namespace {
+// Bind joint j to the rest of bone `bone_of[j]`, and return the skin's slot.
+uint32_t AddSkin(Armature &armature, std::span<const uint32_t> bone_of, std::string name, const mat4 &geometry_bind = I4) {
+    // Prefer a joint's index in the skin as its bone's joint number, by which a motion finds the bone.
+    std::vector<uint32_t> taken;
+    for (const auto &bone : armature.Bones) {
+        if (bone.JointNodeIndex) taken.push_back(*bone.JointNodeIndex);
+    }
+    for (const auto &skin : armature.Skins) taken.append_range(skin.OrderedJointNodeIndices);
+    auto next = uint32_t(bone_of.size());
+    for (const auto number : taken) next = std::max(next, number + 1u);
+    const auto slot = uint32_t(armature.Skins.size());
+    ArmatureImportedSkin skin{.SkinIndex = slot, .Name = std::move(name), .GeometryBind = geometry_bind};
+    for (uint32_t joint = 0u; joint < bone_of.size(); ++joint) {
+        auto &number = armature.Bones[bone_of[joint]].JointNodeIndex;
+        if (!number) number = std::ranges::contains(taken, joint) ? next++ : joint;
+        skin.OrderedJointNodeIndices.push_back(*number);
+    }
+    armature.Skins.push_back(std::move(skin));
+    armature.Dirty = true;
+    armature.FinalizeStructure();
+    for (const auto bone : bone_of) armature.Skins[slot].InverseBindMatrices.push_back(armature.Bones[bone].InvRestWorld);
+    return slot;
+}
+// Bones draw along their Y axis, so point it toward the mean of the children, or along the parent's at a leaf.
+Armature RigArmature(const ml::Rig &rig) {
+    const uint32_t count = rig.Names.size();
+    std::vector<Transform> worlds(count);
+    for (uint32_t j = 0u; j < count; ++j) worlds[j].P = {rig.Joints[j * 3u], rig.Joints[j * 3u + 1u], rig.Joints[j * 3u + 2u]};
+    std::vector<uint32_t> bone_of(count, InvalidBoneIndex);
+    Armature armature;
+    const auto add = [&](this const auto &self, uint32_t j) -> void {
+        if (bone_of[j] != InvalidBoneIndex) return;
+        const auto parent = rig.ParentOf(j);
+        if (parent) self(*parent);
+        vec3 toward{};
+        for (uint32_t child = 0u; child < count; ++child) {
+            if (rig.ParentOf(child) == j) toward += worlds[child].P - worlds[j].P;
+        }
+        if (Dot(toward, toward) > 1e-12f) worlds[j].R = ToQuat(BoneVecRollToMat3(toward, 0.f));
+        else if (parent) worlds[j].R = worlds[*parent].R;
+        bone_of[j] = armature.Bones.size();
+        if (parent) armature.AddBone(rig.Names[j], armature.Bones[bone_of[*parent]].Id, AbsoluteToDelta(worlds[*parent], worlds[j]));
+        else armature.AddBone(rig.Names[j], {}, worlds[j]);
+    };
+    for (uint32_t j = 0u; j < count; ++j) add(j);
+    AddSkin(armature, bone_of, "Rig");
+    return armature;
+}
+bool AppendSkin(state::Registry &r, state::Entity mesh, const std::filesystem::path &skin, const Affine &frame = {}) {
+    const auto node = action::nodes::AppendNode(r, mesh, graph::KindOf<graph::Skin>);
+    if (node == state::Null) return false;
+    r.replace<graph::Skin>(node, graph::Skin{frame});
+    r.emplace_or_replace<graph::HeldResults>(node, graph::HeldResults{{{0u, skin}}});
+    return true;
+}
+void Bind(state::Registry &r, state::Entity object, state::Entity data, state::Entity armature, uint32_t slot) {
+    r.remove<TransformStack, StackPose, PosedLocal, UnkeyedPose, ResetTransform>(object);
+    animation::RemoveTransformChannels(r, object);
+    r.emplace_or_replace<Transform>(object, Transform{});
+    ::SetParent(r, object, armature);
+    r.emplace<ArmatureModifier>(object, data, armature, slot);
+}
+
 struct MeshCopy {
     state::Entity Mesh;
     uint32_t Clone;
@@ -369,6 +435,42 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!r.all_of<ObjectKind>(a.Entity) || !r.all_of<ObjectKind>(a.Parent) || r.any_of<SubElementOf, BoneIndex>(a.Entity) || r.any_of<SubElementOf, BoneIndex>(a.Parent)) return action::Fail(r, "Parenting requires two scene objects");
                 if (ParentCycle(r, a.Entity, a.Parent)) return Fail(r, "Loop in parents");
                 if (SetParentKeepWorld(r, std::array{a.Entity}, a.Parent, r.view<const BodyPoseCache>() | std::ranges::to<std::vector>())) return Fail(r, "Cannot preserve world transform under a collapsed parent");
+            },
+            [&](const ApplyRig &a) {
+                if (!graph::TakesRig(r, a.Object)) return Fail(r, "Rigging takes a mesh object that has no armature");
+                const auto rig = gltf::ReadRig(project::ResolveAsset(r, a.Path));
+                if (!rig || rig->Names.empty()) return Fail(r, "The rig does not read");
+                const auto mesh = GraphMeshOf(r, a.Object);
+                if (!AppendSkin(r, mesh, a.Path)) return;
+
+                const auto owned = r.view<const BodyPoseCache>() | std::ranges::to<std::vector>();
+                const auto world = ComposeTransform(r, a.Object, state::Null, owned);
+                const auto parent = ParentOrNull(r, a.Object);
+                const auto data = r.create();
+                r.emplace<Armature>(data, RigArmature(*rig));
+                const auto armature = ::AddArmature(r, data, ObjectCreateInfo{.Name = std::format("{} Armature", NameStem(GetName(r, a.Object))), .Select = MeshObjectCreateInfo::SelectBehavior::None});
+                OffsetLocal(r, armature, world);
+                if (const auto *membership = r.try_get<const SceneMembership>(a.Object)) r.replace<SceneMembership>(armature, SceneMembership{*membership});
+                if (parent != state::Null) SetParentKeepWorld(r, std::array{armature}, parent, owned);
+                Bind(r, a.Object, data, armature, 0u);
+            },
+            [&](const ApplySkin &a) {
+                if (!graph::TakesSkin(r, a.Object, a.Armature)) return Fail(r, "Skinning takes a mesh object that has no armature, and an armature");
+                const auto rig = gltf::ReadRig(project::ResolveAsset(r, a.Path));
+                const auto mesh = GraphMeshOf(r, a.Object);
+                const auto data = r.get<const ArmatureObject>(a.Armature).Entity;
+                const auto bones = r.get<const Armature>(data).Bones.size();
+                if (!rig || rig->Names.size() != bones) return Fail(r, "The skin's joints are not the armature's bones");
+                std::vector<uint32_t> bone_of(bones);
+                for (uint32_t bone = 0u; bone < bones; ++bone) {
+                    const auto joint = std::ranges::find(rig->Names, std::to_string(bone));
+                    if (joint == rig->Names.end()) return Fail(r, "The skin's joints are not the armature's bones");
+                    bone_of[size_t(joint - rig->Names.begin())] = bone;
+                }
+                if (!AppendSkin(r, mesh, a.Path, *a.Bind)) return;
+                uint32_t slot{};
+                r.patch<Armature>(data, [&](Armature &armature) { slot = AddSkin(armature, bone_of, std::format("{} Skin", NameStem(GetName(r, a.Object))), ToMatrix(*a.Bind)); });
+                Bind(r, a.Object, data, a.Armature, slot);
             },
             [&](const PaintFromImage &a) {
                 const auto mesh = GraphMeshOf(r, a.Object);

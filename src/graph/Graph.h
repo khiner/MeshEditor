@@ -245,6 +245,11 @@ struct Parts {
     uint32_t Count{8};
 };
 
+// HeldResults names the rig, whose joints index the armature of the object's ArmatureModifier.
+struct Skin {
+    Affine Frame{};
+};
+
 // Instances use face-less point records with per-point rotation and scale attributes.
 inline constexpr std::string_view InstanceRotation = ".instance.rotation", InstanceScale = ".instance.scale";
 
@@ -428,7 +433,7 @@ using NodeKinds = TypeList<
     action::mesh::MakePlanarFaces, Flatten, ToSphere, PushPull, Shear, Warp, Bend, VertexSlide, EdgeSlide, action::mesh::SnapSymmetry,
     Bisect, Project,
     action::mesh::ConvexHull, action::mesh::Simplify, action::mesh::RecalculateNormals, action::mesh::ConnectVertices, action::mesh::Fill, action::mesh::BridgeEdgeLoops, action::mesh::GridFill,
-    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Unwrap, Paint, Parts,
+    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Skin, Unwrap, Paint, Parts,
     StoreNamedAttribute, Capture, StoreSelection, Bake, SetPosition,
     SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface, DefineShape,
     Tone, Noise, Clip, Distort, AudioOutput, Speech, Answer, Music, Transcript, Sound, SeparateStems, IsolateVoice>;
@@ -621,6 +626,7 @@ template<> inline constexpr KindSpec Kind<Shade>{.Sockets = detail::WholeSockets
 template<> inline constexpr KindSpec Kind<Unwrap>{.Sockets = detail::WholeSockets, .Group = KindGroup::Attributes, .Help = "Lays the faces out flat in a unit square, as texture coordinate set 0"};
 template<> inline constexpr KindSpec Kind<Paint>{.Sockets = detail::PaintSockets, .Group = KindGroup::Attributes, .Model = true, .Help = "Paints the geometry's base color, metallic and roughness as textures from an image of the object, with a model"};
 template<> inline constexpr KindSpec Kind<Parts>{.Sockets = detail::WholeSockets, .Group = KindGroup::Attributes, .Model = true, .Help = "Stores each face's part of the object among Count as the Int attribute `part`, with a model"};
+template<> inline constexpr KindSpec Kind<Skin>{.Sockets = detail::WholeSockets, .Added = false, .Help = "Copies the joints and weights of a rig's nearest vertex to each vertex"};
 template<> inline constexpr KindSpec Kind<TransformElements>{.Help = "Moves, rotates, and scales the selected vertices, all by default, around a pivot, after reflecting them across a mirror plane through it"};
 template<> inline constexpr KindSpec Kind<StoreNamedAttribute>{.Sockets = detail::StoreSockets, .Group = KindGroup::Attributes, .Help = "Writes the Value input to the named attribute of the geometry"};
 template<> inline constexpr KindSpec Kind<Capture>{.Sockets = detail::CaptureSockets, .Group = KindGroup::Attributes, .Help = "Holds the Value input as the geometry has it here, which the Value output gives to the nodes after it"};
@@ -1405,6 +1411,7 @@ template<> inline constexpr field::SpecTable<graph::Unwrap> Specs<graph::Unwrap>
     {&graph::Unwrap::Angle, {.Min = 0, .Max = 1.5, .Unit = FieldUnit::Radians, .Help = "Widest angle between a face's normal and its chart's. A wider angle makes fewer, more stretched charts."}},
 };
 template<> inline constexpr field::SpecTable<graph::Paint> Specs<graph::Paint>{{&graph::Paint::Seed, {.Help = "Each seed makes other textures"}}};
+template<> inline constexpr field::SpecTable<graph::Skin> Specs<graph::Skin>{{&graph::Skin::Frame, {.Help = "Transform from mesh-local positions into the space of the rig's vertices"}}};
 template<> inline constexpr field::SpecTable<graph::Parts> Specs<graph::Parts>{{&graph::Parts::Count, {.Min = 1, .SoftMax = 32, .Help = "Number of parts, at most one per face"}}};
 template<> inline constexpr field::SpecTable<graph::QuadLayout> Specs<graph::QuadLayout>{{&graph::QuadLayout::Seed, {.Help = "Each seed makes another layout"}}};
 template<> inline constexpr field::SpecTable<graph::MeshFromImage> Specs<graph::MeshFromImage>{{&graph::MeshFromImage::Seed, {.Help = "Each seed makes another mesh"}}};

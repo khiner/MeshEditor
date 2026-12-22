@@ -345,7 +345,7 @@ if(MESHEDITOR_ML)
     endforeach()
     find_path(LLAMA_INCLUDE_DIR llama.h REQUIRED)
     find_path(WHISPER_INCLUDE_DIR whisper.h REQUIRED)
-    target_sources(MeshEditorModels PRIVATE src/ml/AudioModels.cpp src/ml/Compiled.cpp src/ml/Denoise.cpp src/ml/Glb.cpp src/ml/ImageMesh.cpp src/ml/Language.cpp src/ml/Mask.cpp src/ml/Models.cpp src/ml/Parts.cpp src/ml/Quads.cpp src/ml/Speech.cpp src/ml/Subject.mm src/ml/Voxels.cpp)
+    target_sources(MeshEditorModels PRIVATE src/ml/AudioModels.cpp src/ml/Compiled.cpp src/ml/Denoise.cpp src/ml/Glb.cpp src/ml/ImageMesh.cpp src/ml/Language.cpp src/ml/Mask.cpp src/ml/Models.cpp src/ml/Parts.cpp src/ml/Quads.cpp src/ml/Rig.cpp src/ml/Speech.cpp src/ml/Subject.mm src/ml/Voxels.cpp)
     target_sources(MeshEditorMetal PRIVATE src/metal/Upscale.cpp)
     target_link_libraries(MeshEditorMetal PRIVATE "-framework MetalFX")
     # MLX's compile needs RTTI for the function it receives, which this file creates.

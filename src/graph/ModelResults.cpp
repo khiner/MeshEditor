@@ -1,9 +1,13 @@
 #include "graph/ModelResults.h"
 
+#include "TransformMath.h"
+#include "action/Animation.h"
 #include "action/Emit.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
 #include "action/Object.h"
+#include "armature/Armature.h"
+#include "armature/ArmatureComponents.h"
 #include "graph/AudioGraphs.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
@@ -11,7 +15,10 @@
 #include "mesh/Mesh.h"
 #include "mesh/MeshStore.h"
 #include "mesh/Neighborhood.h"
+#include "physics/PhysicsTypes.h"
 #include "project/Assets.h"
+#include "render/ObjectGeometry.h"
+#include "scene/SceneGraph.h"
 #include "state/Registry.h"
 #include "timeline/Timeline.h"
 #include "viewport/FrameState.h"
@@ -74,6 +81,9 @@ std::vector<float> PositionsOf(const Mesh &mesh) {
     const std::span floats{reinterpret_cast<const float *>(points.data()), points.size() * 3u}; // A vec3 is three packed floats.
     return {floats.begin(), floats.end()};
 }
+void TransformPositions(const Affine &transform, std::span<float> positions) {
+    for (auto &point : std::span{reinterpret_cast<vec3 *>(positions.data()), positions.size() / 3u}) point = TransformPoint(transform, point);
+}
 ml::FacedMesh FacedMeshOf(const Mesh &mesh, bool uvs) {
     const auto &connectivity = mesh.GetConnectivity();
     const auto &arenas = mesh.GetStore().Arenas();
@@ -101,7 +111,77 @@ std::optional<Mesh> FacedMeshObject(const state::Registry &r, state::Entity obje
 }
 } // namespace
 
+bool CanRig(const state::Registry &r, state::Entity object) { return FacedMeshObject(r, object) && !r.all_of<ArmatureModifier>(object) && ml::Installed("mesh2rig"); }
+bool CanSkin(const state::Registry &r, state::Entity object, state::Entity armature) {
+    const auto *held = r.valid(armature) && !state::IsDerived(armature) ? r.try_get<const ArmatureObject>(armature) : nullptr;
+    const auto *bones = held ? r.try_get<const Armature>(held->Entity) : nullptr;
+    return bones && !bones->Bones.empty() && CanRig(r, object);
+}
 bool CanPaint(const state::Registry &r, state::Entity object) { return FacedMeshObject(r, object) && ml::Installed("image2mesh"); }
+
+bool RequestRig(state::Registry &r, state::Entity object, state::Entity armature) {
+    const bool skins = armature != state::Null;
+    if (!(skins ? CanSkin(r, object, armature) : CanRig(r, object))) return false;
+    auto mesh = FacedMeshOf(*FacedMeshObject(r, object));
+    Affine bind;
+    std::vector<int32_t> parents;
+    std::vector<float> joints;
+    if (skins) {
+        const auto owned = r.view<const BodyPoseCache>() | std::ranges::to<std::vector>();
+        bind = Inverse(ComposeTransform(r, armature, state::Null, owned)) * ComposeTransform(r, object, state::Null, owned);
+        TransformPositions(bind, mesh.Positions);
+        for (const auto &bone : r.get<const Armature>(r.get<const ArmatureObject>(armature).Entity).Bones) {
+            parents.push_back(bone.ParentIndex == InvalidBoneIndex ? -1 : int32_t(bone.ParentIndex));
+            joints.insert(joints.end(), {bone.RestWorld[3].x, bone.RestWorld[3].y, bone.RestWorld[3].z});
+        }
+    }
+    r.Resources.get<ModelResults>().Requests.push_back({
+        ModelResultName("mesh2rig", IdentityOf(mesh, parents, joints), ".glb"),
+        [mesh = std::move(mesh), parents, joints](const fs::path &file) { return ml::RigMesh(mesh, parents, joints, file); },
+        object,
+        [object, armature, skins](const state::Registry &r) { return skins ? TakesSkin(r, object, armature) : TakesRig(r, object); },
+        [object, armature, bind, skins](fs::path asset) {
+            if (skins) action::Post(action::object::ApplySkin{object, armature, std::move(asset), std::make_unique<Affine>(bind)});
+            else action::Post(action::object::ApplyRig{object, std::move(asset)});
+        },
+        skins ? "The rigging model made no weights for the armature." : "The rigging model made no rig for the mesh.",
+    });
+    return true;
+}
+
+std::optional<MotionRig> MotionRigOf(const state::Registry &r, state::Entity object) {
+    if (!r.valid(object) || state::IsDerived(object) || !ml::Installed("text2motion") || !ml::Installed("mesh2rig")) return {};
+    const auto *modifier = r.try_get<const ArmatureModifier>(object);
+    MotionRig rig{modifier ? modifier->ArmatureObjectEntity : object, {}};
+    for (const auto [e, bound] : r.view<const ArmatureModifier>(state::Documents).each()) {
+        if (bound.ArmatureObjectEntity != rig.Armature) continue;
+        const auto &skins = r.get<const Armature>(bound.ArmatureEntity).Skins;
+        if (bound.SkinSlot >= skins.size()) return {};
+        const auto &numbers = skins[bound.SkinSlot].OrderedJointNodeIndices;
+        if (!std::ranges::equal(numbers, std::views::iota(0u, uint32_t(numbers.size())))) return {};
+        const auto *geometry = r.try_get<const ObjectGeometry>(e);
+        if (!rig.File.empty() || !geometry || !r.all_of<GraphNodes>(geometry->Entity)) continue;
+        for (const auto node : NodesOf(r, geometry->Entity)) {
+            if (rig.File.empty() && r.all_of<Skin>(node)) rig.File = HeldResultFile(r, node);
+        }
+    }
+    return rig.File.empty() ? std::nullopt : std::optional{std::move(rig)};
+}
+
+bool RequestMotion(state::Registry &r, state::Entity object, std::string prompt, float seconds, uint32_t seed) {
+    const auto rig = MotionRigOf(r, object);
+    if (!rig || prompt.empty()) return false;
+    seconds = std::clamp(seconds, ml::MinMotionSeconds, ml::MaxMotionSeconds);
+    r.Resources.get<ModelResults>().Requests.push_back({
+        ModelResultName("text2motion", std::format("{}\n{}\n{}\n{}", rig->File.filename().string(), seconds, seed, prompt), ".glb"),
+        [file = rig->File, prompt, seconds, seed](const fs::path &motion) { return ml::WriteMotion(prompt, seconds, seed, motion, file); },
+        rig->Armature,
+        [armature = rig->Armature](const state::Registry &r) { return TakesMotion(r, armature); },
+        [armature = rig->Armature, prompt](fs::path asset) { action::Post(action::animation::ApplyMotion{armature, std::move(asset), std::make_unique<std::string>(prompt)}); },
+        "The motion model made no motion for the armature. Its rig may not be a human's.",
+    });
+    return true;
+}
 
 bool TakesModelResult(const state::Registry &r, state::Entity node) {
     // The model of Distort runs on the audio thread.
@@ -115,6 +195,9 @@ bool TakesModelResult(const state::Registry &r, ResultHolder holder) {
     const auto *use = r.try_get<const SubgraphNode>(holder.Node);
     return use && UserSubgraph(use->SubgraphId) == state::Null;
 }
+bool TakesRig(const state::Registry &r, state::Entity object) { return action::object::GraphMeshOf(r, object) != state::Null && !r.all_of<ArmatureModifier>(object); }
+bool TakesSkin(const state::Registry &r, state::Entity object, state::Entity armature) { return TakesRig(r, object) && TakesMotion(r, armature); }
+bool TakesMotion(const state::Registry &r, state::Entity armature) { return r.valid(armature) && r.all_of<ArmatureObject>(armature); }
 
 ResultHolder HolderOf(const CookPlan &plan, uint32_t node) {
     const auto &record = plan.Nodes[node];

@@ -17,6 +17,7 @@
 #include "TransformMath.h"
 #include "Variant.h"
 #include "assets/MeshImport.h"
+#include "gltf/GltfScene.h"
 #include "gpu/ElementRepairJob.h"
 #include "gpu/InstanceJob.h"
 #include "graph/ModelResults.h"
@@ -1699,6 +1700,28 @@ Outcome Run(state::Registry &r, const Unwrap &p, uint32_t id, const Masks &m) {
         });
     });
 }
+// Copy each vertex's joints and weights from the nearest rig vertex, compared in `frame`.
+Outcome RunSkin(state::Registry &r, const std::filesystem::path &file, const Affine &frame, uint32_t id, const Masks &m) {
+    if (file.empty()) return id;
+    auto rig = gltf::ReadRig(file);
+    if (!rig || rig->Points.empty()) return std::unexpected(NodeFault::Model);
+    return PlanAfterRound(m, id, [&r, id, frame, rig = std::move(*rig)] -> Outcome {
+        auto &meshes = r.Resources.get<MeshStore>();
+        const Mesh mesh{meshes, id};
+        const auto handles = HandleList(mesh.vertices());
+        if (handles.empty()) return id;
+        auto positions = PositionsOf(mesh);
+        if (frame != Affine{}) TransformPositions(frame, positions);
+        const auto nearest = ml::NearestPoints(rig.Points, positions);
+        const auto skin = meshes.CreateSkin(id);
+        for (size_t i = 0u; i < handles.size(); ++i) {
+            const auto *bones = &rig.Bones[size_t(nearest[i]) * 4u];
+            const auto *weights = &rig.Weights[size_t(nearest[i]) * 4u];
+            skin[handles[i]] = {.Joints = {bones[0], bones[1], bones[2], bones[3]}, .Weights = {weights[0], weights[1], weights[2], weights[3]}};
+        }
+        return id;
+    });
+}
 // Joins follow face order, so skip stale joins of another face count.
 Outcome RunParts(state::Registry &r, const std::filesystem::path &file, uint32_t count, uint32_t id, const Masks &m) {
     if (file.empty()) return id;
@@ -3174,6 +3197,8 @@ Outcome RunKind(state::Registry &r, state::Entity mesh, const CookPlan &plan, st
         } else if constexpr (std::same_as<K, Capture>) {
             // Use the same storage as Store Named Attribute for linked Capture outputs.
             if (const auto output = FieldOutput(kind); Linked(plan, node, output)) edited = PlanAfterRound(masks, id, [&meshes, p, id, name = OutputName(path, output), value = OperandOf(plan, values, evaluation.Attributes, node, 1u), &temporaries = masks.Step.Temporaries] { return Store(meshes, name, p.Domain, id, value, temporaries); });
+        } else if constexpr (std::same_as<K, Skin>) {
+            edited = RunSkin(r, HeldResultFile(r, HolderOf(plan, node)), p.Frame, id, masks);
         } else if constexpr (std::same_as<K, Paint>) {
             // Mesh colors multiply the material's, so remove them from the mesh being painted.
             edited = PlanAfterRound(masks, id, [&meshes, id] -> Outcome {

@@ -2428,6 +2428,14 @@ void MeshStore::SetCornerUvs(uint32_t id, std::span<const vec2> uvs) {
     std::ranges::copy(uvs, Buffers.CornerUvs[0].Edit(record.CornerUvs[0], {0u, handles}).begin());
 }
 
+std::span<BoneDeformVertex> MeshStore::CreateSkin(uint32_t id) {
+    auto &record = WriteRecord(id);
+    const auto handles = Buffers.Vertices.Set(record.Vertices).BlockCount * MeshElementBlockSize;
+    record.SkinGroups = 1u;
+    Buffers.Skin.Initialize(record.Skin, handles);
+    return Buffers.Skin.Edit(record.Skin, {0u, handles});
+}
+
 void MeshStore::ShrinkMeshSource(uint32_t id, uint32_t welded_vertices) {
     auto &record = WriteRecord(id);
     const auto vertices = Buffers.Vertices.Dense(record.Vertices);

@@ -2289,6 +2289,37 @@ std::optional<fastgltf::Asset> ValidAsset(const std::filesystem::path &file) {
     if (!asset || fastgltf::validate(*asset) != fastgltf::Error::None) return {};
     return std::move(*asset);
 }
+// Joints of the asset's first skin: Nodes by joint, and by node its joint and its closest joint above, or -1 for no joint
+struct Skeleton {
+    std::span<const size_t> Nodes;
+    std::vector<int32_t> JointOf, JointAbove;
+};
+std::optional<Skeleton> SkeletonOf(const fastgltf::Asset &asset) {
+    const std::vector<int32_t> none(asset.nodes.size(), -1);
+    if (asset.skins.empty() || std::ranges::any_of(asset.skins[0].joints, [&](size_t node) { return node >= none.size(); })) return {};
+    Skeleton skeleton{asset.skins[0].joints, none, none};
+    for (size_t j = 0u; j < skeleton.Nodes.size(); ++j) skeleton.JointOf[skeleton.Nodes[j]] = int32_t(j);
+    const auto parents = BuildNodeParentTable(asset);
+    for (size_t n = 0u; n < none.size(); ++n) {
+        size_t steps = 0u;
+        for (auto parent = parents[n]; parent; parent = parents[*parent]) {
+            // In a tree, every node reaches its root in fewer steps than there are nodes.
+            if (++steps >= none.size()) return {};
+            if (skeleton.JointAbove[n] < 0) skeleton.JointAbove[n] = skeleton.JointOf[*parent];
+        }
+    }
+    return skeleton;
+}
+// The accessor's components, or empty if its elements are not of type T
+template<typename T> auto Components(const fastgltf::Asset &asset, size_t accessor) {
+    const auto &read = asset.accessors[accessor];
+    std::vector<typename fastgltf::ElementTraits<T>::component_type> components;
+    if (read.type == fastgltf::ElementTraits<T>::type) {
+        components.resize(read.count * fastgltf::getNumComponents(read.type));
+        fastgltf::copyFromAccessor<T>(asset, read, reinterpret_cast<T *>(components.data()));
+    }
+    return components;
+}
 } // namespace
 
 std::optional<ml::MaterialImages> ReadMaterialImages(const std::filesystem::path &file) {
@@ -2305,5 +2336,71 @@ std::optional<ml::MaterialImages> ReadMaterialImages(const std::filesystem::path
     ml::MaterialImages found{encoded(surface.baseColorTexture), encoded(surface.metallicRoughnessTexture)};
     if (found.BaseColor.empty() || found.MetallicRoughness.empty()) return {};
     return found;
+}
+
+std::optional<ml::Rig> ReadRig(const std::filesystem::path &file) {
+    const auto asset = ValidAsset(file);
+    const auto skeleton = asset ? SkeletonOf(*asset) : std::nullopt;
+    if (!skeleton || asset->meshes.empty() || asset->meshes[0].primitives.empty()) return {};
+    const auto inverse = LoadInverseBindMatrices(*asset, asset->skins[0], uint32_t(skeleton->Nodes.size()));
+    const auto &primitive = asset->meshes[0].primitives[0];
+    const auto position = primitive.findAttribute("POSITION"), joint = primitive.findAttribute("JOINTS_0"), weight = primitive.findAttribute("WEIGHTS_0");
+    if (inverse.empty() || position == primitive.attributes.end() || joint == primitive.attributes.end() || weight == primitive.attributes.end()) return {};
+    ml::Rig rig{
+        .Points = Components<vec3>(*asset, position->accessorIndex),
+        .Bones = Components<fastgltf::math::u16vec4>(*asset, joint->accessorIndex),
+        .Weights = Components<vec4>(*asset, weight->accessorIndex),
+    };
+    for (size_t j = 0u; j < inverse.size(); ++j) {
+        const auto node = skeleton->Nodes[j];
+        rig.Names.push_back(std::string{asset->nodes[node].name}), rig.Parents.push_back(skeleton->JointAbove[node]);
+        const auto rest = Inverse(inverse[j])[3];
+        rig.Joints.insert(rig.Joints.end(), {rest.x, rest.y, rest.z});
+    }
+    const auto count = rig.Points.size() / 3u;
+    if (count == 0u || rig.Bones.size() != count * 4u || rig.Weights.size() != count * 4u) return {};
+    for (size_t v = 0u; v < count; ++v) {
+        auto *bones = &rig.Bones[v * 4u];
+        auto &weights = reinterpret_cast<vec4 &>(rig.Weights[v * 4u]);
+        for (size_t c = 0u; c < 4u; ++c) {
+            if (bones[c] >= inverse.size() || !std::isfinite(weights[c]) || weights[c] <= 0.f) bones[c] = 0u, weights[c] = 0.f;
+        }
+        // Bind unweighted vertices to the first joint.
+        if (weights == vec4{0.f}) weights[0] = 1.f;
+        NormalizeWeights(std::span{&weights, 1u});
+    }
+    return rig;
+}
+
+std::optional<ml::Motion> ReadMotion(const std::filesystem::path &file) {
+    const auto asset = ValidAsset(file);
+    const auto skeleton = asset ? SkeletonOf(*asset) : std::nullopt;
+    if (!skeleton || asset->animations.empty()) return {};
+    const auto &animation = asset->animations[0];
+    const size_t joints = skeleton->Nodes.size();
+    ml::Motion motion;
+    for (const auto &channel : animation.channels) {
+        const bool rotates = channel.path == fastgltf::AnimationPath::Rotation;
+        if (!channel.nodeIndex || *channel.nodeIndex >= asset->nodes.size() || skeleton->JointOf[*channel.nodeIndex] < 0 || (!rotates && channel.path != fastgltf::AnimationPath::Translation)) continue;
+        const auto &sampler = animation.samplers[channel.samplerIndex];
+        const auto times = Components<float>(*asset, sampler.inputAccessor);
+        const auto values = rotates ? Components<vec4>(*asset, sampler.outputAccessor) : Components<vec3>(*asset, sampler.outputAccessor);
+        if (times.empty() || values.size() != times.size() * (rotates ? 4u : 3u)) continue;
+        // Use the first channel's times and skip channels keyed at other times.
+        if (motion.Times.empty()) {
+            motion.Times = times;
+            motion.Rotations.assign(times.size() * joints * 4u, 0.f);
+            for (size_t q = 3u; q < motion.Rotations.size(); q += 4u) motion.Rotations[q] = 1.f;
+        }
+        if (times != motion.Times) continue;
+        const auto joint = uint32_t(skeleton->JointOf[*channel.nodeIndex]);
+        if (rotates) {
+            std::ranges::copy(values, &motion.Rotations[joint * values.size()]);
+        } else if (skeleton->JointAbove[*channel.nodeIndex] < 0 && motion.Root.empty()) {
+            motion.RootJoint = joint, motion.Root = values;
+        }
+    }
+    if (motion.Times.empty()) return {};
+    return motion;
 }
 } // namespace gltf

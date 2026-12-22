@@ -165,7 +165,7 @@ template<typename T> T InitialValue(const FieldSpec &spec) {
 }
 
 template<typename F>
-inline constexpr bool DrawableField = std::is_arithmetic_v<F> || std::is_enum_v<F> || action::VectorField<F> || std::same_as<F, quat>;
+inline constexpr bool DrawableField = std::is_arithmetic_v<F> || std::is_enum_v<F> || action::VectorField<F> || std::same_as<F, quat> || std::same_as<F, mat3> || std::same_as<F, mat4>;
 template<typename T> inline constexpr bool DrawableField<std::optional<T>> = DrawableField<T>;
 
 // Preserve the last rotation representation (quaternion, XYZ Euler degrees or axis-angle).

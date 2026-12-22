@@ -11,10 +11,17 @@
 #include "render/RenderChanges.h"
 #include "viewport/ViewportOps.h"
 
+#include "action/Errors.h"
 #include "action/ScopeResolve.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "animation/Keying.h"
+#include "armature/Armature.h"
+#include "armature/ArmatureComponents.h"
+#include "gltf/GltfScene.h"
+#include "ml/Models.h"
+#include "numeric/MatrixMath.h"
+#include "project/Assets.h"
 #include "timeline/Timeline.h"
 #include "viewport/InteractionComponents.h"
 
@@ -189,6 +196,44 @@ void Apply(state::Registry &r, const Action &action) {
                 const double end = ::animation::LastKeySeconds(r, a.Index);
                 r.patch<TimelineRange>(state::Document, [&](auto &range) { range.EndFrame = std::max(range.StartFrame, 1 + int(std::ceil(end * range.Fps - 1e-8))); });
                 JumpToStartFrame(r);
+            },
+            [&](const ApplyMotion &a) {
+                const auto *object = r.valid(a.Armature) ? r.try_get<const ArmatureObject>(a.Armature) : nullptr;
+                const auto *armature = object ? r.try_get<const Armature>(object->Entity) : nullptr;
+                if (!armature || object->BoneEntities.size() != armature->Bones.size()) return Fail(r, "A motion applies to an armature");
+                const auto motion = gltf::ReadMotion(project::ResolveAsset(r, a.Path));
+                if (!motion) return Fail(r, "The motion does not read");
+                const size_t keys = motion->Times.size(), joints = motion->Rotations.size() / (keys * 4u);
+                const auto index = uint32_t(r.get_or_emplace<Animations>(state::Document).Names.size());
+                std::vector<std::pair<state::Entity, AnimationChannel>> channels;
+                const auto add = [&](state::Entity bone, ChannelTarget target, std::vector<float> values) {
+                    std::vector<float> rest(target.Count);
+                    ::animation::ReadField(r, bone, target, rest);
+                    channels.emplace_back(bone, AnimationChannel{.Target = target, .Times = {motion->Times.begin(), motion->Times.end()}, .Keys = std::move(values), .Rest = std::move(rest)});
+                };
+                for (size_t b = 0u; b < armature->Bones.size(); ++b) {
+                    const auto &bone = armature->Bones[b];
+                    if (!bone.JointNodeIndex || *bone.JointNodeIndex >= joints) continue;
+                    const size_t joint = *bone.JointNodeIndex;
+                    // Joints rotate in the rig's axes and bones in their rest axes, so conjugate each key by the bone's rest world rotation.
+                    const quat rest_world = Normalize(ToQuat(ToMat3(bone.RestWorld)));
+                    std::vector<float> rotations(keys * 4u);
+                    for (size_t key = 0u; key < keys; ++key) {
+                        const float *q = &motion->Rotations[(joint * keys + key) * 4u];
+                        StoreQuat(&rotations[key * 4u], Normalize(Conjugate(rest_world) * quat{q[3], q[0], q[1], q[2]} * rest_world));
+                    }
+                    add(object->BoneEntities[b], ::animation::Target<&BoneDelta::Value, &Transform::R>(), std::move(rotations));
+                    if (joint != motion->RootJoint || motion->Root.size() != keys * 3u || bone.ParentIndex != InvalidBoneIndex) continue;
+                    // Convert the root's position in the rig's axes to a delta from the bone's rest in the rest's axes.
+                    add(object->BoneEntities[b], ::animation::Target<&BoneDelta::Value, &Transform::P>(), motion->Root);
+                    ConvertBoneChannel(channels.back().second, bone.RestLocal, true);
+                }
+                if (channels.empty()) return Fail(r, "The motion has no joint of the armature");
+                ::animation::InstallImportedChannels(r, index, channels);
+                // The install edits existing clips without publishing an update.
+                for (const auto &[bone, _] : channels) r.patch<AnimationClips>(bone);
+                r.patch<Animations>(state::Document, [&](auto &animations) { animations.Names.emplace_back(a.Name && !a.Name->empty() ? *a.Name : "Motion"); });
+                Apply(r, Action{SelectAnimation{index}});
             },
         },
         action

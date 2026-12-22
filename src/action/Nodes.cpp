@@ -957,8 +957,10 @@ state::Entity DisplayedGraph(state::Registry &r, state::Entity mesh_entity) { re
 state::Entity AppendNode(state::Registry &r, state::Entity mesh_entity, uint16_t kind) {
     const auto displayed = DisplayedGeometry(r, mesh_entity, kind == KindOf<DefineShape>);
     if (displayed.Link.FromNode == state::Null) return state::Null;
-    Apply(r, Action{AddNode{displayed.Graph, KindNode{kind}}});
-    const auto entity = ActiveNodeOf(r, displayed.Graph);
+    // AddNode rejects command-only kinds such as Skin.
+    const auto entity = CreateNode(r, kind);
+    AddToGraph(r, displayed.Graph, {entity, kind}, std::vector<SocketLink>(InputCount[kind]));
+    Select(r, displayed.Graph, std::array{entity}, entity);
     if (std::ranges::contains(KindSockets(kind), true, &Socket::Selection)) CaptureSelection(r, entity, mesh_entity);
     Apply(r, Link{displayed.Graph, displayed.Link.FromNode, displayed.Link.FromSocket, entity, 0u});
     displayed.Connect(r, mesh_entity, entity);

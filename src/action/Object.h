@@ -76,6 +76,18 @@ struct ClearParent {
 struct SetParent {
     state::Entity Entity, Parent;
 };
+// Path is a glTF binary file with a skinned mesh.
+struct ApplyRig {
+    state::Entity Object;
+    std::filesystem::path Path;
+};
+// Path is a glTF binary file with a skinned mesh, whose joints are named by the armature's bone indices.
+// Bind is the transform from mesh space to armature space at the object's prior placement.
+struct ApplySkin {
+    state::Entity Object, Armature;
+    std::filesystem::path Path;
+    std::unique_ptr<Affine> Bind;
+};
 // Append a Paint node that reads the image, after an Unwrap node when the mesh lacks texture coordinates.
 struct PaintFromImage {
     state::Entity Object;
@@ -142,7 +154,7 @@ struct SetUdim {
 using Action = std::variant<
     Delete, Duplicate, DuplicateLinked, Instantiate, ToggleHidden, SetVisible, ShadeSelected,
     SetSelectedSharp,
-    ParentToActive, ClearParent, SetParent, PaintFromImage,
+    ParentToActive, ClearParent, SetParent, ApplyRig, PaintFromImage, ApplySkin,
     AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, ImportMesh,
     SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage, SetUdim,

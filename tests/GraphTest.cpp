@@ -3432,14 +3432,54 @@ void ModelImports(GraphFixture &f) {
 void ModelCommands(GraphFixture &f) {
     auto &r = f.R;
     f.Do(action::io::LoadGltf{HumanFixtures / "Human.glb"});
-    const auto objects = SortedEntities(r.view<const ObjectGeometry>());
-    const auto found = std::ranges::find_if(objects, [&](state::Entity e) { return CanPaint(r, e); });
-    expect(fatal(found != objects.end()));
-    f.Do(action::object::PaintFromImage{*found, HumanFixtures / "Human.png"});
+    const auto rigged = [&](state::Entity other) {
+        const auto objects = SortedEntities(r.view<const ObjectGeometry>());
+        const auto found = std::ranges::find_if(objects, [&](state::Entity e) { return e != other && CanRig(r, e); });
+        expect(fatal(found != objects.end()));
+        return *found;
+    };
+    const auto steps = [&](bool requested) {
+        const auto before = f.P->History.Present;
+        expect(requested && Await(f, [&] { return f.P->History.Present != before; }));
+    };
+    const auto object = rigged(state::Null);
+    f.Do(action::object::PaintFromImage{object, HumanFixtures / "Human.png"});
     // The image is a document texture, which loads over several frames before the node reads it.
     const auto painted = SortedEntities(r.view<const Paint, const GraphNode>());
     expect(fatal(painted.size() == 1u));
     expect(AwaitResult(f, painted.front()));
+    steps(RequestRig(r, object));
+    steps(RequestMotion(r, object, "A person walks forward", 2.f, 0u));
+    const auto armature = r.get<const ArmatureModifier>(object).ArmatureObjectEntity;
+    f.Do(action::io::LoadGltf{HumanFixtures / "Human.glb"});
+    const auto second = rigged(object);
+    f.Do(UpdateOf<&Transform::P>(second, vec3{.02f, .01f, 0.f}));
+    // Deleting the object or armature before a stored result is applied drops the result or failure, with no step of its own and no error.
+    auto &results = r.Resources.get<ModelResults>();
+    const auto drops = [&](auto &&request, state::Entity deleted, const char *name) {
+        for (const auto [posted, fails] : {std::pair{true, false}, std::pair{false, false}, std::pair{false, true}}) {
+            expect(fatal(request() && results.Requests.size() == 1u)) << name;
+            const auto result = results.Requests.front().Result;
+            expect(fatal(std::filesystem::exists(result))) << name;
+            if (fails) results.Failed.push_back(result);
+            if (posted) f.P->Frame();
+            expect(results.Requests.empty() == posted) << name;
+            const auto before = f.P->History.Present;
+            action::Emit(action::nodes::DeleteItems{{deleted}});
+            for (uint32_t frame = 0u; frame < 3u; ++frame) f.P->Frame();
+            f.Audit();
+            expect(!r.valid(deleted) && f.P->History.Nodes[f.P->History.Present.value()].Parent == before && results.Requests.empty() && results.Jobs.empty() && std::filesystem::exists(result)) << name;
+            results.Failed.clear();
+            f.Undo();
+        }
+    };
+    const auto skins = [&] { return RequestRig(r, second, armature); };
+    steps(skins());
+    f.Undo();
+    drops([&] { return RequestRig(r, second); }, second, "Rig");
+    drops(skins, second, "Skin to Armature, mesh deleted");
+    drops(skins, armature, "Skin to Armature, armature deleted");
+    drops([&] { return RequestMotion(r, object, "A person walks forward", 2.f, 0u); }, armature, "Animate");
 }
 #endif
 

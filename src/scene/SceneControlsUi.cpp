@@ -1240,10 +1240,33 @@ void DrawObjectMenu(state::Registry &r) {
     if (ml::ModelNodesBuilt) {
         Separator();
         const auto active = FindActiveEntity(r);
+        if (item("Rig", graph::CanRig(r, active))) graph::RequestRig(r, active);
+        ui::Describe("Rig", "Add an armature that a model makes for the active mesh's shape, in about half a minute, and bind the mesh to it. The armature is added as its own history step.");
+        const auto bound = SelectedIn(r) | std::views::filter([&](state::Entity e) { return graph::CanSkin(r, e, active); }) | std::ranges::to<std::vector>();
+        if (item("Skin to Armature", !bound.empty())) {
+            for (const auto e : bound) graph::RequestRig(r, e, active);
+        }
+        ui::Describe("Skin to Armature", "Bind each selected mesh to the active armature with vertex weights from a model. The bones stay in place, the mesh becomes the armature's child, and its graph gains a Skin node, as its own history step once the model ends.");
         if (item("Texture from Image...", graph::CanPaint(r, active))) {
             FileDialog::ShowOpen(ImageFileExtensions, [active](const std::filesystem::path &path) { action::Emit(action::object::PaintFromImage{active, path}); });
         }
         ui::Describe("Texture from Image...", "Add a Paint node to the active mesh's graph, which gives the mesh a material with base color, metallic and roughness textures painted from an image of the object. A mesh without texture coordinates gets an Unwrap node first. A model computes the textures in a few seconds, and the material is added as its own history step once it ends.");
+        if (BeginMenu("Animate", graph::MotionRigOf(r, active).has_value())) {
+            static std::string prompt;
+            static float seconds{4.f};
+            static int seed{};
+            SetNextItemWidth(GetFontSize() * 20.f);
+            InputTextWithHint("##MotionPrompt", "A person walks forward and waves", &prompt);
+            SetNextItemWidth(GetFontSize() * 8.f);
+            SliderFloat("Seconds", &seconds, ml::MinMotionSeconds, ml::MaxMotionSeconds, "%.1f");
+            SetNextItemWidth(GetFontSize() * 8.f);
+            InputInt("Seed", &seed);
+            BeginDisabled(prompt.empty());
+            if (Button("Generate") && graph::RequestMotion(r, active, prompt, seconds, uint32_t(std::max(seed, 0)))) CloseCurrentPopup();
+            EndDisabled();
+            EndMenu();
+        }
+        ui::Describe("Animate", "Animate the active object's armature from a description of a human motion, with a model. The animation is added as its own history step once the model ends. The armature needs a human's shape and a mesh bound by Rig or Skin to Armature.");
     }
     Separator();
     if (BeginMenu("Show/Hide", selected)) {

@@ -11,6 +11,7 @@
 #include <set>
 #include <variant>
 
+struct Affine;
 struct Mesh;
 
 namespace graph {
@@ -82,14 +83,30 @@ void DropModelRequest(state::Registry &, ResultHolder);
 std::filesystem::path HeldResultFile(const state::Registry &, ResultHolder);
 
 std::vector<float> PositionsOf(const Mesh &);
+void TransformPositions(const Affine &, std::span<float> positions);
 // Each face starts at its first halfedge.
 ml::FacedMesh FacedMeshOf(const Mesh &, bool uvs = false);
 
+bool CanRig(const state::Registry &, state::Entity object);
+bool CanSkin(const state::Registry &, state::Entity object, state::Entity armature);
+// Skin to the armature if given.
+bool RequestRig(state::Registry &, state::Entity object, state::Entity armature = state::Null);
 bool CanPaint(const state::Registry &, state::Entity object);
 
+struct MotionRig {
+    state::Entity Armature;
+    std::filesystem::path File;
+};
+// None unless each skin of the armature numbers its joints in order, as a motion does, and one has a rig.
+std::optional<MotionRig> MotionRigOf(const state::Registry &, state::Entity object);
+bool RequestMotion(state::Registry &, state::Entity object, std::string prompt, float seconds, uint32_t seed);
+
 bool TakesModelResult(const state::Registry &, state::Entity node);
-// An edit may delete or change the node after its result is requested or posted.
+// An edit may delete or change the node or object after its result is requested or posted.
 bool TakesModelResult(const state::Registry &, ResultHolder);
+bool TakesRig(const state::Registry &, state::Entity object);
+bool TakesSkin(const state::Registry &, state::Entity object, state::Entity armature);
+bool TakesMotion(const state::Registry &, state::Entity armature);
 ResultHolder HolderOf(const CookPlan &, uint32_t node);
 // Let node requests start, and invalidate the nodes a restore left without a result or a request, or every model node of an opened project.
 // Return whether any is invalidated.

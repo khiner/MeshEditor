@@ -93,6 +93,29 @@ MODEL_FUNCTION(std::optional<std::vector<uint32_t>> MeshParts(const FacedMesh &m
 // Parts are numbered in the order of their first faces. `count` is clamped to the face count.
 std::vector<uint32_t> PartLabels(std::span<const uint32_t> joins, uint32_t count);
 
+// Write a binary glTF file with a skeleton and per-vertex joint weights.
+// `parents` and `joints` are empty or a skeleton to keep, as in Rig with each joint after its parent. The file then names each joint by its index, in whatever order the library writes the joints.
+MODEL_FUNCTION(bool RigMesh(const FacedMesh &mesh, std::span<const int32_t> parents, std::span<const float> joints, const std::filesystem::path &rigged));
+struct Rig {
+    std::vector<std::string> Names;
+    std::vector<int32_t> Parents; // -1 for a root
+    std::vector<float> Joints; // Rest positions, in the mesh's space
+    // Per vertex: position, four joints, and their weights, which sum to one
+    std::vector<float> Points;
+    std::vector<uint16_t> Bones;
+    std::vector<float> Weights;
+    std::optional<uint32_t> ParentOf(uint32_t joint) const { return Parents[joint] >= 0 ? std::optional{uint32_t(Parents[joint])} : std::nullopt; }
+};
+struct Motion {
+    std::vector<float> Times; // In seconds
+    std::vector<float> Rotations; // Per joint in the rig's order, then per time: x, y, z, w relative to the parent, identity at rest
+    std::vector<float> Root; // Per time: three floats, or empty if the root stays at rest
+    uint32_t RootJoint{};
+};
+inline constexpr float MinMotionSeconds{2.f}, MaxMotionSeconds{10.f}, MotionRate{30.f}; // Keys per second
+// `rig` is a file RigMesh wrote.
+MODEL_FUNCTION(bool WriteMotion(std::string_view prompt, float seconds, uint64_t seed, const std::filesystem::path &file, const std::filesystem::path &rig));
+
 // Encoded image files. MetallicRoughness has metallic in blue and roughness in green.
 struct MaterialImages {
     std::vector<std::byte> BaseColor, MetallicRoughness;
@@ -101,6 +124,9 @@ struct MaterialImages {
 // Write a binary glTF file of a material and its two PNG images, 2,048 texels a side.
 // The mesh has +Y up, and the side the image shows faces +Z. The object is cut out by transparency, or else by the system's subject mask.
 MODEL_FUNCTION(bool WritePaintedMesh(const FacedMesh &mesh, std::span<const std::byte> rgba, Extent2D extent, uint64_t seed, const std::filesystem::path &file));
+
+// The lowest index on ties. Three floats per point, and `points` must not be empty.
+std::vector<uint32_t> NearestPoints(std::span<const float> points, std::span<const float> queries);
 
 // Seed zero selects the most likely answer, and any other seed samples one.
 MODEL_FUNCTION(std::optional<std::string> Answer(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::byte> rgba = {}, Extent2D extent = {}));

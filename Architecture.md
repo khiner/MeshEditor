@@ -75,7 +75,7 @@
   Allow direct writes in Derived or reactive systems, engine or GPU write-back and background-worker continuations.
 - Run work longer than a frame on a worker from a copy of its inputs.
   A posted action writes its result to Persistent state as a project asset in its own history step.
-  Start such work only from a cook after a committed step, and cancel pending requests on restore.
+  Start such work only from a command or a cook after a committed step, and cancel pending requests on restore.
 - Store intent in each action payload.
   Each recorded action references the workspace page version captured before execution.
   Execute against the document and captured workspace.

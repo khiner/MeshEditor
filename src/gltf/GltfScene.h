@@ -17,6 +17,8 @@ class Asset;
 } // namespace fastgltf
 namespace ml {
 struct MaterialImages;
+struct Motion;
+struct Rig;
 } // namespace ml
 namespace graph {
 struct BakedMaterial;
@@ -91,6 +93,10 @@ std::expected<fastgltf::Asset, LoadError> ParseGltfAsset(const std::filesystem::
 
 // None when the first material lacks an embedded base color or metallic-roughness image.
 std::optional<ml::MaterialImages> ReadMaterialImages(const std::filesystem::path &);
+// From the first skin and the first mesh, as the rigging library writes them.
+std::optional<ml::Rig> ReadRig(const std::filesystem::path &);
+// From the first animation on the joints of the first skin.
+std::optional<ml::Motion> ReadMotion(const std::filesystem::path &);
 
 // Return source scenes first in source order with ties by entity index.
 std::vector<state::Entity> OrderedScenes(const state::Registry &);

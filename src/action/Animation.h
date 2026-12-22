@@ -4,6 +4,8 @@
 #include "animation/AnimationData.h"
 #include "usd/ClipSet.h"
 
+#include <filesystem>
+
 namespace action::animation {
 // Target bones in Pose mode and objects otherwise.
 // Omitting the target inserts transform keys or deletes keys across all channels.
@@ -63,7 +65,14 @@ struct SelectAnimation {
     uint32_t Index;
 };
 
-using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve, EditValueClips>;
+// Path is a glTF binary file with one animation on the armature's joints, and Name defaults to "Motion".
+struct ApplyMotion {
+    state::Entity Armature;
+    std::filesystem::path Path;
+    std::unique_ptr<std::string> Name;
+};
+
+using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve, EditValueClips, ApplyMotion>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::animation
