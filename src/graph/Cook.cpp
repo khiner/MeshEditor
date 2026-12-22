@@ -35,6 +35,7 @@
 #include "mesh/SharpnessOperations.h"
 #include "mesh/Simplify.h"
 #include "mesh/Unsubdivide.h"
+#include "mesh/Unwrap.h"
 #include "object/PendingSync.h"
 #include "ops/Evaluate.h"
 #include "render/GpuBuffers.h"
@@ -1660,6 +1661,16 @@ Outcome Run(state::Registry &r, const DefineShape &p, uint32_t id, const Masks &
     return PlanAfterRound(m, id, [&r, id, p]() -> Outcome {
         if (!r.Resources.get<MeshStore>().DefineShape(id, p.Id, p.Parent, p.Name.data(), p.Weight, p.Remove)) return std::unexpected(NodeFault::Parameter);
         return id;
+    });
+}
+Outcome Run(state::Registry &r, const Unwrap &p, uint32_t id, const Masks &m) {
+    if (r.Resources.get<const MeshStore>().Get(id).PointData.Count) return std::unexpected(NodeFault::NeedsMesh);
+    return PlanAfterRound(m, id, [&r, p, id, m] {
+        const auto record = [&](mtl::ComputeChain &chain, auto then) { RecordUnwrap(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), chain, id, p.Angle, p.Padding, std::move(then)); };
+        return AfterReads<std::vector<vec2>>(id, m, record, [&r, id](std::vector<vec2> uvs) -> Outcome {
+            if (!uvs.empty()) r.Resources.get<MeshStore>().SetCornerUvs(id, uvs);
+            return id;
+        });
     });
 }
 Outcome Run(state::Registry &r, const TransformElements &p, uint32_t id, const Masks &m) {

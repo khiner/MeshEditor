@@ -137,6 +137,11 @@ struct ConnectivityView {
         }
         return InvalidOffset;
     }
+    // The other face's halfedge on h's edge, in either direction, when exactly two faces share it
+    uint ManifoldOther(uint h) const {
+        const uint face = HalfedgeFace(h);
+        return face != InvalidOffset && FaceSides(From(h), VertexOf(h)) == 2u ? OtherSide(h, face) : InvalidOffset;
+    }
 
     // Visits each representative incoming edge and unpaired outgoing edge of the vertex once.
     template<typename Visit>
@@ -173,3 +178,16 @@ struct ConnectivityView {
         return h == range.x ? range.y - 1u : h - 1u;
     }
 };
+
+// For a job with Connectivity, Blocks, HalfedgeBlocks and VertexSlot fields
+#define FACE_JOB_CONTEXT(Context, Job) \
+    device const BindlessSet &B; \
+    constant Job &Pc; \
+    ConnectivityView View; \
+    JobRuns Runs; \
+    Context(device const BindlessSet &b, constant JobTablePushConstants &table, constant Job &pc) : B(b), Pc(pc), View{b, pc.Connectivity}, Runs(ScratchOf(b, table)) {} \
+    uint Face(uint i) const { return BlockHandle(i, B, Pc.Blocks); } \
+    uint Halfedge(uint i) const { return BlockHandle(i, B, Pc.HalfedgeBlocks); } \
+    float3 Position(uint h) const { return float3(BindlessBuffer(Vertex, B, Pc.VertexSlot)[View.VertexAddress(View.VertexOf(h))].Position); }
+// Declare `ctx` and the thread's `Domain` (Face or Halfedge) handle, and return for threads without one.
+#define FACE_JOB_THREAD(Context, Domain, handle) JOB_THREAD(pc, i); const Context ctx{b, table, pc}; const uint handle = ctx.Domain(i); if (handle == InvalidOffset) return

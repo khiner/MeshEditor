@@ -2413,6 +2413,14 @@ void MeshStore::CreateDeformSource(uint32_t id, const std::optional<ArmatureDefo
     }
 }
 
+void MeshStore::SetCornerUvs(uint32_t id, std::span<const vec2> uvs) {
+    auto &record = WriteRecord(id);
+    const auto handles = Buffers.FaceCorners.Set(record.FaceCorners).BlockCount * MeshElementBlockSize;
+    Buffers.CornerUvs[0].Initialize(record.CornerUvs[0], handles);
+    record.CornerAttributes |= MeshAttributeBit_TexCoord0;
+    std::ranges::copy(uvs, Buffers.CornerUvs[0].Edit(record.CornerUvs[0], {0u, handles}).begin());
+}
+
 void MeshStore::ShrinkMeshSource(uint32_t id, uint32_t welded_vertices) {
     auto &record = WriteRecord(id);
     const auto vertices = Buffers.Vertices.Dense(record.Vertices);

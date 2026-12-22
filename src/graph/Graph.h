@@ -220,6 +220,11 @@ struct Shade {
     float Angle{std::numbers::pi_v<float> / 6.f};
 };
 
+struct Unwrap {
+    uint32_t Padding{4};
+    float Angle{.78539816f};
+};
+
 // Instances use face-less point records with per-point rotation and scale attributes.
 inline constexpr std::string_view InstanceRotation = ".instance.rotation", InstanceScale = ".instance.scale";
 
@@ -342,7 +347,7 @@ using NodeKinds = TypeList<
     action::mesh::MakePlanarFaces, Flatten, ToSphere, PushPull, Shear, Warp, Bend, VertexSlide, EdgeSlide, action::mesh::SnapSymmetry,
     Bisect, Project,
     action::mesh::ConvexHull, action::mesh::Simplify, action::mesh::RecalculateNormals, action::mesh::ConnectVertices, action::mesh::Fill, action::mesh::BridgeEdgeLoops, action::mesh::GridFill,
-    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements,
+    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Unwrap,
     StoreNamedAttribute, Capture, StoreSelection, Bake, SetPosition,
     SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface, DefineShape>;
 template<typename K>
@@ -511,6 +516,7 @@ template<> inline constexpr KindSpec Kind<action::mesh::CycleCornerAttribute>{.N
 template<> inline constexpr KindSpec Kind<MarkSharp>{.Natural = Element::Edge, .Help = "Marks the selected edges sharp or smooth, or shades the selected faces flat or smooth"};
 template<> inline constexpr KindSpec Kind<DefineShape>{.Sockets = detail::WholeSockets, .Added = false, .Help = "Adds, changes or removes a blend shape or inbetween on the control mesh"};
 template<> inline constexpr KindSpec Kind<Shade>{.Sockets = detail::WholeSockets, .Help = "Shades every face flat, smooth, or smooth with sharp edges where adjacent faces meet at more than Angle"};
+template<> inline constexpr KindSpec Kind<Unwrap>{.Sockets = detail::WholeSockets, .Group = KindGroup::Attributes, .Help = "Lays the faces out flat in a unit square, as texture coordinate set 0"};
 template<> inline constexpr KindSpec Kind<TransformElements>{.Help = "Moves, rotates, and scales the selected vertices, all by default, around a pivot, after reflecting them across a mirror plane through it"};
 template<> inline constexpr KindSpec Kind<StoreNamedAttribute>{.Sockets = detail::StoreSockets, .Group = KindGroup::Attributes, .Help = "Writes the Value input to the named attribute of the geometry"};
 template<> inline constexpr KindSpec Kind<Capture>{.Sockets = detail::CaptureSockets, .Group = KindGroup::Attributes, .Help = "Holds the Value input as the geometry has it here, which the Value output gives to the nodes after it"};
@@ -1266,6 +1272,10 @@ template<> inline constexpr field::SpecTable<graph::Boolean> Specs<graph::Boolea
     {&graph::Boolean::Space, {.Help = "Object whose world transform places Mesh 1 and whose local space the result is in, or none to leave Mesh 1 in place. Each Mesh 2 is placed by the object its geometry came from."}},
 };
 template<> inline constexpr field::SpecTable<graph::Minkowski> Specs<graph::Minkowski>{{&graph::Minkowski::Operation, {.Help = "Sum sweeps Mesh 1 by Mesh 2, and Difference erodes Mesh 1 by it. Two regions sweep in Mesh 1's plane, with Mesh 2's plane through the origin."}}};
+template<> inline constexpr field::SpecTable<graph::Unwrap> Specs<graph::Unwrap>{
+    {&graph::Unwrap::Padding, {.Max = 64, .Help = "Texels between charts in an atlas of 1024 a side, so a filtered texture reads no other chart at a chart's edge"}},
+    {&graph::Unwrap::Angle, {.Min = 0, .Max = 1.5, .Unit = FieldUnit::Radians, .Help = "Widest angle between a face's normal and its chart's. A wider angle makes fewer, more stretched charts."}},
+};
 template<> inline constexpr field::SpecTable<graph::LevelSet> Specs<graph::LevelSet>{
     {&graph::LevelSet::Min, {.Speed = 0.01f, .Help = "Lower corner of the box the surface is marched over, in local space"}},
     {&graph::LevelSet::Max, {.Speed = 0.01f, .Help = "Upper corner of the box, in local space"}},

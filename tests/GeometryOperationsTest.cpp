@@ -7,6 +7,7 @@
 #include "mesh/Primitives.h"
 #include "mesh/SharpnessOperations.h"
 #include "mesh/Simplify.h"
+#include "mesh/Unwrap.h"
 
 #include <numbers>
 #include <random>
@@ -370,6 +371,21 @@ MeshData Grid(uint32_t side, std::string_view squares) {
     for (uint32_t i = 0u; i < squares.size(); ++i)
         if (squares[i] != ' ') grid.AddFace(plane.Face(i));
     return grid;
+}
+// Return each face's texture coordinates.
+std::vector<std::vector<vec2>> Unwrapped(GeometryFixture &f, uint32_t id, float angle = .8f, uint32_t padding = 4u) {
+    const auto uvs = mtl::Drained<std::vector<vec2>>(f.Buffers, [&](mtl::ComputeChain &chain, auto then) { RecordUnwrap(f.Store(), GetMeshPipelines(f.Scene), chain, id, angle, padding, then); });
+    const auto mesh = f.Get(id);
+    std::vector<std::vector<vec2>> faces;
+    for (const auto face : mesh.faces()) faces.push_back(test::FaceHalfedges(mesh, face) | std::views::transform([&](he::HH h) { return uvs[*h]; }) | std::ranges::to<std::vector>());
+    return faces;
+}
+// Return the extent of the coordinates, which exceed the unit square by at most `slack`.
+vec2 Spread(const std::vector<std::vector<vec2>> &faces, float slack = 0.f) {
+    const auto [left, right] = std::ranges::minmax(faces | std::views::join | std::views::transform(&vec2::x));
+    const auto [bottom, top] = std::ranges::minmax(faces | std::views::join | std::views::transform(&vec2::y));
+    expect(std::min(left, bottom) >= -slack && std::max(right, top) <= 1.f + slack) << left << right << bottom << top;
+    return {right - left, top - bottom};
 }
 } // namespace
 
@@ -838,6 +854,83 @@ void RegisterGeometryOperationsTests() {
         auto expected = squares(14u);
         expected.insert(5u);
         expect(dissolved(4u, "aaabacabaaadefgh") == expected);
+    };
+    "an unwrap lays faces apart, each with near its share of the area"_test = [] {
+        GeometryFixture f;
+        const auto check = [&](MeshData data, float angle = .8f, uint32_t padding = 4u, double least_fill = .1) {
+            const auto id = f.Create(std::move(data));
+            const auto mesh = f.Get(id);
+            const auto faces = Unwrapped(f, id, angle, padding);
+            const auto spread = Spread(faces);
+            // Two convex faces are apart if all corners of one lie outside a side of the other. Treat a corner within 1e-6 of a side as outside it, since faces that meet along a line cross there by float rounding.
+            const auto outside = [](const std::vector<vec2> &face, const std::vector<vec2> &other) {
+                for (size_t k = 0u; k < face.size(); ++k) {
+                    const auto p = face[k], side = face[(k + 1u) % face.size()] - p;
+                    if (std::ranges::all_of(other, [&](vec2 q) { return side.x * (q.y - p.y) - side.y * (q.x - p.x) <= 1e-6f * std::hypot(side.x, side.y); })) return true;
+                }
+                return false;
+            };
+            uint32_t over = 0u;
+            double surface = 0., fill = 0.;
+            std::vector<double> ratios;
+            for (size_t i = 0u; i < faces.size(); ++i) {
+                const auto &uvs = faces[i];
+                for (size_t j = 0u; j < i; ++j) over += !outside(uvs, faces[j]) && !outside(faces[j], uvs);
+                double laid = 0.;
+                for (size_t k = 1u; k + 1u < uvs.size(); ++k) laid += .5 * double((uvs[k].x - uvs[0].x) * (uvs[k + 1u].y - uvs[0].y) - (uvs[k].y - uvs[0].y) * (uvs[k + 1u].x - uvs[0].x));
+                const double area = Length(test::AreaVector(mesh, mesh.FaceAt(uint32_t(i))));
+                ratios.push_back(laid / area);
+                fill += laid;
+                surface += area;
+            }
+            // A face turned over in the layout has a negative area, so its share fails the lower bound.
+            const auto [least, greatest] = std::ranges::minmax(ratios | std::views::transform([&](double ratio) { return ratio * surface / fill; }));
+            expect(over == 0u && fill > least_fill && least > .45 && greatest < 1.6 && std::min(spread.x, spread.y) > .5f) << faces.size() << "faces overlap" << over << "fill" << fill << "shares" << least << greatest << "spread" << spread.x << spread.y;
+            f.Store().Release(id);
+        };
+        for (const PrimitiveParameters shape : {PrimitiveParameters{primitive::IcoSphere{}}, PrimitiveParameters{primitive::Cube{}}, PrimitiveParameters{primitive::Torus{}}}) check(primitive::CreateMesh(shape).Data);
+        // A strip that winds past a full turn with all faces facing one way overlaps itself when projected along that direction.
+        MeshData ramp, fan{{{0.f, 0.f, .1f}}};
+        for (uint32_t i = 0u; i <= 120u; ++i) {
+            const float angle = float(i) * std::numbers::pi_v<float> / 24.f, height = .0025f * float(i);
+            for (const float radius : {.5f, 1.f}) ramp.Positions.push_back({radius * std::cos(angle), radius * std::sin(angle), height});
+            fan.Positions.push_back(ramp.Positions.back());
+            if (i == 0u) continue;
+            for (const auto &face : {std::array{2u * i - 2u, 2u * i - 1u, 2u * i + 1u}, std::array{2u * i - 2u, 2u * i + 1u, 2u * i}}) ramp.AddFace(face);
+            fan.AddFace(std::array{0u, i, i + 1u});
+        }
+        check(std::move(ramp));
+        check(std::move(fan));
+        // The padding of one chart per face alone would overflow the square, so the charts pack with less.
+        check(primitive::CreateMesh(primitive::UVSphere{}).Data, 0.f, 64u, .05);
+    };
+    "an unwrap spreads a strip far longer than wide over the square"_test = [] {
+        GeometryFixture f;
+        const auto spread = Spread(Unwrapped(f, f.Create(MeshData{{{0.f, 0.f, 0.f}, {1e6f, 0.f, 0.f}, {1e6f, 1e-3f, 0.f}, {0.f, 1e-3f, 0.f}}, {{0u, 1u, 2u, 3u}}})));
+        expect(spread.x > .9f) << spread.x;
+    };
+    "an unwrap spreads more charts than the square has texels over it"_test = [] {
+        GeometryFixture f;
+        constexpr uint32_t Side{1024u}, Count{Side * Side + 1u};
+        std::vector<vec3> positions;
+        for (uint32_t i = 0u; i < Count; ++i) {
+            const float x = float(i % Side) * 2.f, y = float(i / Side) * 2.f;
+            positions.insert(positions.end(), {vec3{x, y, 0.f}, vec3{x + 1.f, y, 0.f}, vec3{x, y + 1.f, 0.f}});
+        }
+        MeshData apart{std::move(positions)};
+        std::ranges::iota(apart.AddTriangleCorners(3u * Count), 0u);
+        const auto spread = Spread(Unwrapped(f, f.Create(std::move(apart))), 1e-6f);
+        expect(spread.x > .5f && spread.y > .5f) << spread.x << spread.y;
+    };
+    "an unwrap at angle zero keeps a flat surface in one chart"_test = [] {
+        GeometryFixture f;
+        auto plane = primitive::CreateMesh(primitive::Plane{.Subdivisions = {24u, 24u}}).Data;
+        for (auto &p : plane.Positions) p = {.6f * p.x - .8f * p.z, .48f * p.x + .8f * p.y + .36f * p.z, .64f * p.x - .6f * p.y + .48f * p.z};
+        const auto vertices = plane.Positions.size();
+        // The corners at a vertex have one coordinate within a chart.
+        const auto uvs = Unwrapped(f, f.Create(std::move(plane)), 0.f);
+        const auto distinct = uvs | std::views::join | std::views::transform([](vec2 uv) { return std::pair{uv.x, uv.y}; }) | std::ranges::to<std::set>();
+        expect(distinct.size() == vertices) << distinct.size() << vertices;
     };
     "a bevel of some edges of a closed mesh leaves it closed"_test = [] {
         GeometryFixture f;

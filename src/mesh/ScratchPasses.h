@@ -5,6 +5,10 @@
 #include "mesh/ScratchChunks.h"
 #include "metal/Dispatch.h"
 
+#include <bit>
+
+// Preserve float order under unsigned comparison as in the kernels.
+inline float OrderedFloat(uint32_t bits) { return std::bit_cast<float>((bits & 0x80000000u) ? bits & 0x7fffffffu : ~bits); }
 // Use 32-bit GPU offsets into chain scratch.
 Range TakeScratch(mtl::ComputeChain &, uint64_t words);
 void FillScratch(mtl::ComputeChain &, const MeshPipelines &, std::span<const ScratchFillRun>);

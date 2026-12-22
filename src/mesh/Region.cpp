@@ -26,8 +26,6 @@ std::optional<RegionPlane> FacePlane(state::Registry &r, const Mesh &mesh) {
 }
 
 namespace {
-// Preserve float order under unsigned comparison as in the kernels.
-float OrderedFloat(uint32_t bits) { return std::bit_cast<float>((bits & 0x80000000u) ? bits & 0x7fffffffu : ~bits); }
 struct RegionWork {
     RegionJob Job{};
     uint32_t Record{}, Deviation{}, Aliases{}, Operands{};

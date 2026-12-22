@@ -408,6 +408,8 @@ struct MeshStore {
     }
     void CreateDeformSource(uint32_t id, const std::optional<ArmatureDeformData> &, const std::optional<MorphTargetData> &);
     void ShrinkMeshSource(uint32_t id, uint32_t welded_vertices);
+    // Set texture coordinate set 0 from `uvs` by halfedge handle.
+    void SetCornerUvs(uint32_t id, std::span<const vec2> uvs);
     // Reserve up to one edge per halfedge in source order and omit `face_offsets` for GPU-written starts.
     void AllocateConnectivity(uint32_t id, uint32_t halfedge_count, uint32_t face_count, bool face_starts, std::span<const uint32_t> face_offsets = {}, std::span<const std::array<uint32_t, 2>> wire_edges = {});
     void FinishConnectivity(uint32_t id, uint32_t edge_count, uint32_t open_edges);

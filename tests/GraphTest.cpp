@@ -1849,7 +1849,7 @@ void ExpectHull(GraphFixture &f, const BuiltGraph &g) {
     expect(faces > 0u);
     ExpectMarked(f, g.Mesh, {faces});
 }
-const std::array<GraphData, 81> DataGraphs{{
+const std::array<GraphData, 82> DataGraphs{{
     {"ExtrudeSubdivide", {primitive::Plane{}, {{KindOf<graph::Extrude>}, {KindOf<action::mesh::Subdivide>, {Set<&action::mesh::Subdivide::Cuts>(2u)}}}, {{0, 1, 0}, {1, 2, 0}}, 2}, nullptr, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&action::mesh::Subdivide::Cuts>(f.Node(mesh, 2u), 3u)); }},
     {"ScalePositions", DoubledPositions, [](GraphFixture &f, const BuiltGraph &g) { expect(Near(f.Shaped(g.Mesh).Vertices, SourcePoints(f, g.Mesh, [](uint32_t, vec3 p) { return 2.f * p; }))); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 2u), "in2", 3.f); }, CalledInput{1u, vec3{}}},
     // Override Extrude's face domain to read positions directly on vertices.
@@ -1897,6 +1897,7 @@ const std::array<GraphData, 81> DataGraphs{{
     // The rim identifies the entire open box by connectivity and excludes the enclosed cube.
     // No face has only rim edges, so conversion to faces preserves both components.
     {"BoundaryLinkedDeletes", {primitive::Cube{}, {{"position"}, {"extract", {Literal("index", 2)}}, {"ifgreater", {Literal("value2", .9f)}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Faces)}}, {KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{.5f, .5f, .5f})}}, {KindOf<Join>}, {"boundary"}, {"linked"}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0, "in"}, {2, 3, 0, "value1"}, {3, 4, 1}, {0, 4, 0}, {4, 6, 0}, {5, 6, 0}, {7, 8, 0}, {8, 9, 1}, {6, 9, 0}}, 9}, nullptr, [](GraphFixture &f, state::Entity mesh) { Text("domain", "face")(f, f.Node(mesh, 8u)); }, {}, 6u, 11u},
+    {"Unwrap", {primitive::UVSphere{}, {{KindOf<Unwrap>, {Set<&Unwrap::Angle>(0.f), Set<&Unwrap::Padding>(64u)}}}, {{0, 1, 0}}, 1}, [](GraphFixture &f, const BuiltGraph &g) { expect(!f.Fault(g.Nodes[1]) && (f.Store().Get(f.Output(g.Mesh)).CornerAttributes & MeshAttributeBit_TexCoord0)); }, nullptr},
     // Supply smooth normals to prevent flat shading from introducing creases.
     {"SmoothSurfaceIcoSphere", {primitive::IcoSphere{.Subdivisions = 1}, {{KindOf<Shade>}, {KindOf<SmoothSurface>}}, {{0, 1, 0}, {1, 2, 0}}, 2}, ExpectSmoothedTowardSphere, [](GraphFixture &f, state::Entity mesh) {
          const auto vertices = Mesh{f.Store(), f.Output(mesh)}.VertexCount();

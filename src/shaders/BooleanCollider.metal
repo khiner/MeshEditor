@@ -43,6 +43,13 @@ inline bool BoxOverlaps(device const float *box, float3 low, float3 high) {
     return box[0] <= high.x && box[1] <= high.y && box[2] <= high.z && low.x <= box[3] && low.y <= box[4] && low.z <= box[5];
 }
 
+inline uint SpreadBits2(uint v) {
+    v = (v | (v << 8u)) & 0x00FF00FFu;
+    v = (v | (v << 4u)) & 0x0F0F0F0Fu;
+    v = (v | (v << 2u)) & 0x33333333u;
+    v = (v | (v << 1u)) & 0x55555555u;
+    return v;
+}
 inline uint SpreadBits3(uint v) {
     v = 0xFF0000FFu & (v * 0x00010001u);
     v = 0x0F00F00Fu & (v * 0x00000101u);

@@ -235,13 +235,6 @@ kernel void RegionMoves(JOB_TABLE_ARGS(SlotOffset)) {
     ctx.Run<packed_float2>(job.Moves)[v] = packed_float2(move);
 }
 
-inline uint SpreadBits2(uint v) {
-    v = (v | (v << 8u)) & 0x00FF00FFu;
-    v = (v | (v << 4u)) & 0x0F0F0F0Fu;
-    v = (v | (v << 2u)) & 0x33333333u;
-    v = (v | (v << 1u)) & 0x55555555u;
-    return v;
-}
 kernel void RegionMorton(JOB_TABLE_ARGS(SlotOffset)) {
     REGION_THREAD(s);
     if (s >= job.Segments[0] + job.Segments[1]) return;

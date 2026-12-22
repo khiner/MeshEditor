@@ -106,6 +106,7 @@ mesheditor_library(MeshEditorMesh
     src/mesh/VertexFanBuild.cpp
     src/mesh/MeshClosure.cpp
     src/mesh/RecalculateNormals.cpp
+    src/mesh/Unwrap.cpp
     src/mesh/BeautifyFaces.cpp
     src/mesh/EdgeSlide.cpp
     src/mesh/EdgeChains.cpp

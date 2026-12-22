@@ -5,14 +5,7 @@
 constant uint NormalVolumeFraction = 36u; // Fixed-point bits below the cube of a component's bounds diagonal
 
 struct NormalRecalcContext {
-    device const BindlessSet &B;
-    constant RecalculateNormalsJob &Pc;
-    ConnectivityView View;
-    JobRuns Runs;
-    NormalRecalcContext(device const BindlessSet &b, constant JobTablePushConstants &table, constant RecalculateNormalsJob &pc) : B(b), Pc(pc), View{b, pc.Connectivity}, Runs(ScratchOf(b, table)) {}
-    uint Face(uint i) const { return BlockHandle(i, B, Pc.Blocks); }
-    uint Halfedge(uint i) const { return BlockHandle(i, B, Pc.HalfedgeBlocks); }
-    float3 Position(uint h) const { return float3(BindlessBuffer(Vertex, B, Pc.VertexSlot)[View.VertexAddress(View.VertexOf(h))].Position); }
+    FACE_JOB_CONTEXT(NormalRecalcContext, RecalculateNormalsJob)
     uint Root(uint face) const { return Runs.Run(Pc.Labels)[face] >> 1u; }
     uint Parity(uint face) const { return Runs.Run(Pc.Labels)[face] & 1u; }
     device uint *Component(uint root) const { return Runs.Run(Pc.Components) + NormalComponentWords * root; }
@@ -28,32 +21,18 @@ inline long Read64(device const uint *words) { return long((ulong(words[1]) << 3
 
 // For edges shared by two faces, record the opposite face and set parity for matching directions.
 kernel void RecalculateNormalNeighbors(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
-    JOB_THREAD(pc, i);
-    const NormalRecalcContext ctx{b, table, pc};
-    const uint h = ctx.Halfedge(i);
-    if (h == InvalidOffset) return;
-    const uint face = ctx.View.HalfedgeFace(h);
-    uint neighbor = InvalidOffset;
-    if (face != InvalidOffset && ctx.View.FaceSides(ctx.View.From(h), ctx.View.VertexOf(h)) == 2u) {
-        const uint other = ctx.View.OtherSide(h, face);
-        if (other != InvalidOffset) neighbor = ctx.View.HalfedgeFace(other) << 1u | (ctx.View.VertexOf(other) == ctx.View.VertexOf(h) ? 1u : 0u);
-    }
-    ctx.Runs.Run(pc.Neighbors)[h] = neighbor;
+    FACE_JOB_THREAD(NormalRecalcContext, Halfedge, h);
+    const uint other = ctx.View.ManifoldOther(h);
+    ctx.Runs.Run(pc.Neighbors)[h] = other != InvalidOffset ? ctx.View.HalfedgeFace(other) << 1u | (ctx.View.VertexOf(other) == ctx.View.VertexOf(h) ? 1u : 0u) : InvalidOffset;
 }
 
 kernel void RecalculateNormalLabelInit(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
-    JOB_THREAD(pc, i);
-    const NormalRecalcContext ctx{b, table, pc};
-    const uint face = ctx.Face(i);
-    if (face == InvalidOffset) return;
+    FACE_JOB_THREAD(NormalRecalcContext, Face, face);
     ctx.Runs.Run(pc.Labels)[face] = face << 1u;
 }
 // Propagate minimum labels through parents and neighbors with path parity until unchanged.
 kernel void RecalculateNormalLink(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
-    JOB_THREAD(pc, i);
-    const NormalRecalcContext ctx{b, table, pc};
-    const uint face = ctx.Face(i);
-    if (face == InvalidOffset) return;
+    FACE_JOB_THREAD(NormalRecalcContext, Face, face);
     device uint *labels = ctx.Runs.Run(pc.Labels);
     const uint current = labels[face];
     const uint through = labels[current >> 1u];
@@ -77,10 +56,7 @@ kernel void RecalculateNormalMarkSeeds(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
     ctx.Component(ctx.Root(ctx.Runs.Run(pc.Selection)[i]))[NormalComponentMarked] = 1u;
 }
 kernel void RecalculateNormalBounds(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
-    JOB_THREAD(pc, i);
-    const NormalRecalcContext ctx{b, table, pc};
-    const uint face = ctx.Face(i);
-    if (face == InvalidOffset) return;
+    FACE_JOB_THREAD(NormalRecalcContext, Face, face);
     device uint *component = ctx.Component(ctx.Root(face));
     if (!component[NormalComponentMarked]) return;
     const uint2 loop = ctx.View.FaceHalfedges(face);
@@ -98,10 +74,7 @@ kernel void RecalculateNormalBounds(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
 // Add six times signed fan volume relative to the bounds center with winding aligned to the lowest face.
 // Use fixed-point volumes in cubed bounds-diagonal units for order-independent sums.
 kernel void RecalculateNormalVolumes(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
-    JOB_THREAD(pc, i);
-    const NormalRecalcContext ctx{b, table, pc};
-    const uint face = ctx.Face(i);
-    if (face == InvalidOffset) return;
+    FACE_JOB_THREAD(NormalRecalcContext, Face, face);
     device uint *component = ctx.Component(ctx.Root(face));
     if (!component[NormalComponentMarked]) return;
     float3 least, greatest;
