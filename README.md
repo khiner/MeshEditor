@@ -1,6 +1,6 @@
 # Mesh Audio Editor
 
-Real-time mesh viewer and editor supporting conversion of meshes into interactive rigid body audio models.
+MeshEditor is a real-time mesh viewer and editor supporting [glTF](https://karlhiner.com/MeshEditor/manual/files/gltf/) and [USD](https://karlhiner.com/MeshEditor/manual/files/usd/) authoring, editing, import, and export, as well as conversion of meshes into interactive rigid body audio models.
 
 [Manual](https://karlhiner.com/MeshEditor/manual/), [Renders](https://karlhiner.com/MeshEditor/render), [Build and run](#build-and-run)
 
@@ -100,81 +100,6 @@ The notes below cover notable implementation details.
 * The film filter, light culling, area lights, and screen-space diffuse lighting follow Blender EEVEE's implementations
 
 The [comparison with Blender EEVEE](docs/RayTracing.md) has frame timings during motion, glass refinement after the camera stops, and matching images.
-
-## glTF
-
-MeshEditor views, edits, and exports glTF 2.0.
-glTF nodes become meshes, armatures, cameras, lights, and empty objects, and parenting keeps the node hierarchy.
-Khronos-ratified extensions that affect scene appearance are imported, rendered, and editable.
-Loading and saving a file preserves its glTF data, except for the cases listed in `tests/RoundtripTest.cpp`.
-The PBR BRDF and lighting equations come from the reference [glTF-Sample-Renderer shaders](https://github.com/KhronosGroup/glTF-Sample-Renderer/blob/main/source/Renderer/shaders/).
-
-Metal function constants specialize the PBR shader for the current materials, lights, and image-based lighting.
-A change to the feature mask rebuilds the affected pipeline states from cached MSL libraries.
-
-### Supported extensions
-
-| Extension | Notes |
-| - | - |
-| `KHR_mesh_quantization` | Handled by the fastgltf parser |
-| `EXT_mesh_gpu_instancing` | Imported as instances |
-| `KHR_lights_punctual` | Imported as lights |
-| `KHR_texture_transform` | |
-| `KHR_texture_basisu` | Transcodes KTX2 via [basis_universal](https://github.com/BinomialLLC/basis_universal) to BC7, ETC2, or RGBA32, chosen by device support |
-| `EXT_texture_webp` | Decodes via [libwebp](https://github.com/webmproject/libwebp). Export re-encodes edited textures as lossless WebP |
-| `KHR_materials_emissive_strength` | |
-| `KHR_materials_unlit` | |
-| `KHR_materials_specular` | |
-| `KHR_materials_sheen` | |
-| `KHR_materials_ior` | |
-| `KHR_materials_dispersion` | |
-| `KHR_materials_transmission` | With **Real transmission** on in the viewport shading options, samples a pre-rendered scene texture. With it off, samples the IBL |
-| `KHR_materials_diffuse_transmission` | |
-| `KHR_materials_volume` | |
-| `KHR_materials_clearcoat` | |
-| `KHR_materials_anisotropy` | |
-| `KHR_materials_iridescence` | |
-| `KHR_materials_variants` | |
-| `KHR_physics_rigid_bodies` | Not yet ratified |
-| `KHR_implicit_shapes` | Not yet ratified |
-| `KHR_node_visibility` | Loads and roundtrips conformantly, with the export limitation below |
-| `KHR_animation_pointer` | Every mutable Object Model property of the supported extensions |
-| `EXT_lights_image_based` | Imported as the scene IBL |
-| `EXT_meshopt_compression` | Decodes compressed bufferViews via [meshoptimizer](https://github.com/zeux/meshoptimizer). Export writes uncompressed geometry |
-
-glTF cannot represent a hidden parent with visible descendants, so export drops that state.
-
-## USD
-
-MeshEditor loads and saves USD stages (`.usd`, `.usda`, `.usdc`, `.usdz`).
-It reads them with a private build of [OpenUSD](https://github.com/PixarAnimationStudios/OpenUSD) and writes them with its own layer writer.
-The build places the reader, oneTBB and the `usd/` schema directory beside the executable.
-The reader initializes on the first USD call.
-
-| Schema | Loads as |
-| - | - |
-| UsdGeom meshes, shapes, points and linear curves | Meshes, with primvars as named attributes |
-| Subdivision surfaces | A Subdivision Surface node with creases, corners, holes and boundary rules |
-| Native instances and PointInstancer | Instances that share their prototype's geometry |
-| UsdShade materials | UsdPreviewSurface and MaterialX `gltf_pbr`, `standard_surface` and `open_pbr_surface`, with other nodes as a material graph |
-| Textures | UsdUVTexture and MaterialX images, with UDIM tiles, named UV sets and inherited color spaces |
-| UsdGeom cameras | Cameras |
-| UsdLux | Distant, sphere, disk, rect and dome lights, with light and shadow links. Sphere radius and distant-light angle control shadow softness in the ray-traced viewport |
-| UsdSkel | Armatures, skins, blend shapes and skeletal animation |
-| Time samples | Transform, visibility, joint, material, camera and light keys, including texture transforms and light size |
-| UsdPhysics | Rigid bodies, colliders, joints, physics materials and collision groups |
-| Variant sets | Switch scene branches independently and give objects different finishes on shared geometry |
-
-Select an object and open **Variants**. Each set has a menu. Choose a variant, edit it in the scene, and switch back to it to see your edits. **Edit variants** lets you rename the selection or remove a variant. When removing the current variant, choose what to show in its place. To change a choice inside a shared prototype, select the instance. Other instances keep their selections.
-
-On an instance, open **Add scene set**, name the set (for example, `legs`) and its current branch, then click **Name current branch**. Under **Edit variants**, click **Add branch**, enter a name and choose **Add from subgraph**. Use **Add scene set** again to place a second subgraph, such as a backrest. Each menu switches one part independently. Edits to a subgraph appear wherever that branch is used.
-
-Under **Material variants**, open **Add material set** and name the set and its first variant. Open **Edit variants** below its menu to change the selected variant's material slots or choose **Add material variant**. The viewport uses the **Full** binding, falling back to **All purposes**. USD export also preserves the **Preview** binding.
-
-Keep external USD files available. MeshEditor reads source alternatives on demand when switching and exporting.
-
-A save writes one layer holding the whole document, including prims MeshEditor does not use, with MeshEditor-only data in `mesheditor:` attributes.
-MeshEditor does not yet load displacement, volumes, cubic and NURBS curves, time-sampled points or surfaces built from BSDF nodes, and renders OpenPBR volume scattering as diffuse transmission.
 
 ## Build and run
 
