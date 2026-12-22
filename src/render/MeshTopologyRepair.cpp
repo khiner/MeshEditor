@@ -10,7 +10,6 @@
 #include "render/MeshletBuildGpu.h"
 #include "render/MeshletOwners.h"
 #include "render/MeshletPatchWork.h"
-#include "render/MeshletSpatial.h"
 #include "render/MeshletStorage.h"
 #include "render/SceneUpdates.h"
 #include "state/Registry.h"
@@ -256,7 +255,6 @@ void RepairTriangleRender(state::Registry &r, mtl::ComputeChain &chain, std::spa
         auto &owner = *owners[i].Owner;
         const auto clusters = repaired[i]->Input.Clusters;
         ReplaceGroupClusters(meshes, owner, clusters, built[i].Added);
-        ReplaceMeshletSpatial(r, owner, clusters, built[i].Added);
         RetireMeshletStorage(r, owner, clusters);
     }
 }

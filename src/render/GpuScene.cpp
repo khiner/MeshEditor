@@ -212,7 +212,6 @@ void CommitClusterLods(state::Registry &r, std::span<MeshStore::Record *const> o
     buffers.GroupClusterIds.ReserveAdditional(group_ids);
     buffers.Meshlets.ReserveAdditional(clusters);
     buffers.MeshletLodLeaves.ReserveAdditional(clusters);
-    buffers.MeshletSpatialNodes.ReserveAdditional(clusters);
     buffers.MeshletVertexCorners.ReserveAdditional(vertex_corners);
     buffers.MeshletLocalTriangles.ReserveAdditional(local_triangles / 3u);
     for (uint32_t i = 0u; i < owners.size(); ++i) {

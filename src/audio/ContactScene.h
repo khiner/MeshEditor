@@ -8,8 +8,8 @@
 #include "TransformMath.h"
 #include "mesh/MeshPipelines.h"
 #include "mesh/Neighborhood.h"
-#include "render/MeshletSpatial.h"
 #include "render/ObjectGeometry.h"
+#include "render/SurfaceQuery.h"
 #include "scene/SceneGraph.h"
 
 inline const ModalSoundControls &ModalControls(const state::Registry &r) {
@@ -27,11 +27,11 @@ inline std::optional<double> SurfaceCurvature(const state::Registry &r, state::E
     if (!r.valid(node)) return std::nullopt;
     const auto *inst = r.try_get<const ObjectGeometry>(node);
     const auto *owner = inst ? TryRecordOf(r, inst->Entity) : nullptr;
-    if (!owner || owner->SpatialRoot == InvalidOffset) return std::nullopt;
+    if (!owner || !HasDrawnSurface(*owner)) return std::nullopt;
     const auto &wt = *WorldTransformOf(r, node);
     const auto mesh = GetMesh(r, inst->Entity);
     const auto &meshes = r.Resources.get<const MeshStore>();
-    const auto hit = ClosestMeshletPoint(meshes.Render(), *owner, mesh.VertexValues(), mesh.TriangleVertices(), InverseTransformPoint(wt, world_point));
+    const auto hit = ClosestSurfacePoint(meshes, *owner, InverseTransformPoint(wt, world_point));
     const auto &pipelines = GetMeshPipelines(r);
     const auto id = mesh.GetStoreId();
     const auto edges = VertexEdges(meshes, pipelines, id, hit.Vertices);
@@ -81,7 +81,7 @@ inline ContactNodes ResolveContactNodes(const state::Registry &r, state::Entity 
         NearestNodeWith(r, collider, body, [&r](state::Entity e) {
             const auto *inst = r.try_get<const ObjectGeometry>(e);
             const auto *owner = inst ? TryRecordOf(r, inst->Entity) : nullptr;
-            return owner && owner->SpatialRoot != InvalidOffset;
+            return owner && HasDrawnSurface(*owner);
         }),
     };
 }

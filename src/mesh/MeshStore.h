@@ -14,7 +14,6 @@
 #include "gpu/LodNode.h"
 #include "gpu/MeshRecord.h"
 #include "gpu/MeshletRecord.h"
-#include "gpu/MeshletSpatialNode.h"
 #include "gpu/PrimitiveRecord.h"
 #include "gpu/SelectionUpdatePushConstants.h"
 #include "mesh/CornerNormalView.h"
@@ -94,7 +93,6 @@ struct RenderArenas {
 
     BufferArena<uint32_t> ExtrasFaces, ExtrasEdges; // Bone and joint indices as vertex handles
     ElementArena<MeshletRecord, RenderBlockSize> Meshlets;
-    BufferArena<MeshletSpatialNode> MeshletSpatialNodes; // Mirrors Meshlets
     // Index traversal leaves by meshlet.
     BufferArena<uint32_t> MeshletLodLeaves;
     // One bit per meshlet slot marks positions changed since coarse repair.
@@ -289,7 +287,6 @@ struct MeshStore {
         PayloadRange MeshletTriangles{}, MeshletVertices{}, MeshletLocalTriangles{}, GroupClusters{};
         // Meshlet handles from the last build, relative to the render owner.
         Range Meshlets{};
-        uint32_t SpatialRoot{InvalidOffset};
         Range PrimitiveRoutes{}; // Three render primitive handles per source material, indexed by topology.
         uint64_t MeshletRevision{};
         uint32_t Level0Count{};

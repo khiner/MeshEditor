@@ -277,6 +277,7 @@ uint32_t AddModalObject(ModalBank &b, state::Entity e, const ModalModes &modes) 
     b.ShapeOffset.push_back(uint32_t(b.ShapeX.size()));
     b.Ringing.push_back(0);
     b.RigidVel.emplace_back(0.f);
+    b.EnclosedVolume.push_back(0.0);
     for (auto *col : {&b.OutGain, &b.RigidInvMass, &b.RadiatorB0, &b.AirB0, &b.AirB1, &b.AirB2, &b.RecoilA1, &b.RecoilA2, &b.RadiatorZ1, &b.RadiatorZ2, &b.AirZ1, &b.AirZ2}) col->push_back(0.f);
     for (auto *col : {&b.ListenerGain, &b.DeflectionScale, &b.RetunedWorldScale}) col->push_back(1.f);
     for (auto *col : {&b.CoeffRe, &b.CoeffIm, &b.StateRe, &b.StateIm, &b.RadiationGain, &b.DeflectionGain, &b.QuadCompliance, &b.QuadDriveScale}) col->resize(col->size() + count, 0.f);

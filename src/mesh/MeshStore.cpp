@@ -36,12 +36,6 @@ constexpr std::array MeshletFields{
     RenderField{offsetof(MeshletRecord, GroupIndex), RenderSet::Groups},
     RenderField{offsetof(MeshletRecord, RefinedGroup), RenderSet::Groups},
 };
-constexpr std::array SpatialNodeFields{
-    RenderField{offsetof(MeshletSpatialNode, Parent), RenderSet::Meshlets},
-    RenderField{offsetof(MeshletSpatialNode, Left), RenderSet::Meshlets},
-    RenderField{offsetof(MeshletSpatialNode, Right), RenderSet::Meshlets},
-    RenderField{offsetof(MeshletSpatialNode, Meshlet), RenderSet::Meshlets},
-};
 constexpr std::array GroupLinkFields{
     RenderField{.Offset = offsetof(ClusterGroupLinks, MemberOffset), .RunCount = offsetof(ClusterGroupLinks, MemberCount), .Payload = RenderPayload::GroupClusters},
     RenderField{.Offset = offsetof(ClusterGroupLinks, ProxyOffset), .RunCount = offsetof(ClusterGroupLinks, ProxyCount), .Payload = RenderPayload::GroupClusters},
@@ -155,7 +149,6 @@ void ForEachArena(auto &b, auto &&f) {
     f(render.ExtrasFaces, ArenaInfo{0, "ExtrasFaces"}, NoAllocation);
     f(render.ExtrasEdges, ArenaInfo{0, "ExtrasEdges"}, NoAllocation);
     f(render.Meshlets, ArenaInfo{.Name = "Meshlets", .Render = RenderSet::Meshlets, .Fields = MeshletFields}, NoAllocation);
-    f(render.MeshletSpatialNodes, ArenaInfo{.Name = "MeshletSpatialNodes", .Mirror = true, .Render = RenderSet::Meshlets, .Fields = SpatialNodeFields}, NoAllocation);
     f(render.MeshletLodLeaves, ArenaInfo{.Name = "MeshletLodLeaves", .Mirror = true, .Render = RenderSet::Meshlets, .Fields = NodeHandle}, NoAllocation);
     f(render.PositionDirty, ArenaInfo{.Name = "PositionDirty", .Mirror = true, .BlockIndexed = true, .Render = RenderSet::Meshlets}, NoAllocation);
     f(render.MeshletTriangleIds, ArenaInfo{.Name = "MeshletTriangleIds", .RenderRange = true}, [](auto &e) { return &e.MeshletTriangles.Values; });
@@ -269,7 +262,6 @@ void CopyRender(MeshStore::Record &to, const MeshStore::Record &from) {
     to.MeshletVertices = from.MeshletVertices;
     to.MeshletLocalTriangles = from.MeshletLocalTriangles;
     to.GroupClusters = from.GroupClusters;
-    to.SpatialRoot = from.SpatialRoot;
     to.MeshletRevision = from.MeshletRevision;
     to.Level0Count = from.Level0Count;
     to.RenderTopologies = from.RenderTopologies;
@@ -294,7 +286,6 @@ RenderArenas::RenderArenas(mtl::BufferContext &ctx)
     : ExtrasFaces{ctx},
       ExtrasEdges{ctx},
       Meshlets{ctx},
-      MeshletSpatialNodes{ctx},
       MeshletLodLeaves{ctx},
       PositionDirty{ctx},
       MeshletTriangleIds{ctx},
@@ -313,7 +304,6 @@ RenderArenas::RenderArenas(mtl::BufferContext &ctx)
       ElementMeshlets{{{ctx, InvalidOffset}, {ctx, InvalidOffset}, {ctx, InvalidOffset}}} {}
 
 void RenderArenas::SyncMirrors() {
-    MeshletSpatialNodes.Mirror({0, Meshlets.Capacity()});
     MeshletLodLeaves.Mirror({0, Meshlets.Capacity()});
     PositionDirty.Mirror({0, Meshlets.Capacity() / RenderBlockSize});
     GroupLinks.Mirror({0, ClusterGroups.Capacity()});
@@ -3314,7 +3304,6 @@ void MeshStore::CloneRenderRecords(CloneCopies &copies, std::span<const uint32_t
         target.Level0Count = source.Level0Count;
         target.MeshletRevision = source.MeshletRevision;
         target.LodDepth = source.LodDepth;
-        target.SpatialRoot = source.SpatialRoot;
         target.Meshlets = source.Meshlets;
         target.ElementMeshletBlockCounts = source.ElementMeshletBlockCounts;
         for (const auto set : RenderSets) WithRenderSet(render, set, [&](auto &arena) { RenderSetOf(target, set) = arena.CloneMembership(RenderSetOf(source, set)); });
@@ -3393,9 +3382,7 @@ struct RenderTables {
     const RenderTable &operator[](RenderSet set) const { return Sets[uint32_t(set)]; }
 };
 
-// Index spatial nodes by finest triangle cluster address.
 void ForEachRenderValue(const MeshArenas &b, const MeshStore::Record &r, const RenderTables &tables, auto &&fn) {
-    const auto &render = b.Render;
     ForEachArena(b, [&](const auto &arena, const ArenaInfo &info, auto &&ranges) {
         using Value = ArenaValue<std::remove_cvref_t<decltype(arena)>>;
         const auto bytes = std::as_bytes(arena.Buffer.template GetSpan<Value>());
@@ -3406,12 +3393,7 @@ void ForEachRenderValue(const MeshArenas &b, const MeshStore::Record &r, const R
             }
         }
         if (!info.Render || info.BlockIndexed) return;
-        if (&arena.Buffer != &render.MeshletSpatialNodes.Buffer) return tables[*info.Render].ForEachLive([&](uint32_t, uint32_t address) { visit(address); });
-        if (r.SpatialRoot == InvalidOffset) return;
-        tables[RenderSet::Meshlets].ForEachLive([&](uint32_t, uint32_t address) {
-            const auto &meshlet = render.Meshlets.Get({address, 1u})[0];
-            if (meshlet.RefinedGroup == InvalidOffset && meshlet.Topology == 0u) visit(address);
-        });
+        tables[*info.Render].ForEachLive([&](uint32_t, uint32_t address) { visit(address); });
     });
 }
 uint32_t WordAt(std::span<const std::byte> value, uint32_t offset) {
@@ -3545,7 +3527,6 @@ bool MeshStore::Audit(std::string &why) const {
         const RenderTables members{render, r};
         const auto used = [&](RenderPayload payload) { return WithPayload(render, r, payload, [](const auto &, const PayloadRange &range) { return range.Values.Count; }); };
         if (std::ranges::any_of(RenderPayloads, [&](RenderPayload payload) { return WithPayload(render, r, payload, [](const auto &, const PayloadRange &range) { return range.Values.Count > range.Capacity; }); })) return fail("uses a payload range past its capacity");
-        if (r.SpatialRoot != InvalidOffset && !members[RenderSet::Meshlets].IsLive(r.SpatialRoot)) return fail("has a foreign or dead spatial root");
         if (!MaskWithinLive(render.PositionDirty, members[RenderSet::Meshlets]) || !MaskWithinLive(render.DirtyGroups, members[RenderSet::Groups])) return fail("marks a dead render member dirty");
         ForEachRenderValue(Buffers, r, members, [&](const ArenaInfo &info, std::span<const std::byte> value) {
             for (const auto &field : info.Fields) {
@@ -3700,7 +3681,7 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
     }
     if (!HasRender(r)) return store::HashBytes(bytes);
     const RenderTables members{render, r};
-    put(r.RenderTopologies), put(r.Level0Count), put(r.MeshletRevision), put(r.LodDepth), put(r.SpatialRoot), put(r.Meshlets), put(r.ElementMeshletBlockCounts);
+    put(r.RenderTopologies), put(r.Level0Count), put(r.MeshletRevision), put(r.LodDepth), put(r.Meshlets), put(r.ElementMeshletBlockCounts);
     for (const auto set : RenderSets) put_shape(members[set]);
     ForEachRenderValue(Buffers, r, members, [&](const ArenaInfo &info, std::span<const std::byte> value) {
         const auto first = bytes.size();

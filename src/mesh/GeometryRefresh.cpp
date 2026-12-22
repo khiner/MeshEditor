@@ -1,4 +1,5 @@
 #include "mesh/GeometryRefresh.h"
+#include "Parallel.h"
 #include "Profile.h"
 #include "gpu/PolygonTriangulation.h"
 #include "gpu/RetessellateFacesJob.h"
@@ -23,6 +24,28 @@ RetessellateFacesJob RecordJob(const MeshStore &meshes, uint32_t id) {
     };
 }
 
+void AppendRun(std::vector<Range> &ranges, Range run) {
+    if (!ranges.empty() && ranges.back().Offset + ranges.back().Count == run.Offset) ranges.back().Count += run.Count;
+    else ranges.push_back(run);
+}
+
+// Faces to retessellate with the storage they write.
+struct FaceList {
+    std::vector<uvec2> Faces; // Handle and first corner in polygon scratch
+    std::vector<Range> Triangles, Tangents; // Triangle addresses and corner handles, coalesced
+    uint64_t Corners{}, TriangleBlocks{};
+
+    void Append(const FaceList &next) {
+        const auto first = Faces.size();
+        Faces.append_range(next.Faces);
+        for (auto &face : std::span{Faces}.subspan(first)) face.y += uint32_t(Corners);
+        for (const auto run : next.Triangles) AppendRun(Triangles, run);
+        for (const auto run : next.Tangents) AppendRun(Tangents, run);
+        Corners += next.Corners;
+        TriangleBlocks += next.TriangleBlocks;
+    }
+};
+
 void RecordJobs(state::Registry &r, mtl::ComputeChain &chain, std::span<const RetessellateFacesJob> jobs) {
     mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::RetessellateFaces], jobs, &RetessellateFacesJob::Count);
 }
@@ -34,9 +57,7 @@ std::vector<ElementWork> EncodeRetessellation(state::Registry &r, mtl::ComputeCh
     struct Job {
         uint32_t Index;
         RetessellateFacesJob Gpu;
-        std::vector<uvec2> Faces;
-        uint32_t Corners{};
-        uint64_t TriangleBlocks{};
+        FaceList List;
     };
     std::vector<Job> jobs;
     uint64_t words = 0u;
@@ -50,34 +71,44 @@ std::vector<ElementWork> EncodeRetessellation(state::Registry &r, mtl::ComputeCh
         const auto firsts = a.FaceTriangles.Buffer.GetSpan<uint32_t>();
         job.Gpu.ChangedVertices = input.ChangedVertices;
         job.Gpu.Tangents = tangents;
-        // Coalesce consecutive triangle address ranges.
-        std::vector<Range> triangle_ranges;
-        const auto add = [&](uint32_t face, uint32_t address) {
+        auto &list = job.List;
+        const auto add = [&](FaceList &to, uint32_t face, uint32_t address) {
             const auto loop = loops[address];
             const uint32_t n = loop.y - loop.x;
             if (n <= 3u && tangents.Slot == InvalidSlot) return;
-            if (uint64_t(job.Corners) + n > UINT32_MAX / (2u * PolygonTriangulationWords)) throw std::length_error("Polygon tessellation scratch exceeds its address space.");
-            if (tangents.Slot != InvalidSlot) a.CornerTangents.Capture(record.CornerTangents, {loop.x, n});
-            job.Faces.emplace_back(face, job.Corners);
+            if (tangents.Slot != InvalidSlot) AppendRun(to.Tangents, {loop.x, n});
+            to.Faces.emplace_back(face, uint32_t(to.Corners));
             const uint32_t first = firsts[address];
-            if (n > 3u) a.Triangles.ForEachAddressRun(triangle_table, ElementHandle{first}, n - 2u, [&](Range run) {
-                if (!triangle_ranges.empty() && triangle_ranges.back().Offset + triangle_ranges.back().Count == run.Offset) triangle_ranges.back().Count += run.Count;
-                else triangle_ranges.push_back(run);
-            });
+            if (n > 3u) a.Triangles.ForEachAddressRun(triangle_table, ElementHandle{first}, n - 2u, [&](Range run) { AppendRun(to.Triangles, run); });
             // Polygons beyond PolygonThreadCorners corners triangulate in scratch.
-            if (n > PolygonThreadCorners) job.Corners += n;
-            job.TriangleBlocks += (uint64_t(first % MeshElementBlockSize) + n - 2u + MeshElementBlockSize - 1u) / MeshElementBlockSize;
+            if (n > PolygonThreadCorners) to.Corners += n;
+            to.TriangleBlocks += (uint64_t(first % MeshElementBlockSize) + n - 2u + MeshElementBlockSize - 1u) / MeshElementBlockSize;
         };
-        if (input.Work) ForEachWorkElement(*input.Work, input.Faces, [&](uint32_t face) { add(face, Resolve<MeshElementBlockSize>(face_table, ElementHandle{face}).Value()); });
+        if (input.Work) ForEachWorkElement(*input.Work, input.Faces, [&](uint32_t face) { add(list, face, Resolve<MeshElementBlockSize>(face_table, ElementHandle{face}).Value()); });
         else {
-            job.Faces.reserve(a.FaceTriangles.Count(record.FaceData));
-            a.FaceTriangles.ForEach(record.FaceData, [&](ElementHandle face, ElementAddress address) { add(face.Value, address.Value()); });
+            // List block runs concurrently and join them in handle order.
+            constexpr uint32_t RunBlocks = 64u;
+            std::vector<uint32_t> blocks;
+            a.FaceTriangles.ForEachBlock(record.FaceData, [&](uint32_t b, const auto &) { blocks.push_back(b); });
+            std::vector<FaceList> runs(TileCount(uint32_t(blocks.size()), RunBlocks));
+            ParallelFor(uint32_t(runs.size()), [&](uint32_t i) {
+                const auto run = std::span{blocks}.subspan(i * RunBlocks, std::min<size_t>(RunBlocks, blocks.size() - i * RunBlocks));
+                runs[i].Faces.reserve(run.size() * MeshElementBlockSize);
+                for (const auto b : run) {
+                    const auto first = a.FaceTriangles.Blocks.Get({b, 1u})[0].Local * MeshElementBlockSize;
+                    a.FaceTriangles.ForEachSlot(b, [&](uint32_t slot) { add(runs[i], first + slot, b * MeshElementBlockSize + slot); });
+                }
+            });
+            list.Faces.reserve(a.FaceTriangles.Count(record.FaceData));
+            for (const auto &run : runs) list.Append(run);
         }
-        if (job.Faces.empty()) continue;
-        a.Triangles.Buffer.CaptureWriteRanges(triangle_ranges, sizeof(uvec3));
-        job.Gpu.Count = uint32_t(job.Faces.size());
+        if (list.Corners > UINT32_MAX / (2u * PolygonTriangulationWords)) throw std::length_error("Polygon tessellation scratch exceeds its address space.");
+        if (list.Faces.empty()) continue;
+        for (const auto corners : list.Tangents) a.CornerTangents.Capture(record.CornerTangents, corners);
+        a.Triangles.Buffer.CaptureWriteRanges(list.Triangles, sizeof(uvec3));
+        job.Gpu.Count = uint32_t(list.Faces.size());
         const auto bound = a.Triangles.HandleBound(record.TriangleData);
-        words += 2ull * PolygonTriangulationWords * job.Corners + 2ull * job.Faces.size() + ElementWorkWords(bound, job.TriangleBlocks) + SortElementWorkWords(WorkCapacity(bound, job.TriangleBlocks));
+        words += 2ull * PolygonTriangulationWords * list.Corners + 2ull * list.Faces.size() + ElementWorkWords(bound, list.TriangleBlocks) + SortElementWorkWords(WorkCapacity(bound, list.TriangleBlocks));
         jobs.push_back(std::move(job));
     }
     std::vector<ElementWork> results(inputs.size());
@@ -87,13 +118,13 @@ std::vector<ElementWork> EncodeRetessellation(state::Registry &r, mtl::ComputeCh
     std::vector<ElementWork> changed;
     uint64_t faces = 0u, corners = 0u;
     for (auto &job : jobs) {
-        job.Gpu.Faces = chain.Upload(BytesOf(job.Faces));
-        job.Gpu.Scratch = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(2u * PolygonTriangulationWords * job.Corners).Offset};
-        job.Gpu.ChangedTriangles = AllocateElementWork(chain.Scratch, a.Triangles.HandleBound(meshes.Get(inputs[job.Index].StoreId).TriangleData), job.TriangleBlocks);
+        job.Gpu.Faces = chain.Upload(BytesOf(job.List.Faces));
+        job.Gpu.Scratch = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(2u * PolygonTriangulationWords * uint32_t(job.List.Corners)).Offset};
+        job.Gpu.ChangedTriangles = AllocateElementWork(chain.Scratch, a.Triangles.HandleBound(meshes.Get(inputs[job.Index].StoreId).TriangleData), job.List.TriangleBlocks);
         changed.push_back(job.Gpu.ChangedTriangles);
         results[job.Index] = job.Gpu.ChangedTriangles;
         faces += job.Gpu.Count;
-        corners += job.Corners;
+        corners += job.List.Corners;
     }
     RecordJobs(r, chain, jobs | std::views::transform(&Job::Gpu) | std::ranges::to<std::vector>());
     EncodeSortElementWork(r, chain, changed);

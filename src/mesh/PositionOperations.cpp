@@ -22,7 +22,7 @@ bool ValidPlane(quat orientation, vec3 center, float roll) {
 std::optional<FaceAttributeOperationChange> EncodeFaceAttributeOperation(MeshStore &meshes, MeshPipelines &pipelines, mtl::ComputeChain &chain, const PositionOperationTarget &target, bool colors, uint32_t uv_set, uint32_t operation) {
     if (uv_set >= MeshStore::MaxUvSets || operation > 2u) return {};
     const auto id = target.StoreId;
-    const SelectedHandles selection{meshes, id, target.Selection};
+    const SelectedHandles selection{meshes, id, target.Selection, Element::Face};
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
     if (!(record.CornerAttributes & (colors ? MeshAttributeBit_Color0 : MeshAttributeBit_TexCoord0 << uv_set))) return {};
@@ -153,7 +153,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     const SelectionSource every{target.Every && listed ? AllHandles(Mesh{meshes, id}) : GeometrySelection{}};
     const auto shape = meshes.Points(id);
     const bool point_transform = transform && listed && shape;
-    const SelectedHandles selection{meshes, id, target.Every || point_transform ? every : target.Selection}, excluded{meshes, id, target.Excluded};
+    const SelectedHandles selection{meshes, id, target.Every || point_transform ? every : target.Selection, operation == PositionEditOp::ShrinkFatten ? Element::None : Element::Vertex};
     const auto &vertex_arena = meshes.Arenas().Vertices;
     const auto vertex_set = meshes.Get(id).Vertices;
     if (slide && !(flags & PositionEditSlideUnclamped)) factor = std::clamp(factor, 0.f, 1.f);

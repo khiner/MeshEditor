@@ -6,7 +6,6 @@
 #include "render/ClusterLodRepair.h"
 #include "render/ElementWorkOps.h"
 #include "render/LodNodeEdit.h"
-#include "render/MeshletSpatial.h"
 #include "state/Registry.h"
 
 void RefitCanonicalMeshletBounds(state::Registry &r, mtl::ComputeChain &chain, std::span<const MeshletBoundsRefitJob> jobs) {
@@ -17,7 +16,6 @@ void RefitCanonicalMeshletBounds(state::Registry &r, mtl::ComputeChain &chain, s
     refits.reserve(jobs.size());
     std::vector<Range> dense;
     std::vector<uint32_t> tiles, addresses;
-    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> refitted;
     for (const auto &job : jobs) {
         Range range{};
         if (!job.Storage) {
@@ -31,14 +29,6 @@ void RefitCanonicalMeshletBounds(state::Registry &r, mtl::ComputeChain &chain, s
             const auto first = addresses.size();
             ForEachWorkElement(*job.Storage, job.Meshlets, [&](uint32_t address) { addresses.push_back(address); });
             range.Count = uint32_t(addresses.size() - first);
-            if (job.Owner->SpatialRoot != InvalidOffset) {
-                std::vector<uint32_t> handles;
-                for (const auto address : std::span{addresses}.subspan(first)) {
-                    const auto &cluster = render.Meshlets.Get({address, 1u})[0];
-                    if (cluster.Topology == 0u && cluster.RefinedGroup == InvalidOffset) handles.push_back(render.Meshlets.Handle(ElementAddress::Stored(address)).Value);
-                }
-                if (!handles.empty()) refitted.emplace_back(job.Owner->StoreId, std::move(handles));
-            }
         }
         refits.push_back({
             .MeshletAddresses = job.Meshlets,
@@ -61,13 +51,6 @@ void RefitCanonicalMeshletBounds(state::Registry &r, mtl::ComputeChain &chain, s
     render.Meshlets.Buffer.CaptureWriteRanges(dense, sizeof(MeshletRecord));
     render.Meshlets.Buffer.CaptureWriteElements(addresses, sizeof(MeshletRecord));
     mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::MeshletBoundsRefit], std::span{refits}, tiles, MeshletBoundsTile);
-    if (refitted.empty()) return;
-    chain.AfterSubmit([&r, refitted = std::move(refitted)] {
-        const auto &meshes = r.Resources.get<MeshStore>();
-        for (const auto &[store_id, ids] : refitted) {
-            if (const auto *owner = meshes.TryGet(store_id); owner && owner->SpatialRoot != InvalidOffset) RefitMeshletSpatial(r, *owner, ids);
-        }
-    });
 }
 
 void StageDirtyPositionMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::span<const state::Entity> entities) {

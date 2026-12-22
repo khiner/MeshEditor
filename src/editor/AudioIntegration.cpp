@@ -1,4 +1,5 @@
 #include "editor/AudioIntegration.h"
+#include "Parallel.h"
 #include "ProcessEvents.h"
 #include "project/Assets.h"
 
@@ -14,6 +15,7 @@
 #include "audio/RealImpact.h"
 #include "editor/AudioExcitation.h"
 #include "editor/AudioJobs.h"
+#include "mesh/MeshChanges.h"
 #include "physics/PhysicsContact.h"
 #include "physics/PhysicsTypes.h"
 #include "scene/Instance.h"
@@ -92,15 +94,34 @@ float WorldMeanScale(const state::Registry &r, state::Entity e) {
     return world ? MeanScale(AxisScale(*world)) : 1.f;
 }
 
-// The displaced air volume in m^3 for the recoil-filter corner.
-double DisplacedVolume(const state::Registry &r, state::Entity e, double mass, const AcousticMaterialProperties *props) {
+// The world volume in m^3 inside the object's drawn surface, or zero when the surface is open.
+double EnclosedVolume(const state::Registry &r, state::Entity e) {
     const auto *inst = r.try_get<const ObjectGeometry>(e);
     const auto *owner = inst ? TryRecordOf(r, inst->Entity) : nullptr;
-    const double world_scale = WorldMeanScale(r, e);
-    const auto volume = owner && owner->SpatialRoot != InvalidOffset ?
-        MeshletEnclosedVolume(r.Resources.get<const MeshStore>().Render(), *owner, GetMesh(r, inst->Entity)) :
-        std::nullopt;
-    const double enclosed = volume ? *volume * world_scale * world_scale * world_scale : 0.0;
+    if (!owner || !HasDrawnSurface(*owner)) return 0.0;
+    const auto mesh = GetMesh(r, inst->Entity);
+    if (!mesh.HasClosedSurface()) return 0.0;
+    const auto &elements = r.Resources.get<const MeshStore>().Arenas().Triangles;
+    const auto vertices = mesh.VertexValues();
+    const auto triangles = mesh.TriangleVertices();
+    std::vector<uint32_t> blocks;
+    elements.ForEachBlock(owner->TriangleData, [&](uint32_t b, const auto &) { blocks.push_back(b); });
+    // Sum block totals in block order for a repeatable result.
+    std::vector<double> volumes(blocks.size());
+    ParallelFor(uint32_t(blocks.size()), [&](uint32_t i) {
+        const auto first = elements.Blocks.Get({blocks[i], 1u})[0].Local * MeshElementBlockSize;
+        elements.ForEachSlot(blocks[i], [&](uint32_t slot) {
+            const auto corners = triangles.TriangleAtHandle(first + slot);
+            const numeric::dvec3 a{vertices[corners[0]].Position}, b{vertices[corners[1]].Position}, c{vertices[corners[2]].Position};
+            volumes[i] += Dot(a, Cross(b, c)) / 6.0;
+        });
+    });
+    const double scale = WorldMeanScale(r, e);
+    return std::abs(std::ranges::fold_left(volumes, 0.0, std::plus{})) * scale * scale * scale;
+}
+
+// The displaced air volume in m^3 for the recoil-filter corner.
+double DisplacedVolume(double enclosed, double mass, const AcousticMaterialProperties *props) {
     if (enclosed > 0) return enclosed;
     return props && props->Density > 0 && mass > 0 ? mass / props->Density : 0.0;
 }
@@ -128,7 +149,8 @@ void RetuneModalObject(const state::Registry &r, ModalBank &b, uint32_t slot, st
     const double mass = dynamics ? dynamics->Mass * (sized ? 1.0 : double(scale) * double(scale) * double(scale)) : 0.0;
     b.RigidInvMass[slot] = mass > 0 ? float(1.0 / mass) : 0.f;
     const auto *mat = r.try_get<const AcousticMaterial>(e);
-    const double volume = DisplacedVolume(r, e, mass, mat ? &mat->Properties : nullptr);
+    b.EnclosedVolume[slot] = EnclosedVolume(r, e);
+    const double volume = DisplacedVolume(b.EnclosedVolume[slot], mass, mat ? &mat->Properties : nullptr);
     const auto recoil = sized && mass > 0 ? RecoilObjectFilter(VolumeEquivalentRadius(volume), volume, b.SampleRate) : RecoilFilter{};
     b.RadiatorB0[slot] = recoil.RadB0;
     b.AirB0[slot] = recoil.AirB0;
@@ -233,7 +255,7 @@ void TriggerModalStrike(state::Registry &r, state::Entity e, uint32_t excitable_
         const float scale_ratio = UniformScaleRatio(r, e, modes);
         const double roughness = physics ? physics->CombinedRoughness : SurfaceRoughnessOf(r, e);
         tau = EstimateContactTime(*cd, physics ? physics->ResultantIndex : excitable_index, dir, contact_speed, elastic, curvature, physics ? physics->NominalArea : 0.f, imp, scale_ratio, roughness);
-        const double volume = DisplacedVolume(r, e, cd->Mass, &mat->Properties);
+        const double volume = DisplacedVolume(bank.EnclosedVolume[*slot], cd->Mass, &mat->Properties);
         const double radius = volume > 0 ? VolumeEquivalentRadius(volume) : double(bank.RadiantRadius[*slot] * scale_ratio);
         click = RecoilClickFilter(radius, volume, cd->Mass, bank.SampleRate);
         const double impulse = physics ? double(force) : ReducedContactMass(*cd, excitable_index, dir, imp) * std::abs(double(contact_speed));
@@ -758,10 +780,12 @@ void UpdateModalPlacement(state::Registry &r) {
     if (!m) return;
     auto &bank = LiveBank(*m);
     const bool moved = !r.Resources.get<const SceneChanges>().WorldTransform.empty();
-    if (moved) {
+    const auto &reshaped = r.Resources.get<const MeshChanges>().Geometry;
+    if (moved || !reshaped.empty()) {
         for (uint32_t slot = 0; slot < uint32_t(bank.Entities.size()); ++slot) {
             const auto e = bank.Entities[slot];
-            if (WorldMeanScale(r, e) != bank.RetunedWorldScale[slot]) RetuneModalObject(r, bank, slot, e);
+            const auto *geometry = r.try_get<const ObjectGeometry>(e);
+            if (WorldMeanScale(r, e) != bank.RetunedWorldScale[slot] || (geometry && reshaped.contains(geometry->Entity))) RetuneModalObject(r, bank, slot, e);
         }
     }
     // Publish camera attenuation here because the audio thread cannot read the registry.

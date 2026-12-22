@@ -113,6 +113,7 @@ struct ModalBank {
     std::optional<vec3> GainListener; // Main-thread position used for ListenerGain.
     std::vector<float> RadiantRadius; // Equal-area disc radius in meters at baked size.
     std::vector<float> RetunedWorldScale; // Mean world scale at last tuning, main thread only.
+    std::vector<double> EnclosedVolume; // World volume in m³ at last tuning or zero for an open surface, main thread only.
     std::vector<float> DeflectionScale;
     std::vector<uint8_t> Ringing; // Nonzero while the object's sound remains audible.
     // Resolve contact oscillation sqrt(K/m) above the physics update bandwidth.

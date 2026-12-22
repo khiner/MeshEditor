@@ -181,7 +181,7 @@ mesheditor_library(MeshEditorRender
     src/render/MeshletOwners.cpp
     src/render/MeshletStorage.cpp
     src/render/MeshletBuildGpu.cpp
-    src/render/MeshletSpatial.cpp
+    src/render/SurfaceQuery.cpp
     src/render/MeshletBoundsRefit.cpp
     src/render/RayTracingScene.cpp
     src/render/Pipelines.cpp

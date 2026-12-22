@@ -63,7 +63,7 @@ SpatialFaceWork::SpatialFaceWork(state::Registry &r, mtl::ComputeChain &chain, c
     const uint32_t mode = task.Flags & TopologyFlagScreenCuts ? 1u : 0u;
     ElementWork candidates;
     if (!(task.Flags & TopologyFlagSelectAll)) {
-        const auto selected = ListSeed(r, chain, task.SourceId, Element::Face, SelectedHandles{meshes, task.SourceId, task.Selection}->Faces);
+        const auto selected = ListSeed(r, chain, task.SourceId, Element::Face, SelectedHandles{meshes, task.SourceId, task.Selection, Element::Face}->Faces);
         candidates = selected.Work;
         CandidateCount = selected.Count;
         CandidateBlocks = WorkBlockCount(chain.Scratch, candidates);

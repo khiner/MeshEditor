@@ -9,7 +9,6 @@
 #include "metal/Dispatch.h"
 #include "render/GpuBuffers.h"
 #include "render/MeshletOwners.h"
-#include "render/MeshletSpatial.h"
 #include "state/Registry.h"
 
 #include <format>
@@ -408,7 +407,6 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
     }
     render.Meshlets.ReserveAdditional(meshlets);
     render.MeshletLodLeaves.ReserveAdditional(meshlets);
-    render.MeshletSpatialNodes.ReserveAdditional(meshlets);
     render.MeshletVertexCorners.ReserveAdditional(vertices);
     render.Primitives.ReserveAdditional(primitives);
     render.LodNodes.ReserveAdditional(primitives);
@@ -491,7 +489,6 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
     const profile::CpuScope membership_scope{"MeshletMembership"};
     // Each populated traversal leaf of a new owner lists its cluster run.
     // Edit fragments join their owner's traversal leaves when the owner adopts them.
-    std::vector<MeshStore::Record *> spatial;
     for (uint32_t d = 0u; d < destinations.size(); ++d) {
         const auto &source = sources[destinations[d].Offset];
         if (source.Owner) continue;
@@ -512,9 +509,7 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
             const auto written = render.LodNodes.GetMutable({nodes.Address.Value(), nodes.Count});
             for (uint32_t i = 0u; i < leaves.size(); ++i) written[leaves[i]].Members = lists[i];
         }
-        if (!mb.ExtrasFaces.Count && (mb.RenderTopologies & 1u)) spatial.push_back(&mb);
     }
-    BuildMeshletSpatial(r, spatial);
     buffers.Ctx.ReclaimRetiredBuffers();
 }
 } // namespace

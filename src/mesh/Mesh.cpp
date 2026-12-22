@@ -101,6 +101,9 @@ GeometrySelection ReadMasks(const MeshStore &meshes, uint32_t id, const Geometry
     return {ReadMasks(meshes, id, Element::Vertex, masks.Vertices), ReadMasks(meshes, id, Element::Edge, masks.Edges), ReadMasks(meshes, id, Element::Face, masks.Faces)};
 }
 
-SelectedHandles::SelectedHandles(const MeshStore &meshes, uint32_t id, const SelectionSource &source) : Lists{std::get_if<GeometrySelection>(&source)} {
-    if (const auto *masks = std::get_if<GeometryMasks>(&source)) Read = ReadMasks(meshes, id, *masks);
+SelectedHandles::SelectedHandles(const MeshStore &meshes, uint32_t id, const SelectionSource &source, Element domain) : Lists{std::get_if<GeometrySelection>(&source)} {
+    const auto *masks = std::get_if<GeometryMasks>(&source);
+    if (!masks) return;
+    const auto read = [&](Element element) { return domain == Element::None || domain == element ? ReadMasks(meshes, id, element, masks->Get(element)) : std::vector<uint32_t>{}; };
+    Read = {read(Element::Vertex), read(Element::Edge), read(Element::Face)};
 }

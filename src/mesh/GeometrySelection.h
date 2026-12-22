@@ -50,9 +50,10 @@ SlotOffset MaskBinding(SelectionMasks);
 std::vector<uint32_t> ReadMasks(const MeshStore &, uint32_t id, Element, SelectionMasks);
 GeometrySelection ReadMasks(const MeshStore &, uint32_t id, const GeometryMasks &);
 // Snapshot the live masked handles at construction or use explicit lists.
+// Masks fill only `domain` when it names one.
 class SelectedHandles {
 public:
-    SelectedHandles(const MeshStore &, uint32_t id, const SelectionSource &);
+    SelectedHandles(const MeshStore &, uint32_t id, const SelectionSource &, Element domain = Element::None);
     const GeometrySelection &operator*() const { return Lists ? *Lists : Read; }
     const GeometrySelection *operator->() const { return &**this; }
 

@@ -3291,8 +3291,7 @@ void PublishEditedPositions(state::Registry &r, mtl::ComputeChain &chain, std::s
     std::vector<state::Entity> changed;
     std::vector<MeshStore::SelectionUpdate> aggregates;
     std::vector<MeshletBoundsRefitJob> refits;
-    std::vector<std::vector<uint32_t>> dirty_meshlets;
-    std::vector<state::Entity> dirty_entities;
+    auto &dirty = meshes.Render().PositionDirty;
     for (const auto entity : entities) {
         auto &w = r.edit<MeshEditWork>(entity);
         const auto candidates = w.Candidates;
@@ -3309,23 +3308,23 @@ void PublishEditedPositions(state::Registry &r, mtl::ComputeChain &chain, std::s
             const auto &owner = RecordOf(r, entity);
             refits.push_back({&owner, &buffers.GeometryWork, w.Meshlets});
             if (meshes.ClusterGroupCount(owner) > 0u && !ElementWorkEmpty(buffers.GeometryWork, w.Meshlets)) {
-                auto &meshlets = dirty_meshlets.emplace_back();
-                ForEachWorkElement(buffers.GeometryWork, w.Meshlets, [&](uint32_t id) { meshlets.push_back(id); });
-                dirty_entities.push_back(entity);
+                // Merge the moved clusters into each render block's mask with one capture.
+                ForEachWorkBlock(buffers.GeometryWork, w.Meshlets, [&](uint32_t block, auto masks) {
+                    constexpr uint32_t BlockMask{(1u << RenderBlockSize) - 1u}, BlocksPerWord{32u / RenderBlockSize}, Blocks{MeshElementBlockSize / RenderBlockSize};
+                    for (uint32_t i = 0u; i < Blocks; ++i) {
+                        const auto bits = masks[i / BlocksPerWord] >> (i % BlocksPerWord * RenderBlockSize) & BlockMask;
+                        const Range word{block * Blocks + i, 1u};
+                        if (bits && (bits & ~dirty.Get(word)[0])) dirty.GetMutable(word)[0] |= bits;
+                    }
+                });
+                r.emplace_or_replace<MeshletPositionsDirty>(entity);
+                r.emplace_or_replace<MeshDisplayDirty>(entity);
             }
         }
     }
     {
         const profile::CpuScope scope{"PositionRefitPass"};
         RefitCanonicalMeshletBounds(r, chain, refits);
-    }
-    if (!dirty_entities.empty()) {
-        auto &dirty = meshes.Render().PositionDirty;
-        for (uint32_t i = 0u; i < dirty_entities.size(); ++i) {
-            for (const auto address : dirty_meshlets[i]) MaskSet(dirty, ElementAddress::Stored(address));
-            r.emplace_or_replace<MeshletPositionsDirty>(dirty_entities[i]);
-            r.emplace_or_replace<MeshDisplayDirty>(dirty_entities[i]);
-        }
     }
     meshes.UpdateSelection(r, chain, aggregates);
     chain.AfterSubmit([&r, changed] { RefreshElementSelectionSummaries(r, changed); });
