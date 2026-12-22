@@ -43,9 +43,19 @@ jobs:
           ./build/tests/MeshEditorStoreTest
 
   # Only branches in this repository can run Metal tests on the self-hosted Apple Silicon machine.
+  # Both rows run on the machine labeled `ml`, which has the models MeshEditorML installs.
   metal-test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64, metal4]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: metal-test
+            ml: "OFF"
+          - name: ml-test
+            ml: "ON"
+    name: ${{ matrix.name }}
+    runs-on: [self-hosted, macOS, ARM64, metal4, ml]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -55,17 +65,16 @@ jobs:
           GIT_LFS_SKIP_SMUDGE: 1
 
       - name: Configure
-        run: cmake -B build -G Ninja -DMESHEDITOR_APP=OFF -DCMAKE_BUILD_TYPE=Debug
+        run: cmake -B build -G Ninja -DMESHEDITOR_APP=OFF -DMESHEDITOR_ML=${{ matrix.ml }} -DCMAKE_BUILD_TYPE=Debug
 
       - name: Build tests
-        run: cmake --build build --target MeshEditorTests MeshEditorGeometryTest MeshEditorProjectTest MeshEditorMaterialXTest
+        run: >
+          cmake --build build --target
+          MeshEditorTests MeshEditorGeometryTest MeshEditorProjectTest MeshEditorMaterialXTest
+          MeshEditorStoreTest MeshEditorAudioTest MeshEditorPhysicsTest MeshEditorTransparencyTest
 
       - name: Run tests
-        run: |
-          ./build/tests/MeshEditorTests
-          ./build/tests/MeshEditorGeometryTest
-          ./build/tests/MeshEditorProjectTest
-          ./build/tests/MeshEditorMaterialXTest
+        run: script/Test build
 
   modal-corpus:
     runs-on: macos-26
