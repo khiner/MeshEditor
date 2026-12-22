@@ -124,13 +124,10 @@ CookPlan Plan(const state::Registry &r, state::Entity graph, bool bypass, const 
     return plan;
 }
 std::optional<uint16_t> BypassInput(uint16_t kind) {
+    // A later input of the result's type, such as Scene From Images cameras, is not the result's source.
     const auto output = ResultSocket(kind);
-    if (!output) return {};
     const auto sockets = KindSockets(kind);
-    for (uint16_t i = 0; i < InputCount[kind]; ++i) {
-        if (sockets[i].Types == sockets[*output].Types) return i;
-    }
-    return {};
+    return output && InputCount[kind] && sockets.front().Types == sockets[*output].Types ? std::optional<uint16_t>{0u} : std::nullopt;
 }
 
 void IndexNodes(CookPlan &plan) {

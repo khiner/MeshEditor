@@ -44,6 +44,7 @@
 #include "mesh/Unwrap.h"
 #include "metal/Upscale.h"
 #include "ml/Models.h"
+#include "ml/Scene.h"
 #include "object/PendingSync.h"
 #include "ops/Evaluate.h"
 #include "render/GpuBuffers.h"
@@ -4480,6 +4481,7 @@ struct GeneratedNode {
     GraphCook *Cook;
     uint32_t Node;
     MeshSource Source;
+    uint16_t Output{}; // Index of the record output that receives the mesh
 };
 
 ImageValue InputImage(const state::Registry &r, const GraphCook &cook, uint32_t node, uint32_t slot, const ImageRead &read = {}) {
@@ -4716,9 +4718,9 @@ void RunRealizes(state::Registry &r, CookRound &round, std::vector<RealizingNode
 void RunGenerated(state::Registry &r, CookRound &round, std::vector<GeneratedNode> &generated) {
     const auto created = CreateUnshaded(r, round, generated | std::views::transform([](GeneratedNode &node) { return std::move(node.Source); }) | std::ranges::to<std::vector>());
     for (size_t i = 0u; i < created.size(); ++i) {
-        auto &[cook, node, _] = generated[i];
-        cook->Values[cook->Plan->SocketFirst[node] + InputCount[cook->Plan->Nodes[node].Kind]].Record = cook->Created.emplace_back(created[i]);
-        WriteGeneratedOutputs(r, *cook->Plan, cook->Values, node, created[i], cook->Ops.Pass.SampleTime);
+        auto &[cook, node, _, output] = generated[i];
+        cook->Values[cook->Plan->SocketFirst[node] + InputCount[cook->Plan->Nodes[node].Kind] + output].Record = cook->Created.emplace_back(created[i]);
+        if (output == 0u) WriteGeneratedOutputs(r, *cook->Plan, cook->Values, node, created[i], cook->Ops.Pass.SampleTime);
     }
     generated.clear();
 }
@@ -4741,6 +4743,24 @@ void RunMaking(state::Registry &r, CookRound &round, StepWork &step) {
     RunRealizes(r, round, step.Realizes);
     if (round.Pending) round.Pending->RecordLanes();
     RunGenerated(r, round, step.Generated);
+}
+
+// One camera per vertex, with the horizontal field of view unset.
+std::expected<std::vector<ml::ImageCamera>, NodeFault> CamerasOf(state::Registry &r, CookRound &round, uint32_t record) {
+    std::vector<ml::ImageCamera> cameras;
+    if (record == InvalidOffset) return cameras;
+    // Submit the record's edits before reading its vertices.
+    SubmitRound(r, round);
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto turn = meshes.FindAttribute(record, CameraRotation), field = meshes.FindAttribute(record, CameraFov);
+    const auto on_vertices = [&](uint32_t attribute, AttributeType type) { return attribute != InvalidOffset && meshes.GetAttribute(attribute).Domain == AttributeDomain::Vertex && meshes.GetAttribute(attribute).Type == type; };
+    if (!on_vertices(turn, AttributeType::Vec4) || !on_vertices(field, AttributeType::Float)) return std::unexpected{NodeFault::Attribute};
+    const Mesh mesh{meshes, record};
+    const auto vertices = mesh.VertexValues();
+    const auto turns = meshes.AttributeView<vec4>(turn);
+    const auto fields = meshes.AttributeView<float>(field);
+    for (const auto v : mesh.vertices()) cameras.push_back({vertices[*v].Position, quat{turns[*v]}, {fields[*v], 0.f}});
+    return cameras;
 }
 
 // Record images, clones and Source copies on the round and defer new output records to the step's per-kind batches.
@@ -4844,6 +4864,57 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
             if (surfaces) AddValues(source, name, AttributeType::Float, TakeValues<float>(rest, surfaces));
         }
         step.Generated.push_back({&cook, node, std::move(source)});
+        return;
+    }
+    if (kind == KindOf<SceneFromImages>) {
+        std::vector<ImageValue> images;
+        for (auto slot = MultiInput[kind]; slot < InputsOf(plan, node); slot = NextMultiSlot(kind, slot)) {
+            if (const auto image = InputImage(r, cook, node, slot); image.Texture.Texture) images.push_back(image);
+        }
+        auto cameras = CamerasOf(r, round, Take(r, cook, round, node, 1u).Record);
+        if (images.empty()) return;
+        if (!cameras) return fail(cameras.error());
+        // Known cameras must number one per image, and a scene in metres takes a single image.
+        const bool metres = Parameters<SceneFromImages>(r, plan, values, node).Metres;
+        const auto views = uint32_t(images.size());
+        if (views > (metres ? 1u : ml::SceneViews) || (!cameras->empty() && cameras->size() != views)) return fail(NodeFault::Parameter);
+        const auto grid = ml::NearestExtent(metres ? ml::NormalExtents : ml::DepthExtents, {images.front().Width, images.front().Height});
+        std::vector<mtl::Buffer> read;
+        for (const auto &image : images) read.push_back(RecordTexels(r, cook, round, image, grid));
+        SubmitRound(r, round);
+        auto pictures = std::make_shared<std::vector<float>>();
+        for (uint32_t view = 0u; view < views; ++view) pictures->append_range(FloatsOf(read[view], images[view].Components));
+        // The horizontal field of view follows the image's own aspect, which the grid may not keep.
+        for (size_t view = 0u; view < cameras->size(); ++view) (*cameras)[view].Fov.y = ml::FovAcross((*cameras)[view].Fov.x, float(images[view].Width) / float(images[view].Height));
+        auto known = ml::ModelCameras(*cameras);
+        const auto floats = ml::SceneEstimateFloats(grid, views);
+        ModelResults::Request request{ModelResultName("image2scene", IdentityOf(*pictures, known, std::format("\n{}x{}{}", grid.Width, grid.Height, metres ? "\nmetres" : "")), ".scene"), [pictures, grid, views, known = std::move(known), metres, floats](const std::filesystem::path &file) {
+            std::vector<float> estimate(floats);
+            return ml::SceneDepth(*pictures, grid, views, known, metres, estimate) && WriteValues(file, estimate);
+        }};
+        const auto held = HeldModelResult(r, requester, std::move(request), metres ? "image2normal" : "image2depth");
+        if (held && held->empty()) return;
+        const auto estimate = held ? ::File::Read(*held).value_or({}) : std::vector<std::byte>{};
+        if (estimate.size() != floats * sizeof(float)) return fail(NodeFault::Model);
+        // Known cameras are in scene space, and estimated cameras are in the frame of the first image's camera.
+        auto made = ml::SceneSurfaces(*pictures, grid, {reinterpret_cast<const float *>(estimate.data()), floats}, *cameras);
+        auto source = ColoredSource(made);
+        source.Attrs.TexCoords0.emplace(std::move(made.Coordinates), AttributeDomain::Vertex);
+        AddValues(source, "confidence", AttributeType::Float, made.Confidence);
+        AddValues(source, "view", AttributeType::Int, made.View);
+        step.Generated.push_back({&cook, node, std::move(source)});
+        MeshSource points;
+        std::vector<vec4> turns;
+        std::vector<float> fields;
+        for (const auto &[place, turn, fov] : *cameras) {
+            points.Data.Positions.push_back(place);
+            // Match the store's word order for rotations.
+            turns.push_back(std::bit_cast<vec4>(turn));
+            fields.push_back(fov.x);
+        }
+        AddValues(points, CameraRotation, AttributeType::Vec4, turns);
+        AddValues(points, CameraFov, AttributeType::Float, fields);
+        step.Generated.push_back({&cook, node, std::move(points), 1u});
         return;
     }
     const auto node_mode = publish || cook.Mode == RunMode::RebuildSurface ? cook.Mode : RunMode::Transient;
@@ -5182,7 +5253,11 @@ uint32_t Evaluate(state::Registry &r, state::Entity mesh_entity, const CookPlan 
         on_path[node] = true;
         path.push_back(node);
         const auto kind = plan.Nodes[node].Kind;
-        node = InputCount[kind] && KindSockets(kind).front().Types == TypeBit(DataType::Geometry) ? plan.Inputs[plan.InputFirst[node]].FromNode : NoNode;
+        if (!InputCount[kind] || KindSockets(kind).front().Types != TypeBit(DataType::Geometry)) break;
+        // A secondary record output, such as Scene From Images cameras, is read like any other input.
+        const auto &link = plan.Inputs[plan.InputFirst[node]];
+        const auto result = link.FromNode != NoNode ? ResultSocket(plan.Nodes[link.FromNode].Kind) : std::nullopt;
+        node = result && link.FromSocket != *result && (KindSockets(plan.Nodes[link.FromNode].Kind)[link.FromSocket].Types & ResultTypes) ? NoNode : link.FromNode;
     }
     std::ranges::reverse(path);
     std::optional<size_t> root;

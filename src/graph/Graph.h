@@ -58,6 +58,10 @@ struct MeshFromImage {
     uint32_t Seed{};
 };
 
+struct SceneFromImages {
+    bool Metres{};
+};
+
 struct QuadLayout {
     uint32_t Seed{};
 };
@@ -266,6 +270,10 @@ struct CurveToMesh {
 struct PointsToCurves {
     bool Cyclic{};
 };
+
+// A camera is a point with a Vec4 `rotation`, which Instance on Points reads as a rotation, and a Float `fov`, the vertical field of view in radians.
+// The camera looks along its local z away from the viewer, with y up.
+inline constexpr std::string_view CameraRotation = "rotation", CameraFov = "fov";
 struct MeshToPoints {};
 
 struct InstanceOnPoints {
@@ -425,7 +433,7 @@ struct Op {
 // A node's kind is its parameter component's index in this list.
 using NodeKinds = TypeList<
     Source, GeometryCache, Join, Boolean, Minkowski,
-    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet, MeshFromImage, QuadLayout,
+    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet, MeshFromImage, SceneFromImages, QuadLayout,
     action::mesh::Delete, action::mesh::Merge, Extrude, action::mesh::Duplicate, action::mesh::Split, action::mesh::Dissolve,
     action::mesh::Subdivide, SubdivisionSurface, SmoothSurface, action::mesh::SplitFaces, action::mesh::TrisToQuads, action::mesh::Poke, action::mesh::FlipNormals, action::mesh::EdgeSplit,
     action::mesh::Inset, action::mesh::Solidify, action::mesh::Wireframe, action::mesh::Bevel, action::mesh::SmoothVertices, action::mesh::ShrinkFatten,
@@ -502,6 +510,7 @@ inline constexpr Socket DuplicateSockets[]{{Geometry, In}, SelectionSocket, {Geo
 inline constexpr Socket SolidifySockets[]{{Geometry, In}, SelectionSocket, {Geometry, Out}, Created("Shell"), Created("Rim")};
 inline constexpr Socket LevelSetSockets[]{{Float, In, Varying, false, "Value"}, {Geometry, Out}};
 inline constexpr Socket MeshFromImageSockets[]{{Image, In}, {Geometry, Out}};
+inline constexpr Socket SceneFromImagesSockets[]{Many({Image, In, Single, false, "Images"}), {Geometry, In, Single, true, "Cameras"}, {Geometry, Out}, {Geometry, Out, Single, false, "Cameras"}};
 inline constexpr Socket StoreSockets[]{{Geometry, In}, {NumericTypes, In, Varying, false, "Value"}, {Geometry, Out}};
 inline constexpr Socket CaptureSockets[]{{Geometry, In}, {NumericTypes, In, Varying, false, "Value"}, {Geometry, Out}, {NumericTypes, Out, Varying, false, "Value"}};
 inline constexpr Socket BakeSockets[]{{Geometry, In, Single, true}, {ImageValues, In, Varying, false, "Value"}, {Image, Out}};
@@ -570,6 +579,7 @@ template<> inline constexpr KindSpec Kind<primitive::Cylinder>{.Sockets = detail
 template<> inline constexpr KindSpec Kind<primitive::Capsule>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a cylinder capped by hemispheres along the Y axis, centered on the origin"};
 template<> inline constexpr KindSpec Kind<LevelSet>{.Sockets = detail::LevelSetSockets, .Group = KindGroup::Generators, .Help = "Marches the surface where a field crosses a level over a box"};
 template<> inline constexpr KindSpec Kind<MeshFromImage>{.Sockets = detail::MeshFromImageSockets, .Group = KindGroup::Generators, .Model = true, .Help = "Makes a mesh of the object an image shows, with a model"};
+template<> inline constexpr KindSpec Kind<SceneFromImages>{.Sockets = detail::SceneFromImagesSockets, .Group = KindGroup::Generators, .Model = true, .Help = "Makes a mesh of the scene in one to eight images, or in one image in metres, and a point at each camera, with a model"};
 template<> inline constexpr KindSpec Kind<QuadLayout>{.Sockets = detail::WholeSockets, .Model = true, .Help = "Lays quads out over the surface, with a model"};
 template<> inline constexpr KindSpec Kind<action::mesh::Delete>{.Help = "Deletes the selected vertices, edges, or faces"};
 template<> inline constexpr KindSpec Kind<action::mesh::Merge>{.Help = "Merges the selected vertices into one, or merges nearby pairs"};
@@ -1412,6 +1422,7 @@ template<> inline constexpr field::SpecTable<graph::Unwrap> Specs<graph::Unwrap>
 };
 template<> inline constexpr field::SpecTable<graph::Paint> Specs<graph::Paint>{{&graph::Paint::Seed, {.Help = "Each seed makes other textures"}}};
 template<> inline constexpr field::SpecTable<graph::Skin> Specs<graph::Skin>{{&graph::Skin::Frame, {.Help = "Transform from mesh-local positions into the space of the rig's vertices"}}};
+template<> inline constexpr field::SpecTable<graph::SceneFromImages> Specs<graph::SceneFromImages>{{&graph::SceneFromImages::Metres, {.Help = "Make the scene in metres from one image. Otherwise its scale is the depth model's own, or the known cameras'."}}};
 template<> inline constexpr field::SpecTable<graph::Parts> Specs<graph::Parts>{{&graph::Parts::Count, {.Min = 1, .SoftMax = 32, .Help = "Number of parts, at most one per face"}}};
 template<> inline constexpr field::SpecTable<graph::QuadLayout> Specs<graph::QuadLayout>{{&graph::QuadLayout::Seed, {.Help = "Each seed makes another layout"}}};
 template<> inline constexpr field::SpecTable<graph::MeshFromImage> Specs<graph::MeshFromImage>{{&graph::MeshFromImage::Seed, {.Help = "Each seed makes another mesh"}}};

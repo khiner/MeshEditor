@@ -335,7 +335,7 @@ else()
     target_sources(MeshEditorUi PRIVATE src/audio/SurfaceUiAbsent.cpp)
 endif()
 
-mesheditor_library(MeshEditorModels src/ml/Folders.cpp src/ml/Results.cpp src/ml/VoiceIsolation.cpp)
+mesheditor_library(MeshEditorModels src/ml/Folders.cpp src/ml/Results.cpp src/ml/Scene.cpp src/ml/VoiceIsolation.cpp)
 target_link_libraries(MeshEditorModels PRIVATE "-framework AudioToolbox")
 if(MESHEDITOR_ML)
     find_package(MLX CONFIG REQUIRED)

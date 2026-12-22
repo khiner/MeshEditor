@@ -1,5 +1,5 @@
 #include "ml/Compiled.h"
-#include "ml/Models.h"
+#include "ml/Scene.h"
 #include "numeric/VectorMath.h"
 
 namespace ml {
@@ -27,7 +27,7 @@ struct FittedCamera {
     std::vector<dvec3> Errors{};
 };
 // Minimize the sum of |focal * xy / (z + shift) - uv|^2 as the model's code does: closed-form focal length for each shift, and Levenberg-Marquardt on the shift.
-FittedCamera FitCamera(std::span<const float> points, Extent2D grid) {
+FittedCamera FitCamera(std::span<const float> points, Extent2D grid, std::optional<double> known) {
     constexpr uint32_t Side{64};
     struct Sample {
         dvec3 Seen, Across;
@@ -46,7 +46,7 @@ FittedCamera FitCamera(std::span<const float> points, Extent2D grid) {
             along += Dot(shown, s.Seen);
             squared += Dot(shown, shown);
         }
-        FittedCamera made{along / squared, shift};
+        FittedCamera made{known.value_or(along / squared), shift};
         for (const auto &s : samples) {
             made.Errors.push_back(made.Focal * s.Across / (s.Away + shift) - s.Seen);
             made.Cost += Dot(made.Errors.back(), made.Errors.back());
@@ -54,7 +54,7 @@ FittedCamera FitCamera(std::span<const float> points, Extent2D grid) {
         return made;
     };
     auto best = fit(0.0);
-    if (samples.size() < 2u || !std::isfinite(best.Cost)) return {};
+    if (samples.size() < 2u || !std::isfinite(best.Cost)) return {known.value_or(1.0)};
     double damping = 1e-3;
     bool settled = false;
     for (uint32_t tries = 0u; !settled && tries < 100u && damping < 1e12; ++tries) {
@@ -75,13 +75,13 @@ FittedCamera FitCamera(std::span<const float> points, Extent2D grid) {
     }
     return best;
 }
-std::optional<FittedCamera> MeasuredPoints(std::span<const float> texels, Extent2D grid, std::span<float> points) {
+std::optional<FittedCamera> MeasuredPoints(std::span<const float> texels, Extent2D grid, std::optional<double> focal, std::span<float> points) {
     return Run([&] -> std::optional<FittedCamera> {
         // Output 1 is the points with their mask, and output 2 the scale to metres.
         const auto arrays = Evaluated(FunctionOf("image2normal.mlx")({ShownImage(texels, grid)}));
         const auto located = Floats(arrays.at(1), points.size());
         const std::span model{located.data<float>(), located.size()};
-        const auto camera = FitCamera(model, grid);
+        const auto camera = FitCamera(model, grid, focal);
         const double metres = Floats(arrays.at(2), 1u).item<float>();
         for (size_t at = 0u; at < points.size(); at += 4u) {
             const double depth = metres * (double(model[at + 2u]) + camera.Shift);
@@ -100,15 +100,12 @@ mx::array Sureness(const mx::array &confidence) { return mx::array{1.f} - mx::re
 } // namespace
 
 bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2D grid, std::span<float> estimate) {
-    if (node == "image2points") return MeasuredPoints(texels, grid, estimate).has_value();
+    if (node == "image2points") return MeasuredPoints(texels, grid, {}, estimate).has_value();
     if (node == "image2metricdepth") {
-        std::vector<float> points(estimate.size() * 4u);
-        if (!MeasuredPoints(texels, grid, points)) return false;
-        for (size_t texel = 0u; texel < estimate.size(); ++texel) {
-            const float *point = &points[4u * texel];
-            estimate[texel] = point[3] > .5f ? -point[2] : 0.f;
-        }
-        return true;
+        std::vector<float> scene(SceneEstimateFloats(grid, 1u));
+        const bool made = SceneDepth(texels, grid, 1u, {}, true, scene);
+        std::ranges::copy_n(scene.begin(), ptrdiff_t(estimate.size()), estimate.begin());
+        return made;
     }
     if (node == "image2normal") return Run([&] { return Copied(FunctionOf("image2normal.mlx")({ShownImage(texels, grid)})[0], estimate); });
     return Run([&] {
@@ -116,6 +113,32 @@ bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2
         // Copied evaluates `farthest`, so item() does not compute it again.
         const auto farthest = mx::max(arrays[0]);
         return Copied(mx::stack({arrays[0] / farthest, Sureness(arrays.at(1))}, -1), estimate) && farthest.item<float>() > 0.f;
+    }, CacheBytes, false);
+}
+
+bool SceneDepth(std::span<const float> pictures, Extent2D grid, uint32_t views, std::span<const ImageCamera> given, bool metres, std::span<float> estimate) {
+    const auto count = size_t(views) * grid.Width * grid.Height;
+    const auto depth = estimate.first(count), confidence = estimate.subspan(count, count), cameras = estimate.subspan(2u * count);
+    if (metres) {
+        const double half_height = double(grid.Height) / std::hypot(double(grid.Width), double(grid.Height));
+        std::vector<float> points(count * 4u);
+        const auto fitted = MeasuredPoints(pictures, grid, !given.empty() && given[0].Fov.x > 0.f ? std::optional{half_height / std::tan(.5 * double(given[0].Fov.x))} : std::nullopt, points);
+        if (!fitted) return false;
+        for (size_t texel = 0u; texel < count; ++texel) {
+            const float *point = &points[4u * texel];
+            depth[texel] = point[3] > .5f ? -point[2] : 0.f;
+            confidence[texel] = depth[texel] > 0.f ? point[3] : 0.f;
+        }
+        const auto fov = float(2.0 * std::atan(half_height / fitted->Focal));
+        const ImageCamera camera{.Fov = {fov, FovAcross(fov, float(grid.Width) / float(grid.Height))}};
+        std::memcpy(cameras.data(), &camera, sizeof camera);
+        return true;
+    }
+    return Run([&] {
+        std::vector<mx::array> inputs{ShownImage(pictures, grid)};
+        if (!given.empty()) inputs.push_back(View(std::span{reinterpret_cast<const float *>(given.data()), views * size_t(SceneCameraFloats)}, {int(views), int(SceneCameraFloats)}));
+        const auto arrays = FunctionOf("image2depth.mlx")(inputs);
+        return Copied(arrays[0], depth) && Copied(Sureness(arrays.at(1)), confidence) && Copied(arrays.at(2), cameras);
     }, CacheBytes, false);
 }
 

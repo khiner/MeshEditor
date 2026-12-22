@@ -3390,6 +3390,20 @@ void RestoredRequests(GraphFixture &f) {
     keeps(action::nodes::Expand{used});
 }
 
+void ModelScenes(GraphFixture &f) {
+    const auto mesh = f.AddSourced(UvSquare(8)).first;
+    const auto uv = f.Append(mesh, "texcoord", {OutputType(mx::Type::Vector2)});
+    const auto center = f.Append(mesh, "subtract", {From("in1", uv), Literal("in2", vec2{.5f, .5f})});
+    const auto distance = f.Append(mesh, "magnitude", {From("in", center)});
+    const auto images = BakeEach(f, mesh, std::array{distance, center}, 128u, 72u);
+    for (const bool metres : {false, true}) {
+        const auto scene = f.Append(mesh, KindOf<SceneFromImages>, {Set<&SceneFromImages::Metres>(metres)});
+        f.Route(mesh, {scene});
+        for (const auto image : std::span{images}.first(metres ? 1u : images.size())) f.Do(Link{mesh, image, f.Out(image), scene, 0u});
+        expect(AwaitResult(f, scene));
+    }
+}
+
 void ModelAudioNodes(GraphFixture &f) {
     static const TestDir files{"mesheditor-model-audio-nodes"};
     auto &r = f.R;
@@ -3502,6 +3516,7 @@ void TestGraphs() {
     };
     smoke("ModelNodes", ModelNodes);
     smoke("RestoredRequests", RestoredRequests);
+    smoke("ModelScenes", ModelScenes);
     smoke("ModelAudioNodes", ModelAudioNodes);
     smoke("ModelImports", ModelImports);
     smoke("ModelCommands", ModelCommands);
