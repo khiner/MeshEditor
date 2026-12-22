@@ -89,6 +89,8 @@ endif()
 # The default build links the modal impact functions in src/audio/SurfaceContactAbsent.cpp.
 option(MESHEDITOR_SURFACE_AUDIO "Build the surface-contact audio model" $ENV{SURFACE_AUDIO})
 
+option(MESHEDITOR_ML "Build the model nodes, which run the models MeshEditorML installs" $ENV{ML})
+
 option(MESHEDITOR_APP "Build the MeshEditor app" ON)
 option(MESHEDITOR_VALIDATE_ACTIONS "Validate replay and round-trip after every committed action" $ENV{VALIDATE_ACTIONS})
 option(MESHEDITOR_PROFILE "Include the profiler" $ENV{PROFILE})

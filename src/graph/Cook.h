@@ -120,6 +120,7 @@ struct ImageTextures {
 // Return the occurrence image at the cook frame, if available.
 // Reevaluate stale inputs without publishing.
 std::optional<ImageTextures> OccurrenceImageOf(state::Registry &, state::Entity mesh, std::span<const state::Entity> path);
+std::optional<std::string> OccurrenceTextOf(state::Registry &, state::Entity mesh, std::span<const state::Entity> path);
 
 // An absent In selects all elements.
 struct TopologyInput {

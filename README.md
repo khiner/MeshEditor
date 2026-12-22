@@ -190,6 +190,8 @@ script/Build                # Add --release for a Release build
 
 `script/Build` makes a Debug build, which still compiles MeshEditor's sources at `-O2`, except `PhysicsSystem.cpp` and `RbpShape.cpp` at `-O1` to avoid an LLVM miscompile.
 
+With `ML=1`, the build includes a suite of nodes that run ML models. See [MeshEditorML](https://github.com/khiner/MeshEditorML) for details.
+
 The manual covers the rest:
 
 * [Getting started](https://karlhiner.com/MeshEditor/manual/getting-started/): installation and a first edit

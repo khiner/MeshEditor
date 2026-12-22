@@ -7,6 +7,8 @@
 #include "graph/PlacementEdit.h"
 #include "render/Image.h"
 
+#include <filesystem>
+
 namespace mx {
 enum class Type : uint8_t;
 } // namespace mx
@@ -298,7 +300,22 @@ void Apply(state::Registry &, const SetOpInput &);
 void Apply(state::Registry &, const SetOpOutputType &);
 void Apply(state::Registry &, const ChangeOp &);
 
-using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetAttributeName, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, EditCache>;
+// Path is a project asset, and Inner is a key of HeldResults.
+struct ApplyModelResult {
+    state::Entity Node;
+    uint32_t Inner;
+    std::filesystem::path Path;
+};
+struct FailModelResult {
+    state::Entity Node;
+    uint32_t Inner;
+    std::string Result;
+};
+// Compute a model node's failed results again.
+struct RetryModelResults {
+    state::Entity Node;
+};
+using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetAttributeName, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, EditCache, ApplyModelResult, FailModelResult, RetryModelResults>;
 
 void Apply(state::Registry &, const Action &);
 

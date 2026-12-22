@@ -85,3 +85,6 @@
 [submodule "lib/oneTBB"]
 	path = lib/oneTBB
 	url = https://github.com/uxlfoundation/oneTBB.git
+[submodule "external/MeshEditorML"]
+	path = external/MeshEditorML
+	url = git@github.com:khiner/MeshEditorML.git

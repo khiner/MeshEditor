@@ -6,8 +6,6 @@
 
 #include "state/Registry.h"
 
-#include <format>
-
 namespace project {
 namespace fs = std::filesystem;
 
@@ -31,7 +29,7 @@ fs::path Assets::Reference(const fs::path &path) const {
 
 std::expected<fs::path, std::string> Assets::Store(std::string_view name, std::span<const std::byte> bytes) { // NOLINT(readability-make-member-function-const)
     const auto hash = store::HashBytes(bytes);
-    auto reference = fs::path{"asset:"} / std::format("{:016x}{:016x}", hash.A, hash.B) / fs::path{name}.filename();
+    auto reference = fs::path{"asset:"} / store::Hex(hash) / fs::path{name}.filename();
     const auto path = Resolve(reference);
     std::error_code ec;
     if (fs::is_regular_file(path, ec)) return reference;

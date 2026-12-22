@@ -8,6 +8,7 @@
 #include "animation/Keying.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
+#include "graph/ModelResults.h"
 #include "mesh/MeshStore.h"
 #include "numeric/Serialize.h"
 #include "project/Assets.h"
@@ -118,7 +119,7 @@ bool Editable(std::span<const action::Action> recorded_actions) {
 }
 std::filesystem::path *SourcePath(action::Action &a) {
     return action::VisitLeaf(a, []<typename A>(A &leaf) -> std::filesystem::path * {
-        if constexpr (std::same_as<A, action::io::Load> || std::same_as<A, action::io::LoadGltf> || std::same_as<A, action::io::LoadRealImpact> || std::same_as<A, action::object::ImportMesh> || std::same_as<A, action::audio::AssignVertexSamples> || std::same_as<A, action::audio::ApplyModalModel>) return &leaf.Path;
+        if constexpr (std::same_as<A, action::io::Load> || std::same_as<A, action::io::LoadGltf> || std::same_as<A, action::io::LoadRealImpact> || std::same_as<A, action::object::ImportMesh> || std::same_as<A, action::audio::AssignVertexSamples> || std::same_as<A, action::audio::ApplyModalModel> || std::same_as<A, action::nodes::ApplyModelResult>) return &leaf.Path;
         else return nullptr;
     });
 }
@@ -313,6 +314,13 @@ std::optional<uint32_t> Step(Project &session, std::span<action::Action> actions
 }
 bool ApplyPosted(Project &session, EventPass pass) {
     auto steps = std::exchange(Steps, {});
+    // Drop the results of nodes changed since they were posted.
+    std::erase_if(steps, [&](const auto &a) {
+        return action::VisitLeaf(a, [&]<typename A>(const A &leaf) {
+            if constexpr (std::same_as<A, action::nodes::ApplyModelResult> || std::same_as<A, action::nodes::FailModelResult>) return !graph::TakesModelResult(session.R, graph::ResultHolder{leaf.Node, leaf.Inner});
+            else return false;
+        });
+    });
     for (auto &a : steps) {
         Step(session, std::span{&a, 1}, pass, {}, false);
         pass = EventPass::Settle;
@@ -449,6 +457,13 @@ void Project::RecordKeys() {
     const auto seconds = animation::CurrentSeconds(R);
     if (animation::AnyChanged(R, seconds)) Record(*this, action::MakeAction(action::animation::RecordChanged{}), EventPass::Settle);
 }
+void Project::RequestMissingResults(bool opened) {
+    if (!graph::InvalidateMissingResults(R, opened)) return;
+    // Only the requests of this cook are wanted, since a cook outside a step may store other node results than the step did.
+    PlaybackBase = History.Pin();
+    Settle(EventPass::Settle);
+    ReturnToRecorded(*this);
+}
 uint32_t Project::Commit(std::string label, std::optional<uint32_t> replace) {
     if (!Recorded->Actions.empty() && Is<action::nodes::EditSelection>(Recorded->Actions.front())) label = "Edit selection";
     // New Source nodes reference the state recorded at the end of this step.
@@ -467,6 +482,7 @@ uint32_t Project::Commit(std::string label, std::optional<uint32_t> replace) {
     History.Evict(MemoryCap);
     auto &reports = R.Resources.get<action::Reports>();
     reports.Read = reports.Log.size();
+    RequestMissingResults();
     return node;
 }
 void Project::FinishGesture(bool keep_selection) {

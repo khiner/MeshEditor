@@ -54,7 +54,7 @@ struct OpDefinition {
     bool StoresOutput{}; // Same inputs with different output types
     std::vector<mx::Type> OutputTypes; // Unique output types in declaration order for single-output declarations
     bool Stored{}; // Read and write entire fields
-    bool Filter{}; // Filter an image or a sampled UV field into a new image
+    bool Filter{}; // Filter an image or a sampled UV field into a new image, or make an image or text with a model or the system
 };
 const OpDefinition *DefinitionOf(std::string_view node);
 std::optional<uint16_t> ChoiceSocket(const OpDefinition &, std::string_view name);
@@ -64,6 +64,9 @@ bool IsInlineOp(const state::Registry &, const CookPlan &, uint32_t node);
 bool IsStoredOp(const state::Registry &, const CookPlan &, uint32_t node);
 // Run image filters between programs.
 bool IsFilterOp(const state::Registry &, const CookPlan &, uint32_t node);
+bool IsModelOp(std::string_view node);
+// The model runs on another thread, and a posted action sets its result.
+bool TakesModelResult(std::string_view node);
 // Use the declaration default for unset text.
 std::string_view TextOf(const Op &, std::string_view input, uint32_t declaration);
 

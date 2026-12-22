@@ -13,10 +13,14 @@
 #include "timeline/Timeline.h"
 #include "viewport/InteractionComponents.h"
 
+#include "File.h"
 #include "TransformMath.h"
 #include "Variant.h"
 #include "gpu/ElementRepairJob.h"
 #include "gpu/InstanceJob.h"
+#include "graph/ModelResults.h"
+#include "image/ImageDecode.h"
+#include "image/ImageEncode.h"
 #include "mesh/AttributeFields.h"
 #include "mesh/BeautifyFaces.h"
 #include "mesh/ElementWorkSort.h"
@@ -36,6 +40,8 @@
 #include "mesh/Simplify.h"
 #include "mesh/Unsubdivide.h"
 #include "mesh/Unwrap.h"
+#include "metal/Upscale.h"
+#include "ml/Models.h"
 #include "object/PendingSync.h"
 #include "ops/Evaluate.h"
 #include "render/GpuBuffers.h"
@@ -250,6 +256,7 @@ struct SocketValue {
         uint32_t Attribute;
         ImageValue Image;
         AttributeValue Value;
+        uint32_t Text; // Index into the cook's Texts
     };
     bool Borrowed() const { return Type == DataType::Geometry && MeshEntity != state::Null; }
 };
@@ -1987,6 +1994,7 @@ struct OpCook {
     SlotOffset Values;
     bool Publish, Keeps;
     std::vector<uint32_t> Unheld{};
+    std::vector<std::string> Texts{}; // Indexed by SocketValue::Text
 };
 // Index program values relative to the graph's first value.
 SlotOffset ValuesOf(const OpCook &cook, const OpProgram &program) { return {cook.Values.Slot, cook.Values.Offset + program.Graph.Base}; }
@@ -2252,6 +2260,7 @@ struct SingleWork {
     std::vector<uint32_t> Mismatched{};
 };
 // Evaluate uniform outputs in one submission before reporting type mismatches.
+// Skip a filter output that stores the filter's image for its readers.
 void EvaluateSingles(state::Registry &r, std::span<SingleWork> work) {
     const auto &store = r.Resources.get<const GpuBuffers>().OpValues;
     for (auto &[plan, values, cook, singles, mismatched] : work) {
@@ -2264,6 +2273,7 @@ void EvaluateSingles(state::Registry &r, std::span<SingleWork> work) {
             std::ranges::copy(store.Get({cook->Values.Offset + passed->Slot->Offset, mx::Words(passed->Slot->Type)}), value.Value.begin());
         }
     }
+    const auto held = [](const CookPlan &plan, std::span<const SocketValue> values, const Single &single) { return values[plan.SocketFirst[single.Node] + single.Socket].Type == DataType::Image; };
     if (std::ranges::any_of(work, [](const SingleWork &cook) { return std::ranges::any_of(cook.Singles, &Single::Program); })) {
         auto &drivers = ops::GetDrivers(r);
         ops::LinkCompiled(drivers);
@@ -2272,7 +2282,7 @@ void EvaluateSingles(state::Registry &r, std::span<SingleWork> work) {
         for (auto &[plan, values, cook, singles, mismatched] : work) {
             auto &ranges = results.emplace_back(singles.size());
             for (size_t i = 0; i < singles.size(); ++i) {
-                if (!singles[i].Program) continue;
+                if (!singles[i].Program || held(*plan, *values, singles[i])) continue;
                 ApplyFaults(r, *cook, *plan, *singles[i].Program, {});
                 if (const auto &compiled = *singles[i].Program->Compiled; compiled.Program) ranges[i] = ops::RecordPoint(chain, drivers, compiled, ValuesOf(*cook, *singles[i].Program), ImageTable(r, *plan, *values, singles[i].Program->Graph), cook->Pass.Frame, cook->Pass.Time);
             }
@@ -2281,7 +2291,7 @@ void EvaluateSingles(state::Registry &r, std::span<SingleWork> work) {
         for (size_t w = 0; w < work.size(); ++w) {
             auto &[plan, values, cook, singles, mismatched] = work[w];
             for (size_t i = 0; i < singles.size(); ++i) {
-                if (!singles[i].Program) continue;
+                if (!singles[i].Program || held(*plan, *values, singles[i])) continue;
                 auto &value = (*values)[plan->SocketFirst[singles[i].Node] + singles[i].Socket];
                 value = {};
                 if (const auto &program = singles[i].Program->Compiled->Program) {
@@ -2447,7 +2457,7 @@ std::optional<uint32_t> EvaluateSplit(state::Registry &r, const CookPlan &plan, 
     const auto domain = split.Domain;
     auto [graph, base] = Rebased(split, program.Graph.Base);
     const auto shape = ops::ShapeOf(graph, domain);
-    auto name = std::format("{}split.{:016x}{:016x}.{}", TemporaryPrefix, shape.A, shape.B, base);
+    auto name = std::format("{}split.{}.{}", TemporaryPrefix, store::Hex(shape), base);
     if (const auto found = work.Splits.find(name); found != work.Splits.end()) return found->second;
     auto evaluated = cook.Pass.Splits.find({cook.Shape, name});
     if (evaluated == cook.Pass.Splits.end()) {
@@ -2844,7 +2854,8 @@ void HoldNone(state::Registry &r, const ImageHolder &holder) {
 // Record texels top to bottom into level zero before generating mipmaps.
 // Submit before exceeding the combined scratch and texel budget.
 // Align texels to 256 bytes and at least double the page size on overflow.
-ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &holder, uint32_t width, uint32_t height, uint32_t components, std::vector<OccurrenceImage> &transient, auto &&record) {
+// Show the first component as gray with `gray`, for components that are not a color's.
+ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &holder, uint32_t width, uint32_t height, uint32_t components, std::vector<OccurrenceImage> &transient, auto &&record, bool gray = false) {
     if (holder.Keeps) ++r.Resources.get<CookCount>().Images;
     const auto words = uint64_t(width) * height * ops::TexelStride(components);
     const auto scratch = round.Pending ? round.Pending->Scratch.Buffer.UsedSize / sizeof(float) + round.Pending->GatheredWords() : 0u;
@@ -2871,7 +2882,7 @@ ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &h
         return mtl::Texture{ctx, NS::TransferPtr(views.Texture.Handle->newTextureView(format.Format, MTL::TextureType2D, levels, layers, swizzle)), views.Texture.Extent, views.Texture.MipLevels};
     };
     views.Sampled = view(format.Sampled);
-    views.Shown = view(format.Shown);
+    views.Shown = view(gray ? BakeFormatOf(1u).Shown : format.Shown);
     views.Levels = mtl::CreateMipChain(views.Texture);
     const auto row = width * ops::TexelStride(components) * uint32_t(sizeof(float));
     // Each image has an independent lane because texels, textures and scratch ranges are disjoint.
@@ -4395,6 +4406,183 @@ struct GeneratedNode {
     MeshSource Source;
 };
 
+ImageValue InputImage(const state::Registry &r, const GraphCook &cook, uint32_t node, uint32_t slot, const ImageRead &read) {
+    const auto &link = cook.Plan->Inputs[cook.Plan->InputFirst[node] + slot];
+    return ImageOf(r, *cook.Plan, cook.Values, {link.FromNode, link.FromSocket, read});
+}
+ImageValue InputImage(const state::Registry &r, const GraphCook &cook, uint32_t node, const Op &op, std::string_view name) {
+    const auto socket = InputSocket(*DefinitionOf(op.Node), name);
+    const auto *read = ImageInputOf(r, op, name);
+    return socket ? InputImage(r, cook, node, *socket, read ? *read : ImageRead{}) : NoImage;
+}
+// Four linear floats per texel, top row first, filled at the round's next submission.
+// A recycled workspace clears only the used size, so set it to keep these floats from the buffer's next user.
+mtl::Buffer RecordTexels(state::Registry &r, const GraphCook &cook, CookRound &round, const ImageValue &image, mtl::Extent2D grid) {
+    const auto bytes = size_t(grid.Width) * grid.Height * 4u * sizeof(float);
+    mtl::Buffer texels{round.Buffers, bytes, mtl::BufferLifetime::Workspace};
+    texels.SetUsedSize(bytes);
+    auto &drivers = ops::GetDrivers(r);
+    const auto &compiled = ops::CompileShared(drivers, {.Nodes = {ImageLookup(mx::Type::Color4, 0u)}, .Outputs = {{0u, 0u}}}, ops::Domain::Uv);
+    ops::LinkCompiled(drivers);
+    ops::RecordGrid(ChainOf(round), drivers, compiled, {}, std::array{image.Texture}, {grid.Width, grid.Height, 0u}, {texels.Slot, 0u}, cook.Ops.Pass.Frame, cook.Ops.Pass.Time);
+    return texels;
+}
+// Repeat the first of fewer than three components in place as gray.
+std::span<const float> FloatsOf(const mtl::Buffer &texels, uint32_t components = 4u) {
+    const auto floats = texels.GetMutableSpan<float>();
+    for (size_t at = 0u; components < 3u && at < floats.size(); at += 4u) floats[at + 1u] = floats[at + 2u] = floats[at];
+    return floats;
+}
+
+std::vector<std::byte> ShownBytes(std::span<const float> linear) {
+    std::vector<std::byte> shown(linear.size());
+    for (size_t i = 0u; i < shown.size(); ++i) shown[i] = std::byte(ChannelByte(i % 4u == 3u ? 1.f : linear[i], i % 4u != 3u));
+    return shown;
+}
+mtl::Extent2D PictureExtent(const ImageValue &image) {
+    constexpr uint32_t LongestSide{1024u};
+    const float scale = std::min(1.f, float(LongestSide) / float(std::max(image.Width, image.Height)));
+    return {std::max(1u, uint32_t(std::round(float(image.Width) * scale))), std::max(1u, uint32_t(std::round(float(image.Height) * scale)))};
+}
+std::vector<std::byte> PictureOf(state::Registry &r, const GraphCook &cook, CookRound &round, const ImageValue &image, mtl::Extent2D grid) {
+    const auto read = RecordTexels(r, cook, round, image, grid);
+    SubmitRound(r, round);
+    return ShownBytes(FloatsOf(read, image.Components));
+}
+
+// Empty while the op lacks an input or the result is pending
+std::expected<std::filesystem::path, NodeFault> OpResultFile(state::Registry &r, const GraphCook &cook, uint32_t node, CookRound &round, const Op &op, const ImageValue &input) {
+    const auto &plan = *cook.Plan;
+    const auto requester = HolderOf(plan, node);
+    DropModelRequest(r, requester);
+    const auto &definition = *DefinitionOf(op.Node);
+    const auto declaration = cook.Ops.Layout.Nodes[node].Declaration;
+    if (!declaration) return {};
+    std::string prompt;
+    const auto &link = plan.Inputs[plan.InputFirst[node] + *InputSocket(definition, "prompt")];
+    if (link.FromNode == NoNode) {
+        const auto *own = TextInputOf(r, op, "prompt");
+        prompt = own ? std::string_view{*own} : TextOf(op, "prompt", *declaration);
+    } else if (const auto &value = cook.Values[plan.SocketFirst[link.FromNode] + link.FromSocket]; value.Type == DataType::String) prompt = cook.Ops.Texts[value.Text];
+    const auto seed_socket = InputSocket(definition, "seed");
+    const auto seed_words = seed_socket ? SingleOf(r, plan, cook.Values, cook.Ops, node, *seed_socket) : AttributeValue{};
+    const bool reads_image = InputSocket(definition, "in").has_value();
+    if (prompt.empty() || !seed_words || (reads_image && !input.Texture.Texture)) return {};
+
+    const auto seed = std::bit_cast<int32_t>((*seed_words)[0]);
+    // An op named `{input}2{output}` runs the model of that name, and a verb op runs `image-{verb}`.
+    const auto model = op.Node.contains('2') ? op.Node : std::format("image-{}", op.Node);
+    const bool answers = op.Node.ends_with("2text"), masks = op.Node == "image2mask";
+    const uint32_t side = masks ? ml::MaskImageSide : ml::TextImageSide;
+    const auto grid = answers && reads_image ? PictureExtent(input) : mtl::Extent2D{side, side};
+    auto picture = reads_image ? PictureOf(r, cook, round, input, grid) : std::vector<std::byte>{};
+    ModelResults::Request request;
+    if (answers) request = AnswerRequest(model, std::move(prompt), seed, std::move(picture), grid);
+    else {
+        const auto name = ModelResultName(model, IdentityOf(masks ? "" : std::format("{}\n", seed), prompt, reads_image ? "\n" : "", picture), ".png");
+        request = {name, [model, prompt = std::move(prompt), seed, picture = std::move(picture), masks](const std::filesystem::path &file) {
+            std::vector<std::byte> drawn;
+            std::vector<float> mask(size_t(ml::MaskSide) * ml::MaskSide);
+            if (!masks) drawn = ml::TextImage(model, prompt, seed, picture);
+            else if (ml::ImageMask(prompt, picture, mask)) {
+                for (const float value : mask) {
+                    const std::byte gray{ChannelByte(value, false)};
+                    drawn.insert(drawn.end(), {gray, gray, gray, std::byte{255}});
+                }
+            }
+            const uint32_t made = masks ? ml::MaskSide : ml::TextImageSide;
+            const auto encoded = drawn.empty() ? std::unexpected{std::string{}} : EncodeImagePngRgba8(drawn, made, made, model);
+            return encoded && WriteValues(file, *encoded);
+        }};
+    }
+    const auto held = HeldModelResult(r, requester, std::move(request), model);
+    if (!held) return std::unexpected{NodeFault::Model};
+    return *held;
+}
+
+SocketValue SocketValueOf(const ImageValue &image) { return image.Texture.Texture ? SocketValue{.Type = DataType::Image, .Image = image} : SocketValue{}; }
+std::expected<SocketValue, NodeFault> ModelOpNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound &round) {
+    const auto &record = cook.Plan->Nodes[node];
+    const auto &op = Authored(r, record).get<const Op>(record.Entity);
+    const auto holder = HolderOf(r, *cook.Plan, node, cook.Ops);
+    const auto text_value = [&](const std::string &text) {
+        cook.Ops.Texts.push_back(text);
+        return SocketValue{.Type = DataType::String, .Text = uint32_t(cook.Ops.Texts.size() - 1u)};
+    };
+    if (const auto held = HeldImage(r, holder)) return SocketValueOf(*held);
+    auto &images = CurrentImages(r).Images;
+    if (const auto held = images.find(holder.Key); holder.Reuses && held != images.end() && held->second.Text) return text_value(*held->second.Text);
+    HoldNone(r, holder);
+    const auto store = [&](mtl::Extent2D size, uint32_t components, std::vector<float> texels, bool gray = false) {
+        const size_t count = size_t(size.Width) * size.Height, stride = ops::TexelStride(components), held = texels.size() / count;
+        for (size_t t = 1u; held > stride && t < count; ++t) std::copy_n(&texels[held * t], stride, &texels[stride * t]);
+        const auto record_texels = [&](mtl::ComputeChain &, SlotOffset output) { round.TexelPages.back().Update(std::as_bytes(std::span{texels}.first(count * stride)), uint64_t(output.Offset) * sizeof(float)); };
+        return SocketValueOf(StoreImage(r, round, holder, size.Width, size.Height, components, cook.Transient, record_texels, gray));
+    };
+    const auto input = InputImage(r, cook, node, op, "in");
+    std::vector<float> mask;
+    if (TakesModelResult(op.Node)) {
+        const auto file = OpResultFile(r, cook, node, round, op, input);
+        if (!file) return std::unexpected{file.error()};
+        if (file->empty()) return SocketValue{};
+        if (op.Node.ends_with("2text")) {
+            const auto text = ::File::ReadAsString(*file);
+            if (!text) return std::unexpected{NodeFault::Model};
+            if (holder.Keeps) images[holder.Key].Text = *text;
+            return text_value(*text);
+        }
+        const auto decoded = ::File::Read(*file).and_then([&](const auto &encoded) { return DecodeImageRgba8(encoded, op.Node); });
+        if (!decoded) return std::unexpected{NodeFault::Model};
+        const mtl::Extent2D size{decoded->Width, decoded->Height};
+        if (op.Node != "image2mask") return store(size, 4u, LinearFloats(decoded->Pixels));
+        for (size_t at = 0u; at < decoded->Pixels.size(); at += 4u) mask.push_back(float(decoded->Pixels[at]) / 255.f);
+        mask = mtl::Resampled(mask, size, {input.Width, input.Height});
+    }
+    if (!input.Texture.Texture) return SocketValue{};
+
+    const auto *estimator = std::ranges::find(ml::Estimators, op.Node, &ml::Estimator::Node);
+    const bool estimates = estimator != std::end(ml::Estimators), denoises = op.Node == "denoise", enlarges = op.Node == "upscale";
+    if (estimates && !ml::Installed(estimator->Model)) return std::unexpected{NodeFault::Model};
+    uint32_t scale{1u};
+    if (enlarges) {
+        constexpr uint32_t LongestSide{8192u};
+        const auto words = cook.Ops.Layout.Nodes[node].Declaration ? SingleOf(r, *cook.Plan, cook.Values, cook.Ops, node, *InputSocket(*DefinitionOf(op.Node), "scale")) : std::nullopt;
+        if (!words) return SocketValue{};
+        scale = uint32_t(std::clamp(std::bit_cast<int32_t>((*words)[0]), 2, 4));
+        if (std::max(input.Width, input.Height) * scale > LongestSide) return std::unexpected{NodeFault::Parameter};
+    }
+    const mtl::Extent2D extent{input.Width, input.Height}, grid = estimates ? ml::NearestExtent(estimator->Extents, extent) : extent;
+    const auto record_texels = [&](const ImageValue &image) { return image.Texture.Texture ? std::optional{RecordTexels(r, cook, round, image, grid)} : std::nullopt; };
+    const auto read = record_texels(input), albedo = record_texels(InputImage(r, cook, node, op, "albedo")), normal = record_texels(InputImage(r, cook, node, op, "normal"));
+    SubmitRound(r, round);
+    auto components = input.Components;
+    const auto linear = denoises || enlarges ? FloatsOf(*read) : FloatsOf(*read, std::exchange(components, 4u));
+    const auto count = linear.size() / 4u;
+    std::vector<float> texels(linear.size());
+    bool made = true;
+    if (estimates) {
+        components = estimator->Components;
+        texels.resize(count * components);
+        made = ml::EstimateImage(op.Node, linear, grid, texels);
+    } else if (denoises) {
+        const auto guide = [](const std::optional<mtl::Buffer> &buffer) { return buffer ? FloatsOf(*buffer) : std::span<const float>{}; };
+        made = ml::DenoiseImage(linear, grid, guide(albedo), guide(normal), texels);
+    } else if (enlarges) {
+        if constexpr (ml::ModelNodesBuilt) texels = mtl::Upscaled(r.Resources.get<mtl::LibraryCache>().Ctx, linear, grid, scale);
+        made = ml::ModelNodesBuilt && !texels.empty();
+    } else {
+        if (mask.empty()) {
+            mask.resize(count);
+            made = ml::SubjectMask(ShownBytes(linear), grid, mask);
+        }
+        std::ranges::copy(linear, texels.begin());
+        for (size_t t = 0u; t < count; ++t) texels[4u * t + 3u] = mask[t];
+    }
+    if (!made) return std::unexpected{NodeFault::Model};
+    // The second component of a depth is its confidence, so show only the first.
+    return store({grid.Width * scale, grid.Height * scale}, components, std::move(texels), estimates && components == 2u);
+}
+
 struct LevelSetNode {
     GraphCook *Cook;
     uint32_t Node;
@@ -4490,12 +4678,12 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
     const auto &reached = plan.Demanded;
     if (kind == KindOf<Op> && reached[node] && IsFilterOp(r, plan, node)) {
         ResetFaults(r, cook.Ops, plan, std::array{node});
-        const auto image = FilterNode(r, plan, values, node, cook.Ops, round, cook.Transient);
         const auto output = ImageSocket(r, plan, node);
+        const auto made = at.get<const Op>(entity).Node == "blur" ? FilterNode(r, plan, values, node, cook.Ops, round, cook.Transient).transform(SocketValueOf) : ModelOpNode(r, cook, node, round);
         // Without a filter image, pass through the scalar or read the input field directly.
-        if (image && image->Texture.Texture) values[first + output] = {.Type = DataType::Image, .Image = *image};
-        else if (NodeSockets(plan, node)[output].Varies) cook.Ops.Unheld.push_back(node);
-        if (!image && publish) Keep(r, PathOf(plan, node), NodeError{image.error()});
+        if (made && made->Type != DataType::Geometry) values[first + output] = *made;
+        else if (NodeSockets(plan, node)[output].Varies && NodeSockets(plan, node)[output].Types != TypeBit(DataType::String)) cook.Ops.Unheld.push_back(node);
+        if (!made && publish) Keep(r, PathOf(plan, node), NodeError{made.error()});
     }
     if (kind == KindOf<Op>) return;
     const auto occurrence = PathOf(plan, node);
@@ -5022,6 +5210,7 @@ void RegisterGraphHandlers(state::Registry &r) {
     };
     r.on_update<usd::ValueClips, invalidate>();
     r.on_destroy<usd::ValueClips, invalidate>();
+    r.Resources.emplace<ModelResults>();
     auto &changes = r.Resources.emplace<CookChanges>();
     changes.Graph.bind(r).on<InstanceOnPoints>(On::Update).on<Op>(On::Update).on<GeometryGraph>(On::Create | On::Update | On::Destroy).on<GraphNode>(On::Create | On::Update).on<NodeInputs>(On::Update).on<NodeBypassed>(On::Create | On::Destroy).on<SubgraphInterface>(On::Create | On::Update | On::Destroy).on<SubgraphNode>(On::Create | On::Update | On::Destroy).on<GraphNodes>(On::Create | On::Update);
     changes.HandleInputs.bind(r).on<InlineSelection>(On::Create | On::Update | On::Destroy);
@@ -6061,7 +6250,8 @@ void EndCookStep(state::Registry &r) {
 }
 
 namespace graph {
-std::optional<ImageTextures> OccurrenceImageOf(state::Registry &r, state::Entity mesh, std::span<const state::Entity> path) {
+namespace {
+const OccurrenceImage *HeldBy(state::Registry &r, state::Entity mesh, std::span<const state::Entity> path) {
     const std::pair key{mesh, NodePath{path.begin(), path.end()}};
     if (!CurrentImages(r).Images.contains(key)) {
         // Evaluate dependencies at the cook frame and restore mesh storage afterward.
@@ -6074,9 +6264,18 @@ std::optional<ImageTextures> OccurrenceImageOf(state::Registry &r, state::Entity
         EvaluateAndRestore(r, std::array{std::pair<state::Entity, const CookPlan *>{mesh, &plan}}, r.Resources.get<const CookTime>().Frame, RunMode::Display, [](const auto &) {});
         CurrentImages(r).Images.try_emplace(key);
     }
-    const auto &image = CurrentImages(r).Images.at(key);
-    if (!image.Views) return {};
-    const auto &views = *image.Views;
-    return ImageTextures{*views.Texture, *views.Shown, views.Texture.Extent.Width, views.Texture.Extent.Height, image.Views};
+    return &CurrentImages(r).Images.at(key);
+}
+} // namespace
+
+std::optional<ImageTextures> OccurrenceImageOf(state::Registry &r, state::Entity mesh, std::span<const state::Entity> path) {
+    const auto *held = HeldBy(r, mesh, path);
+    if (!held || !held->Views) return {};
+    const auto &views = *held->Views;
+    return ImageTextures{*views.Texture, *views.Shown, views.Texture.Extent.Width, views.Texture.Extent.Height, held->Views};
+}
+std::optional<std::string> OccurrenceTextOf(state::Registry &r, state::Entity mesh, std::span<const state::Entity> path) {
+    const auto *held = HeldBy(r, mesh, path);
+    return held ? held->Text : std::nullopt;
 }
 } // namespace graph

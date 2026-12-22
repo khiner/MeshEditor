@@ -75,6 +75,9 @@ inline Shape Describe(const MeshStore &meshes, uint32_t id, const GeometrySelect
 }
 inline Shape Describe(const MeshStore &meshes, uint32_t id) { return Describe(meshes, id, AllHandles(Mesh{meshes, id})); }
 
+// Only model tests run models, so no other test depends on when a computation ends.
+inline void HideModels() { setenv("MESHML_NODES", "/var/empty/nodes", 1); }
+
 // Start each scenario in a scratch project and audit after every action and commit.
 struct Fixture : Engine {
     // Run after actions, commits and navigation with a flag indicating whether the current node supports action replay.

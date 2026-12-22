@@ -8,6 +8,7 @@
 #include "animation/Keying.h"
 #include "graph/MaterialGraphs.h"
 #include "materialx/Flatten.h"
+#include "ml/Models.h"
 #include "render/GpuBuffers.h"
 #include "render/Textures.h"
 #include "state/Registry.h"
@@ -31,6 +32,8 @@ constexpr TypePair ValueTypes[]{
     {DataType::Edf, mx::Type::Edf},
     {DataType::Vdf, mx::Type::Vdf},
 };
+// PostedOps take a posted result, and ModelOps, like ml::Estimators, compute in the cook.
+constexpr std::string_view PostedOps[]{"text2image", "edit", "image2mask", "image2text", "text2text"}, ModelOps[]{"denoise", "cutout", "upscale"};
 constexpr std::array StoredOps{
     StoredOp{"selection", StoredDomainRule::Selection, StoredJob::Selection},
     StoredOp{"curvature", StoredDomainRule::Vertex, StoredJob::Curvature},
@@ -48,8 +51,9 @@ struct NameHash {
 bool HasValues(const mx::Declaration &d) {
     return !d.Outputs.empty() && std::ranges::none_of(d.Outputs, [](const mx::Port &port) { return mx::MetalType(port.Type).empty(); });
 }
-bool HasResults(const mx::Declaration &d) {
-    return !d.Outputs.empty() && std::ranges::all_of(d.Outputs, [](const mx::Port &port) { return !mx::MetalType(port.Type).empty() || port.Type == mx::Type::Filename || mx::Distribution(port.Type); });
+bool IsHeld(mx::Type type) { return type == mx::Type::Filename || type == mx::Type::String; }
+bool HasResults(const mx::Declaration &d, bool filter) {
+    return !d.Outputs.empty() && std::ranges::all_of(d.Outputs, [&](const mx::Port &port) { return !mx::MetalType(port.Type).empty() || port.Type == mx::Type::Filename || mx::Distribution(port.Type) || (filter && port.Type == mx::Type::String); });
 }
 // Return the intersection of supported domains and include native dependencies.
 ops::Domains AddNativeReads(const mx::Library &lib, uint32_t declaration, OpDefinition &definition) {
@@ -68,6 +72,7 @@ std::optional<OpDefinition> Define(std::string_view node) {
     const auto declarations = mx::NodeDeclarations(lib, node);
     if (declarations.empty()) return {};
     // Treat an input as uniform only when all declarations require a scalar, image or secondary filter parameter.
+    // A filter's non-uniform string inputs and its string outputs are text sockets, and an unlinked input reads its own text.
     // Selection defaults to the node's selection outside MaterialX.
     struct Port {
         const char *Name;
@@ -81,7 +86,7 @@ std::optional<OpDefinition> Define(std::string_view node) {
         found->Types |= TypeBit(type);
         return *found;
     };
-    const bool stored = StoredOpOf(node), filter = node == "blur";
+    const bool stored = StoredOpOf(node), filter = IsModelOp(node) || node == "blur";
     OpDefinition definition{.Stored = stored, .Filter = filter};
     for (const auto d : declarations) {
         const auto &declaration = lib.Declarations[d];
@@ -92,10 +97,15 @@ std::optional<OpDefinition> Define(std::string_view node) {
                 merged.Reads |= port.DefaultGeomProp.has_value();
                 merged.Single &= (stored && port.Uniform) || *type == DataType::Image || (filter && &port != &declaration.Inputs.front());
                 merged.Selection |= declaration.Node == "selection" && &port == &declaration.Inputs.front();
-            } else if (port.Type == mx::Type::String && !std::ranges::contains(definition.Texts, std::string_view{port.Name}, &std::pair<std::string_view, mx::Type>::first)) definition.Texts.emplace_back(port.Name, port.Type);
+            } else if (port.Type == mx::Type::String) {
+                if (filter && !port.Uniform) merge(inputs, port, DataType::String);
+                if (!std::ranges::contains(definition.Texts, std::string_view{port.Name}, &std::pair<std::string_view, mx::Type>::first)) definition.Texts.emplace_back(port.Name, port.Type);
+            }
         }
-        for (const auto &port : declaration.Outputs)
+        for (const auto &port : declaration.Outputs) {
             if (const auto type = DataTypeOf(port.Type)) merge(outputs, port, *type);
+            else if (filter && port.Type == mx::Type::String) merge(outputs, port, DataType::String);
+        }
         const auto domains = stored ? ops::MeshDomains : filter ? ops::AllDomains :
                                                                   AddNativeReads(lib, d, definition);
         definition.Source |= domains != ops::AllDomains;
@@ -179,6 +189,8 @@ const StoredOp *StoredOpOf(std::string_view node) {
 }
 bool IsStoredOp(const state::Registry &r, const CookPlan &plan, uint32_t node) { return IsOp(plan, node) && DefinitionOf(OpOf(r, plan, node).Node)->Stored; }
 bool IsInlineOp(const state::Registry &r, const CookPlan &plan, uint32_t node) { return IsOp(plan, node) && !DefinitionOf(OpOf(r, plan, node).Node)->Stored; }
+bool IsModelOp(std::string_view node) { return TakesModelResult(node) || std::ranges::contains(ModelOps, node) || std::ranges::contains(ml::Estimators, node, &ml::Estimator::Node); }
+bool TakesModelResult(std::string_view node) { return std::ranges::contains(PostedOps, node); }
 bool IsFilterOp(const state::Registry &r, const CookPlan &plan, uint32_t node) { return IsOp(plan, node) && DefinitionOf(OpOf(r, plan, node).Node)->Filter; }
 
 std::string_view TextOf(const Op &op, std::string_view input, uint32_t declaration) {
@@ -271,9 +283,9 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
         }
         if (reads_fault) continue;
         for (const auto &[name, text] : op.Texts)
-            if (const auto type = TextType(*definition, name); type && name != "sourceColorSpace") given.push_back({name, *type});
+            if (const auto type = TextType(*definition, name); type && name != "sourceColorSpace" && !std::ranges::contains(given, std::string_view{name}, &mx::TypedInput::Name)) given.push_back({name, *type});
         const auto resolution = ops::Resolve(lib, op.Node, given, op.Output);
-        if (!resolution || !HasResults(lib.Declarations[resolution->Declaration])) continue;
+        if (!resolution || !HasResults(lib.Declarations[resolution->Declaration], definition->Filter)) continue;
         const auto &declaration = lib.Declarations[resolution->Declaration];
         auto &resolved = layout.Nodes[n];
         resolved.Declaration = resolution->Declaration;
@@ -312,7 +324,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
                 const auto &link = plan.Inputs[plan.InputFirst[n] + s];
                 if (link.FromNode == NoNode || IsInlineOp(r, plan, link.FromNode)) continue;
                 const auto type = *OutputType(r, plan, layout, link.FromNode, link.FromSocket);
-                if (type != mx::Type::Filename) add(n, definition->Sockets[s].Name, type, OpSlotKind::Read);
+                if (!IsHeld(type)) add(n, definition->Sockets[s].Name, type, OpSlotKind::Read);
             }
         }
         for (const auto &[name, type] : op.Literals)
@@ -427,7 +439,7 @@ void WriteLiterals(state::Registry &r, state::Entity node, const OpLiteralWords 
 // Sample only varying filters with a cached image.
 bool ReadsAsImage(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, uint32_t node, std::span<const uint32_t> unheld) {
     const auto &resolved = layout.Nodes[node];
-    if (!resolved.Declaration || resolved.Outputs.front() == mx::Type::Filename) return false;
+    if (!resolved.Declaration || IsHeld(resolved.Outputs.front())) return false;
     const auto &definition = *DefinitionOf(OpOf(r, plan, node).Node);
     return definition.Filter && NodeSockets(plan, node)[definition.Inputs].Varies && !std::ranges::contains(unheld, node);
 }
@@ -509,7 +521,7 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
         else node.Op = op.Node;
         // Sample at the first input UV node or pass through uniform and `unheld` inputs.
         const auto output_type = resolved.Outputs.empty() ? mx::Type::MultiOutput : resolved.Outputs.front();
-        const bool filter = definition->Filter && resolved.Declaration && output_type != mx::Type::Filename;
+        const bool filter = definition->Filter && resolved.Declaration && !IsHeld(output_type);
         const bool image = ReadsAsImage(r, plan, layout, n, unheld);
         if (image) {
             node = ImageLookup(output_type, uint32_t(graph.Images.size()));

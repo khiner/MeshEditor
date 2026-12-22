@@ -264,6 +264,73 @@
     <output name="out" type="filename" />
   </nodedef>
 
+  <nodedef name="ND_image2depth_filename" node="image2depth" nodegroup="convolution2d" doc="Estimate the depth of the scene in a color image with the Depth Anything 3 Base model: each texel's distance from the viewer as a share of the farthest, and as its second component the model's confidence from 0 to 1. The result is at most 504 texels a side.">
+    <input name="in" type="filename" value="" />
+    <output name="out" type="filename" />
+  </nodedef>
+  <nodedef name="ND_image2normal_filename" node="image2normal" nodegroup="convolution2d" doc="Estimate the surface normal at each texel of a color image with the MoGe-3 model, as a normal map in camera space: x right, y up and z toward the viewer, mapped to 0 to 1. The fourth component is the mask of texels that show a surface. The result is at most 896 texels a side.">
+    <input name="in" type="filename" value="" />
+    <output name="out" type="filename" />
+  </nodedef>
+  <nodedef name="ND_image2points_filename" node="image2points" nodegroup="convolution2d" doc="Estimate the scene point at each texel of a color image with the MoGe-3 model, in metres from the camera: x right, y up and z toward the viewer, so points in front of the camera have negative z. The fourth component is the mask of texels that show a surface. The result is at most 896 texels a side.">
+    <input name="in" type="filename" value="" />
+    <output name="out" type="filename" />
+  </nodedef>
+  <nodedef name="ND_image2metricdepth_filename" node="image2metricdepth" nodegroup="convolution2d" doc="Estimate the depth in metres in front of the camera at each texel of a color image with the MoGe-3 model, or zero where it finds no surface. The result is at most 896 texels a side.">
+    <input name="in" type="filename" value="" />
+    <output name="out" type="filename" />
+  </nodedef>
+
+  <nodedef name="ND_upscale_filename" node="upscale" nodegroup="convolution2d" doc="Enlarge an image scale times along each side with the system's MetalFX spatial upscaler, which sharpens edges. Negative color becomes zero, and a fourth component is interpolated. A side of the result has at most 8192 texels. The node needs no model installed, and faults where the system has no such upscaler.">
+    <input name="in" type="filename" value="" />
+    <input name="scale" type="integer" value="2" uimin="2" uimax="4" />
+    <output name="out" type="filename" />
+  </nodedef>
+
+  <nodedef name="ND_text2image_filename" node="text2image" nodegroup="texture2d" doc="Make a 1024 by 1024 image from a prompt with the FLUX.2 klein 4B model. Each seed makes another image. The result is kept on disk, and the node holds no image until the model ends.">
+    <input name="prompt" type="string" value="" />
+    <input name="seed" type="integer" value="0" />
+    <output name="out" type="filename" />
+  </nodedef>
+
+  <nodedef name="ND_edit_filename" node="edit" nodegroup="texture2d" doc="Change an image as a prompt describes with the FLUX.2 klein model. The image is stretched to 1024 by 1024 texels, the size of the result. The result is kept on disk, and the node holds no image until the model ends.">
+    <input name="in" type="filename" value="" />
+    <input name="prompt" type="string" value="" />
+    <input name="seed" type="integer" value="0" />
+    <output name="out" type="filename" />
+  </nodedef>
+
+  <nodedef name="ND_image2text_string" node="image2text" nodegroup="texture2d" doc="Answer a prompt about an image, by default to describe it in one sentence, with the Gemma 4 E4B model, which reads the image at most 1024 texels a side. The result is kept on disk, and the node holds no text until the model ends.">
+    <input name="in" type="filename" value="" />
+    <input name="prompt" type="string" value="Describe this image in one sentence." />
+    <input name="seed" type="integer" value="0" />
+    <output name="out" type="string" />
+  </nodedef>
+
+  <nodedef name="ND_text2text_string" node="text2text" nodegroup="procedural" doc="Answer a prompt with the Gemma 4 E4B model. The result is kept on disk, and the node holds no text until the model ends.">
+    <input name="prompt" type="string" value="" />
+    <input name="seed" type="integer" value="0" />
+    <output name="out" type="string" />
+  </nodedef>
+
+  <nodedef name="ND_image2mask_filename" node="image2mask" nodegroup="convolution2d" doc="Cut out everything a prompt names, such as `shirt` or `red car`, with the SAM 3 model. The fourth component of the result is the model's confidence from 0 to 1 that the texel shows it, and zero everywhere when it finds nothing. The mask has 288 by 288 texels, scaled to the image. The result is kept on disk, and the node holds no image until the model ends.">
+    <input name="in" type="filename" value="" />
+    <input name="prompt" type="string" value="" />
+    <output name="out" type="filename" />
+  </nodedef>
+
+  <nodedef name="ND_cutout_filename" node="cutout" nodegroup="convolution2d" doc="Cut out the subject with the system's subject mask, which becomes the fourth component: one on a subject, and zero on the background or without a subject.">
+    <input name="in" type="filename" value="" />
+    <output name="out" type="filename" />
+  </nodedef>
+
+  <nodedef name="ND_denoise_filename" node="denoise" nodegroup="convolution2d" doc="Remove the noise of a ray-traced image with Open Image Denoise. The surfaces' albedo and normal images, where given, preserve their detail. A fourth component is unchanged. The node faults where the denoiser is not installed.">
+    <input name="in" type="filename" value="" />
+    <input name="albedo" type="filename" value="" />
+    <input name="normal" type="filename" value="" />
+    <output name="out" type="filename" />
+  </nodedef>
+
   <nodedef name="ND_elementindex_integer" node="elementindex" nodegroup="geometric" doc="The element's position among the live elements of its domain, counting from zero.">
     <output name="out" type="integer" default="0" />
   </nodedef>

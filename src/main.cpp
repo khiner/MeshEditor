@@ -23,6 +23,7 @@
 #include "gizmo/GizmoInteraction.h"
 #include "gltf/GltfScene.h"
 #include "graph/Cook.h"
+#include "graph/ModelResults.h"
 #include "graph/NodeEditor.h"
 #include "image/ImageEncode.h"
 #include "mesh/MeshStore.h"
@@ -901,6 +902,10 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
             if (MenuItem("New Viewport")) action::Emit(action::view::AddViewport{});
             EndMenu();
         }
+        if (graph::ComputingModelResults(r)) {
+            Separator();
+            TextDisabled("Model running");
+        }
         EndMainMenuBar();
     }
 }
@@ -1656,6 +1661,7 @@ struct CaptureDriver {
 
     // Emit capture actions before Project::Frame, after sizing the viewport.
     void EmitFrameActions(state::Registry &r, state::Entity viewport, bool settled, uvec2 extent) {
+        settled = settled && !graph::ComputingModelResults(r);
         if (!ViewFramed && Presenting() && extent != uvec2{}) {
             const bool framed = !r.view<const CameraOptics>().empty() ||
                 FrameScene(r, viewport, float(extent.x) / float(extent.y));
@@ -1672,6 +1678,7 @@ struct CaptureDriver {
 
     bool CaptureFrame(state::Registry &r, state::Entity viewport, bool settled) {
         bool done = false;
+        settled = settled && !graph::ComputingModelResults(r);
         if (ScreenshotMode() && !ScreenshotSaved && settled && !SwitchTowardChoice(r)) {
             ReportScreenshot(r, viewport, ScreenshotPath);
             if (auto name = RenderMode() ? SelectNextVariant(r) : std::nullopt) {
@@ -1975,7 +1982,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
             const bool ui_matches_scene = ui_revision == scene_revision && ui_hash && ui_hash == previous_ui_hash;
             previous_ui_hash = ui_hash;
             // Wait until transient progress indicators disappear before comparing frames.
-            const bool validation_ready = validate && !Session(r).HasStaged() && ui_gesture_settled && !ui_has_pending_solves && !HasPendingModalSolves(r) && !AwaitingPipelines(r) && !ViewportsRefining(r);
+            const bool validation_ready = validate && !Session(r).HasStaged() && ui_gesture_settled && !ui_has_pending_solves && !HasPendingModalSolves(r) && !graph::ComputingModelResults(r) && !AwaitingPipelines(r) && !ViewportsRefining(r);
             const bool present_frame = !validation_ready || ui_matches_scene;
 #else
             constexpr bool present_frame{true};
@@ -2115,7 +2122,7 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
         }
 #ifdef VALIDATE_ACTIONS
         const auto revision = std::pair{Session(r).Revision, RestoreGeneration};
-        if (settled && revision != validated_revision && !Session(r).HasStaged() && !HasPendingModalSolves(r) && !AwaitingPipelines(r) && !ViewportsRefining(r)) {
+        if (settled && revision != validated_revision && !Session(r).HasStaged() && !HasPendingModalSolves(r) && !graph::ComputingModelResults(r) && !AwaitingPipelines(r) && !ViewportsRefining(r)) {
             const ValidationInputs inputs{
                 .WorkingDir = Paths::Project(),
                 .Workspace = CaptureWorkspace(r),

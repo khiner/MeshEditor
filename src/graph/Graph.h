@@ -15,6 +15,8 @@
 #include "project/store/Hash.h"
 #include "render/Image.h"
 
+#include <filesystem>
+
 namespace mx {
 enum class Type : uint8_t;
 } // namespace mx
@@ -289,6 +291,7 @@ constexpr AttributeType StorageOf(DataType type) {
         case DataType::Bsdf:
         case DataType::Vdf:
         case DataType::Edf:
+        case DataType::String:
         case DataType::Reference: break;
     }
     std::unreachable();
@@ -380,7 +383,7 @@ using enum SocketDirection;
 inline constexpr bool Single{false}, Varying{true};
 
 inline constexpr DataTypes Bool{TypeBit(DataType::Bool)}, Int{TypeBit(DataType::Int)}, Float{TypeBit(DataType::Float)}, Vec3{TypeBit(DataType::Vec3)}, Vec4{TypeBit(DataType::Vec4)};
-inline constexpr DataTypes Geometry{TypeBit(DataType::Geometry)}, Instances{TypeBit(DataType::Instances)}, Image{TypeBit(DataType::Image)};
+inline constexpr DataTypes Geometry{TypeBit(DataType::Geometry)}, Instances{TypeBit(DataType::Instances)}, Image{TypeBit(DataType::Image)}, String{TypeBit(DataType::String)};
 inline constexpr DataTypes ImageValues = Float | TypeBit(DataType::Vec2) | Vec3 | Vec4 | TypeBit(DataType::Color3) | TypeBit(DataType::Color4);
 
 constexpr Socket Many(Socket socket) {
@@ -815,6 +818,13 @@ struct GraphNodes {
 struct Subgraph {};
 // A material graph requires exactly one Surface node.
 struct MaterialGraph {};
+// A model node's results: project assets, and the names of failed ones. A name holds the hash of the inputs.
+// Key zero is the node's own result.
+struct HeldResults {
+    std::map<uint32_t, std::filesystem::path> Paths;
+    std::map<uint32_t, std::string> Failed;
+    bool operator==(const HeldResults &) const = default;
+};
 struct SubgraphRef {
     const state::Registry *Registry{};
     state::Entity Entity{state::Null};
@@ -1117,6 +1127,7 @@ enum class NodeFault : uint8_t {
     Mismatch, // Incompatible type or varying output connected to a scalar input
     NeedsMesh,
     NotFound, // Use the default for a missing or mistyped geompropvalue attribute
+    Model, // Model not installed or failed
 };
 
 // A zero hash indicates pending geometry in StoreId until step end.

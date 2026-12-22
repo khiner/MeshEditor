@@ -470,7 +470,7 @@ NodeCopies CopyNodes(state::Registry &r, const state::Registry &from, std::span<
             r.emplace<T>(copy, std::move(copied));
         };
         VisitKind(from.get<const GraphNode>(node).Kind, copy_component);
-        [&]<typename... T>(TypeList<T...>) { (copy_component.template operator()<T>(), ...); }(TypeList<SourceState, CacheLink, AnimationClips, InlineSelection, NodeBypassed, PublishSelection>{});
+        [&]<typename... T>(TypeList<T...>) { (copy_component.template operator()<T>(), ...); }(TypeList<SourceState, CacheLink, AnimationClips, InlineSelection, NodeBypassed, PublishSelection, HeldResults>{});
         if (const auto *op = from.try_get<const Op>(node); op && !op->Shared.empty())
             DetachChoices(r, copy, [&](state::Entity owner) { return std::ranges::any_of(op->Shared, [&](auto &item) { return item.second.FromNode == owner; }); });
     }

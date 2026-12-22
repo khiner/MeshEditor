@@ -15,6 +15,7 @@
 #include "gpu/RayEnvironment.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/MaterialImport.h"
+#include "image/ImageEncode.h"
 #include "materialx/Library.h"
 #include "metal/MetalCpp.h"
 #include "metal/Mipmaps.h"
@@ -465,22 +466,14 @@ void HalveTexture(DecodedTexture &decoded) {
             },
             [&](std::vector<std::byte> &pixels) {
                 const bool srgb = decoded.Format == MTL::PixelFormatRGBA8Unorm_sRGB;
-                static const auto linear = [] {
-                    std::array<float, 256> table{};
-                    for (uint32_t i = 0; i < table.size(); ++i) {
-                        const float v = float(i) / 255.f;
-                        table[i] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
-                    }
-                    return table;
-                }();
+                const auto &linear = SrgbByteLinear();
                 std::vector<std::byte> halved(size_t(width) * height * 4u);
                 for (uint32_t y = 0; y < height; ++y) {
                     for (uint32_t x = 0; x < width; ++x) {
                         for (uint32_t c = 0; c < 4u; ++c) {
                             const bool decode = srgb && c < 3u;
-                            float v = block(x, y, c, [&](size_t i) { return decode ? linear[uint8_t(pixels[i])] : float(uint8_t(pixels[i])) / 255.f; });
-                            if (decode) v = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
-                            halved[(size_t(y) * width + x) * 4u + c] = std::byte(uint8_t(std::lround(std::clamp(v, 0.f, 1.f) * 255.f)));
+                            const float v = block(x, y, c, [&](size_t i) { return decode ? linear[uint8_t(pixels[i])] : float(uint8_t(pixels[i])) / 255.f; });
+                            halved[(size_t(y) * width + x) * 4u + c] = std::byte(ChannelByte(v, decode));
                         }
                     }
                 }

@@ -12,10 +12,12 @@
 #include "armature/ArmatureComponents.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
+#include "graph/ModelResults.h"
 #include "graph/NodeTheme.h"
 #include "graph/NodeView.h"
 #include "graph/OpNodes.h"
 #include "metal/ImGuiTexture.h"
+#include "ml/Models.h"
 #include "render/ObjectGeometry.h"
 #include "selection/SelectionComponents.h"
 #include "timeline/TimelineUi.h"
@@ -69,8 +71,10 @@ constexpr const char *FaultTexts[]{
     "A consumer input does not take the output's type.",
     "This operation requires a polygon mesh. Use Curve to Mesh first.",
     "No attribute of this name and type. The node outputs its default.",
+    "The node's model is not installed, or it failed.",
 };
 static_assert(std::size(FaultTexts) == field::EnumCount<NodeFault>);
+constexpr const char *ComputingText{"The node's model is computing its result."};
 std::string FaultText(const state::Registry &a, state::Entity node, NodeFault fault) {
     if (fault != NodeFault::NotFound) return FaultTexts[uint8_t(fault)];
     const auto &texts = a.get<const Op>(node).Texts;
@@ -78,7 +82,7 @@ std::string FaultText(const state::Registry &a, state::Entity node, NodeFault fa
     return std::format("No attribute \"{}\" of this type. The node outputs its default.", name != texts.end() ? name->second : std::string{});
 }
 
-constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF", "VDF"};
+constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF", "VDF", "String"};
 static_assert(std::size(DataTypeNames) == field::EnumCount<DataType>);
 const char *LabelOf(Socket socket) {
     if (socket.Name) return socket.Name;
@@ -86,7 +90,7 @@ const char *LabelOf(Socket socket) {
     if (socket.Types & NumericTypes) return socket.Varies ? "Attribute" : "Value";
     return DataTypeNames[std::countr_zero(socket.Types)];
 }
-constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket, &C::GeometrySocket, &C::ColorSocket, &C::VectorSocket};
+constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket, &C::GeometrySocket, &C::ColorSocket, &C::VectorSocket, &C::StringSocket};
 static_assert(std::size(TypeColors) == field::EnumCount<DataType>);
 vec4 SocketColor(const C &colors, DataTypes types) { return std::has_single_bit(types) ? colors.*TypeColors[std::countr_zero(types)] : colors.MixedSocket; }
 
@@ -145,6 +149,7 @@ constexpr std::pair<std::string_view, std::string_view> OpTitles[]{
     {"dotproduct", "Dot Product"},
     {"edgeloop", "Edge Loop"},
     {"edgering", "Edge Ring"},
+    {"edit", "Edit Image"},
     {"elementindex", "Element Index"},
     {"exp", "Exponent"},
     {"facingratio", "Facing Ratio"},
@@ -1693,7 +1698,9 @@ const std::vector<AddEntry> &FixedEntries() {
         std::vector<AddEntry> entries;
         const auto add = [&](action::nodes::NodeSpec node, std::string_view title, std::string_view group) { entries.push_back({std::move(node), std::string{title}, std::string{group}, std::format("{} >", group)}); };
         const auto add_ops = [&](const OpGroup &group) {
-            for (const auto op : group.Ops) add(action::nodes::OpNode{std::string{Ops().Ops[op].Node}}, Ops().Ops[op].Title, group.Title);
+            for (const auto op : group.Ops) {
+                if (ml::ModelNodesBuilt || !IsModelOp(Ops().Ops[op].Node)) add(action::nodes::OpNode{std::string{Ops().Ops[op].Node}}, Ops().Ops[op].Title, group.Title);
+            }
         };
         for (uint8_t group = 0u; group < uint8_t(std::size(GroupNames)); ++group) {
             ForEachKind([&]<typename K> {
@@ -1933,14 +1940,16 @@ void RecordHover(const state::Registry &r, const NodesPanel &panel, const NodePa
     if (hit.Type == HitType::Node) {
         const auto *error = view.Authored ? FaultOf(r, page, entity) : nullptr;
         static std::string status;
+        const bool computing = !error && view.Authored == &r && ComputingModelResults(r, entity);
         if (error) status = FaultText(*view.Authored, entity, *error);
+        else if (computing) status = ComputingText;
         const auto *use = view.Authored ? view.Authored->try_get<const SubgraphNode>(entity) : nullptr;
         const auto *builtin_subgraph = use ? std::get_if<BuiltinSubgraphId>(&use->SubgraphId) : nullptr;
         const auto *help = op ? OpDoc(op->Node, declaration) : builtin_subgraph ? BuiltinSubgraphs[size_t(*builtin_subgraph)].Help :
                                                                                   nullptr;
         ui::Hovered = {.Label = view.Authored ? OperationTitle(*view.Authored, entity, kind) : type, .Path = type, .Type = type, .Help = help ? help : view.Authored ? KindHelp[kind] :
                                                                                                                                                                        nullptr,
-                       .Status = error ? status.c_str() : nullptr};
+                       .Status = error || computing ? status.c_str() : nullptr};
     } else if (hit.Type == HitType::Parameters) {
         ui::Hovered = {.Label = "Parameters", .Path = type, .Help = "Hover to show the sockets of the node's value parameters. Drop a wire here to link it to one of them."};
     } else {
@@ -2112,10 +2121,12 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         const bool erring = fault != nullptr;
         const bool is_selected = std::ranges::binary_search(selected, n), active = is_selected && active_node != NoNode && entity == nodes[active_node].Item;
         const auto fault_color = fault && *fault == NodeFault::NotFound ? colors.Warning : colors.Error;
+        const bool computing = !erring && view.Authored == &r && ComputingModelResults(r, entity);
         const auto border = active ? colors.Active : is_selected ? colors.Selected :
             erring                                               ? fault_color :
+            computing                                            ? colors.Warning :
                                                                    colors.Border;
-        draw.AddRect(min, max, U32(border), rounding, erring || active || is_selected ? theme.Sizes.HighlightBorderWidth : theme.Sizes.BorderWidth, ImDrawFlags_StrokeCenter);
+        draw.AddRect(min, max, U32(border), rounding, erring || computing || active || is_selected ? theme.Sizes.HighlightBorderWidth : theme.Sizes.BorderWidth, ImDrawFlags_StrokeCenter);
         if (erring && (active || is_selected)) draw.AddRect(min + ImVec2{3.f, 3.f}, max - ImVec2{3.f, 3.f}, U32(fault_color), rounding, 1.f);
         if (expanded) {
             const auto tray = TrayRect(graph, n);
@@ -2584,6 +2595,7 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
         const auto hovered = [&](const char *status) {
             if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = image ? "Image" : TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str(), .Status = status};
         };
+        if (socket.Types == TypeBit(DataType::String) && !IsLinked(view, node, s)) continue;
         PushID(s);
         if (IsLinked(view, node, s)) {
             TextDisabled("%s", label);
@@ -2652,10 +2664,11 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
     }
     for (uint16_t t = 0; t < definition.Texts.size(); ++t) {
         const auto [name, type] = definition.Texts[t];
+        if (const auto socket = InputSocket(definition, name); socket && IsLinked(view, node, *socket)) continue;
         const auto &port = *DeclaredPort(op.Node, declaration, name, true);
         const auto *label = entry.TextLabels[t].c_str();
         PushID(int(definition.Inputs + t));
-        const auto source = ChoiceSource(op, entity, name, definition.Inputs + t);
+        const auto source = ChoiceSource(op, entity, name, *ChoiceSocket(definition, name));
         const auto target = InputTarget(source.FromSocket, type);
         auto *held = TextInputOf(r, op, name);
         if (!held && name != "sourceColorSpace") held = std::get_if<std::string>(&port.Default);
@@ -2759,14 +2772,22 @@ void DrawSubgraphNode(state::Registry &r, NodesPanel &panel, const NodePage &pag
     }
 }
 
-void DrawFault(const state::Registry &r, const state::Registry &a, const NodePage &page, state::Entity node) {
+void DrawFault(const state::Registry &r, const state::Registry &a, const NodePage &page, state::Entity node, bool interactive) {
     const auto *error = FaultOf(r, page, node);
-    if (!error) return;
+    if (!error) {
+        if (&a == &r && ComputingModelResults(r, node)) TextDisabled("%s", ComputingText);
+        return;
+    }
     const auto &colors = r.get<const NodeTheme>(state::Document).Colors;
     const auto color = *error == NodeFault::NotFound ? colors.Warning : colors.Error;
     PushStyleColor(ImGuiCol_Text, {color.x, color.y, color.z, color.w});
     TextWrapped("%s", FaultText(a, node, *error).c_str());
     PopStyleColor();
+    const auto *held = &a == &r ? r.try_get<const HeldResults>(node) : nullptr;
+    if (*error == NodeFault::Model && held && !held->Failed.empty()) {
+        if (Button("Retry") && interactive) action::Emit(action::nodes::RetryModelResults{node});
+        ui::Describe("Retry", "Run the node's model again for the result that failed.");
+    }
 }
 // Reserve scrollbar width even when hidden to prevent alternating frames from toggling it.
 float ScrolledContentWidth() { return GetContentRegionAvail().x - (GetCurrentWindowRead()->ScrollbarY ? 0.f : GetStyle().ScrollbarSize); }
@@ -2882,6 +2903,10 @@ void DrawCache(state::Registry &r, NodesPanel &panel, state::Entity active, stat
         }
         EndPopup();
     }
+}
+void DrawNodeText(const std::string &text, const char *status) {
+    SeparatorText("Text");
+    TextWrapped("%s", text.empty() ? status : text.c_str());
 }
 void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page, uint32_t node, bool interactive) {
     const auto &view = page.View;
@@ -3001,7 +3026,14 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     });
     if (kind == KindOf<Op>) DrawOp(a, panel, view, node, interactive && editable);
     if (editable && kind == KindOf<Bake>) DrawNodeImage(r, panel, page, active, "The image appears once the geometry and value bake.");
-    if (editable && kind == KindOf<Op> && DefinitionOf(r.get<const Op>(active).Node)->Filter && page.Mesh != state::Null) DrawNodeImage(r, panel, page, active, "The image appears once the node blurs an image, or a field that varies, by a size above zero.");
+    const auto *op = editable && kind == KindOf<Op> && page.Mesh != state::Null ? &r.get<const Op>(active) : nullptr;
+    if (const auto *filter = op ? DefinitionOf(op->Node) : nullptr; filter && filter->Filter) {
+        if (filter->Sockets[filter->Inputs].Types == TypeBit(DataType::String)) {
+            auto path = page.Path;
+            path.push_back(active);
+            DrawNodeText(OccurrenceTextOf(r, page.Mesh, path).value_or(""), "The text appears once the node has a prompt, and its model ends.");
+        } else DrawNodeImage(r, panel, page, active, op->Node == "blur" ? "The image appears once the node blurs an image, or a field that varies, by a size above zero." : TakesModelResult(op->Node) ? "The image appears once the node has a prompt and its model has made the image." : "The image appears once the node reads an image.");
+    }
     if (editable && r.all_of<MaterialGraph>(page.Root) && (kind == KindOf<Surface> || kind == KindOf<Op>)) {
         auto path = page.Path;
         if (kind == KindOf<Op>) path.push_back(active);
@@ -3010,7 +3042,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     }
     DrawInlineSelection(r, page, node, interactive);
     EndDisabled();
-    DrawFault(r, a, page, active);
+    DrawFault(r, a, page, active, interactive);
     PopID();
 }
 // Recover the innermost valid page after path changes, defaulting to the root.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal/Extent2D.h"
 #include "metal/MetalContext.h"
 
 #include <Metal/MTLSampler.hpp>
@@ -15,12 +16,6 @@ inline constexpr auto Float = MTL::PixelFormatR32Float;
 inline constexpr auto Float2 = MTL::PixelFormatRG32Float;
 inline constexpr auto Uint = MTL::PixelFormatR32Uint;
 } // namespace Format
-
-struct Extent2D {
-    uint32_t Width, Height;
-    bool operator==(const Extent2D &) const = default;
-    constexpr Extent2D Blocks(uint32_t size) const { return {(Width + size - 1u) / size, (Height + size - 1u) / size}; }
-};
 
 // A texture resident on the queue for its lifetime.
 struct Texture {

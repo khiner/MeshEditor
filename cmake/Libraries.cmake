@@ -8,6 +8,7 @@ target_compile_definitions(mesheditor_headers INTERFACE
     $<$<CONFIG:Debug>:DEBUG_BUILD>
     $<$<CONFIG:Release>:RELEASE_BUILD>
     $<$<BOOL:${MESHEDITOR_SURFACE_AUDIO}>:SURFACE_AUDIO>
+    $<$<BOOL:${MESHEDITOR_ML}>:ML_MODELS>
     $<$<BOOL:${MESHEDITOR_PROFILE}>:PROFILE_BUILD>)
 
 add_library(mesheditor_serialization INTERFACE)
@@ -271,6 +272,7 @@ mesheditor_library(MeshEditorEditor
     src/graph/BuiltinSubgraphs.cpp
     src/graph/MaterialGraphs.cpp
     src/graph/MaterialImport.cpp
+    src/graph/ModelResults.cpp
     src/graph/ItemGraph.cpp
     src/graph/OpNodes.cpp
     src/graph/SceneReferences.cpp
@@ -331,6 +333,23 @@ else()
     target_sources(MeshEditorUi PRIVATE src/audio/SurfaceUiAbsent.cpp)
 endif()
 
+mesheditor_library(MeshEditorModels src/ml/Folders.cpp)
+if(MESHEDITOR_ML)
+    find_package(MLX CONFIG REQUIRED)
+    foreach(library llama mtmd)
+        find_library(${library}_LIBRARY ${library} REQUIRED)
+        target_link_libraries(MeshEditorModels PRIVATE ${${library}_LIBRARY})
+    endforeach()
+    find_path(LLAMA_INCLUDE_DIR llama.h REQUIRED)
+    target_sources(MeshEditorModels PRIVATE src/ml/Compiled.cpp src/ml/Denoise.cpp src/ml/Language.cpp src/ml/Mask.cpp src/ml/Models.cpp src/ml/Subject.mm)
+    target_sources(MeshEditorMetal PRIVATE src/metal/Upscale.cpp)
+    target_link_libraries(MeshEditorMetal PRIVATE "-framework MetalFX")
+    # MLX's compile needs RTTI for the function it receives, which this file creates.
+    set_source_files_properties(src/ml/Compiled.cpp PROPERTIES COMPILE_OPTIONS -frtti)
+    target_include_directories(MeshEditorModels SYSTEM PRIVATE ${MLX_INCLUDE_DIRS} ${LLAMA_INCLUDE_DIR})
+    target_link_libraries(MeshEditorModels PRIVATE mlx simdjson::simdjson "-framework Accelerate" "-framework Vision" "-framework CoreImage" "-framework CoreVideo" "-framework Foundation")
+endif()
+
 target_include_directories(MeshEditorMetal SYSTEM PUBLIC lib/metal-cpp)
 target_link_libraries(MeshEditorMetal PUBLIC MeshEditorProjectStore mesheditor_support mesheditor_imgui PRIVATE "-framework Metal" "-framework Foundation" "-framework QuartzCore")
 target_link_libraries(MeshEditorMesh PUBLIC MeshEditorMetal PRIVATE meshoptimizer mesheditor_serialization)
@@ -343,12 +362,12 @@ target_link_libraries(MeshEditorAudio PUBLIC MeshEditorScene PRIVATE mesheditor_
 target_link_libraries(MeshEditorAssets PUBLIC MeshEditorRender PRIVATE "-framework Accelerate" meshoptimizer MeshEditorAudio fastgltf::fastgltf simdjson::simdjson tinyobjloader tinyply mesheditor_image_codecs)
 target_include_directories(MeshEditorAssets SYSTEM PRIVATE lib/tinyobjloader lib/tinyply/source)
 target_include_directories(MeshEditorEditor SYSTEM PUBLIC lib/readerwriterqueue)
-target_link_libraries(MeshEditorEditor PUBLIC MeshEditorProjectStore mesheditor_serialization MeshEditorAssets MeshEditorPhysics MeshEditorAudio MeshEditorOps MeshEditorUsd)
+target_link_libraries(MeshEditorEditor PUBLIC MeshEditorProjectStore mesheditor_serialization MeshEditorAssets MeshEditorPhysics MeshEditorAudio MeshEditorOps MeshEditorUsd PRIVATE MeshEditorModels)
 target_link_libraries(MeshEditorEditor PRIVATE "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox")
 target_link_libraries(MeshEditorPlatform PUBLIC MeshEditorMetal PRIVATE "-framework AppKit" "-framework UniformTypeIdentifiers" "-framework GameController")
 target_link_libraries(MeshEditorUi PUBLIC MeshEditorEditor MeshEditorPlatform mesheditor_implot PRIVATE lunasvg)
 target_include_directories(MeshEditorUi SYSTEM PUBLIC lib/imspinner)
 # Limit recompilation of the full action variant in action/Action.h to these files.
 set_source_files_properties(src/project/ProjectActions.cpp src/project/HistoryUi.cpp PROPERTIES COMPILE_DEFINITIONS MESHEDITOR_FULL_ACTION)
-set_source_files_properties(src/FileDialog.mm src/MacPlatform.mm src/VideoRecorder.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+set_source_files_properties(src/FileDialog.mm src/MacPlatform.mm src/VideoRecorder.mm src/ml/Subject.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 set_property(SOURCE src/project/Sessions.cpp APPEND PROPERTY COMPILE_DEFINITIONS RESTORE_SESSION_RETAIN=${RESTORE_SESSION_RETAIN})

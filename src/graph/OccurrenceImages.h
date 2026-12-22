@@ -10,9 +10,11 @@ struct ImageViews {
     mtl::MipChain Levels;
 };
 // Programs use Sampled and drawing views share texture ownership.
+// A text filter sets Text and leaves Views empty.
 struct OccurrenceImage {
     std::shared_ptr<ImageViews> Views;
     uint32_t Components{};
+    std::optional<std::string> Text;
 };
 // Cache Bake and filter images by mesh and occurrence at the cook frame until the next epoch.
 // Missing views indicate a completed evaluation without an image.

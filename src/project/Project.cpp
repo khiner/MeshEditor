@@ -9,6 +9,7 @@
 #include "gizmo/GizmoInteraction.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
+#include "graph/ModelResults.h"
 #include "mesh/MeshStores.h"
 #include "project/Assets.h"
 #include "render/GpuBufferOps.h"
@@ -94,6 +95,7 @@ void Project::TrackStores() {
             WaitForRender(R);
             if (!Returning) {
                 CancelModalSolves(R);
+                DropRequests(R.Resources.get<graph::ModelResults>());
                 DiscardPostedSteps();
                 if (!GestureBase) ClearInteraction();
             }
@@ -168,6 +170,7 @@ bool Project::Open(const std::filesystem::path &dir, const std::filesystem::path
     RestoredWorkspace = saved ? std::move(saved->Workspace) : std::vector<std::byte>{};
     ResizeRecorded(0);
     DiscardPostedSteps();
+    RequestMissingResults(true);
     ++Revision;
     return true;
 }

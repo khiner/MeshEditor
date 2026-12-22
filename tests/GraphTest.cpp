@@ -6,8 +6,10 @@
 #include "audio/ModalModes.h"
 #include "editor/AudioIntegration.h"
 #include "editor/AudioJobs.h"
+#include "graph/ModelResults.h"
 #include "graph/OccurrenceImages.h"
 #include "mesh/Unsubdivide.h"
+#include "ml/Models.h"
 #include "physics/PhysicsSystem.h"
 #include "project/HistoryUi.h"
 #include "render/MaterialComponents.h"
@@ -270,6 +272,7 @@ void GraphFixture::CheckFreshCooks() {
         const auto fresh = OccurrenceImageOf(R, key.first, key.second);
         expect(fresh.has_value() == (image.Views != nullptr)) << "mesh" << state::Index(key.first) << "keeps a stale image";
         if (fresh && image.Views) expect(Texels(*image.Views->Texture) == Texels(fresh->Image)) << "mesh" << state::Index(key.first) << "keeps a stale image";
+        expect(OccurrenceTextOf(R, key.first, key.second) == image.Text) << "mesh" << state::Index(key.first) << "keeps a stale text";
     }
     images.Images = std::move(kept);
     // Refresh layout after restore unless rendering already did so for image comparison.
@@ -2447,6 +2450,15 @@ void RenderTimedBlur(GraphFixture &f, auto &&begin) {
     r.Resources.get<FrameState>().Capturing = false;
     expect(r.get<const Viewport>(viewport).RecordedPhase == RenderPhase::BlurAccumulate);
 }
+void MotionBlurKeepsRequest(GraphFixture &f) {
+    std::filesystem::path posted;
+    const auto result = f.P->History.Dir / "stored.txt";
+    expect(File::WriteAtomic(result, std::as_bytes(std::span{"result"})).has_value());
+    RenderTimedBlur(f, [&] { f.R.Resources.get<ModelResults>().Requests.push_back({result, {}, FirstViewport(f.R), [](const state::Registry &) { return true; }, [&](std::filesystem::path asset) { posted = std::move(asset); }}); });
+    expect(posted.empty());
+    f.P->Frame();
+    expect(posted.filename() == result.filename());
+}
 void MotionBlurKeepsSolve(GraphFixture &f) {
     auto &r = f.R;
     const auto cube = f.AddCube();
@@ -3014,11 +3026,105 @@ void CheckImage(GraphFixture &f, const ImageRow &row) {
     }
 }
 
+#ifdef ML_MODELS
+// Smoke tests: model outputs are not checked, and a model that is not installed fails its line.
+
+// Read the installed models folder before the tests hide it.
+const std::string InstalledModels{ml::ModelsFolder().string()};
+
+// Run frames until done, or until no model has run for three seconds.
+bool Await(GraphFixture &f, auto &&done) {
+    for (uint32_t idle = 0u; idle < 300u && !done(); ++idle) {
+        if (ComputingModelResults(f.R)) idle = 0u;
+        const auto before = f.P->History.Present;
+        f.P->Frame();
+        if (f.P->History.Present != before) f.Audit();
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return done();
+}
+
+void ModelNodes(GraphFixture &f) {
+    auto &r = f.R;
+    f.Do(action::io::LoadGltf{BoxTextured});
+    const ImageRead texture{SortedEntities(r.view<const Image>()).front(), true};
+    const auto mesh = f.AddSourced(UvSquare(8)).first;
+    const auto holds = [&](state::Entity node) { return OccurrenceImageOf(r, mesh, std::array{node}).has_value() || OccurrenceTextOf(r, mesh, std::array{node}).has_value(); };
+    for (const auto &[op, prompt] : std::to_array<std::pair<std::string_view, std::string_view>>({{"image2depth", ""}, {"image2normal", ""}, {"image2points", ""}, {"image2metricdepth", ""}, {"denoise", ""}, {"cutout", ""}, {"upscale", ""}, {"text2image", "A red apple on a white table"}, {"edit", "Make it blue."}, {"image2mask", "person"}, {"text2text", "Name one fruit, in one word."}, {"image2text", ""}})) {
+        const auto node = f.Append(mesh, op, prompt.empty() ? std::vector<NodeUpdate>{} : std::vector{Text("prompt", std::string{prompt})});
+        if (!op.starts_with("text")) f.Do(OpInputOf(node, "in", texture));
+        expect(Await(f, [&] { return holds(node) || f.Fault(node); }) && !f.Fault(node)) << op;
+    }
+}
+
+// Stored results stand in for the models, whose installed files are empty.
+void RestoredRequests(GraphFixture &f) {
+    static const TestDir files{"mesheditor-restored-requests"};
+    auto &r = f.R;
+    const auto write = [](const std::filesystem::path &path) {
+        std::filesystem::create_directories(path.parent_path());
+        expect(File::WriteAtomic(path, std::as_bytes(std::span{"result"})).has_value());
+    };
+    for (const auto *name : {"text2image.mlx", "text2image.prompt", "text2image.vocab.gguf"}) write(files.Path / name);
+    setenv("MESHML_NODES", files.Path.c_str(), 1);
+    const auto holds = [&](state::Entity node, const std::filesystem::path &result) {
+        const auto *held = r.try_get<const HeldResults>(node);
+        return held && std::ranges::contains(held->Paths | std::views::values, result.filename(), &std::filesystem::path::filename);
+    };
+    auto &results = r.Resources.get<ModelResults>();
+    const auto picture = f.AddSourced(UvSquare(1)).first;
+    // A result or failure posted for a node that the next step deletes adds no step and no error, and a new node takes it.
+    const auto image = ModelResultName("text2image", "0\nkept", ".png");
+    for (const auto &[result, add] : std::to_array<std::pair<std::filesystem::path, std::function<state::Entity()>>>({
+             {image, [&] {
+                  const auto node = f.Append(picture, "text2image", {Text("prompt", "kept")});
+                  // No display reads the image, so evaluate it as the Nodes page does.
+                  OccurrenceImageOf(r, picture, std::array{node});
+                  return node;
+              }},
+         })) {
+        for (const bool fails : {false, true}) {
+            if (fails) {
+                std::filesystem::remove(result);
+                results.Failed.push_back(result);
+            } else write(result);
+            const auto node = add();
+            if (!results.Requests.empty()) f.P->Frame();
+            expect(results.Requests.empty() && !r.all_of<HeldResults>(node)) << result.filename().string();
+            const auto steps = f.P->History.Nodes.size();
+            action::Emit(DeleteNodes{GraphOf(r, node), {node}});
+            for (uint32_t frame = 0u; frame < 3u; ++frame) f.P->Frame();
+            f.Audit();
+            expect(!r.valid(node) && f.P->History.Nodes.size() == steps + 1u) << result.filename().string();
+            const auto again = add();
+            expect(Await(f, [&] { return r.all_of<HeldResults>(again); }) && holds(again, result) != fails && results.Jobs.empty()) << result.filename().string();
+            f.Do(DeleteNodes{GraphOf(r, again), {again}});
+        }
+        results.Failed.clear();
+    }
+}
+#endif
+
 } // namespace
 
 void TestGraphs() {
     GraphFixture f;
     Fixture other;
+#ifdef ML_MODELS
+    // Define the model tests first so that sharded processes start the longest tests immediately.
+    const auto smoke = [&f](const char *name, void (&script)(GraphFixture &)) {
+        boost::ut::test(name) = [&f, name, &script] {
+            const TestDir dir{std::format("/tmp/mesheditor-scratch/{}", name).c_str()}, results{std::format("mesheditor-results-{}", name).c_str()};
+            setenv("MESHML_RESULTS", results.Path.c_str(), 1);
+            setenv("MESHML_NODES", InstalledModels.c_str(), 1);
+            f.Begin(dir.Path);
+            script(f);
+            HideModels();
+        };
+    };
+    smoke("ModelNodes", ModelNodes);
+    smoke("RestoredRequests", RestoredRequests);
+#endif
     OperatorKinds(f, other);
     for (const auto &row : DataGraphs) {
         Survives(f, other, row.Name, [&row](GraphFixture &f) {
@@ -3047,6 +3153,7 @@ void TestGraphs() {
     for (const auto &row : TimedGraphs) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { Timed(f, row); });
     Scenario(f, other, "TimeCollider", [](GraphFixture &f) { TimeCollider(f, TimeMoves); });
     Scenario(f, other, "UntimedCollider", [](GraphFixture &f) { TimeCollider(f, DoubledPositions); });
+    Scenario(f, other, "MotionBlurKeepsRequest", MotionBlurKeepsRequest);
     Scenario(f, other, "MotionBlurKeepsSolve", MotionBlurKeepsSolve);
     for (const auto &row : BuiltGraphs) Survives(f, other, row.Name, row.Build);
     TestOperators(f, other);

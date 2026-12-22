@@ -23,6 +23,7 @@
 #include "editor/AudioIntegration.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
+#include "graph/ModelResults.h"
 #include "mesh/MeshChanges.h"
 #include "mesh/Primitives.h"
 #include "numeric/Angles.h"
@@ -611,6 +612,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     SettleGeometryGraphs(r, pass);
     graph::SettleMaterialGraphs(r);
     if (owns_shading) state::ForEachMarked(r.view<const Material>(), render_changes.Materials, [&](state::Entity material) { graph::UpdateSurfaceModes(r, material); });
+    // Poll after the cooks, which register their nodes' model requests.
+    graph::PollModelResults(r, pass);
     if (pass != EventPass::Restore) CollectUnplacedSubgraphs(r);
     PublishSubgraphInstances(r, pass == EventPass::Restore);
     ProcessObjectRemovals(r);

@@ -297,13 +297,6 @@ std::array<float, 4> AttributeFloats(const MeshStore &meshes, uint32_t attribute
     });
 }
 
-uint8_t ChannelByte(float value, bool srgb) {
-    const float v = std::clamp(value, 0.f, 1.f);
-    const float encoded = !srgb ? v : v <= 0.0031308f ? 12.92f * v :
-                                                        1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
-    return uint8_t(std::lround(encoded * 255.f));
-}
-
 enum class BakedMap { Unit,
                       Uniform,
                       Bounded,
@@ -1158,7 +1151,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                             const float value = byte / 255.f;
                             rgba[(size_t(y) * width + x) * 4u + c] = turns[c] != 1.f ? ChannelByte(.5f + (value - .5f) * turns[c], false) :
                                 from_srgb == to_srgb                                 ? byte :
-                                                                                       ChannelByte(from_srgb ? (value <= .04045f ? value / 12.92f : std::pow((value + .055f) / 1.055f, 2.4f)) : value, to_srgb);
+                                                                                       ChannelByte(from_srgb ? SrgbToLinear(value) : value, to_srgb);
                         }
                     }
                 }

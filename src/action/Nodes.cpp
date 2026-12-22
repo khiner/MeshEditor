@@ -4,6 +4,7 @@
 #include "action/Errors.h"
 #include "graph/Cook.h"
 #include "graph/GeometryCache.h"
+#include "graph/ModelResults.h"
 #include "graph/NodeView.h"
 #include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
@@ -759,6 +760,30 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto surface = CreateNode(r, KindOf<Surface>);
                 AddToGraph(r, a.Material, {surface, KindOf<Surface>}, std::vector<SocketLink>(InputCount[KindOf<Surface>]));
                 Select(r, a.Material, std::array{surface}, surface);
+            },
+            [&](const ApplyModelResult &a) {
+                const auto *node = r.valid(a.Node) ? r.try_get<const GraphNode>(a.Node) : nullptr;
+                if (a.Inner != 0u && (!node || node->Kind != KindOf<SubgraphNode>)) return Fail(r, "The node uses no subgraph whose node stores a model result");
+                if (a.Inner == 0u && (!node || !TakesModelResult(r, a.Node))) return Fail(r, "The node does not store a model result");
+                auto held = r.get_or_emplace<HeldResults>(a.Node);
+                held.Failed.erase(a.Inner);
+                held.Paths.insert_or_assign(a.Inner, a.Path);
+                r.replace<HeldResults>(a.Node, std::move(held));
+                InvalidateNode(r, a.Node);
+            },
+            [&](const FailModelResult &a) {
+                if (!r.valid(a.Node) || !r.all_of<GraphNode>(a.Node)) return Fail(r, "The node is not a graph node");
+                r.get_or_emplace<HeldResults>(a.Node);
+                r.patch<HeldResults>(a.Node, [&](HeldResults &held) { held.Failed.insert_or_assign(a.Inner, a.Result); });
+                InvalidateNode(r, a.Node);
+            },
+            [&](const RetryModelResults &a) {
+                const auto *held = r.valid(a.Node) ? r.try_get<const HeldResults>(a.Node) : nullptr;
+                if (!held || held->Failed.empty()) return Fail(r, "The node holds no failed result");
+                std::erase_if(r.Resources.get<ModelResults>().Failed, [&](const auto &failed) { return std::ranges::contains(held->Failed | std::views::values, failed.filename().string()); });
+                if (held->Paths.empty()) r.remove<HeldResults>(a.Node);
+                else r.emplace_or_replace<HeldResults>(a.Node, HeldResults{.Paths = held->Paths});
+                InvalidateNode(r, a.Node);
             },
             [&](const auto &a) { Apply(r, a); },
         },

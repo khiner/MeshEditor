@@ -115,7 +115,7 @@ struct NodesPanel : Panel {
     std::vector<graph::SceneReference> Users;
     uint64_t UsesRevision{UINT64_MAX};
     std::shared_ptr<graph::UseCounts> Uses; // Subgraph nodes per referenced subgraph
-    std::array<char, 64> NameEdit{};
+    std::array<char, 512> NameEdit{};
     uint32_t NameEditId{}; // Active name field ID or zero
     // Retain textures through the last ImGui frame that drew them in Properties.
     struct ShownImage {

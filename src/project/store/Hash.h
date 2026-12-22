@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <span>
+#include <string>
 
 // Non-cryptographic hashes for corruption detection and content deduplication.
 namespace store {
@@ -10,6 +12,7 @@ struct Hash128 {
     uint64_t A{}, B{};
     bool operator==(const Hash128 &) const = default;
 };
+inline std::string Hex(const Hash128 &h) { return std::format("{:016x}{:016x}", h.A, h.B); }
 
 struct Stamp {
     Hash128 H{};

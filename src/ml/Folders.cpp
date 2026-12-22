@@ -1,0 +1,41 @@
+#include "ml/Models.h"
+
+#include <cstdlib>
+
+namespace ml {
+namespace fs = std::filesystem;
+
+namespace {
+fs::path FolderOf(const char *variable, const char *name) {
+    if (const char *folder = std::getenv(variable)) return folder;
+    const char *home = std::getenv("HOME");
+    return fs::path{home ? home : ""} / ".meshml" / name;
+}
+
+// The extensions of the files and folders a model needs. A model not listed needs `.mlx`.
+constexpr struct {
+    std::string_view Node;
+    std::initializer_list<std::string_view> Extensions;
+} Needed[]{
+    {"image-edit", {".mlx", ".prompt", ".vocab.gguf"}},
+    {"image2mask", {".mlx", ".vocab"}},
+    {"image2text", {".gguf", ".prompt"}},
+    {"text2image", {".mlx", ".prompt", ".vocab.gguf"}},
+    {"text2text", {".gguf", ".prompt"}},
+};
+} // namespace
+
+// /var/empty is always empty, so a build without the model nodes finds no model installed.
+fs::path ModelsFolder() { return ModelNodesBuilt ? FolderOf("MESHML_NODES", "nodes") : fs::path{"/var/empty/nodes"}; }
+fs::path ResultsFolder() { return FolderOf("MESHML_RESULTS", "results"); }
+
+fs::path FileOf(std::string_view node, std::string_view extension) { return ModelsFolder() / (std::string{node} + std::string{extension}); }
+bool Installed(std::string_view node) {
+    std::error_code failed;
+    const auto exists = [&](std::string_view extension) { return fs::exists(FileOf(node, extension), failed); };
+    for (const auto &[listed, extensions] : Needed) {
+        if (listed == node) return std::ranges::all_of(extensions, exists);
+    }
+    return exists(".mlx");
+}
+} // namespace ml
