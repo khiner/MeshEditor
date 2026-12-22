@@ -683,10 +683,16 @@ std::optional<PatternAlpha> DirectRead(const ops::Graph &graph, std::span<const 
         const auto *literal = std::get_if<ops::Literal>(SourceOf(*image, port));
         return literal ? std::get<std::string>(literal->Value) : std::string_view{};
     };
+    // TiledAlpha supplies the fallback for missing tiles. Filter inside each tile like the material shader.
+    // Preserve the authored address modes for USD preview export.
+    const auto address = [&](std::string_view port) {
+        const auto mode = text(port);
+        return !preview && mode == "constant" ? "clamp" : mode;
+    };
     read.Set = set ? set->Offset : InvalidOffset;
     read.Fallback = fallback ? fallback->Offset : InvalidOffset;
     read.Image = slot->Slot;
-    read.Sampling = PackSampling(ops::ImageSampling(text("uaddressmode"), text("vaddressmode"), text("filtertype"), images[slot->Slot].Read.Srgb));
+    read.Sampling = PackSampling(ops::ImageSampling(address("uaddressmode"), address("vaddressmode"), text("filtertype"), images[slot->Slot].Read.Srgb));
     return read;
 }
 
