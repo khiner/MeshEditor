@@ -13,6 +13,5 @@ struct VideoRecording {
     MonitorLimiter Limiter{}; // Recording envelope independent of the device envelope
     // Render audio on this thread per captured frame when no device produces audio.
     uint32_t OfflineRate{0};
-    double OfflineCarry{0}; // Carry fractional audio frames to keep audio synchronized at nonintegral frames per video frame.
-    int Fps{0};
+    double Fps{0};
 };

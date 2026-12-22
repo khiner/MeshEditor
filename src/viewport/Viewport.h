@@ -114,7 +114,7 @@ bool RayTracingActive(const Viewport &);
 // A look-through camera records only the framed region inside the dimmed overlay.
 // Resizing or changing look-through state after capture begins stops recording.
 // `with_audio` also records the master output into the video.
-void StartRecording(state::Registry &, state::Entity viewport, const std::filesystem::path &, int fps, bool with_audio = false);
+void StartRecording(state::Registry &, state::Entity viewport, const std::filesystem::path &, double fps, bool with_audio = false);
 // Call after WaitForRender() so the source image is coherent.
 void CaptureRecordFrame(state::Registry &, state::Entity viewport);
 inline bool IsRecording(const Viewport &viewport) {

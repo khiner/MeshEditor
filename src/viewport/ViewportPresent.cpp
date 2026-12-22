@@ -14,6 +14,7 @@
 #include "viewport/ViewportIcons.h"
 #include "viewport/ViewportUi.h"
 
+#include <cmath>
 #include <print>
 
 namespace {
@@ -63,7 +64,7 @@ void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
 }
 
 // Recording state changes outside Apply and is excluded from replay.
-void StartRecording(state::Registry &r, state::Entity viewport, const std::filesystem::path &path, int fps, bool with_audio) {
+void StartRecording(state::Registry &r, state::Entity viewport, const std::filesystem::path &path, double fps, bool with_audio) {
     auto &live = r.edit<Viewport>(viewport);
     live.Recording.reset();
     EndAudioCapture(r);
@@ -109,10 +110,10 @@ void CaptureRecordFrame(state::Registry &r, state::Entity viewport) {
     // A no-op when recording without audio.
     rec->Drained.clear();
     if (rec->OfflineRate > 0) {
-        const double owed = double(rec->OfflineRate) / double(rec->Fps) + rec->OfflineCarry;
-        const auto whole = uint32_t(owed);
-        rec->OfflineCarry = owed - double(whole);
-        RenderAudioOffline(r, rec->Drained, whole);
+        // Round the boundaries of each frame so fractional samples never accumulate.
+        const auto sample = [&](uint64_t frame) { return std::llround(double(frame) * rec->OfflineRate / rec->Fps); };
+        const auto frame = rec->Recorder->CapturedFrameCount();
+        RenderAudioOffline(r, rec->Drained, uint32_t(sample(frame + 1) - sample(frame)));
     } else {
         DrainAudioCapture(r, rec->Drained);
     }

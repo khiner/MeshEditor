@@ -14,6 +14,7 @@
 #include <cmath>
 #include <deque>
 #include <fstream>
+#include <numeric>
 #include <print>
 #include <thread>
 
@@ -24,6 +25,18 @@ bool RecordingFailed{false};
 template<typename... Args> void Fail(std::format_string<Args...> format, Args &&...args) {
     RecordingFailed = true;
     std::println(stderr, "VideoRecorder failed: {}", std::format(format, std::forward<Args>(args)...));
+}
+
+// Keep the default MP4 clock when it represents whole frames.
+// Decimal and broadcast rates can use 1000 or 1001 ticks per frame.
+CMTimeScale VideoTimeScale(double fps) {
+    if (std::fmod(600.0, fps) == 0) return 600;
+    for (const int ticks : {1000, 1001}) {
+        const double scale = std::round(fps * ticks);
+        if (scale > 0 && scale <= INT32_MAX && std::abs(scale / ticks - fps) < 1e-9) return CMTimeScale(scale);
+    }
+    // For other rates, round each absolute frame boundary to the nearest microsecond.
+    return 1'000'000;
 }
 
 uint64_t BigEndian(const uint8_t *bytes, uint32_t count) {
@@ -96,7 +109,8 @@ struct VideoRecorder::Encoder {
     AVAssetWriterInput *VideoInput{}, *AudioInput{};
     CMAudioFormatDescriptionRef AudioFormat{};
     std::filesystem::path Path;
-    int Fps{};
+    double Fps{};
+    CMTimeScale TimeScale{};
     uint32_t SampleRate{};
     uint64_t AudioFrames{};
     std::mutex Lock;
@@ -113,6 +127,10 @@ struct VideoRecorder::Encoder {
             for (auto *sample : *queue) CFRelease(sample);
         }
         if (AudioFormat) CFRelease(AudioFormat);
+    }
+
+    CMTime Timestamp(uint64_t frame) const {
+        return CMTimeMake(std::llround(double(frame) * TimeScale / Fps), TimeScale);
     }
 
     std::string Open(mtl::Extent2D extent, float pixel_aspect) {
@@ -169,6 +187,10 @@ struct VideoRecorder::Encoder {
         File = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&error];
         if (!File) return error.localizedDescription.UTF8String;
         VideoInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:nil sourceFormatHint:video];
+        // Keep the movie's edit list from rounding either track to the other track's clock.
+        const auto scale = SampleRate ? std::lcm(int64_t{TimeScale}, SampleRate) : TimeScale;
+        if (scale <= INT32_MAX) File.movieTimeScale = CMTimeScale(scale);
+        VideoInput.mediaTimeScale = TimeScale;
         VideoInput.expectsMediaDataInRealTime = NO;
         [File addInput:VideoInput];
         if (SampleRate) {
@@ -244,7 +266,7 @@ struct VideoRecorder::Encoder {
 
 VideoRecorder::VideoRecorder(
     const mtl::Context &ctx, const mtl::ComputePipeline &yuv,
-    const std::filesystem::path &output_path, uint32_t x, uint32_t y, mtl::Extent2D extent, int fps,
+    const std::filesystem::path &output_path, uint32_t x, uint32_t y, mtl::Extent2D extent, double fps,
     uint32_t audio_sample_rate, float pixel_aspect
 ) : Ctx{&ctx}, Yuv{&yuv}, OffsetX{x}, OffsetY{y}, Ex{extent.Width & ~1u, extent.Height}, FinalPath{output_path} {
     if (output_path.extension() == ".wav") {
@@ -270,6 +292,7 @@ VideoRecorder::VideoRecorder(
     Video = std::make_unique<Encoder>();
     Video->Path = output_path;
     Video->Fps = fps;
+    Video->TimeScale = VideoTimeScale(fps);
     Video->SampleRate = audio_sample_rate;
     if (const auto error = Video->Open(Ex, pixel_aspect); !error.empty()) {
         Fail("could not open the encoder for {}: {}", output_path.string(), error);
@@ -337,7 +360,9 @@ void VideoRecorder::CaptureFrame(const mtl::Texture &texture) {
         compute->dispatchThreads(MTL::Size(Ex.Width / 2u, Ex.Height, 1), MTL::Size(16, 16, 1));
     }
     const auto completion = Ctx->Run(std::move(command));
-    const auto encoded = completion.Error.empty() ? VTCompressionSessionEncodeFrame(Video->Session, pixels, CMTimeMake(int64_t(FrameCount), Video->Fps), kCMTimeInvalid, nullptr, nullptr, nullptr) : noErr;
+    const auto pts = Video->Timestamp(FrameCount);
+    const auto duration = CMTimeSubtract(Video->Timestamp(FrameCount + 1), pts);
+    const auto encoded = completion.Error.empty() ? VTCompressionSessionEncodeFrame(Video->Session, pixels, pts, duration, nullptr, nullptr, nullptr) : noErr;
     CVPixelBufferRelease(pixels);
     if (!completion.Error.empty()) return stop(std::format("the frame conversion failed: {}", completion.Error));
     if (encoded != noErr) return stop(std::format("encoding a frame returned {}", encoded));

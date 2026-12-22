@@ -1363,7 +1363,7 @@ Capture:
   --record-audio              Record audio alongside the video
   --render BASENAME           Write one scene's corpus artifacts under BASENAME
   --render-queue DIR          Claim jobs from a render spool until it empties (headless)
-  --fps N                     Capture frame rate (default 60)
+  --fps RATE                  Interactive recording rate (default 60). Headless recording uses the timeline rate.
   --timeline-end SECONDS      Stop the captured timeline at SECONDS
   --motion-blur off|fast|N    Disable blur, use Fast (default), or 1-64 shutter samples
   --play [SECONDS]            Play the timeline, optionally for SECONDS
@@ -1398,13 +1398,13 @@ struct CaptureRequest {
                                  PickCycle };
 
     bool Play{false};
-    float PlayDuration{0};
-    int Fps{60};
+    double PlayDuration{0};
+    double Fps{60};
     bool RecordAudio{false}; // Include master audio except in video-only corpus captures
     fs::path RecordPath{}, ScreenshotPath{}, BenchCameras{}, BenchRecovery{};
     fs::path RenderBasename{};
     std::optional<MotionBlur> Blur{};
-    float TimelineEnd{0}; // Positive seconds override the timeline end to prevent looping
+    double TimelineEnd{0}; // Positive seconds override the timeline end to prevent looping
     int BenchFrames{0}, BenchSettle{0}, BenchWarmup{0};
     BenchmarkAction BenchAction{BenchmarkAction::Steady};
     uint32_t BenchActionCount{64};
@@ -1602,9 +1602,9 @@ struct CaptureDriver {
             if (dynamic) RecordPath = with(".mp4");
             else ScreenshotPath = with(".webp");
         }
-        const float timeline_fps = r.get<const TimelineRange>(state::Document).Fps;
-        RenderDt = 1.f / timeline_fps;
-        RecordFps = FixedStep ? int(std::lround(timeline_fps)) : capture.Fps;
+        const double timeline_fps = r.get<const TimelineRange>(state::Document).Fps;
+        RenderDt = float(1.0 / timeline_fps);
+        RecordFps = FixedStep ? timeline_fps : capture.Fps;
         // Include audio in corpus videos only for scenes with sound objects.
         RecordAudio = capture.RecordAudio || (RenderMode() && !r.view<const ModalModes>().empty());
         if (RenderMode() && ScreenshotMode()) {
@@ -1660,7 +1660,7 @@ struct CaptureDriver {
 
     bool DurationElapsed(const Viewport &viewport) const {
         if (PlayDuration <= 0) return false;
-        const float elapsed = RecordingMode() ? float(CapturedFrameCount(viewport)) / float(RecordFps) : ElapsedPlayTime;
+        const double elapsed = RecordingMode() ? double(CapturedFrameCount(viewport)) / RecordFps : ElapsedPlayTime;
         return elapsed >= PlayDuration;
     }
 
@@ -1722,7 +1722,7 @@ struct CaptureDriver {
                 }
             } else if (SteadyClock::now() >= NextCapture) {
                 CaptureRecordFrame(r, viewport);
-                NextCapture += std::chrono::nanoseconds{1'000'000'000 / RecordFps};
+                NextCapture += std::chrono::round<SteadyClock::duration>(std::chrono::duration<double>{1.0 / RecordFps});
             }
         } else if (FixedStep && !RecordingMode() && PlaybackStarted && PlayDuration <= 0 && loop_end) {
             // End duration-less fixed-step playback after one timeline loop.
@@ -1733,11 +1733,11 @@ struct CaptureDriver {
 
     bool Play;
     SceneStatus SeedStatus{SceneStatus::Ok};
-    float PlayDuration;
+    double PlayDuration;
     bool FixedStep;
     fs::path RecordPath, ScreenshotPath, RenderBasename;
     float RenderDt; // Fixed-step seconds per tick (one timeline frame).
-    int RecordFps;
+    double RecordFps;
     bool RecordAudio;
     SteadyClock::time_point NextCapture;
     float ElapsedPlayTime{0}; // Elapsed simulation time for the playback limit
@@ -1783,7 +1783,7 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
         Perform(r, action::animation::SelectAnimation{animations->Active});
     }
     if (capture.TimelineEnd > 0) {
-        const float fps = r.get<const TimelineRange>(state::Document).Fps;
+        const double fps = r.get<const TimelineRange>(state::Document).Fps;
         Perform(r, action::timeline::SetEndFrame{int(std::ceil(capture.TimelineEnd * fps))});
     }
     CaptureDriver driver{r, capture, capture.Play, fixed_step};
@@ -2320,7 +2320,7 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
                 }
             }
         } else if (a == "--fps" && std::next(it) != args.end()) {
-            capture.Fps = std::atoi((++it)->c_str());
+            capture.Fps = std::atof((++it)->c_str());
         } else if (a == "--timeline-end" && std::next(it) != args.end()) {
             capture.TimelineEnd = std::atof((++it)->c_str());
         } else if (a == "--motion-blur" && std::next(it) != args.end()) {
@@ -2444,7 +2444,7 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
         std::println(stderr, "--bench-warmup requires --headless, a positive --frames count, and no --play or recording");
         return std::unexpected(1);
     }
-    if (capture.Fps <= 0) capture.Fps = 60;
+    if (!std::isfinite(capture.Fps) || capture.Fps <= 0) capture.Fps = 60;
     if (capture.RecordPath.extension() == ".wav") capture.RecordAudio = true;
     if (!capture.RenderBasename.empty() && (!capture.RecordPath.empty() || !capture.ScreenshotPath.empty())) {
         std::println(stderr, "--render cannot be combined with --record or --screenshot");
