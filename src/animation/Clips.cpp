@@ -5,6 +5,7 @@
 #include "gpu/MaterialPattern.h"
 #include "graph/GraphSchema.h"
 #include "state/Registry.h"
+#include "timeline/Timeline.h"
 
 #include <set>
 
@@ -151,5 +152,11 @@ double LastKeySeconds(const state::Registry &r, std::optional<uint32_t> animatio
         }
     }
     return end;
+}
+
+void EndTimelineAt(state::Registry &r, double seconds) {
+    // glTF stores key times as 32-bit floats, which can fall slightly after their frame.
+    constexpr double Tolerance{1e-3};
+    r.patch<TimelineRange>(state::Document, [&](auto &range) { range.EndFrame = std::max(range.StartFrame, 1 + int(std::ceil(seconds * range.Fps - Tolerance))); });
 }
 } // namespace animation

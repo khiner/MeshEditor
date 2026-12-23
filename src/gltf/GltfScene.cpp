@@ -2131,8 +2131,10 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
         animation::InstallImportedChannels(r, index, resolved);
         any = true;
     }
-    if (!had_animations) animations.Active = 0;
-    if (const float end = animation::LastKeySeconds(r); end > 0) r.patch<TimelineRange>(state::Document, [&](auto &range) { range.EndFrame = int(std::ceil(end * range.Fps)); });
+    if (!had_animations) {
+        animations.Active = 0;
+        if (any) animation::EndTimelineAt(r, animation::LastKeySeconds(r, 0u));
+    }
     return any;
 }
 

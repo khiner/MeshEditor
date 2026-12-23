@@ -152,9 +152,9 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
     if (time.HasRange || !resolved.empty()) {
         r.patch<TimelineRange>(state::Document, [&](TimelineRange &range) {
             range.StartFrame = 1;
-            range.EndFrame = 1 + int(std::ceil(seconds * time.FramesPerSecond - 1e-6));
             range.Fps = time.FramesPerSecond;
         });
+        animation::EndTimelineAt(r, seconds);
     }
 }
 } // namespace usd

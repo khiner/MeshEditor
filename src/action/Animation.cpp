@@ -193,8 +193,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (a.Index >= animations.Names.size()) return;
                 if (a.Index != animations.Active) ::animation::RestoreRest(r, animations.Active, a.Index);
                 r.patch<Animations>(state::Document, [&](auto &animations) { animations.Active = a.Index; });
-                const double end = ::animation::LastKeySeconds(r, a.Index);
-                r.patch<TimelineRange>(state::Document, [&](auto &range) { range.EndFrame = std::max(range.StartFrame, 1 + int(std::ceil(end * range.Fps - 1e-8))); });
+                ::animation::EndTimelineAt(r, ::animation::LastKeySeconds(r, a.Index));
                 JumpToStartFrame(r);
             },
             [&](const ApplyMotion &a) {

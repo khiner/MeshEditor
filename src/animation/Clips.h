@@ -19,4 +19,7 @@ bool SampleOperation(const AnimationChannel &, double, std::span<double>);
 
 // Return the last key time across all animations unless a specific animation is supplied.
 double LastKeySeconds(const state::Registry &, std::optional<uint32_t> animation = {});
+
+// End the timeline on the first frame that reaches `seconds`, where frame one is at zero.
+void EndTimelineAt(state::Registry &, double seconds);
 } // namespace animation
