@@ -321,7 +321,7 @@ bool ApplyPosted(Project &session, EventPass pass) {
             if constexpr (std::same_as<A, action::nodes::ApplyModelResult> || std::same_as<A, action::nodes::FailModelResult>) return !graph::TakesModelResult(session.R, graph::ResultHolder{leaf.Node, leaf.Inner});
             else if constexpr (std::same_as<A, action::object::ApplyRig>) return !graph::TakesRig(session.R, leaf.Object);
             else if constexpr (std::same_as<A, action::object::ApplySkin>) return !graph::TakesSkin(session.R, leaf.Object, leaf.Armature);
-            else if constexpr (std::same_as<A, action::animation::ApplyMotion>) return !graph::TakesMotion(session.R, leaf.Armature);
+            else if constexpr (std::same_as<A, action::animation::ApplyMotion>) return !graph::TakesMotion(session.R, leaf.Armature, leaf.SkinSlot);
             else return false;
         });
     });

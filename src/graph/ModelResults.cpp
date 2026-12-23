@@ -109,6 +109,12 @@ std::optional<Mesh> FacedMeshObject(const state::Registry &r, state::Entity obje
     const auto drawn = mesh != state::Null ? TryGetMesh(r, mesh) : std::nullopt;
     return drawn && drawn->FaceCount() > 0u ? drawn : std::nullopt;
 }
+// Choosing a command again computes a result that failed.
+void RequestCommand(state::Registry &r, ModelResults::Request request) {
+    auto &results = r.Resources.get<ModelResults>();
+    std::erase(results.Failed, request.Result);
+    results.Requests.push_back(std::move(request));
+}
 } // namespace
 
 bool CanRig(const state::Registry &r, state::Entity object) { return FacedMeshObject(r, object) && !r.all_of<ArmatureModifier>(object) && ml::Installed("mesh2rig"); }
@@ -135,7 +141,7 @@ bool RequestRig(state::Registry &r, state::Entity object, state::Entity armature
             joints.insert(joints.end(), {bone.RestWorld[3].x, bone.RestWorld[3].y, bone.RestWorld[3].z});
         }
     }
-    r.Resources.get<ModelResults>().Requests.push_back({
+    RequestCommand(r, {
         ModelResultName("mesh2rig", IdentityOf(mesh, parents, joints), ".glb"),
         [mesh = std::move(mesh), parents, joints](const fs::path &file) { return ml::RigMesh(mesh, parents, joints, file); },
         object,
@@ -152,32 +158,28 @@ bool RequestRig(state::Registry &r, state::Entity object, state::Entity armature
 std::optional<MotionRig> MotionRigOf(const state::Registry &r, state::Entity object) {
     if (!r.valid(object) || state::IsDerived(object) || !ml::Installed("text2motion") || !ml::Installed("mesh2rig")) return {};
     const auto *modifier = r.try_get<const ArmatureModifier>(object);
-    MotionRig rig{modifier ? modifier->ArmatureObjectEntity : object, {}};
+    const auto armature = modifier ? modifier->ArmatureObjectEntity : object;
+    std::optional<MotionRig> rig;
     for (const auto [e, bound] : r.view<const ArmatureModifier>(state::Documents).each()) {
-        if (bound.ArmatureObjectEntity != rig.Armature) continue;
-        const auto &skins = r.get<const Armature>(bound.ArmatureEntity).Skins;
-        if (bound.SkinSlot >= skins.size()) return {};
-        const auto &numbers = skins[bound.SkinSlot].OrderedJointNodeIndices;
-        if (!std::ranges::equal(numbers, std::views::iota(0u, uint32_t(numbers.size())))) return {};
         const auto *geometry = r.try_get<const ObjectGeometry>(e);
-        if (!rig.File.empty() || !geometry || !r.all_of<GraphNodes>(geometry->Entity)) continue;
+        if (bound.ArmatureObjectEntity != armature || (rig && rig->SkinSlot <= bound.SkinSlot) || !geometry || !r.all_of<GraphNodes>(geometry->Entity)) continue;
         for (const auto node : NodesOf(r, geometry->Entity)) {
-            if (rig.File.empty() && r.all_of<Skin>(node)) rig.File = HeldResultFile(r, node);
+            if (auto file = r.all_of<Skin>(node) ? HeldResultFile(r, node) : fs::path{}; !file.empty()) rig = MotionRig{armature, bound.SkinSlot, std::move(file)};
         }
     }
-    return rig.File.empty() ? std::nullopt : std::optional{std::move(rig)};
+    return rig;
 }
 
 bool RequestMotion(state::Registry &r, state::Entity object, std::string prompt, float seconds, uint32_t seed) {
     const auto rig = MotionRigOf(r, object);
     if (!rig || prompt.empty()) return false;
     seconds = std::clamp(seconds, ml::MinMotionSeconds, ml::MaxMotionSeconds);
-    r.Resources.get<ModelResults>().Requests.push_back({
+    RequestCommand(r, {
         ModelResultName("text2motion", std::format("{}\n{}\n{}\n{}", rig->File.filename().string(), seconds, seed, prompt), ".glb"),
         [file = rig->File, prompt, seconds, seed](const fs::path &motion) { return ml::WriteMotion(prompt, seconds, seed, motion, file); },
         rig->Armature,
-        [armature = rig->Armature](const state::Registry &r) { return TakesMotion(r, armature); },
-        [armature = rig->Armature, prompt](fs::path asset) { action::Post(action::animation::ApplyMotion{armature, std::move(asset), std::make_unique<std::string>(prompt)}); },
+        [rig = *rig](const state::Registry &r) { return MotionRigOf(r, rig.Armature) == rig; },
+        [armature = rig->Armature, skin = rig->SkinSlot, prompt](fs::path asset) { action::Post(action::animation::ApplyMotion{armature, skin, std::move(asset), std::make_unique<std::string>(prompt)}); },
         "The motion model made no motion for the armature. Its rig may not be a human's.",
     });
     return true;
@@ -196,8 +198,11 @@ bool TakesModelResult(const state::Registry &r, ResultHolder holder) {
     return use && UserSubgraph(use->SubgraphId) == state::Null;
 }
 bool TakesRig(const state::Registry &r, state::Entity object) { return action::object::GraphMeshOf(r, object) != state::Null && !r.all_of<ArmatureModifier>(object); }
-bool TakesSkin(const state::Registry &r, state::Entity object, state::Entity armature) { return TakesRig(r, object) && TakesMotion(r, armature); }
-bool TakesMotion(const state::Registry &r, state::Entity armature) { return r.valid(armature) && r.all_of<ArmatureObject>(armature); }
+bool TakesSkin(const state::Registry &r, state::Entity object, state::Entity armature) { return TakesRig(r, object) && r.valid(armature) && r.all_of<ArmatureObject>(armature); }
+bool TakesMotion(const state::Registry &r, state::Entity armature, uint32_t skin) {
+    const auto *object = r.valid(armature) ? r.try_get<const ArmatureObject>(armature) : nullptr;
+    return object && skin < r.get<const Armature>(object->Entity).Skins.size();
+}
 
 ResultHolder HolderOf(const CookPlan &plan, uint32_t node) {
     const auto &record = plan.Nodes[node];
@@ -206,6 +211,15 @@ ResultHolder HolderOf(const CookPlan &plan, uint32_t node) {
         if (!plan.Nodes[parent].InBuiltinSubgraph) return {plan.Nodes[parent].Entity, uint32_t(state::Integral(record.Entity))};
     }
     return {};
+}
+
+ResultHolder HolderOf(const state::Registry &r, std::span<const state::Entity> path) {
+    const auto *at = &r;
+    for (const auto use : path.first(path.size() - 1u)) {
+        at = SubgraphOf(*at, use).Registry;
+        if (at != &r) return {use, uint32_t(state::Integral(path.back()))};
+    }
+    return path.back();
 }
 
 bool InvalidateMissingResults(state::Registry &r, bool opened) {

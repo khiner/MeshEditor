@@ -41,7 +41,7 @@ struct ModelResults {
         Job<bool, std::monostate> Work;
     };
     std::vector<Running> Jobs;
-    std::vector<std::filesystem::path> Failed; // Not recomputed while the app runs
+    std::vector<std::filesystem::path> Failed; // Not recomputed until the node retries or the command is chosen again
     std::vector<Request> Requests;
     bool Committed{};
     // Requests were dropped or not made since the last InvalidateMissingResults, and Lost names their known nodes, which may hold earlier results.
@@ -93,11 +93,14 @@ bool CanSkin(const state::Registry &, state::Entity object, state::Entity armatu
 bool RequestRig(state::Registry &, state::Entity object, state::Entity armature = state::Null);
 bool CanPaint(const state::Registry &, state::Entity object);
 
+// A motion animates the joints of File, which are those of the armature's skin at SkinSlot.
 struct MotionRig {
     state::Entity Armature;
+    uint32_t SkinSlot;
     std::filesystem::path File;
+    bool operator==(const MotionRig &) const = default;
 };
-// None unless each skin of the armature numbers its joints in order, as a motion does, and one has a rig.
+// The rig that a mesh bound to the armature holds, of the lowest skin slot with one.
 std::optional<MotionRig> MotionRigOf(const state::Registry &, state::Entity object);
 bool RequestMotion(state::Registry &, state::Entity object, std::string prompt, float seconds, uint32_t seed);
 
@@ -106,8 +109,10 @@ bool TakesModelResult(const state::Registry &, state::Entity node);
 bool TakesModelResult(const state::Registry &, ResultHolder);
 bool TakesRig(const state::Registry &, state::Entity object);
 bool TakesSkin(const state::Registry &, state::Entity object, state::Entity armature);
-bool TakesMotion(const state::Registry &, state::Entity armature);
+bool TakesMotion(const state::Registry &, state::Entity armature, uint32_t skin);
 ResultHolder HolderOf(const CookPlan &, uint32_t node);
+// Of the occurrence at a path
+ResultHolder HolderOf(const state::Registry &, std::span<const state::Entity> path);
 // Let node requests start, and invalidate the nodes a restore left without a result or a request, or every model node of an opened project.
 // Return whether any is invalidated.
 bool InvalidateMissingResults(state::Registry &, bool opened);

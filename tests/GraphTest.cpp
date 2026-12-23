@@ -1518,6 +1518,11 @@ void PortText(GraphFixture &f) {
         f.Do(action::nodes::SetPortText{use, port, text});
         f.Do(action::animation::InsertKey{{use, PortTarget(port, DataType::String)}});
     }
+    // No model is installed: the node has the fault of a node inside it, and holds the results of each.
+    const auto *fault = FaultAt(r, std::array{use});
+    expect(!f.Fault(use) && fault && *fault == NodeFault::Model);
+    const auto &plan = r.get<const CookPlan>(mesh);
+    for (uint32_t n = 0u; n < plan.Nodes.size(); ++n) expect(HolderOf(r, PathOf(plan, n)) == HolderOf(plan, n)) << n;
     const auto check = [&](auto &&prompt) {
         for (const auto &[frame, text] : keys) {
             f.Do(action::timeline::SetFrame{frame});
@@ -3428,12 +3433,30 @@ void ModelCommands(GraphFixture &f) {
         }
     };
     const auto skins = [&] { return RequestRig(r, second, armature); };
+    // A command chosen again computes a result that failed.
+    expect(fatal(skins()));
+    results.Failed.push_back(results.Requests.front().Result);
+    results.Requests.clear();
     steps(skins());
+    expect(results.Failed.empty());
     f.Undo();
     drops([&] { return RequestRig(r, second); }, second, "Rig");
     drops(skins, second, "Skin to Armature, mesh deleted");
     drops(skins, armature, "Skin to Armature, armature deleted");
     drops([&] { return RequestMotion(r, object, "A person walks forward", 2.f, 0u); }, armature, "Animate");
+    // An imported armature numbers its joints by the file's nodes, and a motion finds its bones through the skin.
+    static const TestDir files{"mesheditor-model-commands"};
+    action::io::Apply(r, action::io::SaveGltf{files.Path / "rigged.glb"});
+    f.Do(action::io::LoadGltf{files.Path / "rigged.glb"});
+    const auto armatures = SortedEntities(r.view<const ArmatureObject>());
+    const auto imported = std::ranges::find_if(armatures, [&](state::Entity e) { return e != armature; });
+    expect(fatal(imported != armatures.end()));
+    steps(RequestRig(r, second, *imported));
+    const auto &numbers = r.get<const Armature>(r.get<const ArmatureObject>(*imported).Entity).Skins.back().OrderedJointNodeIndices;
+    expect(!std::ranges::equal(numbers, std::views::iota(0u, uint32_t(numbers.size()))));
+    const auto animations = r.get<const Animations>(state::Document).Names.size();
+    steps(RequestMotion(r, second, "A person walks forward", 2.f, 0u));
+    expect(r.get<const Animations>(state::Document).Names.size() == animations + 1u);
 }
 #endif
 

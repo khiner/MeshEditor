@@ -203,6 +203,7 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto motion = gltf::ReadMotion(project::ResolveAsset(r, a.Path));
                 if (!motion) return Fail(r, "The motion does not read");
                 const size_t keys = motion->Times.size(), joints = motion->Rotations.size() / (keys * 4u);
+                if (a.SkinSlot >= armature->JointOrderToBoneIndex.size() || armature->JointOrderToBoneIndex[a.SkinSlot].size() != joints) return Fail(r, "The motion's joints are not the skin's");
                 const auto index = uint32_t(r.get_or_emplace<Animations>(state::Document).Names.size());
                 std::vector<std::pair<state::Entity, AnimationChannel>> channels;
                 const auto add = [&](state::Entity bone, ChannelTarget target, std::vector<float> values) {
@@ -210,10 +211,10 @@ void Apply(state::Registry &r, const Action &action) {
                     ::animation::ReadField(r, bone, target, rest);
                     channels.emplace_back(bone, AnimationChannel{.Target = target, .Times = {motion->Times.begin(), motion->Times.end()}, .Keys = std::move(values), .Rest = std::move(rest)});
                 };
-                for (size_t b = 0u; b < armature->Bones.size(); ++b) {
+                for (size_t joint = 0u; joint < joints; ++joint) {
+                    const auto b = armature->JointOrderToBoneIndex[a.SkinSlot][joint];
+                    if (b == InvalidBoneIndex) continue;
                     const auto &bone = armature->Bones[b];
-                    if (!bone.JointNodeIndex || *bone.JointNodeIndex >= joints) continue;
-                    const size_t joint = *bone.JointNodeIndex;
                     // Joints rotate in the rig's axes and bones in their rest axes, so conjugate each key by the bone's rest world rotation.
                     const quat rest_world = Normalize(ToQuat(ToMat3(bone.RestWorld)));
                     std::vector<float> rotations(keys * 4u);

@@ -1369,6 +1369,8 @@ template<typename T> const T *CookedOf(const auto &r, std::span<const state::Ent
     const auto found = held->Values.find(path.subspan(1u));
     return found != held->Values.end() ? &found->second : nullptr;
 }
+// A built-in subgraph's node has the first fault of the occurrences inside it.
+const NodeFault *FaultAt(const state::Registry &, std::span<const state::Entity> path);
 // Write changed values only as engine updates outside Apply.
 template<typename T> void Keep(auto &r, std::span<const state::Entity> path, T value) {
     if (const auto *held = CookedOf<T>(r, path); held && *held == value) return;

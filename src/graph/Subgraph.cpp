@@ -38,6 +38,16 @@ const state::Registry &RegistryAt(const state::Registry &r, std::span<const stat
     return *at;
 }
 
+const NodeFault *FaultAt(const state::Registry &r, std::span<const state::Entity> path) {
+    if (const auto *error = CookedOf<NodeError>(r, path)) return &error->Fault;
+    const auto *use = RegistryAt(r, path.first(path.size() - 1u)).try_get<const SubgraphNode>(path.back());
+    const auto *held = use && UserSubgraph(use->SubgraphId) == state::Null ? r.try_get<const NodeErrors>(path.front()) : nullptr;
+    if (!held) return nullptr;
+    const auto inside = path.subspan(1u);
+    const auto found = held->Values.upper_bound(inside);
+    return found != held->Values.end() && std::ranges::starts_with(found->first, inside) ? &found->second.Fault : nullptr;
+}
+
 SubgraphRef SubgraphOf(const state::Registry &r, state::Entity node) {
     return std::visit(overloaded{
                           [&](state::Entity subgraph) { return SubgraphRef{&r, subgraph}; },

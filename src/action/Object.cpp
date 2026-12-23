@@ -37,19 +37,18 @@
 namespace {
 // Bind joint j to the rest of bone `bone_of[j]`, and return the skin's slot.
 uint32_t AddSkin(Armature &armature, std::span<const uint32_t> bone_of, std::string name, const mat4 &geometry_bind = I4) {
-    // Prefer a joint's index in the skin as its bone's joint number, by which a motion finds the bone.
-    std::vector<uint32_t> taken;
+    uint32_t next{};
     for (const auto &bone : armature.Bones) {
-        if (bone.JointNodeIndex) taken.push_back(*bone.JointNodeIndex);
+        if (bone.JointNodeIndex) next = std::max(next, *bone.JointNodeIndex + 1u);
     }
-    for (const auto &skin : armature.Skins) taken.append_range(skin.OrderedJointNodeIndices);
-    auto next = uint32_t(bone_of.size());
-    for (const auto number : taken) next = std::max(next, number + 1u);
+    for (const auto &skin : armature.Skins) {
+        for (const auto number : skin.OrderedJointNodeIndices) next = std::max(next, number + 1u);
+    }
     const auto slot = uint32_t(armature.Skins.size());
     ArmatureImportedSkin skin{.SkinIndex = slot, .Name = std::move(name), .GeometryBind = geometry_bind};
-    for (uint32_t joint = 0u; joint < bone_of.size(); ++joint) {
-        auto &number = armature.Bones[bone_of[joint]].JointNodeIndex;
-        if (!number) number = std::ranges::contains(taken, joint) ? next++ : joint;
+    for (const auto bone : bone_of) {
+        auto &number = armature.Bones[bone].JointNodeIndex;
+        if (!number) number = next++;
         skin.OrderedJointNodeIndices.push_back(*number);
     }
     armature.Skins.push_back(std::move(skin));

@@ -77,10 +77,10 @@ constexpr const char *FaultTexts[]{
 static_assert(std::size(FaultTexts) == field::EnumCount<NodeFault>);
 constexpr const char *ComputingText{"The node's model is computing its result."};
 std::string FaultText(const state::Registry &a, state::Entity node, NodeFault fault) {
-    if (fault != NodeFault::NotFound) return FaultTexts[uint8_t(fault)];
-    const auto &texts = a.get<const Op>(node).Texts;
-    const auto name = texts.find("geomprop");
-    return std::format("No attribute \"{}\" of this type. The node outputs its default.", name != texts.end() ? name->second : std::string{});
+    const auto *op = a.try_get<const Op>(node);
+    if (fault != NodeFault::NotFound || !op) return FaultTexts[uint8_t(fault)];
+    const auto name = op->Texts.find("geomprop");
+    return std::format("No attribute \"{}\" of this type. The node outputs its default.", name != op->Texts.end() ? name->second : std::string{});
 }
 
 constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF", "VDF", "String", "Audio", "Clip"};
@@ -855,13 +855,12 @@ NodePage &PageOf(const state::Registry &r, NodesPanel &panel) {
     }
     return page;
 }
-// Return no fault for pages without mesh occurrences.
+// Return no fault for pages without occurrences, which a mesh's graph, a material graph and the audio graph have.
 const NodeFault *FaultOf(const state::Registry &r, const NodePage &page, state::Entity node) {
-    if (page.Mesh == state::Null) return nullptr;
+    if (page.Mesh == state::Null && !r.any_of<MaterialGraph, AudioGraph>(page.Root)) return nullptr;
     auto path = page.Path;
     path.push_back(node);
-    const auto *error = CookedOf<NodeError>(r, path);
-    return error ? &error->Fault : nullptr;
+    return FaultAt(r, path);
 }
 
 uint64_t Mix(uint64_t hash, uint64_t value) { return hash ^ (value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u)); }
@@ -2843,9 +2842,12 @@ void DrawFault(const state::Registry &r, const state::Registry &a, const NodePag
     PushStyleColor(ImGuiCol_Text, {color.x, color.y, color.z, color.w});
     TextWrapped("%s", FaultText(a, node, *error).c_str());
     PopStyleColor();
-    const auto *held = &a == &r ? r.try_get<const HeldResults>(node) : nullptr;
-    if (*error == NodeFault::Model && held && !held->Failed.empty()) {
-        if (Button("Retry") && interactive) action::Emit(action::nodes::RetryModelResults{node});
+    auto path = page.Path;
+    path.push_back(node);
+    const auto holder = HolderOf(r, path);
+    const auto *held = r.try_get<const HeldResults>(holder.Node);
+    if (*error == NodeFault::Model && held && (holder.Inner ? held->Failed.contains(holder.Inner) : !held->Failed.empty())) {
+        if (Button("Retry") && interactive) action::Emit(action::nodes::RetryModelResults{holder.Node});
         ui::Describe("Retry", "Run the node's model again for the result that failed.");
     }
 }

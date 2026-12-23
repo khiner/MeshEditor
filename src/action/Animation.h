@@ -65,9 +65,10 @@ struct SelectAnimation {
     uint32_t Index;
 };
 
-// Path is a glTF binary file with one animation on the armature's joints, and Name defaults to "Motion".
+// Path is a glTF binary file with one animation on the joints of the armature's skin at SkinSlot, and Name defaults to "Motion".
 struct ApplyMotion {
     state::Entity Armature;
+    uint32_t SkinSlot;
     std::filesystem::path Path;
     std::unique_ptr<std::string> Name;
 };
