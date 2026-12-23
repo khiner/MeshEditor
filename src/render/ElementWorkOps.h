@@ -134,6 +134,12 @@ inline std::vector<uint32_t> SetBitHandles(std::span<const uint32_t> words) {
     return handles;
 }
 
+inline std::vector<Range> SetBitRuns(std::span<const uint32_t> words) {
+    std::vector<Range> runs;
+    for (uint32_t w = 0u; w < words.size(); ++w) AppendBitRuns(runs, words[w], w * 32u);
+    return runs;
+}
+
 // Seeds work from restored address ranges as metadata and copies no vertex values.
 inline void SeedElementWorkRanges(BufferArena<uint32_t> &arena, ElementWork &work, std::span<const Range> ranges, uint32_t origin, bool accumulate) {
     if (!accumulate) ClearElementWork(arena, work);

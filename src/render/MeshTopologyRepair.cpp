@@ -24,12 +24,6 @@ uint32_t UniqueTail(std::vector<uint32_t> &values, size_t first) {
     values.erase(std::ranges::unique(values.begin() + first, values.end()).begin(), values.end());
     return uint32_t(values.size() - first);
 }
-std::vector<Range> HandleRuns(std::span<const uint32_t> sorted) {
-    std::vector<Range> runs;
-    for (const auto handle : sorted) AppendRange(runs, {handle, 1u});
-    return runs;
-}
-
 struct OwnerFragments {
     MeshStore::Record *Owner;
     std::span<const MeshletPatchPartition> Partitions;
@@ -114,8 +108,8 @@ std::vector<uint32_t> RepairElementMeshletDeletion(state::Registry &r, BufferAre
     SortUnique(clusters);
     const auto address = [&](uint32_t cluster) { return render.Meshlets.Address(owner.MeshletData, ElementHandle{cluster}).Value(); };
     RetireMeshletOwners(r, owner, clusters, elements);
-    std::vector<uint32_t> kept, kept_addresses, empty, kept_blocks;
-    std::vector<Range> id_tails, corner_tails;
+    std::vector<uint32_t> kept_addresses, empty, kept_blocks;
+    std::vector<Range> kept, id_tails, corner_tails;
     for (const auto cluster : clusters) {
         auto record = render.Meshlets.Get({address(cluster), 1u})[0];
         const auto ids = render.MeshletTriangleIds.GetMutable({owner.MeshletTriangles.Values.Offset + record.TriangleOffset, record.TriangleCount});
@@ -140,14 +134,14 @@ std::vector<uint32_t> RepairElementMeshletDeletion(state::Registry &r, BufferAre
         record.TriangleCount = count;
         record.VertexCount = count * endpoints;
         render.Meshlets.GetMutable({address(cluster), 1u})[0] = record;
-        kept.push_back(cluster);
+        AppendRange(kept, {cluster, 1u});
         kept_addresses.push_back(address(cluster));
     }
     meshes.ReleasePayloadRuns(owner, RenderPayload::TriangleIds, std::move(id_tails));
     meshes.ReleasePayloadRuns(owner, RenderPayload::VertexCorners, std::move(corner_tails));
     SortUnique(kept_blocks);
     std::ranges::sort(kept_addresses);
-    PrepareMeshletOwners(r, owner, topology, HandleRuns(kept), kept_blocks, owner_jobs);
+    PrepareMeshletOwners(r, owner, topology, kept, kept_blocks, owner_jobs);
     if (!kept.empty()) bounds.push_back({&owner, &scratch, SeedElementWorkHandles(scratch, render.Meshlets.Capacity(), kept_addresses)});
     RetireMeshletStorage(r, owner, empty);
     if (empty.empty()) ++owner.MeshletRevision;
@@ -333,10 +327,10 @@ void RepairTopologyRender(state::Registry &r, mtl::ComputeChain &chain, std::spa
     added.reserve(accumulated.size());
     std::vector<TriangleRepair> repairs;
     for (const auto &[entity, edits] : accumulated) {
-        const auto emitted = SetBitHandles(edits->Emitted);
+        const auto &emitted = added.emplace_back(SetBitRuns(edits->Emitted));
         auto &own = sources.emplace_back();
-        for (const auto t : emitted) own.push_back(edits->Sources[t]);
-        repairs.push_back({entity, {.Clusters = clusters.emplace_back(edits->Clusters.Ascending()), .Removed = SeedElementWorkWords(chain.Scratch, edits->Removed), .Added = added.emplace_back(HandleRuns(emitted)), .Sources = own}});
+        for (const auto run : emitted) own.append_range(std::span{edits->Sources}.subspan(run.Offset, run.Count));
+        repairs.push_back({entity, {.Clusters = clusters.emplace_back(edits->Clusters.Ascending()), .Removed = SeedElementWorkWords(chain.Scratch, edits->Removed), .Added = emitted, .Sources = own}});
     }
     RepairTriangleRender(r, chain, repairs, {});
 }

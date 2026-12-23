@@ -441,7 +441,10 @@ struct MeshStore {
     PointView Points(uint32_t id) const { return {Buffers.PointData.Get(Get(id).PointData)}; }
     void ReplacePointData(uint32_t id, std::span<const uint32_t> data) { Buffers.PointData.Update(WriteRecord(id).PointData, data); }
     // An incompatible set of parts returns InvalidOffset in the corresponding result slot.
-    std::vector<uint32_t> Concatenate(state::Registry &, mtl::ComputeChain &, std::span<const std::vector<ConcatPart>>);
+    // Appending keeps each first part's record and render data and requires single copies. Point data always joins into a new record.
+    std::vector<uint32_t> Concatenate(state::Registry &, mtl::ComputeChain &, std::span<const std::vector<ConcatPart>>, bool append = false);
+    // Copy the positions of the parts last appended to the first and return their vertex addresses in it.
+    std::vector<Range> CopyAppendedPositions(const MeshPipelines &, mtl::ComputeChain &, std::span<const ConcatPart>);
     // Supply one normal per position or none and free the vertex-only record with Release.
     uint32_t AllocateVertexBuffer(std::span<const vec3> positions, std::span<const vec3> normals);
     void SetExtrasIndices(uint32_t id, std::span<const uint32_t> faces, std::span<const uint32_t> edges);
@@ -474,7 +477,10 @@ struct MeshStore {
     const Record *TryGet(uint32_t id) const { return id < Records.size() && Records[id].Alive ? &Records[id] : nullptr; }
     Record &WriteRecord(uint32_t id);
     const DerivedRecord &GetDerived(uint32_t id) const { return DerivedRecords.at(id); }
-    bool CreatedInStep(uint32_t id) const { return DerivedRecords.at(id).CreatedStep == Step; }
+    // Release zeroes the storage of these records, since no version before the step contains them.
+    bool CreatedInStep(uint32_t id) const { return DerivedRecords.at(id).CreatedStep >= Step; }
+    // Treat a temporary record as created in the current step until its release, even after a capture.
+    void SetTemporary(uint32_t id, bool temporary) { DerivedRecords.at(id).CreatedStep = temporary ? UINT64_MAX : Step; }
     const MeshArenas &Arenas() const { return Buffers; }
     RenderArenas &Render() { return Buffers.Render; }
     const RenderArenas &Render() const { return Buffers.Render; }
@@ -637,7 +643,6 @@ struct MeshStore {
     // Submit Encode counts and root block requirements before Plan allocates sectors and records root writes.
     CornerClassBatch EncodeCornerClassification(state::Registry &, mtl::ComputeChain &, std::span<const CornerClassRequest>);
     void PlanCornerClassification(state::Registry &, mtl::ComputeChain &, CornerClassBatch &);
-    void UpdateCornerClassification(state::Registry &, mtl::ComputeChain &, std::span<const uint32_t> ids);
 
 private:
     void PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t corners, uint32_t triangles, uint32_t words, uint32_t materials, bool colors);
@@ -702,6 +707,8 @@ private:
     void RetireBlockListWords(Range) const;
     void FinishEraseElements(uint32_t id, ElementDomain, std::span<const uint32_t> blocks);
     uint32_t AcquireId(Record &&);
+    // Point a record's render primitives at its current material table.
+    void RebindPrimitiveMaterials(const Record &);
     void SyncMirrors();
     // Copy point normals and clear triangle mesh normals before derivation.
     void InitializeVertexNormals(ElementSetRef, std::span<const vec3>);

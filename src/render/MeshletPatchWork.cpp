@@ -54,17 +54,26 @@ MeshletPatch PlanMeshletPatch(state::Registry &r, MeshStore::Record &owner, cons
         // Clusters ascend, so a partition's first one is its lowest.
         partitions.try_emplace({!grouped, grouped ? record.GroupIndex : record.Primitive}, MeshletPatchPartition{.Group = record.GroupIndex, .Primitive = record.Primitive, .Near = cluster});
     }
+    const auto &a = meshes.Arenas();
+    const auto face_materials = a.FacePrimitives.View(owner.FacePrimitives);
+    const auto corner_entries = a.FaceCorners.Entries(owner.FaceCorners);
+    // Reuse the last material's partition because neighboring new triangles usually share one.
+    uint32_t last_material = InvalidOffset;
+    MeshletPatchPartition *unowned = nullptr;
     const auto place = [&](uint32_t triangle, uint32_t cluster) {
         if (cluster == InvalidOffset) {
-            const auto address = Resolve<MeshElementBlockSize>(triangle_entries, ElementHandle{triangle}).Value();
-            const auto &a = meshes.Arenas();
-            const auto corner = a.Triangles.Get({address, 1u})[0].x;
-            const auto face = a.HalfedgeFaces.Get({meshes.HandleAddress(owner.StoreId, MeshStore::ElementDomain::Halfedge, ElementHandle{corner}).Value(), 1u})[0];
-            const auto material = a.FacePrimitives.View(owner.FacePrimitives).GetOr(face);
-            const auto primitive = EnsureMeshletPrimitive(r, owner, material, 0u);
-            auto &partition = partitions[{true, primitive}];
-            partition.Primitive = primitive;
-            partition.Elements.push_back(triangle);
+            uint32_t material = 0u;
+            if (owner.FacePrimitives.Count) {
+                const auto corner = a.Triangles.Get({Resolve<MeshElementBlockSize>(triangle_entries, ElementHandle{triangle}).Value(), 1u})[0].x;
+                material = face_materials.GetOr(a.HalfedgeFaces.Get({Resolve<MeshElementBlockSize>(corner_entries, ElementHandle{corner}).Value(), 1u})[0]);
+            }
+            if (!unowned || material != last_material) {
+                const auto primitive = EnsureMeshletPrimitive(r, owner, material, 0u);
+                unowned = &partitions[{true, primitive}];
+                unowned->Primitive = primitive;
+                last_material = material;
+            }
+            unowned->Elements.push_back(triangle);
             return;
         }
         const auto &record = record_of(cluster);

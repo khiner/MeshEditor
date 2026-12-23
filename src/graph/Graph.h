@@ -713,10 +713,8 @@ template<> inline constexpr field::Table<action::mesh::ShrinkFatten, DataTypes> 
 template<> inline constexpr field::Table<action::mesh::SmoothVertices, DataTypes> PerElement<action::mesh::SmoothVertices>{{&action::mesh::SmoothVertices::Factor, Float}};
 template<> inline constexpr field::Table<action::mesh::Randomize, DataTypes> PerElement<action::mesh::Randomize>{{&action::mesh::Randomize::Amount, Float}};
 // Position edits can evaluate varying inputs directly at moved vertices.
-template<typename K> inline constexpr bool EditsPositions{false};
-template<> inline constexpr bool EditsPositions<action::mesh::ShrinkFatten>{true};
-template<> inline constexpr bool EditsPositions<action::mesh::SmoothVertices>{true};
-template<> inline constexpr bool EditsPositions<action::mesh::Randomize>{true};
+template<typename K>
+concept EditsPositions = InTypeList<K, TypeList<SetPosition, TransformElements, ToSphere, PushPull, Shear, Warp, Bend, VertexSlide, EdgeSlide, Flatten, action::mesh::SmoothVertices, action::mesh::ShrinkFatten, action::mesh::Randomize, action::mesh::SpaceEvenly, action::mesh::RelaxEdgeLoops, action::mesh::CurveBetweenSelected, action::mesh::Circularize, action::mesh::MakePlanarFaces, action::mesh::SnapSymmetry>>;
 template<> inline constexpr field::Table<InstanceOnPoints, DataTypes> PerElement<InstanceOnPoints>{
     {&InstanceOnPoints::Scale, Vec3},
     {&InstanceOnPoints::Rotation, Vec4},
@@ -763,6 +761,8 @@ inline constexpr auto InputCount = detail::PerKind(NodeKinds{}, []<typename K> {
     return std::ranges::count(detail::SocketsOf<K>(), SocketDirection::In, &Socket::Direction);
 });
 inline constexpr auto GeneratorKind = detail::PerKind(NodeKinds{}, []<typename K> { return Generator<K>; });
+// Kinds that change only vertex positions.
+inline constexpr auto PositionKind = detail::PerKind(NodeKinds{}, []<typename K> { return detail::EditsPositions<K>; });
 
 inline constexpr uint16_t KindCount = uint16_t(SocketCount.size());
 inline constexpr size_t MaxInputs = std::ranges::max(InputCount);
@@ -1165,6 +1165,7 @@ uint32_t IndexOf(const CookPlan &, uint32_t parent, state::Entity);
 inline uint32_t IndexOf(const CookPlan &plan, state::Entity node) { return IndexOf(plan, NoNode, node); }
 uint32_t IndexOf(const CookPlan &, std::span<const state::Entity> path);
 inline std::span<const state::Entity> PathOf(const CookPlan &plan, uint32_t node) { return std::span{plan.Paths}.subspan(plan.PathFirst[node], plan.PathFirst[node + 1] - plan.PathFirst[node]); }
+inline NodePath KeyOf(const CookPlan &plan, uint32_t node) { return {std::from_range, PathOf(plan, node)}; }
 
 // Visit each (source, reader) edge twice and preserve input order among ready nodes.
 // Omit cycles and their dependents.

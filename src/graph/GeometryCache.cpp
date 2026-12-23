@@ -281,8 +281,8 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
     auto &source = sample.Source;
     auto names = link.Texcoords;
     source = usd::TakeMeshSource(*mesh, names);
-    // Keep one slot per binding even if the current subset is empty. CarryMaterials
-    // copies assignments from the live record when the graph publishes the sample.
+    // Keep one slot per binding even if the current subset is empty.
+    // Publishing the sample copies assignments from the live record.
     source.Primitives.MaterialIndices.resize(mesh->Slots.size());
     if (mesh->Subdivision) r.Resources.get<CacheReaders>().Rules[node] = mesh->Subdivision->Rules;
     if (live != InvalidOffset) sample.Refreshed = RefreshMeshSource(r, live, source);

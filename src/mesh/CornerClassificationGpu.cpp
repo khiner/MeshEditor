@@ -100,12 +100,3 @@ void MeshStore::PlanCornerClassification(state::Registry &r, mtl::ComputeChain &
     if (jobs.Tiles[0].empty()) return;
     jobs.Encode(chain, GetMeshPipelines(r), ClassificationConstants(Buffers), WritePasses);
 }
-
-void MeshStore::UpdateCornerClassification(state::Registry &r, mtl::ComputeChain &chain, std::span<const uint32_t> ids) {
-    std::vector<CornerClassRequest> requests;
-    requests.reserve(ids.size());
-    for (const auto id : ids) requests.push_back({.StoreId = id});
-    auto batch = EncodeCornerClassification(r, chain, requests);
-    chain.Submit();
-    PlanCornerClassification(r, chain, batch);
-}

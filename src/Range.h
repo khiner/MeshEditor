@@ -15,6 +15,14 @@ inline void AppendRange(std::vector<Range> &ranges, Range range) {
     if (!ranges.empty() && ranges.back().Offset + ranges.back().Count == range.Offset) ranges.back().Count += range.Count;
     else ranges.push_back(range);
 }
+// Append the runs of set bits, counted from `first`.
+inline void AppendBitRuns(std::vector<Range> &ranges, uint64_t bits, uint32_t first) {
+    while (bits) {
+        const auto start = uint32_t(std::countr_zero(bits)), count = uint32_t(std::countr_one(bits >> start));
+        AppendRange(ranges, {first + start, count});
+        bits &= bits + (uint64_t{1} << start);
+    }
+}
 // Merge touching and overlapping ranges in ascending order.
 void CoalesceRanges(std::vector<Range> &);
 

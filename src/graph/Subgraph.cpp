@@ -563,7 +563,7 @@ void RewritePaths(state::Registry &r, const std::function<bool(state::Entity)> &
         auto nodes = plan.Nodes;
         bool rewritten = false;
         for (uint32_t n = 0; n < nodes.size(); ++n) {
-            paths[n] = NodePath{std::from_range, PathOf(plan, n)};
+            paths[n] = KeyOf(plan, n);
             rewrite(paths[n]);
             const auto leads = [&](uint32_t parent) { return std::ranges::equal(paths[parent], std::span{paths[n]}.first(paths[n].size() - 1u)); };
             auto parent = plan.Nodes[n].Parent;

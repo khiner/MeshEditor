@@ -573,6 +573,69 @@ void RegisterGeometryOperationsTests() {
         expect(a.Vertices.Count(record.Vertices) == total);
         expect(total == 762u * 3u + 101u * 3u);
     };
+    "appending in place gives the same record as joining into a new one"_test = [] {
+        GeometryFixture f;
+        auto &meshes = f.Store();
+        // Leave gaps in live handles across several blocks.
+        const auto gapped = [&](uint32_t id) {
+            f.Run({.SourceId = id, .Op = MeshTopologyOp::DeleteVertices, .Selection = GeometrySelection{.Vertices = {5u, 6u, 300u, 301u, 302u, 700u}}});
+            return id;
+        };
+        const auto sphere = primitive::CreateMesh(primitive::UVSphere{.Slices = 40, .Stacks = 20}).Data;
+        const auto marked = f.Create(primitive::CreateMesh(primitive::Cube{}).Data);
+        expect(fatal(meshes.AddAttribute(marked, AttributeDomain::Edge, AttributeType::Bool, "marked", Bits(true)).has_value()));
+        MeshData wire{std::vector<vec3>{{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {2.f, 1.f, 0.f}}};
+        wire.Edges = {{0u, 1u}, {1u, 2u}};
+        const std::array sources{
+            CreateAttributed(f, Patchwork()).first,
+            gapped(CreateAttributed(f, sphere).first),
+            gapped(f.Create(sphere)),
+            f.Create(std::move(wire)),
+            marked,
+        };
+        const auto join = [&](const std::vector<ConcatPart> &parts, bool append) {
+            mtl::ComputeChain chain{meshes.BufferContext()};
+            const auto id = meshes.Concatenate(f.Scene, chain, std::span{&parts, 1u}, append).front();
+            chain.Submit();
+            f.Audit();
+            return id;
+        };
+        const auto &a = meshes.Arenas();
+        uint32_t sectors = 0u;
+        for (const auto destination : sources) {
+            for (const auto second : sources) {
+                for (const auto third : sources) {
+                    const auto joined = join({{destination}, {second}, {third}}, false);
+                    const auto record = CloneRecord(f.Scene, destination);
+                    // Append once for both parts and once for each part.
+                    const auto apart = CloneRecord(f.Scene, destination);
+                    expect(join({{record}, {second}, {third}}, true) == record);
+                    expect(join({{apart}, {second}}, true) == apart);
+                    expect(join({{apart}, {third}}, true) == apart);
+                    expect(meshes.CanonicalHash(record) == meshes.CanonicalHash(joined)) << "parts" << destination << second << third;
+                    expect(meshes.CanonicalHash(apart) == meshes.CanonicalHash(joined)) << "separate parts" << destination << second << third;
+                    // Each part keeps the normals of its corner sectors.
+                    uint32_t first = 0u;
+                    for (const auto part : {destination, second, third}) {
+                        const auto &to = meshes.Get(joined), &from = meshes.Get(part);
+                        if (from.CornerSectors.Count) {
+                            a.FaceCorners.ForEach(from.FaceCorners, [&](ElementHandle h, ElementAddress) {
+                                const auto root = a.CornerSectors.Get(from.CornerSectors, h.Value);
+                                if (root == InvalidOffset) return;
+                                expect(fatal(a.CornerSectors.Get(to.CornerSectors, first + h.Value) == first + root));
+                                expect(fatal(a.NormalSectors.Get(to.NormalSectors, first + root).Normal == a.NormalSectors.Get(from.NormalSectors, root).Normal));
+                                ++sectors;
+                            });
+                        }
+                        first += a.FaceCorners.LiveBound(from.FaceCorners);
+                    }
+                    meshes.Release(std::array{joined, record, apart});
+                    f.Audit();
+                }
+            }
+        }
+        expect(sectors > 0u);
+    };
     "position edits agree for lists, masks and every live handle"_test = [] {
         GeometryFixture f;
         MaskWriter masks{f.Buffers};

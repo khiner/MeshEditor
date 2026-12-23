@@ -432,20 +432,35 @@ struct ElementArena {
     }
     // Occupy `count` free handles from `first`, which lie within one block or start a run of absent blocks.
     void InsertAt(ElementSetRef set, ElementHandle first, uint32_t count) {
-        const auto local = first.Value / BlockSize, slot = first.Value % BlockSize, end = slot + count;
-        if (local >= Entries(set).size() || Entries(set)[local] == InvalidOffset) Place(set, std::views::iota(local, local + BlockCount(end)) | std::ranges::to<std::vector>());
-        const Range blocks{Entries(set)[local], BlockCount(end)};
-        const auto members = Blocks.GetMutable(blocks);
-        for (uint32_t i = 0u; i < blocks.Count; ++i) {
-            const auto before = Prefix(i ? 0u : slot), covered = Prefix(std::min(BlockSize, end - i * BlockSize));
-            for (uint32_t w = 0u; w < BlockWords; ++w) members[i].Live[w] |= covered[w] & ~before[w];
-            members[i].Count = LiveCount(members[i].Live);
+        const auto slot = first.Value % BlockSize, end = slot + count;
+        std::vector<uint32_t> live;
+        for (uint32_t base = 0u; base < end; base += BlockSize) {
+            const auto before = Prefix(base ? 0u : slot), covered = Prefix(std::min(BlockSize, end - base));
+            for (uint32_t w = 0u; w < BlockWords; ++w) live.push_back(covered[w] & ~before[w]);
         }
+        InsertLive(set, first.Value / BlockSize, live);
+    }
+    // Add live slots to the blocks from `local` on and allocate missing blocks consecutively.
+    void InsertLive(ElementSetRef set, uint32_t local, std::span<const uint32_t> live) {
+        const auto count = uint32_t(live.size() / BlockWords);
+        std::vector<uint32_t> missing;
+        for (auto l = local; l < local + count; ++l) {
+            if (l >= Entries(set).size() || Entries(set)[l] == InvalidOffset) missing.push_back(l);
+        }
+        Place(set, missing);
         auto &header = Sets.GetMutable({set.Index, 1u})[0];
-        header.Count += count;
+        std::vector<Range> runs;
+        for (const auto b : Entries(set).subspan(local, count)) AppendRange(runs, {b, 1u});
+        for (auto words = live.begin(); const auto run : runs) {
+            for (auto &block : Blocks.GetMutable(run)) {
+                for (uint32_t w = 0u; w < BlockWords; ++w) block.Live[w] |= *words++;
+                header.Count += LiveCount(block.Live) - block.Count;
+                block.Count = LiveCount(block.Live);
+            }
+            Reindex(run);
+        }
         ++header.Revision;
         header.Flags = 0u;
-        Reindex(blocks);
     }
     void Release(ElementSetRef set) {
         if (!set) return;

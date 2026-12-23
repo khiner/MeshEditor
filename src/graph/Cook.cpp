@@ -67,12 +67,34 @@
 using state::On;
 
 namespace graph {
-// Replaced identifies the live record to release at publication, if any.
 // Rendered indicates whether the cached state includes the mesh's current render records.
 struct ExactState {
     store::Hash128 State;
-    uint32_t Replaced;
     bool Rendered;
+};
+// InvalidOffset denotes an absent attribute.
+struct SocketValue {
+    DataType Type{DataType::Geometry};
+    // The cook owns records with a null MeshEntity and borrows all others read-only.
+    state::Entity MeshEntity{state::Null};
+    state::Entity Subgraph{state::Null};
+    state::Entity Object{state::Null}; // Local coordinate space, or null for the graph's mesh space
+    uint32_t Instance{InvalidOffset}; // Record placed at each point, or InvalidOffset for empty points
+    union {
+        uint32_t Record{InvalidOffset};
+        uint32_t Attribute;
+        ImageValue Image;
+        AttributeValue Value;
+        uint32_t Text; // Index into the cook's Texts
+    };
+    bool Borrowed() const { return Type == DataType::Geometry && MeshEntity != state::Null; }
+    bool OwnsRecord() const { return !Borrowed() && Record != InvalidOffset; }
+};
+// Keep results of undrawn paths for the next cook of a step. Restoring the document discards their records.
+struct HeldPaths {
+    uint64_t Epoch{};
+    std::map<NodePath, SocketValue> Inputs{}; // By last occurrence of the path
+    std::map<NodePath, NodeResult> Nodes{}; // Results of the paths' nodes, and of a drawn Join for later moves of its other inputs
 };
 struct SurfaceMotion {
     bool Limit{}, Preview{};
@@ -86,6 +108,7 @@ struct CookPass {
     state::Entity Mesh{state::Null};
     std::optional<store::Hash128> End;
     std::vector<ExactState> Exact;
+    HeldPaths Held;
     bool DependsOnEarlierCooks{};
     bool Capture{};
     uint32_t SurfaceShare{1};
@@ -102,8 +125,19 @@ struct CookPass {
     }
 };
 void Reset(CookPass &pass, state::Registry &) { pass = {}; }
+HeldPaths &HeldOf(state::Registry &r) {
+    auto &held = r.Resources.get<CookPass>().Held;
+    if (held.Epoch != r.Epoch) held = {.Epoch = r.Epoch};
+    return held;
+}
+void ReleaseInputs(state::Registry &r) {
+    auto &held = HeldOf(r);
+    for (const auto &[_, input] : held.Inputs) r.Resources.get<MeshStore>().Release(input.Record);
+    held = {.Epoch = r.Epoch};
+}
+// A state that includes held inputs can restore only single records.
 void ListExact(state::Registry &r, state::Entity mesh, const ExactState &kept) {
-    if (auto &pass = r.Resources.get<CookPass>(); kept.State != store::Hash128{} && pass.Mesh == mesh && !std::ranges::contains(pass.Exact, kept.State, &ExactState::State)) pass.Exact.push_back(kept);
+    if (auto &pass = r.Resources.get<CookPass>(); kept.State != store::Hash128{} && pass.Mesh == mesh && pass.Held.Inputs.empty() && !std::ranges::contains(pass.Exact, kept.State, &ExactState::State)) pass.Exact.push_back(kept);
 }
 // Replay starts from the topology at the base of the step.
 // Replacing or dropping cached topology can change later restore decisions.
@@ -161,10 +195,11 @@ void FinishPendingSourceStates(state::Registry &r, uint32_t record) {
 }
 
 struct DrawnEdits;
-// Refresh only Unrefreshed vertices when render records are stale.
-struct DrawnRecord {
+// A record whose moved positions await a refresh.
+// Refresh only Unrefreshed vertices for undrawn records and stale render records.
+struct MovedRecord {
     uint32_t Record;
-    DrawnEdits *Edits;
+    DrawnEdits *Edits; // Null for an undrawn record
     bool NormalsStale{};
     std::optional<PositionOperationChange> Unrefreshed{};
 };
@@ -246,23 +281,6 @@ struct NodeSelection {
     Element Domain{Element::Vertex};
 };
 
-// InvalidOffset denotes an absent attribute.
-struct SocketValue {
-    DataType Type{DataType::Geometry};
-    // The cook owns records with a null MeshEntity and borrows all others read-only.
-    state::Entity MeshEntity{state::Null};
-    state::Entity Subgraph{state::Null};
-    state::Entity Object{state::Null}; // Local coordinate space, or null for the graph's mesh space
-    uint32_t Instance{InvalidOffset}; // Record placed at each point, or InvalidOffset for empty points
-    union {
-        uint32_t Record{InvalidOffset};
-        uint32_t Attribute;
-        ImageValue Image;
-        AttributeValue Value;
-        uint32_t Text; // Index into the cook's Texts
-    };
-    bool Borrowed() const { return Type == DataType::Geometry && MeshEntity != state::Null; }
-};
 // Allocate ElementRepairMark work from the repair chain's scratch space.
 struct ElementMarks {
     ElementWork Work;
@@ -376,11 +394,8 @@ struct CookRound {
     std::vector<MeshStore::Change> Restored;
     std::vector<state::Entity> Deferred;
     std::vector<uint32_t> Unselected;
-    // Sorted records pending normal, tessellation and bounds updates.
-    std::vector<uint32_t> Moved;
-    // Restrict refresh to the vertices moved by mesh or mask edits.
-    std::vector<std::pair<uint32_t, PositionOperationChange>> Partial;
-    std::vector<DrawnRecord> Drawn;
+    // Records pending normal, tessellation and bounds updates.
+    std::map<uint32_t, MovedRecord> Moved;
     // Release temporary attributes after submission.
     std::vector<uint32_t> Temporaries;
     // Bind fixed-size pages directly for image copies and start at offset zero in each page.
@@ -436,6 +451,36 @@ void AccumulateEdit(state::Registry &r, AccumulatedTopologyEdits &accumulated, c
     }
 }
 
+// Count handles through the last live one, in the order of AccumulatedTopologyEdits::Marked and then triangles.
+std::array<uint32_t, 4> LiveBounds(const MeshStore &meshes, uint32_t id) {
+    const auto &a = meshes.Arenas();
+    const auto &record = meshes.Get(id);
+    return {a.Vertices.LiveBound(record.Vertices), a.EdgeHalfedges.LiveBound(record.EdgeData), a.FaceCorners.LiveBound(record.FaceCorners), a.Triangles.LiveBound(record.TriangleData)};
+}
+// Add the elements at or after each bound, which have no render owners.
+void AccumulateAppended(const MeshStore &meshes, AccumulatedTopologyEdits &accumulated, uint32_t id, const std::array<uint32_t, 4> &first) {
+    accumulated.Edited = true;
+    if (RetiresAll(meshes, id, accumulated)) return;
+    const auto &a = meshes.Arenas();
+    const auto &record = meshes.Get(id);
+    const auto mark = [](std::vector<uint32_t> &words, const auto &arena, ElementSetRef set, uint32_t from) {
+        const auto entries = arena.Entries(set);
+        const auto blocks = arena.Blocks.Buffer.template GetSpan<MeshElementBlock>();
+        words.resize(std::max(words.size(), entries.size() * MeshElementBlockWords));
+        for (size_t w = from / 32u; w < entries.size() * MeshElementBlockWords; ++w) {
+            const auto entry = entries[w / MeshElementBlockWords];
+            if (entry != InvalidOffset) words[w] |= blocks[entry].Live[w % MeshElementBlockWords] & (w == from / 32u ? ~0u << (from % 32u) : ~0u);
+        }
+    };
+    mark(accumulated.Marked[0], a.Vertices, record.Vertices, first[0]);
+    mark(accumulated.Marked[1], a.EdgeHalfedges, record.EdgeData, first[1]);
+    mark(accumulated.Marked[2], a.FaceCorners, record.FaceCorners, first[2]);
+    auto &triangles = accumulated.Triangles;
+    mark(triangles.Emitted, a.Triangles, record.TriangleData, first[3]);
+    triangles.Sources.resize(first[3]);
+    triangles.Sources.resize(a.Triangles.LiveBound(record.TriangleData), InvalidOffset);
+}
+
 std::optional<MeshStore::SelectionUpdate> RestoredSelection(const MeshStore &meshes, uint32_t id, const MeshStore::Change &restored) {
     if (!meshes.Get(id).SelectionSummary.Count || std::ranges::all_of(std::span{restored.Blocks}.first(3u), [](const auto &blocks) { return blocks.empty(); })) return {};
     MeshStore::SelectionUpdate update{.StoreId = id};
@@ -448,7 +493,7 @@ std::optional<MeshStore::SelectionUpdate> RestoredSelection(const MeshStore &mes
 
 // Return the repair to run after submission.
 // Set `retessellate` for faces moved without a refresh.
-std::function<void()> RecordDrawnRefresh(state::Registry &r, mtl::ComputeChain &chain, std::span<const DrawnRecord> drawn, bool retessellate) {
+std::function<void()> RecordDrawnRefresh(state::Registry &r, mtl::ComputeChain &chain, std::span<const MovedRecord> drawn, bool retessellate) {
     auto &meshes = r.Resources.get<MeshStore>();
     std::vector<std::vector<Range>> ranges(drawn.size());
     std::vector<MeshVertexChanges> changes;
@@ -483,11 +528,11 @@ bool RefreshPending(const DrawnEdits &drawn) {
 
 // Retessellate around restored positions when retaining live render records.
 // Repair changed triangles when `current` is set.
-void RefreshDrawn(state::Registry &r, std::span<const DrawnRecord> drawn, bool current) {
-    const auto pending = drawn | std::views::filter([](const DrawnRecord &record) { return RefreshPending(*record.Edits); }) | std::ranges::to<std::vector>();
+void RefreshDrawn(state::Registry &r, std::span<const MovedRecord> drawn, bool current) {
+    const auto pending = drawn | std::views::filter([](const MovedRecord &record) { return RefreshPending(*record.Edits); }) | std::ranges::to<std::vector>();
     if (pending.empty()) return;
     mtl::ComputeChain chain{r.Resources.get<MeshStore>().BufferContext()};
-    const bool retessellate = std::ranges::any_of(pending, [](const DrawnRecord &record) { return record.Edits->Restored.LiveRender; });
+    const bool retessellate = std::ranges::any_of(pending, [](const MovedRecord &record) { return record.Edits->Restored.LiveRender; });
     if (auto repair = RecordDrawnRefresh(r, chain, pending, retessellate); repair && current) chain.AfterSubmit(std::move(repair));
     chain.Submit();
 }
@@ -504,7 +549,7 @@ mtl::ComputeChain &ChainOf(CookRound &round) {
 // Defer reconciliation and return the position changes for the mesh refresh.
 MeshStore::Change JoinRestore(state::Registry &r, CookRound &round, const MeshStore::Change &change, state::Entity mesh_entity) {
     round.Restored.push_back(change);
-    round.Deferred.push_back(mesh_entity);
+    if (mesh_entity != state::Null) round.Deferred.push_back(mesh_entity);
     return DeferredRestore(r, change, mesh_entity);
 }
 
@@ -533,37 +578,17 @@ void SubmitRound(state::Registry &r, CookRound &round) {
         round.Deferred.clear();
     }
     if (!round.Unselected.empty()) meshes.EnsureSelectionState(r, ChainOf(round), round.Unselected);
-    std::vector<DrawnRecord> current, stale;
-    for (auto &drawn : std::exchange(round.Drawn, {})) (drawn.Unrefreshed ? stale : current).push_back(std::move(drawn));
-    // Match retessellation order, with partial refreshes first.
-    std::vector<std::pair<DrawnEdits *, uint32_t>> accumulated;
-    std::vector<PositionRefresh> partial;
-    std::vector<uint32_t> every;
-    std::ranges::stable_partition(stale, [](const DrawnRecord &drawn) { return !drawn.Unrefreshed->Every; });
-    for (const auto &drawn : stale) {
-        if (drawn.Unrefreshed->Every) every.push_back(drawn.Record);
-        else partial.push_back({drawn.Record, &*drawn.Unrefreshed});
-        accumulated.emplace_back(drawn.Edits, drawn.Record);
-    }
-    const auto stale_partial = partial.size();
-    for (const auto &[id, change] : round.Partial) partial.push_back({id, &change});
-    std::vector<ElementWork> retessellated;
-    if (!partial.empty()) retessellated = EncodePositionRefresh(r, ChainOf(round), partial);
-    retessellated.resize(stale_partial);
-    round.Partial.clear();
-    if (!round.Moved.empty() || !every.empty()) {
+    std::vector<MovedRecord> current, stale;
+    for (auto &[_, moved] : std::exchange(round.Moved, {})) (moved.Unrefreshed ? stale : current).push_back(std::move(moved));
+    if (!stale.empty()) {
         // Refresh planning reads faces on the host after the clone copy completes.
-        if (std::ranges::any_of(round.Moved, [&](uint32_t id) { return std::ranges::contains(round.Cloned, id); })) round.Pending->Submit();
-        auto ids = std::exchange(round.Moved, {});
-        ids.append_range(every);
-        const auto refreshed = EncodeRecordRefresh(r, ChainOf(round), ids);
-        retessellated.append_range(std::span{refreshed}.last(every.size()));
-    }
-    if (!accumulated.empty()) {
-        ChainOf(round).AfterSubmit([&r, &chain = ChainOf(round), accumulated = std::move(accumulated), retessellated = std::move(retessellated)] {
-            for (size_t i = 0u; i < accumulated.size(); ++i) {
-                const auto [edits, record] = accumulated[i];
-                if (retessellated[i].Storage.Slot != InvalidSlot && ElementWorkCount(chain.Scratch, retessellated[i])) AccumulateChanged(r, *edits, record, chain.Scratch, retessellated[i]);
+        if (std::ranges::any_of(stale, [&](const MovedRecord &moved) { return std::ranges::contains(round.Cloned, moved.Record); })) round.Pending->Submit();
+        auto &chain = ChainOf(round);
+        auto retessellated = EncodePositionRefresh(r, chain, stale | std::views::transform([](const MovedRecord &moved) { return PositionRefresh{moved.Record, &*moved.Unrefreshed}; }) | std::ranges::to<std::vector>());
+        chain.AfterSubmit([&r, &chain, stale = std::move(stale), retessellated = std::move(retessellated)] {
+            for (size_t i = 0u; i < stale.size(); ++i) {
+                auto *edits = stale[i].Edits;
+                if (edits && retessellated[i].Storage.Slot != InvalidSlot && ElementWorkCount(chain.Scratch, retessellated[i])) AccumulateChanged(r, *edits, stale[i].Record, chain.Scratch, retessellated[i]);
             }
         });
     }
@@ -602,15 +627,19 @@ void SubmitPastBudget(state::Registry &r, CookRound &round) {
     if (used + last > uint64_t(ScratchWordBudget) * sizeof(uint32_t)) SubmitRound(r, round);
 }
 
-// Refresh in the record's lane before reading normals or triangulation.
+// Before a read of normals or triangulation, derive a drawn record's normals or refresh an undrawn record in the record's lane.
 // Submit clones and partial refreshes first because planning requires host data.
 void RefreshMoved(state::Registry &r, CookRound &round, uint32_t id) {
-    if (std::ranges::contains(round.Partial, id, &std::pair<uint32_t, PositionOperationChange>::first)) return SubmitRound(r, round);
-    const auto moved = std::ranges::lower_bound(round.Moved, id);
-    if (moved == round.Moved.end() || *moved != id) return;
-    if (std::ranges::contains(round.Cloned, id)) return SubmitRound(r, round);
-    round.Moved.erase(moved);
+    const auto found = round.Moved.find(id);
+    if (found == round.Moved.end()) return;
+    auto &moved = found->second;
     auto &chain = ChainOf(round);
+    if (moved.Edits) {
+        if (std::exchange(moved.NormalsStale, false)) chain.Lane(id, [&] { EncodeDeriveRecordNormals(r, chain, std::span{&id, 1u}); });
+        return;
+    }
+    if (!moved.Unrefreshed->Every || std::ranges::contains(round.Cloned, id)) return SubmitRound(r, round);
+    round.Moved.erase(found);
     chain.Lane(id, [&] { EncodeRecordRefresh(r, chain, std::span{&id, 1u}); });
 }
 
@@ -638,41 +667,28 @@ Outcome PlanAfterRound(const Masks &m, uint32_t id, std::function<Outcome()> pla
     return id;
 }
 
-// Before normal reads, derive normals for drawn records and refresh undrawn records.
-// Refresh stale drawn records separately and restrict deferred undrawn edits to moved vertices.
+// Restrict the refresh of deferred undrawn edits to moved vertices.
 void RecordPositions(state::Registry &r, const Masks &masks, const PositionOperationTarget &target, PositionEditOp op, float factor, uint32_t repeat, const PositionOperationOptions &options, bool planned, const PositionPlan *plan = nullptr) {
     auto &meshes = r.Resources.get<MeshStore>();
     auto &round = masks.Round;
     const auto id = target.StoreId;
     auto *drawn = masks.Drawn;
     if (drawn) drawn->Recorded = true;
-    auto listed = drawn ? std::ranges::find(round.Drawn, drawn, &DrawnRecord::Edits) : round.Drawn.end();
-    if (ReadsNormals(op, options)) {
-        if (listed != round.Drawn.end() && listed->NormalsStale) {
-            ChainOf(round).Lane(id, [&] { EncodeDeriveRecordNormals(r, ChainOf(round), std::span{&id, 1u}); });
-            listed->NormalsStale = false;
-        } else if (!drawn) {
-            RefreshMoved(r, round, id);
-        }
-    }
+    if (ReadsNormals(op, options)) RefreshMoved(r, round, id);
     auto &chain = ChainOf(round);
     std::optional<PositionOperationChange> edited;
     chain.Lane(id, [&] { edited = EncodePositionOperations(meshes, GetMeshPipelines(r), chain, target, op, factor, repeat, options, plan); });
     if (!edited) return;
-    if (!drawn) {
-        if (planned && !edited->Every) {
-            round.Partial.emplace_back(id, std::move(*edited));
-        } else if (const auto at = std::ranges::lower_bound(round.Moved, id); at == round.Moved.end() || *at != id) {
-            round.Moved.insert(at, id);
-        }
-        return;
+    auto &moved = round.Moved[id];
+    moved = {id, drawn, true, std::move(moved.Unrefreshed)};
+    if (drawn) {
+        drawn->Moved.append_range(edited->Ranges);
+        if (!drawn->Topology.Edited) return;
+    } else if (!planned) {
+        edited = PositionOperationChange{.Every = true};
     }
-    drawn->Moved.append_range(edited->Ranges);
-    if (listed == round.Drawn.end()) listed = round.Drawn.insert(round.Drawn.end(), DrawnRecord{id, drawn});
-    listed->NormalsStale = true;
-    if (!drawn->Topology.Edited) return;
-    if (listed->Unrefreshed) MergeMoves(*listed->Unrefreshed, *edited);
-    else listed->Unrefreshed = std::move(*edited);
+    if (moved.Unrefreshed) MergeMoves(*moved.Unrefreshed, *edited);
+    else moved.Unrefreshed = std::move(*edited);
 }
 
 // Record immediately for CPU-only plans.
@@ -1001,13 +1017,11 @@ store::Hash128 SelectionKey(const NodeSelection &selection) {
 enum class TopologyReuse { None,
                            Input,
                            Restored };
-// Reuse may restore a previous topology for extrusion or placement.
-// Replaced identifies the live record to release on publication.
+// Reuse may restore a previous topology for extrusion, placement or Join.
 struct PathNodeRun {
     DrawnEdits *Drawn;
     TopologyReuse Reuse;
     bool KeepsTopology;
-    uint32_t Replaced;
 };
 
 // Extract Param0 and inset depth Param1 and reset them to zero.
@@ -1060,7 +1074,6 @@ Outcome RunExtrude(state::Registry &r, std::span<const state::Entity> node, cons
     const bool retain = path_run.has_value();
     const auto reuse = path_run && !resolved.Field ? path_run->Reuse : TopologyReuse::None;
     const bool keep = path_run && path_run->KeepsTopology && !resolved.Field && m.Drawn;
-    const auto replaced = path_run ? path_run->Replaced : InvalidOffset;
     const auto domain = FieldDomain(p);
     const auto offset = ElementParameter(r.Resources.get<const MeshStore>(), linked.Of<&Extrude::Offset>(), domain, AttributeType::Vec3);
     const auto scale = ElementParameter(r.Resources.get<const MeshStore>(), linked.Of<&Extrude::OffsetScale>(), domain);
@@ -1068,7 +1081,7 @@ Outcome RunExtrude(state::Registry &r, std::span<const state::Entity> node, cons
     const auto key = retain ? SelectionKey(resolved) : store::Hash128{};
     const auto topology = TopologyKey(*PlanTopology(r, p, id, {}), false);
     if (m.Drawn) m.Drawn->Recorded = true;
-    return PlanAfterRound(m, id, [&r, node, p, id, m, domain, offset = *offset, scale = *scale, key, topology, reuse, temporaries = std::exchange(temporaries, {}), retain, keep, replaced] -> Outcome {
+    return PlanAfterRound(m, id, [&r, node, p, id, m, domain, offset = *offset, scale = *scale, key, topology, reuse, temporaries = std::exchange(temporaries, {}), retain, keep] -> Outcome {
         auto &meshes = r.Resources.get<MeshStore>();
         const auto *prior = retain ? CookedOf<NodeResult>(r, node) : nullptr;
         const auto *cached = CookedOf<NodeTopology>(r, node);
@@ -1154,11 +1167,11 @@ Outcome RunExtrude(state::Registry &r, std::span<const state::Entity> node, cons
         auto task = *PlanTopology(r, p, id, InputOf(m));
         (void)ExecuteStages(r, std::span{&task, 1u}, m, &computed->Extruded, keep);
         m.Topology.Keeps = m.Topology.Keeps || keep;
-        m.Topology.Later.push_back([&r, id, edit, computed, keep, mesh_entity = m.Drawn ? m.Drawn->Entity : state::Null, replaced](StageRound &later) {
+        m.Topology.Later.push_back([&r, id, edit, computed, keep, mesh_entity = m.Drawn ? m.Drawn->Entity : state::Null](StageRound &later) {
             if (keep) {
                 computed->State = later.Kept;
                 computed->Outputs = RecordOutputs(r.Resources.get<const MeshStore>(), id);
-                ListExact(r, mesh_entity, {later.Kept, replaced, true});
+                ListExact(r, mesh_entity, {later.Kept, true});
             }
             edit();
         });
@@ -1388,7 +1401,7 @@ template<typename K> Outcome RunPlacing(state::Registry &r, std::span<const stat
     }
     const auto key = SelectionKey(resolved);
     ReplaceKeptTopology(r);
-    return PlanAfterRound(m, id, [&r, node, p, id, m, key, mesh_entity = m.Drawn->Entity, replaced = path_run.Replaced] -> Outcome {
+    return PlanAfterRound(m, id, [&r, node, p, id, m, key, mesh_entity = m.Drawn->Entity] -> Outcome {
         auto task = PlanTopology(r, p, id, InputOf(m));
         const bool tangents = HasTangents(r.Resources.get<const MeshStore>(), id);
         const auto topology = TopologyKey(task, tangents);
@@ -1396,10 +1409,10 @@ template<typename K> Outcome RunPlacing(state::Registry &r, std::span<const stat
         task.Places = true;
         (void)ExecuteStages(r, std::span{&task, 1u}, m, nullptr, true);
         m.Topology.Keeps = true;
-        m.Topology.Later.push_back([&r, node, m, id, key, topology, scalars, mesh_entity, replaced](StageRound &later) {
+        m.Topology.Later.push_back([&r, node, m, id, key, topology, scalars, mesh_entity](StageRound &later) {
             const auto &meshes = r.Resources.get<const MeshStore>();
             NodeTopology kept{.State = later.Kept, .Selection = key, .Topology = topology, .Outputs = RecordOutputs(meshes, id), .Placed = PlacedVertices(meshes, id)};
-            ListExact(r, mesh_entity, {later.Kept, replaced, true});
+            ListExact(r, mesh_entity, {later.Kept, true});
             Place(r, m, id, kept.Placed, scalars);
             Keep(r, node, std::move(kept));
         });
@@ -1697,7 +1710,11 @@ Outcome RunParts(state::Registry &r, const std::filesystem::path &file, uint32_t
 }
 Outcome Run(state::Registry &r, const TransformElements &p, uint32_t id, const Masks &m) {
     const bool mirrors = Dot(p.Mirror, p.Mirror) > 0.f;
-    if (p.Delta == Transform{} && !mirrors) return id;
+    if (p.Delta == Transform{} && !mirrors) {
+        // Keep the render data of the unchanged record.
+        if (m.Drawn) m.Drawn->Recorded = true;
+        return id;
+    }
     return Reposition(r, id, m, PositionEditOp::Transform, 1.f, 1u, {.Transform = PositionTransform{p.Delta, p.Pivot, mirrors ? Normalize(p.Mirror) : vec3{}, p.AlignHandles}, .Shape = p.Shape}, p.Frame);
 }
 Outcome Run(state::Registry &r, MeshToPoints, uint32_t id, const Masks &m) {
@@ -2345,9 +2362,11 @@ CookSingles SinglesOf(state::Registry &r, const CookPlan &plan, OpCook &cook) {
     singles.erase(later.begin(), later.end());
     return {std::move(singles), std::move(reading), std::move(mismatched)};
 }
-void TakeLater(const CookPlan &plan, std::vector<SocketValue> &values, OpCook &cook, std::vector<Single> &later, uint32_t node, std::vector<SingleWork> &work) {
+void TakeLater(state::Registry &r, const CookPlan &plan, std::vector<SocketValue> &values, OpCook &cook, std::vector<Single> &later, uint32_t node, std::vector<SingleWork> &work) {
     const auto read = std::ranges::stable_partition(later, [&](const Single &single) { return !std::ranges::contains(single.Readers, node); });
     if (read.empty()) return;
+    // Filters that produced no image since planning are read through their inputs.
+    for (auto &single : read) single.Program = &ProgramOf(r, cook.Pass, cook.Shape, plan, cook.Layout, single.Node, {ops::Domain::Point, {{single.Node, single.Socket}}}, cook.Unheld);
     work.push_back({&plan, &values, &cook, {std::make_move_iterator(read.begin()), std::make_move_iterator(read.end())}});
     later.erase(read.begin(), read.end());
 }
@@ -2779,13 +2798,7 @@ std::optional<Evaluation> EvaluateInputs(state::Registry &r, const CookPlan &pla
             const auto *elements = std::get_if<OpJob>(&job);
             return std::holds_alternative<CurvatureJob>(job) || (elements && (elements->Program->Compiled->Program->Needs & OpNeedsNormal));
         };
-        if (std::ranges::any_of(work.Jobs, reads_surface) || (masked && (masked->Program->Compiled->Program->Needs & OpNeedsNormal))) {
-            RefreshMoved(r, round, id);
-            if (const auto listed = std::ranges::find(round.Drawn, id, &DrawnRecord::Record); listed != round.Drawn.end() && listed->NormalsStale) {
-                ChainOf(round).Lane(id, [&] { EncodeDeriveRecordNormals(r, ChainOf(round), std::span{&id, 1u}); });
-                listed->NormalsStale = false;
-            }
-        }
+        if (std::ranges::any_of(work.Jobs, reads_surface) || (masked && (masked->Program->Compiled->Program->Needs & OpNeedsNormal))) RefreshMoved(r, round, id);
     }
     // Label propagation requires feedback between rounds on the step's chain.
     const bool rounds = std::ranges::any_of(work.Jobs, [](const FieldJob &job) { return std::holds_alternative<ComponentsJob>(job); });
@@ -2855,7 +2868,7 @@ struct ImageHolder {
 };
 ImageHolder HolderOf(const state::Registry &r, const CookPlan &plan, uint32_t node, const OpCook &cook) {
     const bool current = cook.Pass.Frame == r.Resources.get<const CookTime>().Frame && cook.Pass.Records.empty();
-    return {{cook.Mesh, NodePath{std::from_range, PathOf(plan, node)}}, current && cook.Keeps, current};
+    return {{cook.Mesh, KeyOf(plan, node)}, current && cook.Keeps, current};
 }
 std::optional<ImageValue> HeldImage(state::Registry &r, const ImageHolder &holder) {
     if (!holder.Reuses) return {};
@@ -3473,80 +3486,65 @@ std::optional<uint32_t> MaterializeSource(state::Registry &r, const SourceState 
     return id;
 }
 
-void CarryMaterials(MeshStore &meshes, uint32_t from, uint32_t to) {
-    if (from == InvalidOffset || from == to || !meshes.TryGet(from)) return;
-    TakeMaterials(meshes, MaterialsOf(meshes, from), to);
+bool ReadsRecord(const CookPlan &plan, const PlanLink &link) { return link.FromNode != NoNode && (NodeSockets(plan, link.FromNode)[link.FromSocket].Types & ResultTypes); }
+bool ReadsOtherRecords(const CookPlan &plan, uint32_t node) {
+    return std::ranges::any_of(NodeLinks(plan, node).subspan(1u), [&](const PlanLink &link) { return ReadsRecord(plan, link); });
 }
-
-bool MakesRoot(const CookPlan &plan, uint32_t node) {
+// Test whether the node edits its first input's record in place. Every other node with a geometry output makes its record.
+bool EditsInput(const CookPlan &plan, uint32_t node) {
     const auto kind = plan.Nodes[node].Kind;
-    const bool rooted = kind == KindOf<Source> || GeneratorKind[kind];
-    return rooted && std::ranges::all_of(NodeLinks(plan, node), [](const PlanLink &link) { return link.FromNode == NoNode; });
+    if (!InputCount[kind] || !ResultSocket(kind) || KindSockets(kind).front().Types != TypeBit(DataType::Geometry) || kind == KindOf<QuadLayout>) return false;
+    return (kind != KindOf<Boolean> && kind != KindOf<Minkowski>) || !ReadsOtherRecords(plan, node);
 }
-// Return the required Bake and filter images or none if the path cannot continue in place.
-// Each successor must edit its predecessor's geometry without instancing or external geometry readers.
-// Additional links may carry only fields, values or images.
-std::optional<std::vector<uint32_t>> ChainImages(const state::Registry &r, const CookPlan &plan, std::span<const uint32_t> path, size_t root) {
-    // The graph cook runs Quad Layout, which replaces its record with a model's, and Paint and Parts, which read a mesh for a model.
-    for (const auto node : path.subspan(root)) {
-        if (std::ranges::contains(std::array{KindOf<InstanceOnPoints>, KindOf<QuadLayout>, KindOf<Paint>, KindOf<Parts>}, plan.Nodes[node].Kind)) return {};
-    }
-    for (const auto node : path.subspan(root + 1u)) {
-        if (plan.Nodes[node].Kind == KindOf<RealizeInstances>) return {};
-    }
-    // Realizing scene subgraph instances produces no root geometry.
-    const auto first = path[root];
-    if (std::ranges::any_of(NodeSockets(plan, first), [](const Socket &socket) { return socket.Direction == SocketDirection::Out && (socket.Types & TypeBit(DataType::Instances)); })) return {};
-    if (plan.Nodes[first].Kind == KindOf<RealizeInstances>) {
-        const auto from = plan.Inputs[plan.InputFirst[first]].FromNode;
-        if (from == NoNode || plan.Nodes[from].Kind != KindOf<InstanceOnPoints> || Authored(r, plan.Nodes[from]).get<const InstanceOnPoints>(plan.Nodes[from].Entity).Subgraph != state::Null) return {};
-    }
-    std::vector<uint32_t> position(plan.Nodes.size(), NoNode);
-    for (size_t i = root; i < path.size(); ++i) position[path[i]] = uint32_t(i - root);
-    const auto cooked = Upstream(plan, path[root], [](uint32_t) { return true; });
-    std::vector<uint32_t> images;
-    for (uint32_t node = 0u; node < plan.Nodes.size(); ++node) {
-        if (!plan.Demanded[node] || cooked[node]) continue;
-        for (uint32_t input = 0u; input < InputsOf(plan, node); ++input) {
-            const auto &link = plan.Inputs[plan.InputFirst[node] + input];
-            const auto from = link.FromNode;
-            if (from == NoNode) continue;
-            const auto types = NodeSockets(plan, from)[link.FromSocket].Types;
-            if ((types & TypeBit(DataType::Image)) && HoldsImage(r, plan, from) && !HoldsImage(r, plan, node)) images.push_back(from);
-            if (position[node] != NoNode && position[node] != 0u && (types & (NumericTypes | TypeBit(DataType::Image)))) continue;
-            const bool path_link = input == 0u && position[from] != NoNode && position[node] == position[from] + 1u;
-            if ((position[node] != NoNode || (position[from] != NoNode && position[from] != 0u)) && !path_link) return {};
+// Retessellation replaces tangents, and position edits can write a shape or point data instead of vertices.
+bool CopiesPositionsOnly(const MeshStore::Record &record) { return !record.CornerTangents.Count && !record.MorphTargetCount && !record.PointData.Count; }
+uint32_t ResultSlot(const CookPlan &plan, uint32_t node) { return plan.SocketFirst[node] + *ResultSocket(plan.Nodes[node].Kind); }
+uint32_t SlotOf(const CookPlan &plan, const PlanLink &link) { return plan.SocketFirst[link.FromNode] + link.FromSocket; }
+
+// A node that reads a hidden attribute, directly or through ops.
+struct HiddenRead {
+    uint32_t From;
+    uint16_t Socket;
+    uint32_t Reader;
+};
+std::vector<HiddenRead> HiddenReads(const CookPlan &plan) {
+    const auto hidden = [&](const PlanLink &link) { return link.FromNode != NoNode && HiddenOutput(plan, link.FromNode, link.FromSocket); };
+    if (std::ranges::none_of(plan.Inputs, hidden)) return {};
+    std::vector<HiddenRead> reads;
+    for (uint32_t reader = 0u; reader < plan.Nodes.size(); ++reader) {
+        if (!plan.Demanded[reader] || plan.Nodes[reader].Kind == KindOf<Op>) continue;
+        const auto fields = Upstream(plan, reader, [&](uint32_t n) { return plan.Nodes[n].Kind == KindOf<Op>; });
+        for (uint32_t n = 0u; n < plan.Nodes.size(); ++n) {
+            if (!fields[n]) continue;
+            for (const auto &link : NodeLinks(plan, n)) {
+                if (hidden(link)) reads.push_back({link.FromNode, link.FromSocket, reader});
+            }
         }
     }
-    SortUnique(images);
-    return images;
+    return reads;
 }
-
-// Keep each hidden attribute from its producer through its last reader, using path endpoints for missing indices.
+// Keep each hidden attribute from the node where it enters the path through its last reader, or to the end for readers on other paths.
 struct PathOutput {
     std::string Name;
     size_t First, Last;
 };
-std::vector<PathOutput> PathOutputs(const CookPlan &plan, std::span<const uint32_t> path) {
-    std::vector<PathOutput> outputs;
-    const auto add = [&](uint32_t node, uint16_t socket, size_t first) -> PathOutput & {
-        auto name = OutputName(PathOf(plan, node), socket);
-        const auto held = std::ranges::find(outputs, name, &PathOutput::Name);
-        return held != outputs.end() ? *held : outputs.emplace_back(std::move(name), first, path.size());
-    };
+std::vector<PathOutput> PathOutputs(const CookPlan &plan, std::span<const uint32_t> path, std::span<const HiddenRead> reads) {
+    if (reads.empty()) return {};
+    std::vector<size_t> entered(plan.Nodes.size(), path.size()), index(plan.Nodes.size(), path.size());
     for (size_t i = 0u; i < path.size(); ++i) {
-        for (auto s = InputCount[plan.Nodes[path[i]].Kind]; s < NodeSockets(plan, path[i]).size(); ++s) {
-            if (HiddenOutput(plan, path[i], s) && Linked(plan, path[i], s)) add(path[i], s, i);
+        index[path[i]] = i;
+        const auto upstream = Upstream(plan, path[i], [&](uint32_t n) { return entered[n] == path.size(); });
+        for (uint32_t n = 0u; n < plan.Nodes.size(); ++n) {
+            if (upstream[n]) entered[n] = std::min(entered[n], i);
         }
     }
-    for (size_t i = 0u; i < path.size(); ++i) {
-        const auto readers = Upstream(plan, path[i], [&](uint32_t n) { return plan.Nodes[n].Kind == KindOf<Op>; });
-        for (uint32_t n = 0u; n < plan.Nodes.size(); ++n) {
-            if (!readers[n]) continue;
-            for (const auto &link : NodeLinks(plan, n)) {
-                if (link.FromNode != NoNode && HiddenOutput(plan, link.FromNode, link.FromSocket)) add(link.FromNode, link.FromSocket, 0u).Last = i;
-            }
-        }
+    std::vector<PathOutput> outputs;
+    for (const auto &[from, socket, reader] : reads) {
+        if (index[from] == path.size() && index[reader] == path.size()) continue;
+        auto name = OutputName(PathOf(plan, from), socket);
+        const auto held = std::ranges::find(outputs, name, &PathOutput::Name);
+        if (held != outputs.end()) held->Last = std::max(held->Last, index[reader]);
+        else outputs.push_back({std::move(name), entered[from], index[reader]});
     }
     return outputs;
 }
@@ -3558,84 +3556,167 @@ store::Hash128 OutputsAfter(std::span<const PathOutput> outputs, size_t i) {
     return OutputsHash(std::move(names));
 }
 
-// Resume after the last reusable result and edit the record in place from First.
-// Cache the input to the first changed node for repeated edits and mark intermediate results pending.
-// Discard results from the first fault onward and repair render data at each saved state and at the end.
+// Edit one record in place from First, after Path.front() supplies it if Out has no record.
+// The display node ends one path, and each result that its only reader does not edit in place ends another.
+// Resume after the last reusable result and discard results from the first fault onward.
+// Repair render data when saving a state and at the end.
+struct GraphCook;
 struct PathRun {
-    state::Entity Mesh;
-    const CookPlan *Plan;
-    std::vector<uint32_t> Path;
-    size_t First, Resume;
-    uint32_t Record, Start, Replaced;
-    std::array<uint32_t, 4> Topology;
-    bool Rendered, Faulted{};
-    bool DrewRender; // The previous record had render data
+    GraphCook *Cook;
+    bool Displays; // The mesh draws the result
+    std::vector<uint32_t> Path{};
+    bool Shared{}; // Path.front() ends another path, whose result starts this one
+    bool Holds{}; // Keep the record and node results for later cooks
+    bool Keeps{}; // Save the input of the first changed node, at Resume
+    size_t First{1u}, Resume{};
+    SocketValue Out{};
+    uint32_t Start{InvalidOffset}; // The first record whose selection needs no derivation, at Topology
+    uint32_t Replaced{InvalidOffset};
+    std::array<uint32_t, 4> Topology{};
+    bool Rendered{}, Faulted{};
+    bool DrewRender{}; // The previous record had render data
     bool RefreshPreview{};
-    TopologyReuse Reuse;
-    bool Kept{}; // Restored from the state before First
-    // Cache a new root only when the next node changed.
-    bool KeepsInput{true};
+    TopologyReuse Reuse{TopologyReuse::None};
+    std::vector<uint32_t> Materials{}; // Assignments on the previous record
     std::vector<PathOutput> Outputs{};
-    std::vector<SocketValue> Values{};
     DrawnEdits Drawn{};
 };
 
-void HoldResult(state::Registry &r, const PathRun &run, size_t i, store::Hash128 state) {
-    const auto &plan = *run.Plan;
-    const NodeResult result{i ? NodePath{std::from_range, PathOf(plan, run.Path[i - 1u])} : NodePath{}, state, run.Record, state != store::Hash128{} ? RecordOutputs(r.Resources.get<const MeshStore>(), run.Record) : store::Hash128{}};
-    Keep(r, PathOf(plan, run.Path[i]), result);
-    ListExact(r, run.Mesh, {state, run.Replaced, run.Rendered});
+struct CookStep {
+    uint32_t Node;
+    PathRun *Run{}; // Null for an image
+    size_t Index{}; // In Run's path
+};
+struct GraphCook {
+    state::Entity Mesh;
+    const CookPlan *Plan;
+    OpCook Ops;
+    RunMode Mode;
+    std::vector<bool> Changed, Invalid; // Nodes that changed, or none if unknown, and nodes that depend on them
+    std::vector<SocketValue> Values; // Results of other paths, images and uniform op outputs, by socket
+    std::vector<uint32_t> Reads; // Remaining reads of each result
+    std::deque<PathRun> Paths{}; // The drawn path first
+    std::vector<CookStep> Order{};
+    size_t Next{}, Saved{}; // Save the drawn path's state before Order[Saved]
+    std::vector<Single> Later{};
+    std::vector<OccurrenceImage> Transient{};
+    std::vector<int64_t> SourceIds{};
+};
+// Visit the link of each result that the step reads from another path.
+void ForEachRead(const CookPlan &plan, const CookStep &step, auto &&visit) {
+    if (step.Run && step.Run->Shared && !step.Index) return visit(plan.Inputs[plan.InputFirst[step.Run->Path[1]]]);
+    for (const auto &link : NodeLinks(plan, step.Node).subspan(step.Index ? 1u : 0u)) {
+        if (ReadsRecord(plan, link)) visit(link);
+    }
+}
+SocketValue ReadPath(const GraphCook &cook, uint32_t node, uint32_t input) {
+    const auto links = NodeLinks(*cook.Plan, node);
+    return input < links.size() && ReadsRecord(*cook.Plan, links[input]) ? cook.Values[SlotOf(*cook.Plan, links[input])] : SocketValue{};
+}
+// Move a result to its last reader and clone it for others.
+SocketValue TakePath(state::Registry &r, GraphCook &cook, CookRound &round, uint32_t node, uint32_t input) {
+    auto value = ReadPath(cook, node, input);
+    if (value.Record == InvalidOffset) return value;
+    const auto slot = SlotOf(*cook.Plan, NodeLinks(*cook.Plan, node)[input]);
+    if (value.Borrowed() || cook.Reads[slot] > 1u) {
+        if (value.Borrowed()) value.MeshEntity = state::Null;
+        value.Record = CloneOnRound(r, round, value.Record);
+    } else {
+        cook.Values[slot].Record = InvalidOffset;
+    }
+    return value;
+}
+// Input slots hold attributes, so read records only from outputs.
+void ForEachResult(GraphCook &cook, auto &&visit) {
+    const auto &plan = *cook.Plan;
+    for (uint32_t n = 0u; n < plan.Nodes.size(); ++n) {
+        const auto sockets = NodeSockets(plan, n);
+        for (size_t s = InputCount[plan.Nodes[n].Kind]; s < sockets.size(); ++s) {
+            if (sockets[s].Direction == SocketDirection::Out && (sockets[s].Types & ResultTypes)) visit(cook.Values[plan.SocketFirst[n] + s]);
+        }
+    }
+}
+void ReleaseResults(MeshStore &meshes, GraphCook &cook) {
+    std::vector<uint32_t> released;
+    ForEachResult(cook, [&](SocketValue &value) {
+        if (value.OwnsRecord()) released.push_back(std::exchange(value.Record, InvalidOffset));
+    });
+    meshes.Release(released);
+}
+void Fail(state::Registry &r, const GraphCook &cook, uint32_t node, NodeFault fault) {
+    if (cook.Mode == RunMode::Publish) Keep(r, PathOf(*cook.Plan, node), NodeError{fault});
 }
 
-// Return uniform inputs for the path after recording its initial state.
-SingleWork BeginPath(state::Registry &r, PathRun &run, OpCook &cook) {
-    const auto &plan = *run.Plan;
-    run.Values.resize(plan.SocketFirst.back());
-    if (run.First >= run.Path.size()) return {&plan, &run.Values, &cook, {}};
-    FinishPendingSourceStates(r, run.Record);
-    // Save the entire store for exact restore on single-mesh passes.
-    if (run.Reuse != TopologyReuse::Restored && (!run.Kept || r.Resources.get<const CookPass>().Mesh == run.Mesh)) HoldResult(r, run, run.First - 1u, run.KeepsInput ? r.Resources.get<MeshStore>().KeepState() : store::Hash128{});
-    auto [start, later, mismatched] = SinglesOf(r, plan, cook);
-    // All image inputs are available before evaluating uniform values.
-    start.append_range(std::move(later));
-    // Evaluate only uniform values needed beyond the root graph.
-    const auto runs = std::span{run.Path}.subspan(run.First);
-    std::erase_if(start, [&](const Single &single) { return std::ranges::none_of(single.Readers, [&](uint32_t reader) { return std::ranges::contains(runs, reader); }); });
-    return {&plan, &run.Values, &cook, std::move(start), std::move(mismatched)};
+std::array<uint32_t, 4> TopologyRevisions(const MeshStore &meshes, uint32_t id) {
+    const auto &a = meshes.Arenas();
+    const auto &record = meshes.Get(id);
+    const auto revision = [](const auto &elements, ElementSetRef set) { return set ? elements.Set(set).Revision : 0u; };
+    return {revision(a.Vertices, record.Vertices), revision(a.FaceCorners, record.FaceCorners), revision(a.EdgeHalfedges, record.EdgeData), revision(a.FaceTriangles, record.FaceData)};
 }
 
-void TakeOutcome(state::Registry &r, PathRun &run, size_t i, const Outcome &edited) {
+// Discard the node's cached results after a fault and otherwise record its result, with `state` if mesh storage was saved.
+void FinishNode(state::Registry &r, const PathRun &run, size_t i, store::Hash128 state = {}) {
+    if (!run.Holds) return;
+    const auto &plan = *run.Cook->Plan;
+    const auto path = PathOf(plan, run.Path[i]);
+    auto &nodes = HeldOf(r).Nodes;
+    if (run.Faulted) {
+        if (run.Displays) Drop<NodeResult, NodeTopology, NodeHandle>(r, path);
+        else nodes.erase(KeyOf(plan, run.Path[i]));
+        return;
+    }
+    NodeResult result{i ? KeyOf(plan, run.Path[i - 1u]) : NodePath{}, state, run.Out.Record, state != store::Hash128{} ? RecordOutputs(r.Resources.get<const MeshStore>(), run.Out.Record) : store::Hash128{}};
+    if (!run.Displays) return void(nodes.insert_or_assign(KeyOf(plan, run.Path[i]), std::move(result)));
+    Keep(r, path, std::move(result));
+    ListExact(r, run.Cook->Mesh, {state, run.Rendered});
+}
+// Start the path from a new record or skip it without one.
+void TakeRoot(state::Registry &r, PathRun &run, const SocketValue &value) {
+    auto &meshes = r.Resources.get<MeshStore>();
+    run.Out = value;
+    run.Faulted = value.Record == InvalidOffset;
+    if (!run.Faulted && !value.Borrowed()) {
+        meshes.SetTemporary(value.Record, !run.Displays);
+        run.Topology = TopologyRevisions(meshes, value.Record);
+    }
+    FinishNode(r, run, 0u);
+}
+// Start the path from the record that its first node made, or from the node's first input without one.
+void TakeMade(state::Registry &r, CookRound &round, const CookStep &at, std::optional<uint32_t> made) {
+    auto &cook = *at.Run->Cook;
+    TakeRoot(r, *at.Run, {.Object = ReadPath(cook, at.Node, 0u).Object, .Record = made ? *made : TakePath(r, cook, round, at.Node, 0u).Record});
+}
+void TakeOutcome(state::Registry &r, const CookStep &at, const Outcome &edited) {
+    auto &run = *at.Run;
+    const auto mesh = run.Cook->Mesh;
     if (!edited) {
-        Keep(r, PathOf(*run.Plan, run.Path[i]), NodeError{edited.error()});
+        Fail(r, *run.Cook, at.Node, edited.error());
         run.Faulted = true;
-    } else if (*edited != run.Record) {
-        run.Drawn = {.Entity = run.Mesh};
-        ReleaseReplaced(r, run.Record);
-        run.Record = *edited;
+    } else if (*edited != run.Out.Record) {
+        run.Drawn = {.Entity = mesh};
+        auto &meshes = r.Resources.get<MeshStore>();
+        meshes.Release(std::exchange(run.Out.Record, *edited));
+        meshes.SetTemporary(*edited, !run.Displays);
         run.Rendered = false;
     } else if (run.Rendered && !run.Drawn.Recorded) {
-        run.Drawn = {.Entity = run.Mesh, .Restored = std::move(run.Drawn.Restored)};
+        run.Drawn = {.Entity = mesh, .Restored = std::move(run.Drawn.Restored)};
         run.Rendered = false;
     }
     // Pending repairs invalidate position edit work.
-    if (!run.Rendered) ReleaseMeshEditWork(r, run.Mesh);
+    if (run.Holds && run.Displays && !run.Rendered) ReleaseMeshEditWork(r, mesh);
+    FinishNode(r, run, at.Index);
 }
-
-// Return whether to cache the successful outcome in KeepPathNodes.
-bool HoldPathNode(state::Registry &r, const PathRun &run, size_t i, bool keeps) {
-    if (run.Faulted) {
-        Drop<NodeResult, NodeTopology, NodeHandle>(r, PathOf(*run.Plan, run.Path[i]));
-        return false;
-    }
-    if (!keeps) HoldResult(r, run, i, {});
-    return keeps;
+// Supply an undrawn path's result to its readers, which borrow a result that the next cook can reuse.
+void SupplyResult(state::Registry &r, PathRun &run) {
+    auto &cook = *run.Cook;
+    const auto end = run.Path.back();
+    auto &inputs = HeldOf(r).Inputs;
+    if (run.Holds && !run.Faulted && !run.Out.Borrowed()) {
+        run.Out.MeshEntity = cook.Mesh;
+        inputs.insert_or_assign(KeyOf(*cook.Plan, end), run.Out);
+    } else if (run.Holds) inputs.erase(KeyOf(*cook.Plan, end));
+    cook.Values[ResultSlot(*cook.Plan, end)] = run.Out;
 }
-
-struct KeptNode {
-    PathRun *Run;
-    size_t Index;
-};
-
 // Complete pending plans and reads before executing each topology stage across meshes.
 // Save requested states after their stages and retain temporary attributes through submission.
 void RunStep(state::Registry &r, CookRound &round, Step &step) {
@@ -3678,35 +3759,6 @@ void RunStep(state::Registry &r, CookRound &round, Step &step) {
     step.Nodes.clear();
 }
 
-void RunPathNode(state::Registry &r, PathRun &run, size_t i, OpCook &cook, CookRound &round, Step &step, std::vector<KeptNode> &kept) {
-    const auto &plan = *run.Plan;
-    const auto node = run.Path[i];
-    Drop<NodeError>(r, PathOf(plan, node));
-    const bool keeps = i + 1u == run.Resume && i + 1u < run.Path.size();
-    if (run.RefreshPreview && i + 1u == run.Path.size()) {
-        HoldPathNode(r, run, i, false);
-        return;
-    }
-    // Pass through the first input of a chained Join, Boolean or Minkowski without a second input.
-    const auto passes_through = [&](uint32_t n) { return plan.Nodes[n].Kind == KindOf<Join> || plan.Nodes[n].Kind == KindOf<Boolean> || plan.Nodes[n].Kind == KindOf<Minkowski>; };
-    if (passes_through(node)) {
-        if (HoldPathNode(r, run, i, keeps)) kept.push_back({&run, i});
-        return;
-    }
-    // Release hidden attributes after submission at their last use.
-    const auto &meshes = r.Resources.get<const MeshStore>();
-    for (const auto &output : run.Outputs) {
-        if (const auto attribute = output.Last == i ? meshes.FindAttribute(run.Record, output.Name) : InvalidOffset; attribute != InvalidOffset) step.Temporaries.push_back(attribute);
-    }
-    run.Drawn.Last = keeps || std::ranges::all_of(std::span{run.Path}.subspan(i + 1u), passes_through);
-    run.Drawn.Recorded = false;
-    const auto take = [&r, &run, i, keeps, &kept](const Outcome &edited) {
-        TakeOutcome(r, run, i, edited);
-        if (HoldPathNode(r, run, i, keeps)) kept.push_back({&run, i});
-    };
-    RunNode(r, plan, run.Values, node, run.Record, cook, RunMode::Publish, round, step, take, PathNodeRun{run.Rendered ? &run.Drawn : nullptr, i == run.First ? run.Reuse : TopologyReuse::None, i == run.First, run.Replaced});
-}
-
 // Batch all repairs and refresh moved and restored positions together.
 // If all finest clusters retired, rebuild using only the restored positions.
 void RepairDrawn(state::Registry &r, std::span<PathRun *const> runs) {
@@ -3715,19 +3767,17 @@ void RepairDrawn(state::Registry &r, std::span<PathRun *const> runs) {
     repaired.reserve(runs.size());
     std::vector<std::pair<state::Entity, const AccumulatedTriangleEdits *>> renders;
     std::vector<DrawnRepair> repairs;
-    std::vector<DrawnRecord> refreshed;
+    std::vector<MovedRecord> current, stale;
     std::optional<mtl::ComputeChain> chain;
     for (auto *run : runs) {
-        if (!run->Rendered) continue;
-        const auto record = run->Record;
+        const auto record = run->Out.Record;
         auto &edits = run->Drawn;
-        if (edits.Topology.Edited && RetiresAll(meshes, record, edits.Topology)) {
+        if (run->Rendered && edits.Topology.Edited && RetiresAll(meshes, record, edits.Topology)) {
             edits = {.Entity = edits.Entity, .Restored = std::move(edits.Restored)};
             run->Rendered = false;
-            continue;
         }
-        refreshed.push_back({record, &edits});
-        if (!edits.Topology.Edited) continue;
+        (run->Rendered ? current : stale).push_back({record, &edits});
+        if (!run->Rendered || !edits.Topology.Edited) continue;
         if (!chain) chain.emplace(meshes.BufferContext(), TopologyScratchWords);
         auto &accumulated = repaired.emplace_back(std::exchange(edits.Topology, {}));
         const auto &triangles = accumulated.Triangles;
@@ -3748,53 +3798,39 @@ void RepairDrawn(state::Registry &r, std::span<PathRun *const> runs) {
     }
     if (!renders.empty()) RepairTopologyRender(r, *chain, renders);
     if (!repairs.empty()) RepairDrawnElements(r, *chain, repairs);
-    RefreshDrawn(r, refreshed, true);
+    RefreshDrawn(r, current, true);
+    RefreshDrawn(r, stale, false);
 }
 
-// Save one state per path step across meshes after repairing or rebuilding render records.
-void KeepPathNodes(state::Registry &r, CookRound &round, std::span<const KeptNode> kept) {
+// Save mesh storage with each record as the input of its first changed node, after repairing or building its render records.
+void SaveInputs(state::Registry &r, CookRound &round, std::span<PathRun *const> runs) {
     SubmitRound(r, round);
-    RepairDrawn(r, kept | std::views::transform(&KeptNode::Run) | std::ranges::to<std::vector>());
+    RepairDrawn(r, runs);
+    auto &meshes = r.Resources.get<MeshStore>();
     std::vector<state::Entity> built;
-    std::vector<DrawnRecord> refreshed;
-    for (const auto &[run, i] : kept) {
-        if (run->Rendered || DrawnStoreId(r, run->Mesh) != run->Record) continue;
-        refreshed.push_back({run->Record, &run->Drawn});
-        built.push_back(run->Mesh);
+    for (auto *run : runs) {
+        if (!run->Displays) continue;
+        const auto record = run->Out.Record;
+        const auto mesh = run->Cook->Mesh;
+        TakeMaterials(meshes, run->Materials, record);
+        // Draw a new record before its edits so that they repair its render records.
+        if (DrawnStoreId(r, mesh) != record) {
+            r.emplace_or_replace<EvaluatedMesh>(mesh, record, KeyOf(*run->Cook->Plan, run->Path[run->Resume - 1u]));
+            RefreshMeshBinding(r, record);
+            ReleaseReplaced(r, std::exchange(run->Replaced, InvalidOffset));
+        }
+        if (run->Rendered || !run->DrewRender) continue;
+        built.push_back(mesh);
+        run->Rendered = true;
     }
-    RefreshDrawn(r, refreshed, false);
     if (!built.empty()) {
-        SortUnique(built);
-        mtl::ComputeChain chain{r.Resources.get<MeshStore>().BufferContext()};
+        std::ranges::sort(built);
+        mtl::ComputeChain chain{meshes.BufferContext()};
         BuildMeshlets(r, chain, built, {});
         chain.Submit();
-        for (const auto &[run, i] : kept) run->Rendered = run->Rendered || std::ranges::binary_search(built, run->Mesh);
     }
-    const auto state = std::ranges::any_of(kept, [](const KeptNode &node) { return node.Run->Rendered; }) ? r.Resources.get<MeshStore>().KeepState() : store::Hash128{};
-    for (const auto &[run, i] : kept) HoldResult(r, *run, i, run->Rendered ? state : store::Hash128{});
-}
-
-void EndPaths(state::Registry &r, std::span<PathRun *const> runs) {
-    RepairDrawn(r, runs);
-    std::vector<DrawnRecord> refreshed;
-    for (auto *run : runs) {
-        if (run->Rendered) continue;
-        ReleaseMeshEditWork(r, run->Mesh);
-        refreshed.push_back({run->Record, &run->Drawn});
-    }
-    RefreshDrawn(r, refreshed, false);
-}
-
-std::array<uint32_t, 4> TopologyRevisions(const MeshStore &meshes, uint32_t record) {
-    using D = MeshStore::ElementDomain;
-    std::array<uint32_t, 4> revisions{};
-    for (uint32_t i = 0u; const auto domain : {D::Vertex, D::Halfedge, D::Edge, D::Face}) {
-        revisions[i++] = WithDomain(meshes.Arenas(), domain, [&](const auto &elements) {
-            const auto set = DomainSet(meshes.Get(record), domain);
-            return set ? elements.Set(set).Revision : 0u;
-        });
-    }
-    return revisions;
+    const auto state = meshes.KeepState();
+    for (const auto *run : runs) FinishNode(r, *run, run->Resume - 1u, state);
 }
 
 // Derive selection from the edit domain after topology or domain changes.
@@ -3832,171 +3868,256 @@ std::optional<store::Hash128> AuthoredTopologyKey(state::Registry &r, const Cook
     return key;
 }
 
-// Resume at the latest reusable output or cached topology, or recreate the root.
+// Test whether a Join's other inputs are held results whose changed nodes only move vertices.
+bool OnlyMoves(state::Registry &r, const GraphCook &cook, uint32_t join) {
+    const auto &plan = *cook.Plan;
+    const auto &held = HeldOf(r);
+    return std::ranges::all_of(NodeLinks(plan, join).subspan(1u), [&](const PlanLink &link) {
+        if (!ReadsRecord(plan, link) || !cook.Invalid[link.FromNode]) return true;
+        if (!held.Inputs.contains(KeyOf(plan, link.FromNode))) return false;
+        for (auto n = link.FromNode; cook.Invalid[n];) {
+            const auto &from = NodeLinks(plan, n).front();
+            const auto result = held.Nodes.find(KeyOf(plan, n));
+            if (!PositionKind[plan.Nodes[n].Kind] || Publishes(r, plan, n) || !ReadsRecord(plan, from) || result == held.Nodes.end() || result->second.Input != KeyOf(plan, from.FromNode)) return false;
+            n = from.FromNode;
+        }
+        return true;
+    });
+}
+
+// Resume at the latest reusable result or cached topology, or leave Out without a record to run the path from its root.
 // Copied nodes can reuse original results while their inputs match.
 // Restart before the producer of any missing hidden attribute required downstream.
 // Submit the round before restoring the full store and defer individual record restores to the caller's submission.
-std::optional<PathRun> StartChain(state::Registry &r, state::Entity mesh_entity, const CookPlan &plan, std::span<const uint32_t> path, const std::vector<bool> &changed, CookRound &round) {
+void ResumePath(state::Registry &r, PathRun &run, CookRound &round) {
     auto &meshes = r.Resources.get<MeshStore>();
-    const auto *live = r.try_get<const EvaluatedMesh>(mesh_entity);
-    const auto prior = live && meshes.TryGet(live->StoreId) ? live->StoreId : InvalidOffset;
-    const auto entity_at = [&](size_t i) { return PathOf(plan, path[i]); };
-    auto outputs = PathOutputs(plan, path);
-    const auto after = [&](size_t i) { return OutputsAfter(outputs, i); };
-    const auto invalid = Downstream(plan, changed.empty() ? std::vector<bool>(plan.Nodes.size()) : changed);
-    size_t held = 0u;
-    while (held < path.size() && !invalid[path[held]]) {
-        if (held) {
-            const auto *result = CookedOf<NodeResult>(r, entity_at(held));
-            if (!result || !std::ranges::equal(result->Input, entity_at(held - 1u))) break;
-        }
-        ++held;
+    auto &pass = r.Resources.get<CookPass>();
+    const auto &results = HeldOf(r);
+    const auto &cook = *run.Cook;
+    const auto &plan = *cook.Plan;
+    const std::span<const uint32_t> path = run.Path;
+    EvaluatedMesh live{InvalidOffset, {}};
+    if (run.Displays) {
+        if (run.Replaced != InvalidOffset) live = r.get<const EvaluatedMesh>(cook.Mesh);
+    } else if (const auto input = results.Inputs.find(KeyOf(plan, path.back())); input != results.Inputs.end()) {
+        live = {input->second.Record, input->first};
+        run.Out.Object = input->second.Object;
     }
-    const auto resume = held;
+    const auto prior = live.StoreId;
+    const auto entity_at = [&](size_t i) { return PathOf(plan, path[i]); };
+    const auto held_at = [&](size_t i) -> const NodeResult * {
+        const auto found = results.Nodes.find(KeyOf(plan, path[i]));
+        return found != results.Nodes.end() ? &found->second : nullptr;
+    };
+    const auto result_at = [&](size_t i) { return run.Displays ? CookedOf<NodeResult>(r, entity_at(i)) : held_at(i); };
+    const auto follows = [&](size_t i, const NodeResult *result) { return result && std::ranges::equal(result->Input, entity_at(i - 1u)); };
+    const auto after = [&](size_t i) { return OutputsAfter(run.Outputs, i); };
+    size_t held = 0u;
+    while (held < path.size() && !cook.Invalid[path[held]] && (!held || prior == InvalidOffset || follows(held, result_at(held)))) ++held;
+    run.Resume = held;
     // A drag on the final cage transform changes only positions. Keep the preview's topology and render buffers.
-    const auto &motions = r.Resources.get<const CookPass>().Motion;
-    const auto preview = motions.find(mesh_entity);
-    const bool refit = preview != motions.end() && preview->second.Preview && resume + 2 == path.size() &&
-        plan.Nodes[path[resume]].Kind == KindOf<TransformElements> && r.all_of<StagedNode>(plan.Nodes[path[resume]].Entity) && !changed.empty() && !changed[path.back()] &&
-        r.all_of<GraphOwnedMesh>(mesh_entity);
-    auto record = prior;
-    auto replaced = prior;
-    const bool drawn = prior != InvalidOffset && meshes.Get(prior).RenderTopologies != 0u;
-    bool rendered = drawn;
-    MeshStore::Change restored{};
-    const auto holds = [&](size_t count) { return prior != InvalidOffset && count && std::ranges::equal(live->Tip, entity_at(count - 1u)) && RecordOutputs(meshes, prior) == after(count - 1u); };
-    auto reuse_topology = TopologyReuse::None;
-    bool kept = false, keeps_input = true, restored_store = false;
-    // Restore the entire store only when this mesh was its sole writer since capture.
+    const auto preview = run.Displays ? pass.Motion.find(cook.Mesh) : pass.Motion.end();
+    const bool refit = preview != pass.Motion.end() && preview->second.Preview && held + 2u == path.size() &&
+        plan.Nodes[path[held]].Kind == KindOf<TransformElements> && r.all_of<StagedNode>(plan.Nodes[path[held]].Entity) && !cook.Changed.empty() && !cook.Changed[path.back()] &&
+        r.all_of<GraphOwnedMesh>(cook.Mesh);
+    const auto holds = [&](size_t count) { return prior != InvalidOffset && count && std::ranges::equal(live.Tip, entity_at(count - 1u)) && RecordOutputs(meshes, prior) == after(count - 1u); };
+    bool restored = false, restored_store = false;
+    // Restore the entire store only when this mesh was its sole writer since capture and no other path holds a record.
     const auto restore = [&](store::Hash128 state, bool refreshes) {
-        const auto &states = r.Resources.get<const CookPass>().Exact;
-        const auto exact = std::ranges::find(states, state, &ExactState::State);
-        if (!refit && exact != states.end()) SubmitRound(r, round);
-        WaitForRender(r);
-        if (!refit && exact != states.end() && meshes.RestoreKeptState(state)) {
-            replaced = exact->Replaced;
-            rendered = exact->Rendered;
-            restored = ReconcileRestoredStore(r, mesh_entity);
-            return restored_store = true;
+        const auto exact = std::ranges::find(pass.Exact, state, &ExactState::State);
+        const bool full = run.Displays && results.Inputs.empty() && !refit && exact != pass.Exact.end();
+        if (full) SubmitRound(r, round);
+        if (run.Displays) WaitForRender(r);
+        if (full && meshes.RestoreKeptState(state)) {
+            run.Rendered = exact->Rendered;
+            run.Drawn.Restored = ReconcileRestoredStore(r, cook.Mesh);
+            return restored = restored_store = true;
         }
         const auto change = meshes.RestoreRecord(state, prior, round.Readers, refreshes);
-        if (change) restored = JoinRestore(r, round, *change, mesh_entity);
-        return change.has_value();
+        if (!change) return false;
+        run.Drawn.Restored = JoinRestore(r, round, *change, run.Displays ? cook.Mesh : state::Null);
+        run.Rendered = run.Displays && meshes.Get(prior).RenderTopologies != 0u;
+        return restored = true;
     };
-    if (holds(held)) {
-        if (held == path.size()) return std::nullopt;
-        reuse_topology = TopologyReuse::Input;
-    } else {
-        bool restored_record = false;
-        // Preserve material assignments made after capture.
-        const auto materials = prior != InvalidOffset ? MaterialsOf(meshes, prior) : std::vector<uint32_t>{};
-        store::Hash128 topology_state{};
-        if (const auto *result = held ? CookedOf<NodeResult>(r, entity_at(held - 1u)) : nullptr; result && held < path.size() && result->StoreId == prior) {
-            const auto node = path[held];
-            const auto entity = entity_at(held);
-            const auto *cached = CookedOf<NodeResult>(r, entity);
-            const auto *topology = CookedOf<NodeTopology>(r, entity);
-            const bool plain = std::ranges::all_of(NodeLinks(plan, node).subspan(1u), [](const auto &input) { return input.FromNode == NoNode && !input.Constant; });
-            if (plain && cached && std::ranges::equal(cached->Input, entity_at(held - 1u)) && cached->StoreId == prior && topology &&
-                AuthoredTopologyKey(r, plan, node, HasTangents(meshes, prior)) == topology->Topology && topology->Selection == SelectionKey(ResolveSelection(r, plan, {}, {}, node)) && topology->Outputs == after(held)) topology_state = topology->State;
+    run.Rendered = run.DrewRender;
+    // The remaining cases read the first node that runs.
+    const auto next = held < path.size() ? path[held] : NoNode;
+    const bool moves = run.Displays && prior != InvalidOffset && next != NoNode && plan.Nodes[next].Kind == KindOf<Join> && cook.Invalid[next] && !cook.Changed[next] && OnlyMoves(r, cook, next);
+    const auto *joined = moves ? held_at(held) : nullptr;
+    if (moves && holds(held + 1u) && CopiesPositionsOnly(meshes.Get(prior))) {
+        run.Reuse = TopologyReuse::Restored;
+    } else if (joined && joined->StoreId == prior && restore(joined->State, RefreshesRestore(r, prior, cook.Mesh))) {
+        run.Reuse = TopologyReuse::Restored;
+    } else if (!holds(held)) {
+        if (const auto *result = held && next != NoNode ? result_at(held - 1u) : nullptr; run.Displays && result && result->StoreId == prior) {
+            const auto *cached = result_at(held);
+            const auto *topology = CookedOf<NodeTopology>(r, entity_at(held));
+            const bool plain = std::ranges::all_of(NodeLinks(plan, next).subspan(1u), [](const auto &input) { return input.FromNode == NoNode && !input.Constant; });
+            if (plain && follows(held, cached) && cached->StoreId == prior && topology && topology->State != store::Hash128{} &&
+                AuthoredTopologyKey(r, plan, next, HasTangents(meshes, prior)) == topology->Topology && topology->Selection == SelectionKey(ResolveSelection(r, plan, {}, {}, next)) && topology->Outputs == after(held) &&
+                restore(topology->State, RefreshesRestore(r, prior, cook.Mesh))) run.Reuse = TopologyReuse::Restored;
         }
-        if (topology_state != store::Hash128{} && restore(topology_state, RefreshesRestore(r, prior, mesh_entity))) {
-            restored_record = true;
-            reuse_topology = TopologyReuse::Restored;
-        }
-        while (!restored_record && held && !holds(held)) {
-            if (const auto *result = CookedOf<NodeResult>(r, entity_at(held - 1u)); result && result->StoreId == prior && result->State != store::Hash128{} && result->Outputs == after(held - 1u)) restored_record = restore(result->State, false);
-            if (!restored_record) --held;
-        }
-        if (restored_record) {
-            TakeMaterials(meshes, materials, record);
-            kept = reuse_topology != TopologyReuse::Restored;
-            if (kept) reuse_topology = TopologyReuse::Input;
-            if (!restored_store) {
-                replaced = InvalidOffset;
-                rendered = meshes.Get(record).RenderTopologies != 0u;
-            }
-        } else if (held) {
-            reuse_topology = TopologyReuse::Input;
-        } else {
-            // Batch generator roots and use the upstream graph result for dependent roots.
-            const auto root = plan.Nodes[path.front()];
-            const auto materialized = root.Kind == KindOf<Source> ? MaterializeSource(r, Authored(r, root).get<const SourceState>(root.Entity), round) :
-                                                                    std::optional{InvalidOffset};
-            if (!materialized) {
-                Keep(r, entity_at(0u), NodeError{NodeFault::NoMesh});
-                for (const auto node : path.subspan(resume)) Drop<NodeResult, NodeTopology, NodeHandle>(r, PathOf(plan, node));
-                return std::nullopt;
-            }
-            record = *materialized;
-            Drop<NodeError>(r, entity_at(0u));
-            if (record != InvalidOffset) CarryMaterials(meshes, prior, record);
-            rendered = false;
-            held = 1u;
-            keeps_input = resume == held && held < path.size() && invalid[path[held]];
+        for (; !restored && held && !holds(held); --held) {
+            const auto *result = result_at(held - 1u);
+            if (result && result->StoreId == prior && result->State != store::Hash128{} && result->Outputs == after(held - 1u) && restore(result->State, false)) break;
         }
     }
-    if (reuse_topology == TopologyReuse::Input && held && held < path.size()) {
-        const auto *result = CookedOf<NodeResult>(r, entity_at(held));
-        const auto *topology = CookedOf<NodeTopology>(r, entity_at(held));
-        if ((result && !std::ranges::equal(result->Input, entity_at(held - 1u))) || (topology && topology->Outputs != after(held))) reuse_topology = TopologyReuse::None;
-    }
+    if (restored) TakeMaterials(meshes, run.Materials, prior);
     // Only a full restore eliminates dependencies on earlier cooks.
-    if (!restored_store) r.Resources.get<CookPass>().DependsOnEarlierCooks = true;
-    return PathRun{.Mesh = mesh_entity, .Plan = &plan, .Path = {path.begin(), path.end()}, .First = held, .Resume = resume, .Record = record, .Start = record, .Replaced = replaced, .Topology = record == InvalidOffset ? std::array<uint32_t, 4>{} : TopologyRevisions(meshes, record), .Rendered = rendered, .DrewRender = drawn, .RefreshPreview = refit && held == resume, .Reuse = reuse_topology, .Kept = kept, .KeepsInput = keeps_input, .Outputs = std::move(outputs), .Drawn = {.Entity = mesh_entity, .Restored = std::move(restored)}};
+    if (!restored_store && (run.Displays || prior != InvalidOffset)) pass.DependsOnEarlierCooks = true;
+    const bool changes_next = run.Resume < path.size() && cook.Invalid[path[run.Resume]];
+    // Save again after a full restore, which needs no copy, so that the next cook can restore in full.
+    const bool saved = restored && held == run.Resume && !(run.Displays && results.Inputs.empty() && pass.Mesh == cook.Mesh);
+    run.Keeps = run.Resume && run.Resume < path.size() && (held || changes_next) && run.Reuse != TopologyReuse::Restored && !saved;
+    if (!held) {
+        run.Rendered = false;
+        if (!run.Displays && prior != InvalidOffset) meshes.Release(prior);
+        return;
+    }
+    run.First = held;
+    run.Out.Record = prior;
+    // Saved states precede edit-domain derivation, so a restored record must derive its selection again.
+    run.Start = restored ? InvalidOffset : prior;
+    run.Topology = TopologyRevisions(meshes, prior);
+    run.Replaced = InvalidOffset;
+    run.RefreshPreview = refit && held == run.Resume;
+    if (run.Reuse == TopologyReuse::Restored) return;
+    const auto *result = held < path.size() ? result_at(held) : nullptr;
+    const auto *topology = held < path.size() ? CookedOf<NodeTopology>(r, entity_at(held)) : nullptr;
+    if ((!result || follows(held, result)) && (!topology || topology->Outputs == after(held))) run.Reuse = TopologyReuse::Input;
 }
-
-// Release the replaced record and remove hidden attributes before publication.
-void FinishChain(state::Registry &r, const PathRun &run) {
+// Run each required node once. Visit the drawn path first and each other result just before its reader.
+// A state saved for the drawn path must contain no other record of the cook, so run shared results again after the save.
+void PlanSteps(state::Registry &r, GraphCook &cook, CookRound &round) {
     auto &meshes = r.Resources.get<MeshStore>();
-    ReleasePrefixed(meshes, run.Record, OutputPrefix);
-    if (run.Replaced != InvalidOffset && run.Replaced != run.Start && meshes.TryGet(run.Replaced)) ReleaseReplaced(r, run.Replaced);
-    if (!run.RefreshPreview && !PublishPreview(r, run.Mesh)) {
-        OwnMesh(r, run.Mesh, InvalidOffset);
-        PublishPlacements(r, run.Mesh, state::Null, {});
+    auto &pass = r.Resources.get<CookPass>();
+    const auto &plan = *cook.Plan;
+    const auto &invalid = cook.Invalid;
+    const auto count = uint32_t(plan.Nodes.size());
+    const bool publish = cook.Mode == RunMode::Publish;
+    // The node whose record each node edits, unless it starts a path.
+    std::vector<uint32_t> before(count, NoNode);
+    for (uint32_t n = 0u; n < count; ++n) {
+        if (!plan.Demanded[n] || !EditsInput(plan, n)) continue;
+        const auto &link = NodeLinks(plan, n).front();
+        if (!ReadsRecord(plan, link) || SlotOf(plan, link) != ResultSlot(plan, link.FromNode)) continue;
+        uint32_t reads = 0u;
+        for (uint16_t s = 0u; s < NodeSockets(plan, link.FromNode).size(); ++s) {
+            if (NodeSockets(plan, link.FromNode)[s].Types & ResultTypes) reads += plan.Consumers[plan.SocketFirst[link.FromNode] + s];
+        }
+        if (reads == 1u && link.FromNode != plan.ResultNode) before[n] = link.FromNode;
     }
-    // Cached states precede edit-domain derivation, so a restored state must derive its selection again.
-    const bool restored = run.Kept || run.Reuse == TopologyReuse::Restored;
-    PublishCooked(r, run.Mesh, run.Record, run.Faulted ? NodePath{} : NodePath{std::from_range, PathOf(*run.Plan, run.Path.back())}, run.Rendered, restored || run.Record != run.Start || TopologyRevisions(meshes, run.Record) != run.Topology);
+    // The next step of a gesture or playback runs the changed nodes again. A path that starts from another's result saves its own state.
+    std::vector<bool> reread(count);
+    const auto *frame = r.Resources.find<FrameState>();
+    if (publish && pass.Mesh == cook.Mesh && ((frame && frame->GestureOpen) || r.get<const TimelinePlayback>(state::Document).Playing)) {
+        for (uint32_t n = 0u; n < count; ++n) {
+            if (!plan.Demanded[n] || !invalid[n]) continue;
+            for (const auto &link : NodeLinks(plan, n).subspan(EditsInput(plan, n) ? 1u : 0u)) {
+                if (ReadsRecord(plan, link)) reread[link.FromNode] = true;
+            }
+        }
+    }
+    const auto hidden = publish ? HiddenReads(plan) : std::vector<HiddenRead>{};
+    const auto has = [&](const PathRun &run, uint16_t kind) { return std::ranges::contains(run.Path, kind, [&](uint32_t n) { return plan.Nodes[n].Kind; }); };
+    const auto start = [&](uint32_t end) -> PathRun & {
+        auto &run = cook.Paths.emplace_back(PathRun{.Cook = &cook, .Displays = cook.Paths.empty(), .Drawn = {.Entity = cook.Mesh}});
+        for (auto n = end; n != NoNode; n = before[n]) run.Path.push_back(n);
+        if (end == NoNode) return run;
+        const auto first = run.Path.back();
+        run.Shared = EditsInput(plan, first) && ReadsRecord(plan, NodeLinks(plan, first).front());
+        if (run.Shared) run.Path.push_back(NodeLinks(plan, first).front().FromNode);
+        std::ranges::reverse(run.Path);
+        return run;
+    };
+    auto &display = start(plan.ResultNode != NoNode && ResultSocket(plan.Nodes[plan.ResultNode].Kind) ? plan.ResultNode : NoNode);
+    const bool places = has(display, KindOf<InstanceOnPoints>);
+    display.Holds = publish && !display.Path.empty() && !places;
+    if (publish) {
+        for (uint32_t n = 0u; n < count; ++n) {
+            const auto path = PathOf(plan, n);
+            if (!plan.Demanded[n]) Drop<NodeError, BooleanPlacement, NodeHandle>(r, path);
+            if (!display.Holds || !std::ranges::contains(display.Path, n)) Drop<NodeResult, NodeTopology>(r, path);
+        }
+        // New record IDs depend on earlier allocations.
+        if (!display.Holds) pass.DependsOnEarlierCooks = true;
+    }
+    bool saved = false;
+    std::vector<bool> visited(count);
+    const auto visit = [&](this auto &&self, uint32_t node) -> void {
+        if (visited[node]) return;
+        visited[node] = true;
+        const auto values = [&](uint32_t n) {
+            for (const auto &link : NodeLinks(plan, n)) {
+                if (link.FromNode != NoNode && !ResultSocket(plan.Nodes[link.FromNode].Kind)) self(link.FromNode);
+            }
+        };
+        const auto push = [&](const CookStep &step) {
+            ForEachRead(plan, step, [&](const PlanLink &link) {
+                // Keep placed records until the cook ends.
+                cook.Reads[SlotOf(plan, link)] += step.Index && plan.Nodes[step.Node].Kind == KindOf<InstanceOnPoints> ? 2u : 1u;
+                self(link.FromNode);
+            });
+            cook.Order.push_back(step);
+        };
+        if (!ResultSocket(plan.Nodes[node].Kind)) {
+            if (plan.Nodes[node].Kind == KindOf<Bake>) {
+                const auto holder = HolderOf(r, plan, node, cook.Ops);
+                const auto &images = CurrentImages(r).Images;
+                if (const auto image = images.find(holder.Key); holder.Reuses && image != images.end()) {
+                    cook.Values[plan.SocketFirst[node] + ImageSocket(r, plan, node)] = {.Type = DataType::Image, .Image = image->second.Views ? ValueOf(image->second) : NoImage};
+                    return;
+                }
+            }
+            values(node);
+            if (HoldsImage(r, plan, node)) push({node});
+            return;
+        }
+        auto &run = node == plan.ResultNode ? display : start(node);
+        // Placement source IDs come from this cook's cache reads. Only the first output of Scene From Images can end a held path.
+        if (!run.Displays) run.Holds = reread[node] && !invalid[run.Path.front()] && (saved || !display.Keeps) && !has(run, KindOf<InstanceOnPoints>) && !has(run, KindOf<SceneFromImages>) && !(places && has(run, KindOf<GeometryCache>));
+        if (run.Holds) {
+            run.Outputs = PathOutputs(plan, run.Path, hidden);
+            ResumePath(r, run, round);
+        } else if (publish) {
+            for (const auto n : std::span{run.Path}.subspan(run.Shared)) Drop<NodeHandle>(r, PathOf(plan, n));
+        }
+        if (run.Out.Record == InvalidOffset) {
+            if (!run.Shared) values(run.Path.front());
+            push({run.Path.front(), &run});
+        } else if (!run.Displays && run.First == run.Path.size()) {
+            SupplyResult(r, run);
+        }
+        for (auto i = run.First; i < run.Path.size(); ++i) {
+            values(run.Path[i]);
+            if (run.Displays && run.Keeps && i == run.Resume) {
+                cook.Saved = cook.Order.size();
+                saved = true;
+                for (uint32_t n = 0u; n < count; ++n) visited[n] = visited[n] && (n == node || !ResultSocket(plan.Nodes[n].Kind));
+            }
+            push({run.Path[i], &run, i});
+        }
+    };
+    if (const auto *live = publish ? r.try_get<const EvaluatedMesh>(cook.Mesh) : nullptr; live && meshes.TryGet(live->StoreId)) {
+        display.Replaced = live->StoreId;
+        display.Materials = MaterialsOf(meshes, live->StoreId);
+        display.DrewRender = meshes.Get(live->StoreId).RenderTopologies != 0u;
+    }
+    if (!display.Path.empty()) {
+        visit(display.Path.back());
+    } else {
+        for (const auto n : plan.Order) {
+            if (plan.Demanded[n]) visit(n);
+        }
+    }
+    if (!publish) return;
+    // Release the held results that this cook does not read.
+    std::erase_if(HeldOf(r).Inputs, [&](const auto &input) {
+        if (std::ranges::any_of(cook.Paths, [&](const PathRun &run) { return run.Holds && !run.Displays && KeyOf(plan, run.Path.back()) == input.first; })) return false;
+        meshes.Release(input.second.Record);
+        return true;
+    });
 }
-
-// Graph supplies the chain's image inputs and, when Rooted, its initial record.
-struct ChainCook {
-    OpCook Ops;
-    PathRun Run;
-    std::unique_ptr<CookPlan> Graph;
-    bool Rooted;
-    std::vector<uint32_t> Prefix, Images;
-};
-
-// Build missing render data for a previously drawn mesh only at the changed node.
-// Subsequent edits restore this input state.
-void BuildInputRender(state::Registry &r, std::span<ChainCook> cooks) {
-    auto &meshes = r.Resources.get<MeshStore>();
-    std::vector<ChainCook *> built;
-    std::vector<DrawnRecord> refreshed;
-    for (auto &cook : cooks) {
-        auto &run = cook.Run;
-        if (!run.DrewRender || run.Rendered || !run.KeepsInput || run.First != run.Resume || run.First >= run.Path.size() || run.Reuse == TopologyReuse::Restored) continue;
-        if (meshes.Get(run.Record).RenderTopologies != 0u) continue;
-        refreshed.push_back({run.Record, &run.Drawn});
-        built.push_back(&cook);
-    }
-    if (built.empty()) return;
-    RefreshDrawn(r, refreshed, false);
-    std::vector<MeshletBuildSource> sources;
-    for (const auto *cook : built) AppendRecordSources(sources, meshes, cook->Run.Record);
-    mtl::ComputeChain chain{meshes.BufferContext()};
-    BuildGpuMeshlets(r, chain, sources);
-    chain.Submit();
-    for (auto *cook : built) {
-        auto &run = cook->Run;
-        run.Kept = false;
-        run.Rendered = DrawnStoreId(r, run.Mesh) == run.Record;
-        if (run.Rendered) ReleaseMeshEditWork(r, run.Mesh);
-    }
-}
-
 // Sample cache points directly into the first stage. All surfaces at a level share one dispatch.
 struct SurfaceBatch {
     MeshStore &Store;
@@ -4135,222 +4256,115 @@ struct SurfaceBatch {
     }
 };
 
-// Complete each path step across meshes before starting the next.
-void CookChains(state::Registry &r, CookRound &round, std::span<ChainCook> cooks) {
-    std::vector<MeshSource> sources;
-    std::vector<PathRun *> generated;
-    for (auto &cook : cooks) {
-        if (cook.Run.Record != InvalidOffset) continue;
-        sources.push_back(*GeneratedSourceOf(r, cook.Run.Mesh, *cook.Run.Plan, {}, cook.Run.Path.front()));
-        generated.push_back(&cook.Run);
-    }
+// Append each Join's other inputs to its first, or copy their positions into a record that already contains them.
+void RunJoins(state::Registry &r, CookRound &round, std::span<const CookStep> steps) {
     auto &meshes = r.Resources.get<MeshStore>();
-    const auto created = CreateUnshaded(r, round, std::move(sources));
-    for (size_t i = 0u; i < created.size(); ++i) {
-        auto &run = *generated[i];
-        run.Record = run.Start = created[i];
-        WriteGeneratedOutputs(r, *run.Plan, {}, run.Path.front(), created[i]);
-        CarryMaterials(meshes, run.Replaced, created[i]);
-        run.Topology = TopologyRevisions(meshes, created[i]);
-    }
-    SubmitRound(r, round);
-    if (cooks.empty()) return;
-    BuildInputRender(r, cooks);
-    std::vector<SingleWork> singles;
-    for (auto &cook : cooks) singles.push_back(BeginPath(r, cook.Run, cook.Ops));
-    EvaluateSingles(r, singles);
-    std::vector<KeptNode> kept;
-    Step step{meshes.BufferContext()};
-    for (size_t s = 0u;; ++s) {
-        // Refresh restored positions before reading a record with stale render data.
-        std::vector<DrawnRecord> restored;
-        for (auto &[ops, run, graph, rooted, prefix, images] : cooks) {
-            if (run.First + s < run.Path.size() && !run.Rendered) restored.push_back({run.Record, &run.Drawn});
+    auto &nodes = HeldOf(r).Nodes;
+    std::vector<CookStep> appended;
+    std::vector<std::vector<ConcatPart>> parts;
+    for (const auto &at : steps) {
+        auto &run = *at.Run;
+        const auto &plan = *run.Cook->Plan;
+        const bool moves = run.Reuse == TopologyReuse::Restored && at.Index == run.First;
+        // Only consecutive moves keep the other values of a saved result current.
+        if (run.Displays && !moves) nodes.erase(KeyOf(plan, at.Node));
+        std::vector<ConcatPart> joined;
+        if (run.Out.Record != InvalidOffset) joined.push_back({run.Out.Record});
+        for (auto slot = InputCount[KindOf<Join>]; slot < InputsOf(plan, at.Node); ++slot) {
+            auto record = ReadPath(*run.Cook, at.Node, slot).Record;
+            if (record == InvalidOffset) continue;
+            if (joined.empty()) {
+                // Join the other inputs to the first one that has a record.
+                record = run.Out.Record = TakePath(r, *run.Cook, round, at.Node, slot).Record;
+                meshes.SetTemporary(record, !run.Displays);
+                run.Faulted = at.Index != 0u;
+            }
+            joined.push_back({record});
         }
-        RefreshDrawn(r, restored, false);
-        bool ran = false;
-        for (auto &[ops, run, graph, rooted, prefix, images] : cooks) {
-            const auto i = run.First + s;
-            if (i >= run.Path.size()) continue;
-            ran = true;
-            RunPathNode(r, run, i, ops, round, step, kept);
-            SubmitPastBudget(r, round);
+        if (joined.size() < 2u) {
+            FinishNode(r, run, at.Index);
+        } else if (moves) {
+            run.Drawn.Moved.append_range(meshes.CopyAppendedPositions(GetMeshPipelines(r), ChainOf(round), joined));
+            run.Drawn.Recorded = true;
+            round.Moved[run.Out.Record] = {run.Out.Record, &run.Drawn, true};
+            TakeOutcome(r, at, run.Out.Record);
+        } else {
+            appended.push_back(at);
+            parts.push_back(std::move(joined));
         }
-        RunStep(r, round, step);
-        if (round.Pending) round.Pending->RecordLanes();
-        if (!kept.empty()) KeepPathNodes(r, round, kept);
-        kept.clear();
-        if (!ran) break;
     }
+    if (appended.empty()) return;
     SubmitRound(r, round);
-    EndPaths(r, cooks | std::views::transform([](ChainCook &cook) { return &cook.Run; }) | std::ranges::to<std::vector>());
-    SurfaceBatch points{meshes};
-    for (const auto &cook : cooks) {
-        const auto &run = cook.Run;
-        if (run.RefreshPreview) {
-            const auto entity = r.get<const GraphOwnedMesh>(run.Mesh).MeshEntity;
-            const auto &vertices = meshes.Arenas().Vertices;
-            points.Cage = {vertices.Buffer.Slot, 0};
-            const auto &motion = r.Resources.get<const CookPass>().Motion.at(run.Mesh);
-            const auto &record = meshes.Get(run.Record);
-            points.Move(entity, r.get<const MeshHandle>(entity).StoreId, &motion, vertices.TableRef(record.Vertices));
-            if (const auto layer = motion.Stages.front().Control.PreviewLayer; layer != InvalidOffset)
-                points.Levels.front().back().Shape = {meshes.Arenas().Morph.Ref(record.Morph), layer, record.MorphTargetCount};
-        }
-        FinishChain(r, run);
-    }
-    points.Submit(r);
-}
-
-// The display reads the final socket after every other node, so clone its record for other consumers.
-struct GraphCook {
-    state::Entity Mesh;
-    const CookPlan *Plan;
-    OpCook Ops;
-    RunMode Mode;
-    std::vector<bool> OnPath;
-    uint32_t Prior;
-    std::optional<uint16_t> ResultSocket;
-    std::vector<uint32_t> Remaining; // Remaining consumers per socket
-    std::vector<SocketValue> Values;
-    std::vector<Single> Later;
-    std::vector<uint32_t> Created;
-    std::vector<OccurrenceImage> Transient;
-    std::vector<int64_t> SourceIds;
-    bool Stopped{}; // Handle evaluation stopped at the displayed node
-    bool Root{}; // Supply the chain with a result and images without publishing
-};
-
-GraphCook StartGraph(state::Registry &r, state::Entity mesh_entity, const CookPlan &plan, OpCook ops, RunMode mode, std::vector<bool> on_path) {
-    const auto display = plan.ResultNode;
-    GraphCook cook{
-        .Mesh = mesh_entity,
-        .Plan = &plan,
-        .Ops = std::move(ops),
-        .Mode = mode,
-        .OnPath = std::move(on_path),
-        .Prior = r.all_of<EvaluatedMesh>(mesh_entity) ? r.get<const EvaluatedMesh>(mesh_entity).StoreId : InvalidOffset,
-        .ResultSocket = display != NoNode ? ResultSocket(plan.Nodes[display].Kind) : std::optional<uint16_t>{},
-        .Remaining = plan.Consumers,
-        .Values = std::vector<SocketValue>(plan.SocketFirst.back()),
-    };
-    if (cook.ResultSocket) ++cook.Remaining[plan.SocketFirst[display] + *cook.ResultSocket];
-    return cook;
-}
-
-uint32_t SlotOf(const CookPlan &plan, uint32_t node, uint32_t input) {
-    const auto link = plan.Inputs[plan.InputFirst[node] + input];
-    return plan.SocketFirst[link.FromNode] + link.FromSocket;
-}
-// Clone borrowed records for edits and shared records for additional consumers.
-// Preserve the display path by cloning its producer and order edits after read-only uses.
-// Extra multi-input links lack socket value entries.
-// Submit before host reads of clones.
-SocketValue Take(state::Registry &r, GraphCook &cook, CookRound &round, uint32_t node, uint32_t input) {
-    const auto &plan = *cook.Plan;
-    const auto kind = plan.Nodes[node].Kind;
-    SocketValue further;
-    auto &taken = input < InputCount[kind] ? cook.Values[plan.SocketFirst[node] + input] : further;
-    if (plan.Inputs[plan.InputFirst[node] + input].FromNode == NoNode) return taken;
-    const auto slot = SlotOf(plan, node, input);
-    taken = cook.Values[slot];
-    const bool last = --cook.Remaining[slot] == 0u;
-    if (taken.Record == InvalidOffset || (!taken.Borrowed() && last)) return taken;
-    const auto sockets = KindSockets(kind);
-    const auto outputs_geometry = [&] { return std::ranges::any_of(sockets, [](const Socket &socket) { return socket.Direction == SocketDirection::Out && (socket.Types & (TypeBit(DataType::Geometry) | TypeBit(DataType::Instances))); }); };
-    if (sockets[SlotSocket(kind, uint16_t(input))].Reads && (taken.Borrowed() || !outputs_geometry())) return taken;
-    const auto clone = cook.Created.emplace_back(CloneOnRound(r, round, taken.Record));
-    if (taken.Borrowed() || !cook.OnPath[node] || input) {
-        taken.MeshEntity = state::Null;
-        taken.Record = clone;
-        return taken;
-    }
-    cook.Values[slot].Record = clone;
-    return taken;
-}
-void Disown(GraphCook &cook, uint32_t record) { std::erase(cook.Created, record); }
-void Fail(state::Registry &r, const GraphCook &cook, uint32_t node, NodeFault fault) {
-    if (cook.Mode == RunMode::Publish) Keep(r, PathOf(*cook.Plan, node), NodeError{fault});
-}
-void Consume(MeshStore &meshes, GraphCook &cook, const SocketValue &value) {
-    if (value.Borrowed()) return;
-    meshes.Release(value.Record);
-    Disown(cook, value.Record);
-}
-
-struct JoiningNode {
-    GraphCook *Cook;
-    uint32_t Node;
-    std::vector<SocketValue> Sources;
-};
-void RunJoins(state::Registry &r, CookRound &round, std::vector<JoiningNode> &joining) {
-    if (joining.empty()) return;
-    SubmitRound(r, round);
-    auto &meshes = r.Resources.get<MeshStore>();
-    auto parts = joining | std::views::transform([](const JoiningNode &node) {
-                     return node.Sources | std::views::transform([](const SocketValue &source) { return ConcatPart{source.Record}; }) | std::ranges::to<std::vector>();
-                 }) |
-        std::ranges::to<std::vector>();
+    const auto bounds = appended | std::views::transform([&](const CookStep &at) { return LiveBounds(meshes, at.Run->Out.Record); }) | std::ranges::to<std::vector>();
     mtl::ComputeChain chain{meshes.BufferContext()};
-    const auto joined = meshes.Concatenate(r, chain, parts);
+    const auto joined = meshes.Concatenate(r, chain, parts, true);
     chain.Submit();
-    // Release all owned sources together.
-    std::vector<uint32_t> released;
-    for (size_t k = 0; k < joining.size(); ++k) {
-        const auto &[cook, node, sources] = joining[k];
-        auto &output = cook->Values[cook->Plan->SocketFirst[node] + InputCount[KindOf<Join>]];
-        auto consumed = std::span{sources};
-        if (joined[k] == InvalidOffset) {
-            Fail(r, *cook, node, NodeFault::Unavailable);
-            output = sources.front();
-            consumed = consumed.subspan(1);
-        } else output.Record = cook->Created.emplace_back(joined[k]);
-        for (const auto &source : consumed) {
-            if (source.Borrowed()) continue;
-            released.push_back(source.Record);
-            Disown(*cook, source.Record);
+    std::vector<PathRun *> kept;
+    for (size_t k = 0u; k < appended.size(); ++k) {
+        const auto &at = appended[k];
+        auto &run = *at.Run;
+        run.Drawn.Recorded = run.Rendered && joined[k] == run.Out.Record;
+        if (run.Drawn.Recorded) {
+            ReleaseMeshEditWork(r, run.Cook->Mesh);
+            AccumulateAppended(meshes, run.Drawn.Topology, joined[k], bounds[k]);
         }
+        TakeOutcome(r, at, joined[k] != InvalidOffset ? Outcome{joined[k]} : std::unexpected{NodeFault::Unavailable});
+        TakeMaterials(meshes, run.Materials, run.Out.Record);
+        // Save the result if other nodes follow the Join and the next step can move the elements that it appends.
+        if (run.Displays && run.Holds && run.Rendered && at.Index == run.Resume && at.Index + 1u < run.Path.size() && CopiesPositionsOnly(meshes.Get(run.Out.Record)) && OnlyMoves(r, *run.Cook, at.Node)) kept.push_back(&run);
     }
-    meshes.Release(released);
-    joining.clear();
+    RepairDrawn(r, kept);
+    for (const auto *run : kept) {
+        if (run->Rendered) nodes[KeyOf(*run->Cook->Plan, run->Path[run->Resume])] = {.State = meshes.KeepState(), .StoreId = run->Out.Record};
+    }
 }
 
-struct BooleanNode {
+// Apply operands in order and batch the same operand index across nodes.
+void RunBooleans(state::Registry &r, CookRound &round, std::span<const CookStep> steps) {
     struct Operand {
         uint32_t Record;
         mat4 ToFirst;
     };
-    GraphCook *Cook;
-    uint32_t Node;
-    SocketValue In;
-    BooleanOperation Operation;
-    uint32_t Current;
-    TopologyOutputs Outputs;
-    std::vector<Operand> Operands{};
-    bool Linked{};
-    std::optional<NodeFault> Fault{};
-};
-// Apply operands in order and batch the same operand index across nodes.
-void RunBooleans(state::Registry &r, CookRound &round, std::vector<BooleanNode> &booleans) {
-    if (booleans.empty()) return;
-    SubmitRound(r, round);
+    struct BooleanNode {
+        CookStep At;
+        BooleanOperation Operation;
+        uint32_t First, Current;
+        TopologyOutputs Outputs;
+        std::vector<Operand> Operands{};
+        std::optional<NodeFault> Fault{};
+    };
     auto &meshes = r.Resources.get<MeshStore>();
-    const auto combine = [](BooleanNode &boolean, std::optional<uint32_t> combined) {
+    std::vector<BooleanNode> booleans;
+    for (const auto &at : steps) {
+        auto &cook = *at.Run->Cook;
+        const auto &plan = *cook.Plan;
+        const auto p = Parameters<Boolean>(r, plan, cook.Values, at.Node);
+        const auto first = ReadPath(cook, at.Node, 0u).Record;
+        auto &boolean = booleans.emplace_back(BooleanNode{at, p.Operation, first, first, OutputsOf(r, plan, cook.Values, at.Node, Element::Face)});
+        BooleanPlacement placement;
+        for (auto slot = MultiInput[KindOf<Boolean>]; slot < InputsOf(plan, at.Node); slot = NextMultiSlot(KindOf<Boolean>, slot)) {
+            const auto second = ReadPath(cook, at.Node, slot);
+            // Preserve the orientation of Mesh 2 when converting to Mesh 1 coordinates.
+            const auto to_first = ToFirst(r, p.Space, second.Object);
+            placement.Operands.push_back({second.Object, to_first});
+            if (first != InvalidOffset && second.Record != InvalidOffset) boolean.Operands.push_back({second.Record, to_first});
+        }
+        if (cook.Mode == RunMode::Publish) Keep(r, PathOf(plan, at.Node), placement);
+    }
+    const auto combine = [&](BooleanNode &boolean, std::optional<uint32_t> combined) {
         if (!combined) {
             if (!boolean.Fault) boolean.Fault = NodeFault::Empty;
             return;
         }
-        boolean.Cook->Created.push_back(*combined);
+        if (boolean.Current != boolean.First) meshes.Release(boolean.Current);
         boolean.Current = *combined;
     };
     for (size_t k = 0u; std::ranges::any_of(booleans, [k](const BooleanNode &boolean) { return k < boolean.Operands.size(); }); ++k) {
         std::vector<MeshTopologyTask> tasks;
         std::vector<BooleanNode *> tasked;
         for (auto &boolean : booleans) {
-            if (k >= boolean.Operands.size()) continue;
+            if (k >= boolean.Operands.size() || boolean.Fault) continue;
             const auto [second, to_first] = boolean.Operands[k];
-            if (boolean.Fault || boolean.In.Record == InvalidOffset || second == InvalidOffset) continue;
-            boolean.Linked = true;
             const auto rotation = ToMat3(to_first);
             if (Determinant(rotation) <= 0.f) {
                 boolean.Fault = NodeFault::Parameter;
@@ -4376,64 +4390,43 @@ void RunBooleans(state::Registry &r, CookRound &round, std::vector<BooleanNode> 
         if (tasks.empty()) continue;
         for (uint32_t i = 0u; const auto combined : ExecuteGeometryBooleans(r, tasks)) combine(*tasked[i++], combined);
     }
-    for (auto &boolean : booleans) {
-        auto &output = boolean.Cook->Values[boolean.Cook->Plan->SocketFirst[boolean.Node] + InputCount[KindOf<Boolean>]];
-        if (boolean.Linked && !boolean.Fault) {
-            output.Record = boolean.Current;
-        } else {
-            if (boolean.Linked) Fail(r, *boolean.Cook, boolean.Node, *boolean.Fault);
-            output = boolean.In;
+    for (auto &[at, operation, first, current, outputs, operands, fault] : booleans) {
+        // Keep the first operand when an operation fails.
+        if (fault) {
+            Fail(r, *at.Run->Cook, at.Node, *fault);
+            if (current != first) meshes.Release(std::exchange(current, first));
         }
+        TakeMade(r, round, at, current == first ? std::nullopt : std::optional{current});
     }
-    booleans.clear();
 }
 
-struct MinkowskiNode {
-    GraphCook *Cook;
-    uint32_t Node;
-    SocketValue In;
-    uint32_t Second;
-    MinkowskiOperation Operation;
-};
-void RunMinkowskis(state::Registry &r, CookRound &round, std::vector<MinkowskiNode> &minkowskis) {
-    if (minkowskis.empty()) return;
-    SubmitRound(r, round);
+void RunMinkowskis(state::Registry &r, CookRound &round, std::span<const CookStep> steps) {
     const auto &meshes = r.Resources.get<const MeshStore>();
-    const auto linked = [](const MinkowskiNode &node) { return node.In.Record != InvalidOffset && node.Second != InvalidOffset; };
-    // Sweep closed operands as solids and open operands as planar regions.
-    const auto paired = minkowskis | std::views::transform([&](const MinkowskiNode &node) {
-                            if (!linked(node)) return false;
-                            const Mesh first{meshes, node.In.Record}, second{meshes, node.Second};
-                            return first.FaceCount() && second.FaceCount() && first.HasClosedSurface() == second.HasClosedSurface();
-                        }) |
-        std::ranges::to<std::vector>();
     std::vector<MinkowskiTask> tasks;
-    for (uint32_t i = 0u; i < minkowskis.size(); ++i) {
-        if (paired[i]) tasks.push_back({minkowskis[i].In.Record, minkowskis[i].Second, minkowskis[i].Operation});
+    std::vector<CookStep> swept, passed;
+    for (const auto &at : steps) {
+        auto &cook = *at.Run->Cook;
+        const auto a = ReadPath(cook, at.Node, 0u).Record, b = ReadPath(cook, at.Node, 1u).Record;
+        const bool linked = a != InvalidOffset && b != InvalidOffset;
+        // Sweep closed operands as solids and open operands as planar regions.
+        const bool paired = linked && Mesh{meshes, a}.FaceCount() && Mesh{meshes, b}.FaceCount() && Mesh{meshes, a}.HasClosedSurface() == Mesh{meshes, b}.HasClosedSurface();
+        if (paired) tasks.push_back({a, b, Parameters<Minkowski>(r, *cook.Plan, cook.Values, at.Node).Operation});
+        else if (linked) Fail(r, cook, at.Node, NodeFault::NotClosed);
+        (paired ? swept : passed).push_back(at);
     }
-    const auto swept = MinkowskiRecords(r, tasks);
-    for (uint32_t i = 0u, k = 0u; i < minkowskis.size(); ++i) {
-        auto &node = minkowskis[i];
-        auto &output = node.Cook->Values[node.Cook->Plan->SocketFirst[node.Node] + InputCount[KindOf<Minkowski>]];
-        const auto record = paired[i] ? swept[k++] : std::nullopt;
-        if (record) {
-            node.Cook->Created.push_back(*record);
-            output.Record = *record;
-        } else {
-            if (linked(node)) Fail(r, *node.Cook, node.Node, paired[i] ? NodeFault::Empty : NodeFault::NotClosed);
-            output = node.In;
-        }
+    for (uint32_t k = 0u; const auto &made : MinkowskiRecords(r, tasks)) {
+        const auto &at = swept[k++];
+        if (!made) Fail(r, *at.Run->Cook, at.Node, NodeFault::Empty);
+        TakeMade(r, round, at, made);
     }
-    minkowskis.clear();
+    for (const auto &at : passed) TakeMade(r, round, at, {});
 }
 
 struct GeneratedNode {
-    GraphCook *Cook;
-    uint32_t Node;
+    CookStep At;
     MeshSource Source;
-    uint16_t Output{}; // Index of the record output that receives the mesh
+    bool Second{}; // Receives the second output instead of starting the path
 };
-
 ImageValue InputImage(const state::Registry &r, const GraphCook &cook, uint32_t node, uint32_t slot, const ImageRead &read = {}) {
     const auto &link = cook.Plan->Inputs[cook.Plan->InputFirst[node] + slot];
     return ImageOf(r, *cook.Plan, cook.Values, {link.FromNode, link.FromSocket, read});
@@ -4612,87 +4605,69 @@ std::expected<SocketValue, NodeFault> ModelOpNode(state::Registry &r, GraphCook 
     return store({grid.Width * scale, grid.Height * scale}, components, std::move(texels), estimates && components == 2u);
 }
 
-struct LevelSetNode {
-    GraphCook *Cook;
-    uint32_t Node;
-    Lattice Grid;
-};
+std::vector<uint32_t> CreateGenerated(state::Registry &r, CookRound &round, std::span<GeneratedNode> generated) {
+    return CreateUnshaded(r, round, generated | std::views::transform([](GeneratedNode &node) { return std::move(node.Source); }) | std::ranges::to<std::vector>());
+}
+void RunGenerated(state::Registry &r, CookRound &round, std::span<GeneratedNode> generated) {
+    const auto created = CreateGenerated(r, round, generated);
+    for (size_t i = 0u; i < created.size(); ++i) {
+        const auto &[at, _, second] = generated[i];
+        auto &cook = *at.Run->Cook;
+        if (second) {
+            r.Resources.get<MeshStore>().SetTemporary(created[i], true);
+            cook.Values[ResultSlot(*cook.Plan, at.Node) + 1u].Record = created[i];
+            continue;
+        }
+        WriteGeneratedOutputs(r, *cook.Plan, cook.Values, at.Node, created[i], cook.Ops.Pass.SampleTime);
+        TakeMade(r, round, at, created[i]);
+        at.Run->Start = created[i];
+    }
+}
 // Evaluate fields on shaded lattices and march them in a separate topology batch.
-void RunLevelSets(state::Registry &r, CookRound &round, std::vector<LevelSetNode> &levelsets, Step &step) {
-    if (levelsets.empty()) return;
-    const auto grids = CreateUnshaded(r, round, levelsets | std::views::transform([](const LevelSetNode &node) { return MeshSource{.Data = MeshData{node.Grid.Points()}}; }) | std::ranges::to<std::vector>());
+void RunLevelSets(state::Registry &r, CookRound &round, std::span<GeneratedNode> lattices, Step &step) {
+    if (lattices.empty()) return;
+    const auto grids = CreateGenerated(r, round, lattices);
     SubmitRound(r, round);
-    for (uint32_t i = 0u; i < levelsets.size(); ++i) {
-        auto &[cook, node, grid] = levelsets[i];
-        cook->Created.push_back(grids[i]);
-        RunNode(r, *cook->Plan, cook->Values, node, grids[i], cook->Ops, cook->Mode == RunMode::Publish ? RunMode::Publish : RunMode::Transient, round, step, [&r, cook, node, grid = grids[i]](const Outcome &marched) {
-            if (!marched || *marched == grid) return Fail(r, *cook, node, marched ? NodeFault::Empty : marched.error());
-            ReleasePrefixed(r.Resources.get<MeshStore>(), *marched, TemporaryPrefix);
-            cook->Values[cook->Plan->SocketFirst[node] + InputCount[KindOf<LevelSet>]].Record = cook->Created.emplace_back(*marched);
+    for (uint32_t i = 0u; i < lattices.size(); ++i) {
+        const auto at = lattices[i].At;
+        auto &cook = *at.Run->Cook;
+        RunNode(r, *cook.Plan, cook.Values, at.Node, grids[i], cook.Ops, cook.Mode == RunMode::Publish ? RunMode::Publish : RunMode::Transient, round, step, [&r, &round, at, grid = grids[i]](const Outcome &marched) {
+            const bool made = marched && *marched != grid;
+            if (made) ReleasePrefixed(r.Resources.get<MeshStore>(), *marched, TemporaryPrefix);
+            else Fail(r, *at.Run->Cook, at.Node, marched ? NodeFault::Empty : marched.error());
+            TakeMade(r, round, at, made ? *marched : InvalidOffset);
         });
         SubmitPastBudget(r, round);
     }
     RunStep(r, round, step);
-    levelsets.clear();
-}
-
-struct RealizingNode {
-    GraphCook *Cook;
-    uint32_t Node;
-    SocketValue In;
-};
-void RunRealizes(state::Registry &r, CookRound &round, std::vector<RealizingNode> &realizing) {
-    if (realizing.empty()) return;
+    // Submission releases the grids' temporary attributes.
     SubmitRound(r, round);
-    auto &meshes = r.Resources.get<MeshStore>();
-    const auto instanced = [](const RealizingNode &node) { return node.In.Record != InvalidOffset && node.In.Instance != InvalidOffset; };
-    std::vector<Instancing> instancings;
-    for (const auto &node : realizing) {
-        if (instanced(node)) instancings.push_back({node.In.Record, node.In.Instance});
-    }
-    const auto realized = Realize(r, instancings);
-    for (uint32_t k = 0u; auto &realize : realizing) {
-        auto &[cook, node, in] = realize;
-        const auto record = instanced(realize) ? realized[k++] : std::nullopt;
-        if (record) {
-            Consume(meshes, *cook, in);
-            // Release the instance record after its last instance-list reader is removed.
-            if (cook->Remaining[SlotOf(*cook->Plan, node, 0u)] == 0u) Consume(meshes, *cook, {.MeshEntity = in.MeshEntity, .Record = in.Instance});
-            cook->Created.push_back(*record);
-        }
-        cook->Values[cook->Plan->SocketFirst[node] + 1u].Record = record.value_or(in.Record);
-    }
-    realizing.clear();
+    r.Resources.get<MeshStore>().Release(grids);
+}
+void RunRealizes(state::Registry &r, CookRound &round, std::span<const CookStep> steps) {
+    const auto realized = Realize(r, steps | std::views::transform([](const CookStep &at) {
+                                         const auto in = ReadPath(*at.Run->Cook, at.Node, 0u);
+                                         return Instancing{in.Record, in.Instance};
+                                     }) | std::ranges::to<std::vector>());
+    for (uint32_t k = 0u; const auto &at : steps) TakeMade(r, round, at, realized[k++]);
 }
 
-void RunGenerated(state::Registry &r, CookRound &round, std::vector<GeneratedNode> &generated) {
-    const auto created = CreateUnshaded(r, round, generated | std::views::transform([](GeneratedNode &node) { return std::move(node.Source); }) | std::ranges::to<std::vector>());
-    for (size_t i = 0u; i < created.size(); ++i) {
-        auto &[cook, node, _, output] = generated[i];
-        cook->Values[cook->Plan->SocketFirst[node] + InputCount[cook->Plan->Nodes[node].Kind] + output].Record = cook->Created.emplace_back(created[i]);
-        if (output == 0u) WriteGeneratedOutputs(r, *cook->Plan, cook->Values, node, created[i], cook->Ops.Pass.SampleTime);
-    }
-    generated.clear();
-}
-
+// Steps of one round whose nodes make records, by kind.
 struct StepWork {
-    Step Nodes;
-    std::vector<JoiningNode> Joins;
-    std::vector<BooleanNode> Booleans;
-    std::vector<MinkowskiNode> Minkowskis;
-    std::vector<LevelSetNode> LevelSets;
-    std::vector<RealizingNode> Realizes;
-    std::vector<GeneratedNode> Generated;
+    Step &Nodes;
+    std::vector<CookStep> Joins{}, Booleans{}, Minkowskis{}, Realizes{};
+    std::vector<GeneratedNode> LevelSets{}, Generated{};
 };
-// After round completion, batch record creation by kind in StepWork order.
-void RunMaking(state::Registry &r, CookRound &round, StepWork &step) {
-    RunJoins(r, round, step.Joins);
-    RunBooleans(r, round, step.Booleans);
-    RunMinkowskis(r, round, step.Minkowskis);
-    RunLevelSets(r, round, step.LevelSets, step.Nodes);
-    RunRealizes(r, round, step.Realizes);
+// After round completion, batch record creation by kind.
+void RunMaking(state::Registry &r, CookRound &round, StepWork &work) {
+    for (const auto &[steps, run] : {std::pair{&work.Joins, &RunJoins}, std::pair{&work.Booleans, &RunBooleans}, std::pair{&work.Minkowskis, &RunMinkowskis}, std::pair{&work.Realizes, &RunRealizes}}) {
+        if (steps->empty()) continue;
+        SubmitRound(r, round);
+        run(r, round, *steps);
+    }
+    RunLevelSets(r, round, work.LevelSets, work.Nodes);
     if (round.Pending) round.Pending->RecordLanes();
-    RunGenerated(r, round, step.Generated);
+    RunGenerated(r, round, work.Generated);
 }
 
 // One camera per vertex, with the horizontal field of view unset.
@@ -4713,44 +4688,47 @@ std::expected<std::vector<ml::ImageCamera>, NodeFault> CamerasOf(state::Registry
     return cameras;
 }
 
-// Record images, clones and Source copies on the round and defer new output records to the step's per-kind batches.
-void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound &round, StepWork &step) {
+// Record images, clones, Source copies and edits on the round and defer other new records to the step's per-kind batches.
+void RunCookStep(state::Registry &r, GraphCook &cook, const CookStep &at, CookRound &round, StepWork &step) {
     auto &meshes = r.Resources.get<MeshStore>();
     const auto &plan = *cook.Plan;
     auto &values = cook.Values;
     const bool publish = cook.Mode == RunMode::Publish;
+    const auto node = at.Node;
     const auto &[entity, kind, parent, in_builtin_subgraph] = plan.Nodes[node];
-    const auto &at = Authored(r, plan.Nodes[node]);
-    const auto first = plan.SocketFirst[node];
-    const auto &reached = plan.Demanded;
-    if (kind == KindOf<Op> && reached[node] && IsFilterOp(r, plan, node)) {
+    const auto &authored = Authored(r, plan.Nodes[node]);
+    if (kind == KindOf<Op>) {
         ResetFaults(r, cook.Ops, plan, std::array{node});
         const auto output = ImageSocket(r, plan, node);
-        const auto made = at.get<const Op>(entity).Node == "blur" ? FilterNode(r, plan, values, node, cook.Ops, round, cook.Transient).transform(SocketValueOf) : ModelOpNode(r, cook, node, round);
+        const auto made = authored.get<const Op>(entity).Node == "blur" ? FilterNode(r, plan, values, node, cook.Ops, round, cook.Transient).transform(SocketValueOf) : ModelOpNode(r, cook, node, round);
         // Without a filter image, pass through the scalar or read the input field directly.
-        if (made && made->Type != DataType::Geometry) values[first + output] = *made;
+        if (made && made->Type != DataType::Geometry) values[plan.SocketFirst[node] + output] = *made;
         else if (NodeSockets(plan, node)[output].Varies && NodeSockets(plan, node)[output].Types != TypeBit(DataType::String)) cook.Ops.Unheld.push_back(node);
-        if (!made && publish) Keep(r, PathOf(plan, node), NodeError{made.error()});
+        if (!made) Fail(r, cook, node, made.error());
+        return;
     }
-    if (kind == KindOf<Op>) return;
+    const auto i = at.Index;
+    if (at.Run && at.Run->Shared && !i) return TakeRoot(r, *at.Run, TakePath(r, cook, round, at.Run->Path[1], 0u));
     const auto occurrence = PathOf(plan, node);
     const auto fail = [&r, &cook, node](NodeFault fault) { Fail(r, cook, node, fault); };
-    if (!reached[node]) return;
     if (publish) Drop<NodeError>(r, occurrence);
-    const auto take_input = [&] {
-        const auto taken = Take(r, cook, round, node, 0u);
-        if (ReadsEditorSelection(r, plan, node)) SubmitRound(r, round);
-        return taken;
+    // Derive a new record's selection before reading it.
+    const auto submit_selection = [&](uint32_t record) {
+        if (ReadsEditorSelection(r, plan, node) && (std::ranges::contains(round.Cloned, record) || std::ranges::contains(round.Unselected, record))) SubmitRound(r, round);
     };
     if (kind == KindOf<Bake>) {
-        const auto in = take_input();
-        auto &output = values[first + InputCount[kind]];
+        const auto in = ReadPath(cook, node, 0u);
+        auto &output = values[plan.SocketFirst[node] + InputCount[kind]];
         output = {.Type = DataType::Image, .Image = NoImage};
         if (in.Record == InvalidOffset) return;
+        submit_selection(in.Record);
         if (const auto image = BakeNode(r, plan, values, node, in.Record, cook.Ops, round, cook.Transient)) output.Image = *image;
         else fail(image.error());
         return;
     }
+    auto &run = *at.Run;
+    // Discard cached results unless a record starts the path.
+    if (!i) TakeRoot(r, run, {});
     if (kind == KindOf<GeometryCache>) {
         if (!r.all_of<CacheLink>(entity)) return fail(NodeFault::NoMesh);
         auto &pass = cook.Ops.Pass;
@@ -4760,29 +4738,33 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         if (!result) return fail(NodeFault::NoMesh);
         auto &sample = *result;
         cook.SourceIds = std::move(sample.Ids);
-        step.Generated.push_back({&cook, node, std::move(sample.Source)});
+        step.Generated.push_back({at, std::move(sample.Source)});
         return;
     }
     if (kind == KindOf<Source>) {
-        // Borrow the source record while its state is pending.
-        const auto &source = at.get<const SourceState>(entity);
-        if (source.State == store::Hash128{} && source.StoreId != InvalidOffset && meshes.TryGet(source.StoreId)) values[first] = {.MeshEntity = cook.Mesh, .Record = source.StoreId};
-        else if (const auto materialized = MaterializeSource(r, source, round)) values[first].Record = cook.Created.emplace_back(*materialized);
-        else fail(NodeFault::NoMesh);
+        // Lend other paths the source record while its state is pending.
+        const auto &source = authored.get<const SourceState>(entity);
+        if (!run.Displays && run.Path.size() == 1u && source.State == store::Hash128{} && source.StoreId != InvalidOffset && meshes.TryGet(source.StoreId)) return TakeRoot(r, run, {.MeshEntity = cook.Mesh, .Record = source.StoreId});
+        const auto materialized = MaterializeSource(r, source, round);
+        if (!materialized) return fail(NodeFault::NoMesh);
+        TakeRoot(r, run, {.Record = *materialized});
+        run.Start = *materialized;
         return;
     }
     if (kind == KindOf<ObjectInfo>) {
-        const auto object = at.get<const ObjectInfo>(entity).Object;
+        const auto object = authored.get<const ObjectInfo>(entity).Object;
         const auto *geometry = r.valid(object) ? r.try_get<const ObjectGeometry>(object) : nullptr;
         const auto read_mesh = geometry && geometry->Entity != cook.Mesh && DrawsMesh(r, geometry->Entity) ? geometry->Entity : state::Null;
         const auto &records = cook.Ops.Pass.Records;
         const auto held = records.find(read_mesh);
-        if (read_mesh != state::Null) values[first] = {.MeshEntity = read_mesh, .Object = object, .Record = held != records.end() ? held->second : *DrawnStoreId(r, read_mesh)};
-        else fail(NodeFault::NoMesh);
-        return;
+        if (read_mesh == state::Null) return fail(NodeFault::NoMesh);
+        const auto record = held != records.end() ? held->second : *DrawnStoreId(r, read_mesh);
+        // Clone the other object's record for edits or drawing.
+        const bool lends = record == InvalidOffset || (!run.Displays && run.Path.size() == 1u);
+        return TakeRoot(r, run, {.MeshEntity = lends ? read_mesh : state::Null, .Object = object, .Record = lends ? record : CloneOnRound(r, round, record)});
     }
     if (auto source = GeneratedSourceOf(r, cook.Mesh, plan, values, node, cook.Ops.Pass.SampleTime)) {
-        step.Generated.push_back({&cook, node, std::move(*source)});
+        step.Generated.push_back({at, std::move(*source)});
         return;
     }
     const auto requester = HolderOf(plan, node);
@@ -4813,7 +4795,7 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         for (const auto *name : {"metallic", "roughness"}) {
             if (surfaces) AddValues(source, name, AttributeType::Float, TakeValues<float>(rest, surfaces));
         }
-        step.Generated.push_back({&cook, node, std::move(source)});
+        step.Generated.push_back({at, std::move(source)});
         return;
     }
     if (kind == KindOf<SceneFromImages>) {
@@ -4821,7 +4803,7 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         for (auto slot = MultiInput[kind]; slot < InputsOf(plan, node); slot = NextMultiSlot(kind, slot)) {
             if (const auto image = InputImage(r, cook, node, slot); image.Texture.Texture) images.push_back(image);
         }
-        auto cameras = CamerasOf(r, round, Take(r, cook, round, node, 1u).Record);
+        auto cameras = CamerasOf(r, round, ReadPath(cook, node, 1u).Record);
         if (images.empty()) return;
         if (!cameras) return fail(cameras.error());
         // Known cameras must number one per image, and a scene in metres takes a single image.
@@ -4852,7 +4834,8 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         source.Attrs.TexCoords0.emplace(std::move(made.Coordinates), AttributeDomain::Vertex);
         AddValues(source, "confidence", AttributeType::Float, made.Confidence);
         AddValues(source, "view", AttributeType::Int, made.View);
-        step.Generated.push_back({&cook, node, std::move(source)});
+        step.Generated.push_back({at, std::move(source)});
+        if (!cook.Reads[ResultSlot(plan, node) + 1u]) return;
         MeshSource points;
         std::vector<vec4> turns;
         std::vector<float> fields;
@@ -4864,7 +4847,7 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         }
         AddValues(points, CameraRotation, AttributeType::Vec4, turns);
         AddValues(points, CameraFov, AttributeType::Float, fields);
-        step.Generated.push_back({&cook, node, std::move(points), 1u});
+        step.Generated.push_back({at, std::move(points), true});
         return;
     }
     const auto node_mode = publish || cook.Mode == RunMode::RebuildSurface ? cook.Mode : RunMode::Transient;
@@ -4872,28 +4855,36 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         const auto p = Parameters<LevelSet>(r, plan, values, node);
         const auto lattice = LatticeOver(p.Min, p.Max, p.EdgeLength);
         if (!lattice || lattice->Count() > (1u << 22u)) return fail(NodeFault::Parameter);
-        step.LevelSets.push_back({&cook, node, *lattice});
+        step.LevelSets.push_back({at, {.Data = MeshData{lattice->Points()}}});
         return;
     }
-    const auto in = take_input();
+    if (publish && kind == KindOf<Boolean> && EditsInput(plan, node)) Drop<BooleanPlacement>(r, occurrence);
+    const auto in = i ? run.Out : ReadPath(cook, node, 0u);
     const auto input = in.Record;
+    submit_selection(input);
     if (cook.Mode == RunMode::Handle && node == plan.ResultNode) {
         if (input != InvalidOffset) RunNode(r, plan, values, node, input, cook.Ops, RunMode::Handle, round, step.Nodes);
-        cook.Stopped = true;
         return;
     }
-    values[first + InputCount[kind]].Object = in.Object;
+    // Continue without editing the record.
+    const auto pass = [&] {
+        if (i) FinishNode(r, run, i);
+        else TakeRoot(r, run, TakePath(r, cook, round, node, 0u));
+    };
     if (KindSpecs[kind].Model) {
         const bool paints = kind == KindOf<Paint>, divides = kind == KindOf<Parts>;
-        auto &output = values[first + InputCount[kind]];
-        output = in;
+        const auto fail = [&](NodeFault fault) {
+            Fail(r, cook, node, fault);
+            run.Faulted = i != 0u;
+            pass();
+        };
         const auto image = paints ? InputImage(r, cook, node, 1u) : NoImage;
-        if (input == InvalidOffset || (paints && !image.Texture.Texture)) return;
+        if (input == InvalidOffset || (paints && !image.Texture.Texture)) return pass();
         if (meshes.Get(input).PointData.Count) return fail(NodeFault::NeedsMesh);
         SubmitRound(r, round);
         if (paints && !(meshes.Get(input).CornerAttributes & MeshAttributeBit_TexCoord0)) return fail(NodeFault::Attribute);
         auto faced = FacedMeshOf(Mesh{meshes, input}, paints);
-        if (faced.Sizes.empty()) return;
+        if (faced.Sizes.empty()) return pass();
         const auto size = PictureExtent(image);
         auto picture = paints ? PictureOf(r, cook, round, image, size, false) : std::vector<std::byte>{};
         const auto seed = paints ? Parameters<Paint>(r, plan, values, node).Seed : divides ? 0u : Parameters<QuadLayout>(r, plan, values, node).Seed;
@@ -4908,208 +4899,98 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         const auto held = HeldModelResult(r, requester, std::move(request), paints ? "image2mesh" : divides ? "mesh2parts" : "mesh2quads");
         if (!held) return fail(NodeFault::Model);
         if (kind == KindOf<QuadLayout>) {
-            if (held->empty()) return;
+            if (held->empty()) return pass();
             auto made = ReadMeshFile(*held);
             if (!made) return fail(NodeFault::Model);
-            Consume(meshes, cook, in);
-            output = {.Object = in.Object};
-            step.Generated.push_back({&cook, node, {.Data = std::move(made->Mesh)}});
+            step.Generated.push_back({at, {.Data = std::move(made->Mesh)}});
             return;
         }
-        output = {.Object = in.Object};
     }
-    if (kind == KindOf<Join>) {
-        std::vector<SocketValue> sources;
-        if (input != InvalidOffset) sources.push_back(in);
-        for (uint16_t slot = InputCount[kind]; slot < InputsOf(plan, node); ++slot) {
-            if (const auto next = Take(r, cook, round, node, slot); next.Record != InvalidOffset) sources.push_back(next);
-        }
-        if (sources.size() == 1u) values[first + InputCount[kind]] = sources.front();
-        if (sources.size() > 1u) {
-            values[first + InputCount[kind]].Object = sources.front().Object;
-            step.Joins.push_back({&cook, node, std::move(sources)});
-        }
-        return;
+    if (kind == KindOf<Join>) return void(step.Joins.push_back(at));
+    if (kind == KindOf<Boolean> || kind == KindOf<Minkowski>) {
+        if (EditsInput(plan, node)) return pass();
+        return void((kind == KindOf<Boolean> ? step.Booleans : step.Minkowskis).push_back(at));
     }
-    if (kind == KindOf<Boolean>) {
-        auto p = Parameters<Boolean>(r, plan, values, node);
-        BooleanNode boolean{.Cook = &cook, .Node = node, .In = in, .Operation = p.Operation, .Current = input, .Outputs = OutputsOf(r, plan, values, node, Element::Face)};
-        BooleanPlacement placement;
-        for (auto slot = MultiInput[kind]; slot < InputsOf(plan, node); slot = NextMultiSlot(kind, slot)) {
-            const auto second = Take(r, cook, round, node, slot);
-            // Preserve the orientation of Mesh 2 when converting to Mesh 1 coordinates.
-            const auto to_first = ToFirst(r, p.Space, second.Object);
-            placement.Operands.push_back({second.Object, to_first});
-            boolean.Operands.push_back({second.Record, to_first});
-        }
-        if (publish) Keep(r, occurrence, placement);
-        step.Booleans.push_back(std::move(boolean));
-        return;
-    }
-    if (kind == KindOf<Minkowski>) {
-        step.Minkowskis.push_back({.Cook = &cook, .Node = node, .In = in, .Second = Take(r, cook, round, node, 1u).Record, .Operation = Parameters<Minkowski>(r, plan, values, node).Operation});
-        return;
-    }
+    if (input == InvalidOffset) return pass();
     if (kind == KindOf<InstanceOnPoints>) {
-        const auto instance = Take(r, cook, round, node, 1u);
-        values[first + InputCount[kind]] = in;
-        if (input == InvalidOffset) return;
-        const auto subgraph = at.get<const InstanceOnPoints>(entity).Subgraph;
+        const auto instance = ReadPath(cook, node, 1u);
+        const auto subgraph = authored.get<const InstanceOnPoints>(entity).Subgraph;
         if (subgraph != state::Null && !IsSceneSubgraph(r, subgraph)) return fail(NodeFault::Parameter);
         if (instance.Record == InvalidOffset && subgraph == state::Null) return fail(NodeFault::NoMesh);
-        const auto place = [&output = values[first + InputCount[kind]], subgraph, instance, fail](const Outcome &placed) {
-            if (!placed) return fail(placed.error());
-            output.Type = DataType::Instances;
-            output.Subgraph = subgraph;
-            output.MeshEntity = instance.MeshEntity;
-            output.Instance = instance.Record;
+        const auto place = [&r, at, subgraph, instance](const Outcome &placed) {
+            TakeOutcome(r, at, placed);
+            if (!placed) return;
+            auto &out = at.Run->Out;
+            out.Type = DataType::Instances;
+            out.Subgraph = subgraph;
+            out.MeshEntity = instance.MeshEntity;
+            out.Instance = instance.Record;
         };
         return RunNode(r, plan, values, node, input, cook.Ops, node_mode, round, step.Nodes, place);
     }
     if (kind == KindOf<RealizeInstances>) {
-        if (in.Subgraph != state::Null) {
-            fail(NodeFault::Parameter);
-            values[first + 1u] = in;
-            return;
-        }
-        step.Realizes.push_back({&cook, node, in});
+        // Keep the points of instances that have no geometry record.
+        if (in.Subgraph != state::Null) fail(NodeFault::Parameter);
+        if (in.Subgraph != state::Null || in.Instance == InvalidOffset) return pass();
+        step.Realizes.push_back(at);
         return;
     }
-    values[first + InputCount[kind]].Record = input;
-    if (input == InvalidOffset) return;
-    RunNode(r, plan, values, node, input, cook.Ops, node_mode, round, step.Nodes, [&cook, output = first + InputCount[kind], input, fail](const Outcome &edited) {
-        cook.Values[output].Record = edited.value_or(input);
-        if (!edited) fail(edited.error());
-        else if (*edited != input) cook.Created.push_back(*edited);
-    });
+    if (run.RefreshPreview && i + 1u == run.Path.size()) return pass();
+    // Release hidden attributes after submission at their last use.
+    for (const auto &output : run.Outputs) {
+        if (const auto attribute = output.Last == i ? meshes.FindAttribute(input, output.Name) : InvalidOffset; attribute != InvalidOffset) step.Nodes.Temporaries.push_back(attribute);
+    }
+    const auto passes_through = [&](uint32_t n) {
+        const auto after = plan.Nodes[n].Kind;
+        return (after == KindOf<Join> || after == KindOf<Boolean> || after == KindOf<Minkowski>) && !ReadsOtherRecords(plan, n);
+    };
+    run.Drawn.Last = (run.Keeps && i + 1u == run.Resume) || std::ranges::all_of(std::span{run.Path}.subspan(i + 1u), passes_through);
+    run.Drawn.Recorded = false;
+    const auto cached = run.Displays && run.Holds ? std::optional{PathNodeRun{run.Rendered ? &run.Drawn : nullptr, i == run.First ? run.Reuse : TopologyReuse::None, i == run.Resume}} : std::nullopt;
+    RunNode(r, plan, values, node, input, cook.Ops, node_mode, round, step.Nodes, [&r, at](const Outcome &edited) { TakeOutcome(r, at, edited); }, cached);
 }
 
-struct GraphResult {
-    uint32_t Record{InvalidOffset};
-    std::optional<SocketValue> Published;
+struct CookBatch {
+    explicit CookBatch(mtl::BufferContext &buffers) : Round(buffers) {}
+    CookRound Round;
+    std::deque<GraphCook> Cooks;
 };
-GraphResult ResultOf(state::Registry &r, GraphCook &cook, CookRound &round) {
-    const auto &plan = *cook.Plan;
-    if (cook.Mode == RunMode::Handle || !cook.ResultSocket) return {};
-    const auto &value = cook.Values[plan.SocketFirst[plan.ResultNode] + *cook.ResultSocket];
-    if (value.Record == InvalidOffset) return {};
-    return {value.Borrowed() ? cook.Created.emplace_back(CloneOnRound(r, round, value.Record)) : value.Record, value.Type == DataType::Instances ? std::optional{value} : std::nullopt};
-}
-// Return results without publication for preview evaluations.
-// Release unused new records before releasing replaced records.
-std::vector<uint32_t> FinishGraphs(state::Registry &r, std::span<GraphCook> cooks, std::vector<GraphResult> results, std::vector<std::vector<Transform>> transforms) {
-    auto &meshes = r.Resources.get<MeshStore>();
-    std::vector<bool> owns(cooks.size());
-    std::vector<uint32_t> released;
-    const auto publishes = [](const GraphCook &cook) { return cook.Mode == RunMode::Publish && !cook.Root; };
-    for (uint32_t i = 0u; i < cooks.size(); ++i) {
-        auto &cook = cooks[i];
-        auto &[result, published] = results[i];
-        // New record IDs depend on earlier allocations.
-        if (cook.Mode == RunMode::Publish) r.Resources.get<CookPass>().DependsOnEarlierCooks = true;
-        // A frame read can request the generated prototype alongside its placement points.
-        if (cook.Mode == RunMode::Transient && published) {
-            const auto *owned = r.try_get<const GraphOwnedMesh>(cook.Mesh);
-            auto &records = cook.Ops.Pass.Records;
-            if (auto it = owned ? records.find(owned->MeshEntity) : records.end(); it != records.end()) {
-                it->second = published->Instance;
-                Disown(cook, published->Instance);
-            }
-        }
-        if (publishes(cook)) {
-            // Clone pending geometry for instances because the mesh draws the points.
-            if (!transforms[i].empty() && published->MeshEntity == cook.Mesh) {
-                published->MeshEntity = state::Null;
-                published->Instance = CloneRecord(r, published->Instance);
-            }
-            owns[i] = !transforms[i].empty() && published->Subgraph == state::Null && published->MeshEntity == state::Null;
-            if (owns[i]) Disown(cook, published->Instance);
-            if (result == InvalidOffset) result = CreateShadedMesh(r, {});
-            ReleasePrefixed(meshes, result, OutputPrefix);
-        }
-        Disown(cook, result);
-        released.append_range(cook.Created);
-    }
-    meshes.Release(released);
-    released.clear();
-    for (uint32_t i = 0u; i < cooks.size(); ++i) {
-        const auto &cook = cooks[i];
-        const auto result = results[i].Record;
-        if (!publishes(cook)) continue;
-        CarryMaterials(meshes, cook.Prior, result);
-        if (cook.Prior != InvalidOffset && cook.Prior != result && meshes.TryGet(cook.Prior)) {
-            FinishPendingSourceStates(r, cook.Prior);
-            released.push_back(cook.Prior);
-        }
-    }
-    meshes.Release(released);
-    for (uint32_t i = 0u; i < cooks.size(); ++i) {
-        auto &cook = cooks[i];
-        const auto &[result, published] = results[i];
-        if (!publishes(cook)) continue;
-        if (!PublishPreview(r, cook.Mesh)) {
-            const auto owned = OwnMesh(r, cook.Mesh, owns[i] ? published->Instance : InvalidOffset);
-            PublishPlacements(r, cook.Mesh, owns[i] ? owned : published ? published->MeshEntity :
-                                                                          state::Null,
-                              std::move(transforms[i]), published ? published->Subgraph : state::Null, std::move(cook.SourceIds));
-        }
-        PublishCooked(r, cook.Mesh, result, {}, false, true);
-    }
-    return results | std::views::transform(&GraphResult::Record) | std::ranges::to<std::vector>();
+
+// Remove a placed record from the value that owns it. Return false if another owner keeps the record.
+bool TakeInstance(GraphCook &cook, uint32_t record) {
+    bool taken = false;
+    ForEachResult(cook, [&](SocketValue &value) {
+        if (!value.OwnsRecord() || value.Record != record) return;
+        value.Record = InvalidOffset;
+        taken = true;
+    });
+    return taken;
 }
 
-// Execute one node per graph per step and submit each round together.
-std::vector<uint32_t> CookGraphs(state::Registry &r, CookRound &round, std::span<GraphCook> cooks) {
-    std::vector<SingleWork> singles;
-    for (auto &cook : cooks) {
-        const auto &plan = *cook.Plan;
-        auto [start, later, mismatched] = SinglesOf(r, plan, cook.Ops);
-        cook.Later = std::move(later);
-        singles.push_back({&plan, &cook.Values, &cook.Ops, std::move(start), std::move(mismatched)});
-    }
-    EvaluateSingles(r, singles);
-    StepWork work{.Nodes{round.Buffers}};
-    for (size_t step = 0u;; ++step) {
-        // Evaluate deferred uniform values together after writing their input images.
-        std::vector<SingleWork> later;
-        for (auto &cook : cooks) {
-            if (cook.Stopped || cook.Later.empty() || step >= cook.Plan->Order.size()) continue;
-            const auto &plan = *cook.Plan;
-            const auto node = plan.Order[step];
-            if (plan.Demanded[node] && (plan.Nodes[node].Kind != KindOf<Op> || IsFilterOp(r, plan, node))) TakeLater(plan, cook.Values, cook.Ops, cook.Later, node, later);
-        }
-        if (!later.empty()) {
-            SubmitRound(r, round);
-            EvaluateSingles(r, later);
-        }
-        bool ran = false;
-        for (auto &cook : cooks) {
-            if (cook.Stopped || step >= cook.Plan->Order.size()) continue;
-            ran = true;
-            RunGraphNode(r, cook, cook.Plan->Order[step], round, work);
-            SubmitPastBudget(r, round);
-        }
-        RunStep(r, round, work.Nodes);
-        RunMaking(r, round, work);
-        if (round.Unshaded || !round.Reset.empty()) SubmitRound(r, round);
-        if (!ran) break;
-    }
-    auto results = cooks | std::views::transform([&](GraphCook &cook) { return ResultOf(r, cook, round); }) | std::ranges::to<std::vector>();
+// Publish each drawn path, hold the results that the next step reads and release every other record.
+// Return the drawn records, which preview evaluations read without publication.
+std::vector<uint32_t> FinishCooks(state::Registry &r, CookRound &round, std::deque<GraphCook> &cooks) {
+    auto &meshes = r.Resources.get<MeshStore>();
     SubmitRound(r, round);
+    std::vector<PathRun *> drawn;
+    for (auto &cook : cooks) {
+        if (auto &run = cook.Paths.front(); cook.Mode == RunMode::Publish && run.Out.Record != InvalidOffset) drawn.push_back(&run);
+    }
+    RepairDrawn(r, drawn);
     // Read placement transforms and source IDs in the same live order as their named attributes.
-    const auto &store = r.Resources.get<const MeshStore>();
     std::vector<std::vector<Transform>> transforms(cooks.size());
     std::vector<uint32_t> points;
     for (uint32_t i = 0u; i < cooks.size(); ++i) {
         auto &cook = cooks[i];
-        const auto id = results[i].Record;
-        if (id == InvalidOffset) continue;
-        if (auto *shutter = cook.Ops.Pass.Shutter; !cook.SourceIds.empty() && (shutter || (cook.Mode == RunMode::Publish && results[i].Published))) {
-            const auto rows = store.VertexAttribute<int32_t>(id, CacheRow);
+        const auto &out = cook.Paths.front().Out;
+        if (out.Record == InvalidOffset) continue;
+        const bool places = cook.Mode == RunMode::Publish && out.Type == DataType::Instances;
+        if (auto *shutter = cook.Ops.Pass.Shutter; !cook.SourceIds.empty() && (shutter || places)) {
+            const auto rows = meshes.VertexAttribute<int32_t>(out.Record, CacheRow);
             auto source = std::exchange(cook.SourceIds, {});
             auto &ids = shutter ? shutter->Ids[cook.Mesh] : cook.SourceIds;
             if (!rows.Values.empty()) {
-                const Mesh mesh{store, id};
+                const Mesh mesh{meshes, out.Record};
                 ids.reserve(mesh.VertexCount());
                 for (auto v : mesh.vertices()) {
                     const auto row = uint32_t(rows[*v]) - 1u;
@@ -5121,155 +5002,169 @@ std::vector<uint32_t> CookGraphs(state::Registry &r, CookRound &round, std::span
                 }
             }
         }
-        if (cook.Mode != RunMode::Publish || !results[i].Published) continue;
-        points.push_back(id);
-        transforms[i] = ReadPlacements(Mesh{store, id});
+        if (!places) continue;
+        points.push_back(out.Record);
+        transforms[i] = ReadPlacements(Mesh{meshes, out.Record});
     }
     FinishPlacementPoints(r, points);
-    return FinishGraphs(r, cooks, std::move(results), std::move(transforms));
+    std::vector<uint32_t> owned(cooks.size(), InvalidOffset);
+    for (uint32_t i = 0u; i < cooks.size(); ++i) {
+        auto &cook = cooks[i];
+        auto &run = cook.Paths.front();
+        auto &out = run.Out;
+        if (cook.Mode == RunMode::Publish) {
+            // Clone pending geometry for instances because the mesh draws the points.
+            if (!transforms[i].empty() && out.Subgraph == state::Null && (out.MeshEntity == state::Null || out.MeshEntity == cook.Mesh)) {
+                owned[i] = TakeInstance(cook, out.Instance) ? out.Instance : CloneRecord(r, out.Instance);
+                meshes.SetTemporary(owned[i], false);
+            }
+            if (out.Record == InvalidOffset) out.Record = CreateShadedMesh(r, {});
+            ReleasePrefixed(meshes, out.Record, OutputPrefix);
+            TakeMaterials(meshes, run.Materials, out.Record);
+            // Join adds material slots without replacing the drawn record.
+            if (MaterialsOf(meshes, out.Record) != run.Materials) r.Resources.get<GraphChanges>().Nodes.emplace(cook.Mesh);
+        } else if (cook.Mode == RunMode::Handle) {
+            if (out.Record != InvalidOffset) meshes.Release(std::exchange(out.Record, InvalidOffset));
+        } else if (const auto *own = out.Type == DataType::Instances ? r.try_get<const GraphOwnedMesh>(cook.Mesh) : nullptr) {
+            // A frame read can request the generated prototype alongside its placement points.
+            auto &records = cook.Ops.Pass.Records;
+            if (const auto it = records.find(own->MeshEntity); cook.Mode == RunMode::Transient && it != records.end()) {
+                (void)TakeInstance(cook, out.Instance);
+                it->second = out.Instance;
+            }
+        }
+        ReleaseResults(meshes, cook);
+    }
+    SurfaceBatch previews{meshes};
+    for (uint32_t i = 0u; i < cooks.size(); ++i) {
+        auto &cook = cooks[i];
+        if (cook.Mode != RunMode::Publish) continue;
+        const auto &run = cook.Paths.front();
+        const auto &out = run.Out;
+        if (run.Replaced != InvalidOffset) ReleaseReplaced(r, run.Replaced);
+        if (run.RefreshPreview) {
+            const auto entity = r.get<const GraphOwnedMesh>(cook.Mesh).MeshEntity;
+            const auto &vertices = meshes.Arenas().Vertices;
+            previews.Cage = {vertices.Buffer.Slot, 0};
+            const auto &motion = r.Resources.get<const CookPass>().Motion.at(cook.Mesh);
+            const auto &record = meshes.Get(out.Record);
+            previews.Move(entity, r.get<const MeshHandle>(entity).StoreId, &motion, vertices.TableRef(record.Vertices));
+            if (const auto layer = motion.Stages.front().Control.PreviewLayer; layer != InvalidOffset)
+                previews.Levels.front().back().Shape = {meshes.Arenas().Morph.Ref(record.Morph), layer, record.MorphTargetCount};
+        } else if (!PublishPreview(r, cook.Mesh)) {
+            const auto prototype = OwnMesh(r, cook.Mesh, owned[i]);
+            PublishPlacements(r, cook.Mesh, prototype != state::Null ? prototype : out.MeshEntity, std::move(transforms[i]), out.Subgraph, std::move(cook.SourceIds));
+        }
+        const bool topology = !run.Holds || out.Record != run.Start || TopologyRevisions(meshes, out.Record) != run.Topology;
+        PublishCooked(r, cook.Mesh, out.Record, run.Holds && !run.Faulted ? KeyOf(*cook.Plan, run.Path.back()) : NodePath{}, run.Rendered, topology);
+    }
+    previews.Submit(r);
+    return cooks | std::views::transform([](const GraphCook &cook) { return cook.Paths.front().Out.Record; }) | std::ranges::to<std::vector>();
 }
 
-struct ChainBatch {
-    explicit ChainBatch(mtl::BufferContext &buffers) : Round(buffers) {}
-    CookRound Round;
-    std::vector<ChainCook> Cooks;
-    std::vector<GraphCook> Graphs;
-};
-
-// Publish the upstream result even when the chain changes its topology.
-// Skip the path for an empty root.
-void TakeRoot(state::Registry &r, PathRun &run, uint32_t record) {
-    if (record == InvalidOffset) {
-        record = CreateShadedMesh(r, {});
-        // Keep the root fault and discard any previous input's result.
-        Drop<NodeResult, NodeTopology, NodeHandle>(r, PathOf(*run.Plan, run.Path.front()));
-        for (const auto node : std::span{run.Path}.subspan(1u)) Drop<NodeError, NodeResult, NodeTopology, NodeHandle>(r, PathOf(*run.Plan, node));
-        run.First = run.Path.size();
-        run.Faulted = true;
-    }
-    CarryMaterials(r.Resources.get<MeshStore>(), run.Replaced, record);
-    run.Record = record;
-    run.Start = InvalidOffset;
-}
-
-void TakeImages(const state::Registry &r, ChainCook &cook, const GraphCook &graph) {
-    const auto &plan = *graph.Plan;
-    auto &values = cook.Run.Values;
-    values.resize(plan.SocketFirst.back());
-    for (const auto node : cook.Images) {
-        const auto socket = plan.SocketFirst[node] + ImageSocket(r, plan, node);
-        values[socket] = graph.Values[socket];
-    }
-    for (const auto node : graph.Ops.Unheld) {
-        if (std::ranges::contains(cook.Images, node)) cook.Ops.Unheld.push_back(node);
-    }
-}
-
-void CookBatch(state::Registry &r, ChainBatch &batch) {
-    const auto graphs = batch.Graphs.size();
-    for (auto &cook : batch.Cooks) {
-        if (!cook.Graph) continue;
-        std::vector<bool> on_path(cook.Graph->Nodes.size());
-        for (const auto node : cook.Prefix) on_path[node] = true;
-        auto &graph = batch.Graphs.emplace_back(StartGraph(r, cook.Run.Mesh, *cook.Graph, cook.Ops, RunMode::Publish, std::move(on_path)));
-        graph.Root = true;
-    }
-    const auto results = batch.Graphs.empty() ? std::vector<uint32_t>{} : CookGraphs(r, batch.Round, batch.Graphs);
-    for (auto k = graphs; auto &cook : batch.Cooks) {
-        if (!cook.Graph) continue;
-        if (cook.Rooted) TakeRoot(r, cook.Run, results[k]);
-        TakeImages(r, cook, batch.Graphs[k++]);
-    }
-    batch.Graphs.clear();
-    CookChains(r, batch.Round, batch.Cooks);
-    batch.Cooks.clear();
-}
-
-// Edit chained display paths in place and evaluate other graphs into new records.
-// Return an empty record without a display result and clear unused faults and placements.
-// Finish the batch before cooking a mesh that reads other meshes.
-uint32_t Evaluate(state::Registry &r, state::Entity mesh_entity, const CookPlan &plan, OpPass &pass, const std::vector<bool> &changed, RunMode mode = RunMode::Publish, ChainBatch *batch = nullptr) {
+// Run one step of every graph per round and submit each round together.
+std::vector<uint32_t> RunCooks(state::Registry &r, CookBatch &batch) {
+    auto &[round, cooks] = batch;
+    if (cooks.empty()) return {};
     auto &meshes = r.Resources.get<MeshStore>();
+    SubmitRound(r, round);
+    std::vector<SingleWork> singles;
+    for (auto &cook : cooks) {
+        // Capture pending sources before their record changes or another path holds a record.
+        if (const auto *live = r.try_get<const EvaluatedMesh>(cook.Mesh); live && cook.Mode == RunMode::Publish) FinishPendingSourceStates(r, live->StoreId);
+        auto [start, later, mismatched] = SinglesOf(r, *cook.Plan, cook.Ops);
+        std::erase_if(start, [&](const Single &single) { return std::ranges::none_of(single.Readers, [&](uint32_t reader) { return std::ranges::contains(cook.Order, reader, &CookStep::Node); }); });
+        cook.Later = std::move(later);
+        singles.push_back({cook.Plan, &cook.Values, &cook.Ops, std::move(start), std::move(mismatched)});
+    }
+    EvaluateSingles(r, singles);
+    Step nodes{round.Buffers};
+    for (bool drawn_saved = false;;) {
+        std::vector<GraphCook *> running;
+        std::vector<PathRun *> saved;
+        for (auto &cook : cooks) {
+            if (cook.Next < (drawn_saved ? cook.Order.size() : cook.Saved)) running.push_back(&cook);
+            else if (auto &run = cook.Paths.front(); !drawn_saved && run.Keeps && !run.Faulted) saved.push_back(&run);
+        }
+        if (running.empty()) {
+            if (std::exchange(drawn_saved, true)) break;
+            if (saved.empty()) continue;
+            // Save the drawn paths together, without results of other paths.
+            SubmitRound(r, round);
+            for (auto &cook : cooks) ReleaseResults(meshes, cook);
+            SaveInputs(r, round, saved);
+            continue;
+        }
+        saved.clear();
+        // Evaluate deferred uniform values together after writing their input images.
+        std::vector<SingleWork> later;
+        std::vector<MovedRecord> restored;
+        for (auto *cook : running) {
+            const auto &[node, run, i] = cook->Order[cook->Next];
+            TakeLater(r, *cook->Plan, cook->Values, cook->Ops, cook->Later, node, later);
+            if (!run) continue;
+            if (!run->Displays && run->Keeps && !run->Faulted && i == run->Resume) saved.push_back(run);
+            // Refresh restored positions before reading a record with stale render data.
+            if (!run->Rendered) restored.push_back({run->Out.Record, &run->Drawn});
+        }
+        if (!later.empty()) {
+            SubmitRound(r, round);
+            EvaluateSingles(r, later);
+        }
+        if (!saved.empty()) SaveInputs(r, round, saved);
+        RefreshDrawn(r, restored, false);
+        StepWork work{nodes};
+        for (auto *cook : running) {
+            RunCookStep(r, *cook, cook->Order[cook->Next], round, work);
+            SubmitPastBudget(r, round);
+        }
+        RunStep(r, round, nodes);
+        RunMaking(r, round, work);
+        if (round.Unshaded || !round.Reset.empty()) SubmitRound(r, round);
+        // Release each result after its last read.
+        std::vector<uint32_t> released;
+        for (auto *cook : running) {
+            const auto &plan = *cook->Plan;
+            const auto &step = cook->Order[cook->Next++];
+            ForEachRead(plan, step, [&](const PlanLink &link) {
+                auto &value = cook->Values[SlotOf(plan, link)];
+                if (--cook->Reads[SlotOf(plan, link)] == 0u && value.OwnsRecord()) released.push_back(std::exchange(value.Record, InvalidOffset));
+            });
+            if (auto *run = step.Run; run && !run->Displays && step.Index + 1u == run->Path.size()) SupplyResult(r, *run);
+        }
+        if (!released.empty()) {
+            SubmitRound(r, round);
+            meshes.Release(released);
+        }
+    }
+    auto results = FinishCooks(r, round, cooks);
+    cooks.clear();
+    return results;
+}
+
+// Return the drawn record, or none for a graph without one or one added to the batch.
+uint32_t Evaluate(state::Registry &r, state::Entity mesh_entity, const CookPlan &plan, OpPass &pass, const std::vector<bool> &changed, RunMode mode = RunMode::Publish, CookBatch *batch = nullptr) {
+    // Finish the batch before reading other meshes.
+    if (batch && std::ranges::contains(plan.Nodes, KindOf<ObjectInfo>, &NodeRecord::Kind)) RunCooks(r, *batch);
+    CookBatch one{r.Resources.get<MeshStore>().BufferContext()};
+    auto &[round, cooks] = batch ? *batch : one;
     const bool publish = mode == RunMode::Publish;
-    const auto op_cook = [&] {
-        const auto *block = r.try_get<const OpValueBlock>(mesh_entity);
-        const auto shape = HasOps(plan) ? ShapeIn(pass, r, mesh_entity, plan) : NoNode;
-        return OpCook{pass, mesh_entity, shape, LayoutIn(pass, r, mesh_entity, plan), {r.Resources.get<const GpuBuffers>().OpValues.Buffer.Slot, block ? block->Block.Offset : 0u}, publish, publish || mode == RunMode::Display};
-    };
-    const auto display = plan.ResultNode;
-    std::vector<bool> on_path(plan.Nodes.size());
-    std::vector<uint32_t> path;
-    for (auto node = display; node != NoNode && !on_path[node];) {
-        on_path[node] = true;
-        path.push_back(node);
-        const auto kind = plan.Nodes[node].Kind;
-        if (!InputCount[kind] || KindSockets(kind).front().Types != TypeBit(DataType::Geometry)) break;
-        // A secondary record output, such as Scene From Images cameras, is read like any other input.
-        const auto &link = plan.Inputs[plan.InputFirst[node]];
-        const auto result = link.FromNode != NoNode ? ResultSocket(plan.Nodes[link.FromNode].Kind) : std::nullopt;
-        node = result && link.FromSocket != *result && (KindSockets(plan.Nodes[link.FromNode].Kind)[link.FromSocket].Types & ResultTypes) ? NoNode : link.FromNode;
-    }
-    std::ranges::reverse(path);
-    std::optional<size_t> root;
-    std::vector<uint32_t> images;
-    for (size_t i = 0u; batch && publish && !root && i < path.size(); ++i) {
-        if (auto read = ChainImages(r, plan, path, i)) {
-            root = i;
-            images = std::move(*read);
-        }
-    }
-    const auto chain = root ? std::span{path}.subspan(*root) : std::span<const uint32_t>{};
-    std::vector<bool> chained(plan.Nodes.size());
-    for (const auto node : chain) chained[node] = true;
-    // Clear stale results outside the chain and placements of unevaluated Boolean nodes.
-    for (uint32_t node = 0u; node < plan.Nodes.size(); ++node) {
-        if (!publish) continue;
-        const auto occurrence = PathOf(plan, node);
-        if (!plan.Demanded[node]) Drop<NodeError, BooleanPlacement>(r, occurrence);
-        if (!chained[node]) Drop<NodeResult, NodeTopology, NodeHandle>(r, occurrence);
-        if (chained[node] && node != chain.front()) Drop<BooleanPlacement>(r, occurrence);
-    }
-    const bool reads_objects = std::ranges::any_of(plan.Nodes, [](const NodeRecord &node) { return node.Kind == KindOf<ObjectInfo>; });
-    if (root) {
-        if (reads_objects) CookBatch(r, *batch);
-        auto started = StartChain(r, mesh_entity, plan, chain, changed, batch->Round);
-        if (!started) return InvalidOffset;
-        auto ops = op_cook();
-        // Evaluate dependent roots with the batch and generate only missing Bake images.
-        const bool rooted = started->Record == InvalidOffset && !MakesRoot(plan, chain.front());
-        const bool kept = std::ranges::all_of(images, [&](uint32_t node) { return plan.Nodes[node].Kind == KindOf<Bake> && CurrentImages(r).Images.contains(HolderOf(r, plan, node, ops).Key); });
-        if (kept) {
-            auto &values = started->Values;
-            values.resize(plan.SocketFirst.back());
-            for (const auto node : images) {
-                const auto &image = CurrentImages(r).Images.at(HolderOf(r, plan, node, ops).Key);
-                values[plan.SocketFirst[node] + ImageSocket(r, plan, node)] = {.Type = DataType::Image, .Image = image.Views ? ValueOf(image) : NoImage};
-            }
-            images.clear();
-        }
-        auto demanded = images;
-        if (rooted) demanded.push_back(chain.front());
-        auto graph = demanded.empty() ? nullptr : std::make_unique<CookPlan>(plan);
-        if (graph) {
-            graph->ResultNode = rooted ? chain.front() : NoNode;
-            Demand(*graph, demanded);
-            for (uint32_t n = 0u; n < plan.Nodes.size(); ++n) {
-                for (uint16_t socket = 0u; socket < plan.SocketFirst[n + 1u] - plan.SocketFirst[n]; ++socket) {
-                    if (HiddenOutput(plan, n, socket)) graph->Consumers[plan.SocketFirst[n] + socket] = plan.Consumers[plan.SocketFirst[n] + socket];
-                }
-            }
-        }
-        batch->Cooks.push_back({std::move(ops), std::move(*started), std::move(graph), rooted, {path.begin(), path.begin() + *root + 1}, std::move(images)});
-        return InvalidOffset;
-    }
-    if (batch && !reads_objects) {
-        batch->Graphs.push_back(StartGraph(r, mesh_entity, plan, op_cook(), mode, std::move(on_path)));
-        return InvalidOffset;
-    }
-    if (batch) CookBatch(r, *batch);
-    CookRound round{meshes.BufferContext()};
-    GraphCook one{StartGraph(r, mesh_entity, plan, op_cook(), mode, std::move(on_path))};
-    return CookGraphs(r, round, std::span{&one, 1u}).front();
+    const auto *block = r.try_get<const OpValueBlock>(mesh_entity);
+    const auto shape = HasOps(plan) ? ShapeIn(pass, r, mesh_entity, plan) : NoNode;
+    auto &cook = cooks.emplace_back(GraphCook{
+        .Mesh = mesh_entity,
+        .Plan = &plan,
+        .Ops = {pass, mesh_entity, shape, LayoutIn(pass, r, mesh_entity, plan), {r.Resources.get<const GpuBuffers>().OpValues.Buffer.Slot, block ? block->Block.Offset : 0u}, publish, publish || mode == RunMode::Display},
+        .Mode = mode,
+        .Changed = changed,
+        .Invalid = Downstream(plan, changed.empty() ? std::vector<bool>(plan.Nodes.size()) : changed),
+        .Values = std::vector<SocketValue>(plan.SocketFirst.back()),
+        .Reads = std::vector<uint32_t>(plan.SocketFirst.back()),
+    });
+    PlanSteps(r, cook, round);
+    // The drawn record already holds the result.
+    if (const auto &run = cook.Paths.front(); cook.Order.empty() && run.Out.Record != InvalidOffset && run.Out.Record == run.Start) cooks.pop_back();
+    return batch || cooks.empty() ? InvalidOffset : RunCooks(r, one).front();
 }
 
 uint32_t EvaluateTarget(state::Registry &r, state::Entity mesh, NodePath path, state::Entity node, std::optional<uint16_t> port, RunMode mode) {
@@ -5475,7 +5370,7 @@ void DropReaderImages(state::Registry &r, state::Entity mesh, const std::vector<
     const auto &plan = r.get<const CookPlan>(mesh);
     const auto invalid = Downstream(plan, reread);
     for (const auto n : plan.Order) {
-        if (invalid[n] && HoldsImage(r, plan, n)) CurrentImages(r).Images.erase({mesh, NodePath{std::from_range, PathOf(plan, n)}});
+        if (invalid[n] && HoldsImage(r, plan, n)) CurrentImages(r).Images.erase({mesh, KeyOf(plan, n)});
     }
 }
 // Track required timeline reads only because off-path results expire at the next cook.
@@ -5842,11 +5737,11 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
         }
         if (!rebuild.empty()) {
             TransientMeshes guard{r};
-            ChainBatch batch{store.BufferContext()};
+            CookBatch batch{store.BufferContext()};
             for (auto mesh : rebuild) PrepareOpPrograms(r, ops, mesh, r.get<const CookPlan>(mesh));
             if (!ops.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
             for (auto mesh : rebuild) Evaluate(r, mesh, r.get<const CookPlan>(mesh), ops, {}, RunMode::RebuildSurface, &batch);
-            CookBatch(r, batch);
+            RunCooks(r, batch);
         }
     }
     if (!cook) return {};
@@ -5906,7 +5801,7 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
                 if (link.FromNode != NoNode) upstream = upstream || invalid[link.FromNode];
             invalid[n] = upstream || own_change;
             demanded = demanded || (plan.Demanded[n] && own_change);
-            if (invalid[n] && HoldsImage(r, plan, n)) CurrentImages(r).Images.erase({owner, NodePath{std::from_range, PathOf(plan, n)}});
+            if (invalid[n] && HoldsImage(r, plan, n)) CurrentImages(r).Images.erase({owner, KeyOf(plan, n)});
             if (!invalid[n]) continue;
             const auto path = PathOf(plan, n);
             // Reuse handles only for parameter changes because they depend on input geometry and selection.
@@ -5996,6 +5891,7 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
     auto &cook_pass = r.Resources.get<CookPass>();
     const auto mesh = order.size() == 1u ? order.front() : state::Null;
     if (!(cook_pass.End && mesh != state::Null && mesh == cook_pass.Mesh && r.Resources.get<MeshStore>().StateHash() == *cook_pass.End)) cook_pass.Exact.clear();
+    if (cook_pass.Mesh != mesh) ReleaseInputs(r);
     cook_pass.Mesh = mesh;
     cook_pass.End.reset();
     // Derive new-mesh shading before cooking dependent graphs.
@@ -6081,7 +5977,7 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
             if (i < old->SourceIds.size()) rows[old->SourceIds[i]].Selected = true;
         if (selection.Active < old->SourceIds.size()) rows[old->SourceIds[selection.Active]].Active = true;
     }
-    ChainBatch batch{store.BufferContext()};
+    CookBatch batch{store.BufferContext()};
     for (const auto e : order) {
         if (skip.contains(e)) continue;
         static const std::vector<bool> unchanged;
@@ -6089,7 +5985,7 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
         const auto &own = at != changed.end() ? at->second : unchanged;
         Evaluate(r, e, r.get<const CookPlan>(e), ops, own, RunMode::Publish, &batch);
     }
-    CookBatch(r, batch);
+    RunCooks(r, batch);
     if (!selected.empty()) {
         for (const auto &[mesh, owner] : groups) {
             const auto *placed = r.try_get<const GraphPlacements>(mesh);
@@ -6278,7 +6174,7 @@ bool MaterializeSurface(state::Registry &r, state::Entity mesh) {
         if (id != InvalidOffset && id != prior) store.Release(id);
         return false;
     }
-    CarryMaterials(store, prior, id);
+    TakeMaterials(store, MaterialsOf(store, prior), id);
     if (preview) r.remove<GraphPlacements, GraphOwnedMesh>(mesh);
     r.Resources.get<CookPass>().Forget(mesh);
     PublishCooked(r, mesh, id, {}, false, true);
@@ -6373,7 +6269,10 @@ void FinishCookPass(state::Registry &r) {
     pass.End = r.Resources.get<MeshStore>().StateHash();
 }
 
-void FinishSourceStates(state::Registry &r) { graph::FinishPendingSourceStates(r, InvalidOffset); }
+void FinishSourceStates(state::Registry &r) {
+    graph::ReleaseInputs(r);
+    graph::FinishPendingSourceStates(r, InvalidOffset);
+}
 
 std::vector<store::Hash128> DocumentStates(const state::Registry &r) {
     using namespace graph;
@@ -6416,6 +6315,7 @@ void ClearCookDependence(state::Registry &r) { r.Resources.get<graph::CookPass>(
 void EndCookStep(state::Registry &r) {
     r.clear<graph::StagedNode>();
     r.Resources.get<graph::CookPass>().Exact.clear();
+    graph::ReleaseInputs(r);
 }
 
 namespace graph {

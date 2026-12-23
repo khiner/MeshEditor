@@ -105,6 +105,9 @@ constexpr auto Smooth = graph::KindOf<action::mesh::SmoothVertices>, Fatten = gr
 constexpr std::array PositionChain{Smooth, Fatten, Smooth, Fatten, Smooth, Fatten, Smooth, Fatten};
 constexpr std::array TopologyChain{Poke, Poke, Poke};
 constexpr std::array MixedChain{Smooth, Poke, Fatten, Smooth, Poke, Fatten};
+// The last node also reads a small cube, whose size is the last edit. The join-branch case appends the chain to the cube instead.
+constexpr std::array BranchJoin{Smooth, Smooth, Smooth, Smooth, graph::KindOf<graph::Join>};
+constexpr std::array BranchBoolean{Smooth, Smooth, Smooth, Smooth, graph::KindOf<graph::Boolean>};
 constexpr std::array EditSpecs{
     EditSpec{SingleEdit::Inset, "inset", Element::Face, nullptr, [](uint32_t i, bool all) { action::Emit(action::mesh::Inset{.Thickness = 0.0001f * float(i + 1), .Individual = all}, action::Phase::Stage); }},
     EditSpec{SingleEdit::Inset, "inset-depth", Element::Face, nullptr, [](uint32_t i, bool all) { action::Emit(action::mesh::Inset{.Thickness = 0.0001f * float(i + 1), .Depth = 0.0002f * float(i + 1), .Individual = all}, action::Phase::Stage); }},
@@ -118,6 +121,9 @@ constexpr std::array EditSpecs{
     EditSpec{SingleEdit::Plain, "position-chain", Element::Face, nullptr, nullptr, PositionChain},
     EditSpec{SingleEdit::Plain, "topology-chain", Element::Face, nullptr, nullptr, TopologyChain},
     EditSpec{SingleEdit::Plain, "mixed-chain", Element::Face, nullptr, nullptr, MixedChain},
+    EditSpec{SingleEdit::Plain, "branch-join", Element::Face, nullptr, nullptr, BranchJoin},
+    EditSpec{SingleEdit::Plain, "join-branch", Element::Face, nullptr, nullptr, BranchJoin},
+    EditSpec{SingleEdit::Plain, "branch-boolean", Element::Face, nullptr, nullptr, BranchBoolean},
     EditSpec{SingleEdit::SeparateSelected, "separate-selected"},
     EditSpec{SingleEdit::SpatialPlane, "spatial-plane"},
     EditSpec{SingleEdit::SpatialCut, "spatial-cut"},
@@ -407,6 +413,18 @@ Result BenchChain(Session &s) {
         project::Do(p, action::MakeAction(action::nodes::Link{s.Entity, display, result, nodes.back(), 0u}));
         project::Do(p, action::MakeAction(action::nodes::SetDisplay{s.Entity, nodes.back()}));
     }
+    // Append the cube after the first Join link or as the Boolean's second operand.
+    if (const auto merge = r.get<const graph::GraphNode>(nodes.back()).Kind; merge == graph::KindOf<graph::Join> || merge == graph::KindOf<graph::Boolean>) {
+        project::Do(p, action::MakeAction(action::nodes::AddNode{s.Entity, action::nodes::KindNode{graph::KindOf<primitive::Cube>}}));
+        const auto cube = r.get<const graph::GraphNodes>(s.Entity).Last;
+        project::Do(p, action::MakeAction(action::UpdateOf<&primitive::Cube::HalfExtents>(cube, vec3{.2f, .2f, 2.f})));
+        const auto last = nodes[nodes.size() - 2u];
+        const bool leads = std::string_view{s.Config.Edit->Argument} == "join-branch";
+        if (leads) project::Do(p, action::MakeAction(action::nodes::Link{s.Entity, cube, *graph::ResultSocket(r, cube), nodes.back(), 0u}));
+        project::Do(p, action::MakeAction(action::nodes::Link{s.Entity, leads ? last : cube, *graph::ResultSocket(r, leads ? last : cube), nodes.back(), graph::MultiInput[merge]}));
+        if (leads) nodes.pop_back();
+        else nodes.back() = cube;
+    }
     const auto node = s.Config.Selection == "first" ? nodes.front() : nodes.back();
     const auto kind = r.get<const graph::GraphNode>(node).Kind;
     const auto counts = Counts(s);
@@ -415,7 +433,8 @@ Result BenchChain(Session &s) {
     Baseline(s);
     const auto stage = [&](uint32_t i) {
         const float value = .01f * float(i + 1);
-        if (kind == Smooth) action::Emit(action::UpdateOf<&SmoothVertices::Factor>(node, value), action::Phase::Stage);
+        if (kind == graph::KindOf<primitive::Cube>) action::Emit(action::UpdateOf<&primitive::Cube::HalfExtents>(node, vec3{.2f + value, .2f, 2.f}), action::Phase::Stage);
+        else if (kind == Smooth) action::Emit(action::UpdateOf<&SmoothVertices::Factor>(node, value), action::Phase::Stage);
         else if (kind == Fatten) action::Emit(action::UpdateOf<&ShrinkFatten::Distance>(node, value), action::Phase::Stage);
         else action::Emit(action::UpdateOf<&action::mesh::Poke::Offset>(node, value), action::Phase::Stage);
     };

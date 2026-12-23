@@ -13,33 +13,25 @@ using FanBatch = TiledJobBatch<VertexFanBuildJob, 3>;
 void ReleaseFormerFans(MeshStore &meshes, const FanBatch &batch, std::span<const uint32_t> store_ids) {
     const profile::CpuScope scope{"VertexFanRelease"};
     const auto scratch = batch.ScratchSpan();
-    std::vector<uvec2> released, zeroed;
+    // Consecutive vertices mostly hold consecutive runs, which these lists merge.
+    std::vector<Range> released, zeroed;
     for (uint32_t k = 0u; k < batch.Jobs.size(); ++k) {
         const auto &job = batch.Jobs[k];
         const auto used = scratch[job.TileData + TileCount(job.VertexCount, TileElements)];
         if (used > job.HalfedgeCount) throw std::logic_error("Vertex fan counts exceed supplied incidence.");
-        if (used < job.HalfedgeCount) released.emplace_back(job.FirstItem + used, job.HalfedgeCount - used);
+        AppendRange(released, {job.FirstItem + used, job.HalfedgeCount - used});
         if (job.Fresh) continue;
         const bool created = meshes.CreatedInStep(store_ids[k]);
-        // Consecutive vertices mostly hold consecutive runs, so join them here.
-        const auto add = [](std::vector<uvec2> &runs, uvec2 run) {
-            if (!runs.empty() && runs.back().x + runs.back().y == run.x) runs.back().y += run.y;
-            else runs.push_back(run);
-        };
         // Release only previously owned runs.
         for (uint32_t i = 0u; i < job.VertexCount; ++i) {
-            const uvec2 former{scratch[job.Metadata + 4u * i + 2u], scratch[job.Metadata + 4u * i + 3u]};
-            if (!former.y) continue;
-            add(released, former);
-            if (created) add(zeroed, former);
+            const Range former{scratch[job.Metadata + 4u * i + 2u], scratch[job.Metadata + 4u * i + 3u]};
+            AppendRange(released, former);
+            if (created) AppendRange(zeroed, former);
         }
     }
-    std::ranges::sort(zeroed, {}, [](uvec2 run) { return run.x; });
-    std::vector<Range> runs;
-    for (const auto run : zeroed) AppendRange(runs, {run.x, run.y});
-    for (const auto run : runs) std::ranges::fill(meshes.VertexFans().Items.GetMutable(run), uvec2{});
-    std::ranges::sort(released, {}, [](uvec2 run) { return run.x; });
-    meshes.VertexFans().Release(released);
+    CoalesceRanges(zeroed);
+    for (const auto run : zeroed) std::ranges::fill(meshes.VertexFans().Items.GetMutable(run), uvec2{});
+    meshes.VertexFans().Items.Release(std::move(released));
 }
 } // namespace
 

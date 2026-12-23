@@ -1097,6 +1097,89 @@ void GestureOnNewRecord(GraphFixture &f) {
     });
 }
 
+// Drag nodes on each side of a Join and compare every step's mesh with a fresh cook and its clusters with the mesh.
+// A shared graph starts both branches from one result.
+struct JoinDrag {
+    std::string_view Name;
+    bool Shared;
+    std::optional<uint16_t> After{}; // Edits the joined mesh
+};
+constexpr std::array JoinDragRows{
+    JoinDrag{"JoinDrags", false},
+    JoinDrag{"JoinDragsShared", true},
+    JoinDrag{"JoinDragsBeforeMove", false, KindOf<action::mesh::SmoothVertices>},
+    JoinDrag{"JoinDragsBeforeTopology", false, KindOf<action::mesh::Poke>},
+    JoinDrag{"JoinDragsSharedBeforeTopology", true, KindOf<action::mesh::Poke>},
+};
+void JoinDrags(GraphFixture &f, const JoinDrag &row) {
+    using namespace action::mesh;
+    enum : uint32_t { Generated = 1u,
+                      First,
+                      Second,
+                      Cut,
+                      Moved,
+                      Joined,
+                      After };
+    GraphDescription graph{
+        primitive::UVSphere{.Slices = 40, .Stacks = 20},
+        {{KindOf<primitive::UVSphere>, {Set<&primitive::UVSphere::Radius>(2.f)}}, {KindOf<SmoothVertices>}, {KindOf<SmoothVertices>}, {KindOf<Subdivide>}, {KindOf<ShrinkFatten>}, {KindOf<Join>}},
+        {{0u, First, 0u}, {row.Shared ? 0u : uint32_t(Generated), Second, 0u}, {Second, Cut, 0u}, {Cut, Moved, 0u}, {First, Joined, 0u}, {Moved, Joined, 0u}},
+        Joined,
+    };
+    if (row.After) {
+        graph.Nodes.push_back({*row.After});
+        graph.Links.push_back({Joined, After, 0u});
+        graph.Display = After;
+    }
+    const auto built = Build(f, graph);
+    const auto check = [&] {
+        f.CheckFreshCooks();
+        Live::CheckRecords(f, false);
+    };
+    const auto drag = [&](auto &&update, auto... values) {
+        const auto step = [&](auto value) {
+            f.Stage(update(value));
+            check();
+        };
+        (step(values), ...);
+    };
+    const auto smooth = [&](uint32_t node) { return [e = built.Nodes[node]](float v) { return UpdateOf<&SmoothVertices::Factor>(e, v); }; };
+    const auto fatten = [e = built.Nodes[Moved]](float v) { return UpdateOf<&ShrinkFatten::Distance>(e, v); };
+    const auto cut = [e = built.Nodes[Cut]](uint32_t v) { return UpdateOf<&Subdivide::Cuts>(e, v); };
+    drag(smooth(First), .2f, .35f, .5f);
+    f.CommitGesture();
+    drag(smooth(Second), .2f, .35f, .5f);
+    f.CommitGesture();
+    drag(fatten, .1f, .2f, .15f);
+    f.CommitGesture();
+    drag(cut, 2u, 1u, 3u, 1u);
+    f.CommitGesture();
+    if (!row.Shared) {
+        drag([e = built.Nodes[Generated]](float v) { return UpdateOf<&primitive::UVSphere::Radius>(e, v); }, 1.5f, 1.75f);
+        f.CommitGesture();
+    }
+    if (row.After == KindOf<SmoothVertices>) {
+        drag(smooth(After), .2f, .3f);
+        f.CommitGesture();
+    }
+    // Alternate the changed branch, and move elements before and after appending them again.
+    drag(fatten, .05f, .1f);
+    drag(smooth(First), .1f, .2f);
+    drag(fatten, .15f, .2f);
+    drag(cut, 2u);
+    drag(fatten, .25f, .3f);
+    // Undo discards the results that a drag holds.
+    f.Undo();
+    check();
+    drag(fatten, .3f, .35f);
+    f.CommitGesture();
+    f.Undo();
+    f.Redo();
+    drag(fatten, .4f, .3f);
+    f.CommitGesture();
+    expect(!f.Fault(built.Nodes[Joined]));
+}
+
 void HistoryPanelEdit(GraphFixture &f) {
     const auto object = f.AddEmpty("Object choice");
     f.AddEmpty("Other");
@@ -3527,6 +3610,7 @@ void TestGraphs() {
     };
     Scenario(f, other, "GestureLodRepair", GestureLodRepair);
     Scenario(f, other, "GestureOnNewRecord", GestureOnNewRecord);
+    for (const auto &row : JoinDragRows) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { JoinDrags(f, row); });
     Scenario(f, other, "LinkedSkinPoses", LinkedSkinPoses);
     Scenario(f, other, "ContextualSubgraph", ContextualSubgraph);
     Scenario(f, other, "PortText", PortText);
