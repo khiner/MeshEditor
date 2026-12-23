@@ -3974,8 +3974,9 @@ void ResumePath(state::Registry &r, PathRun &run, CookRound &round) {
     // Only a full restore eliminates dependencies on earlier cooks.
     if (!restored_store && (run.Displays || prior != InvalidOffset)) pass.DependsOnEarlierCooks = true;
     const bool changes_next = run.Resume < path.size() && cook.Invalid[path[run.Resume]];
-    // Save again after a full restore, which needs no copy, so that the next cook can restore in full.
-    const bool saved = restored && held == run.Resume && !(run.Displays && results.Inputs.empty() && pass.Mesh == cook.Mesh);
+    // Save again after a record restore so that the next cook can restore in full, and after a full restore only to add missing render records.
+    const bool resaves = restored_store ? run.DrewRender && !run.Rendered : run.Displays && results.Inputs.empty() && pass.Mesh == cook.Mesh;
+    const bool saved = restored && held == run.Resume && !resaves;
     run.Keeps = run.Resume && run.Resume < path.size() && (held || changes_next) && run.Reuse != TopologyReuse::Restored && !saved;
     if (!held) {
         run.Rendered = false;

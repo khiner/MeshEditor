@@ -158,7 +158,7 @@ struct MeshArenas {
     ElementArena<uint32_t> EdgeHalfedges;
     BufferArena<SelectionBlock> VertexSelection, EdgeSelection, FaceSelection;
     BufferArena<SelectionBlock> VertexHidden, EdgeHidden, FaceHidden; // Persistent edit-mode visibility masks
-    // Aggregate selection, positions, sharpness and connectivity per domain block.
+    // Aggregate selection, visibility and positions per domain block.
     BufferArena<SelectionAggregate> VertexAggregates, EdgeAggregates, FaceAggregates;
     SelectionIndex SelectionTrees;
     SelectionQuery Query;
@@ -327,7 +327,7 @@ struct MeshStore {
         ~StateReaders();
         std::unordered_map<store::Hash128, std::unique_ptr<StoredState>, store::Hash128Hasher> Held;
     };
-    // Copy `source` without render data or selection from the cache or history content logs.
+    // Restore `source` into a new record without render data or selection from the cache or history content logs.
     // Return none if the state is unavailable.
     std::optional<uint32_t> CloneStored(store::Hash128 state, uint32_t source, StateReaders &readers);
     // Finish CPU and GPU accesses first and return changes for reconciliation or none for missing states or dead records.
@@ -343,7 +343,6 @@ struct MeshStore {
 
     // Each capture saves the destination pages before a GPU write to Persistent mesh data.
     void CaptureSelectionSummary(uint32_t id);
-    // For vertex sharpness edits supply the selected vertices' edges.
     void CaptureConnectivityWrite(uint32_t id);
     void CaptureWeldWrite(uint32_t id);
 
@@ -708,6 +707,13 @@ private:
     uint32_t AcquireId(Record &&);
     // Point a record's render primitives at its current material table.
     void RebindPrimitiveMaterials(const Record &);
+    enum class RestoreMode {
+        Clone, // Fill an empty record without render data or selection
+        Replace,
+        ReplacePositions, // Replace, but retain live render data if only positions changed among its inputs
+    };
+    // Return none, leaving a partial record, if the state lost pages.
+    std::optional<Change> RestoreStored(StoredState &, const Record &stored, uint32_t id, RestoreMode);
     bool SetElementPrimitives(uint32_t id, std::span<const uint32_t> primitives);
     void SyncMirrors();
     // Copy point normals and clear triangle mesh normals before derivation.

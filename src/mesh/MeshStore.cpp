@@ -822,6 +822,12 @@ struct MeshStore::StoredState {
         std::ranges::sort(live);
         return live;
     }
+    // Return none for an unavailable state or a dead record.
+    std::optional<Record> StoredRecord(uint32_t id) {
+        if (!Held()) return {};
+        auto record = PageRecord<Record>(Slot(Meshes.OwnerOf.at(&Meshes.Tracked->Entries), id / store::RecordsPerPage), id % store::RecordsPerPage);
+        return !Failed && record && record->Alive ? std::move(record) : std::nullopt;
+    }
     NamedAttribute StoredAttribute(uint32_t attribute) {
         return *PageRecord<NamedAttribute>(Slot(Meshes.OwnerOf.at(&Meshes.Tracked->Attributes), attribute / store::RecordsPerPage), attribute % store::RecordsPerPage);
     }
@@ -857,117 +863,27 @@ void ClearRenderMasks(MeshArenas &buffers, RenderSet set, std::span<const uint32
 std::optional<uint32_t> MeshStore::CloneStored(store::Hash128 state, uint32_t source, StateReaders &readers) {
     const profile::CpuScope scope{"CloneStored"};
     auto &reader = ReaderOf(*this, readers, state);
-    if (!reader.Held()) return std::nullopt;
-    const auto entries_owner = OwnerOf.at(&Tracked->Entries);
-    const auto stored = PageRecord<Record>(reader.Slot(entries_owner, source / store::RecordsPerPage), source % store::RecordsPerPage);
-    if (reader.Failed || !stored || !stored->Alive) return std::nullopt;
-
-    struct StoredSet {
-        MeshElementSet Header{};
-        std::vector<uint32_t> Entries;
-    };
-    std::array<StoredSet, 6> sets;
-    for (const auto domain : ElementDomains) {
-        WithDomain(Buffers, domain, [&](const auto &arena) {
-            const auto set = DomainSet(*stored, domain);
-            if (!set) return;
-            auto &s = sets[uint32_t(domain)];
-            s.Header = reader.ReadAs<MeshElementSet>(arena.Sets.Buffer, set.Index);
-            s.Entries.resize(s.Header.BlockCount);
-            reader.Read(arena.Table.Buffer, uint64_t(s.Header.First) * sizeof(uint32_t), std::as_writable_bytes(std::span{s.Entries}));
-        });
-    }
-    Record record{*stored};
-    ResetRender(record);
-    record.SelectionSummary = {};
-    const auto id = AcquireId(std::move(record));
-    DerivedRecords[id].NormalRevision = ++NextNormalRevision;
-    {
-        auto &dst = Records[id];
-        ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
-            const auto *from = ranges(*stored);
-            if (!from || info.Mirror || info.RenderRange || &arena.Buffer == &Buffers.SelectionSummary.Buffer) return;
-            auto *to = ranges(dst); // NOLINT(misc-const-correctness)
-            using Allocation = std::remove_cvref_t<decltype(*from)>;
-            if constexpr (std::same_as<Allocation, ElementSetRef>) {
-                if constexpr (requires { arena.Blocks; }) {
-                    if (!*from) return;
-                    const auto &s = sets[uint32_t(info.Elements)];
-                    *to = arena.CloneMembership(s.Header, s.Entries, [&](uint32_t block) { return reader.ReadAs<MeshElementBlock>(arena.Blocks.Buffer, block); });
-                }
-            } else if constexpr (requires { { arena.Allocate(from->Count) } -> std::same_as<Allocation>; }) {
-                *to = arena.Allocate(from->Count);
-            }
-        });
-    }
-    SyncMirrors();
-    const auto &dst = Records[id];
-    BlockPairs pairs;
-    PairBlocks(pairs, Buffers, dst, [&](const auto &, Domain domain) { return std::span{sets[uint32_t(domain)].Entries}; });
-    ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
-        if (!info.Tracked()) return;
-        using Allocation = std::remove_cvref_t<decltype(*ranges(*stored))>;
-        constexpr auto Stride = sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>);
-        if constexpr (std::same_as<Allocation, ElementSetRef>) {
-            if (!stored->PointData.Count && &arena.Buffer == &Buffers.VertexCorners.Buffer) return;
-            constexpr auto Bytes = uint64_t(MeshElementBlockSize) * Stride;
-            ForEachPairRun(pairs[uint32_t(info.Elements)], [&](uint32_t from, uint32_t to, uint32_t count) { reader.Copy(arena.Buffer, from * Bytes, to * Bytes, count * Bytes); });
-        } else if constexpr (std::same_as<Allocation, Range>) {
-            if (info.RenderRange || &arena.Buffer == &Buffers.SelectionSummary.Buffer) return;
-            const auto *from = ranges(*stored);
-            if (const auto *to = ranges(dst); from && to->Count) reader.Copy(arena.Buffer, uint64_t(from->Offset) * Stride, uint64_t(to->Offset) * Stride, uint64_t(from->Count) * Stride);
-        }
-    });
-    for (const auto domain : SelectionDomains) {
-        ForEachPairRun(pairs[uint32_t(domain)], [&](uint32_t from, uint32_t to, uint32_t count) {
-            reader.Copy(HiddenArena(Buffers, domain).Buffer, uint64_t(from) * sizeof(SelectionBlock), uint64_t(to) * sizeof(SelectionBlock), uint64_t(count) * sizeof(SelectionBlock));
-        });
-    }
-    if (const auto &vertices = pairs[uint32_t(Domain::Vertex)]; !stored->PointData.Count && !vertices.empty()) {
-        uint64_t fan_count = 0u;
-        for (const auto [from, to] : vertices) {
-            auto block = Buffers.VertexCorners.GetMutable({to * MeshElementBlockSize, MeshElementBlockSize});
-            reader.Read(Buffers.VertexCorners.Buffer, uint64_t(from) * MeshElementBlockSize * sizeof(uvec2), std::as_writable_bytes(block));
-            const auto &live = Buffers.Vertices.Blocks.Get({to, 1})[0].Live;
-            for (uint32_t slot = 0u; slot < MeshElementBlockSize; ++slot) {
-                if (!(live[slot / 32u] >> (slot % 32u) & 1u)) block[slot] = {InvalidOffset, 0u};
-                fan_count += block[slot].y;
-            }
-        }
-        if (fan_count >= InvalidOffset) throw std::length_error("Copied fan items exceed their address space.");
-        const auto fans = Buffers.VertexFans.Items.Allocate(uint32_t(fan_count));
-        uint32_t next = fans.Offset;
-        ForEachPairRun(vertices, [&](uint32_t, uint32_t to, uint32_t count) {
-            for (auto &root : Buffers.VertexCorners.GetMutable({to * MeshElementBlockSize, count * MeshElementBlockSize})) {
-                if (!root.y) continue;
-                reader.Copy(Buffers.VertexFans.Items.Buffer, uint64_t(root.x) * sizeof(uvec2), uint64_t(next) * sizeof(uvec2), uint64_t(root.y) * sizeof(uvec2));
-                root.x = next;
-                next += root.y;
-            }
-        });
-    }
-    for (const auto attribute : reader.StoredAttributesOf(source)) {
-        const auto entry = reader.StoredAttribute(attribute);
-        const auto values = WithAttributeValues(Buffers.Named, entry.Type, [&](auto &arena) {
-            const auto range = arena.Allocate(entry.Values.Count);
-            constexpr auto Stride = sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>);
-            if (range.Count) reader.Copy(arena.Buffer, uint64_t(entry.Values.Offset) * Stride, uint64_t(range.Offset) * Stride, uint64_t(range.Count) * Stride);
-            return range;
-        });
-        AcquireAttribute(entry.WithStorage(id, values));
-    }
-    if (reader.Failed) {
-        Release(id);
-        return std::nullopt;
-    }
-    return id;
+    const auto stored = reader.StoredRecord(source);
+    if (!stored) return {};
+    const auto id = AcquireId({.Alive = true});
+    if (RestoreStored(reader, *stored, id, RestoreMode::Clone)) return id;
+    Release(id);
+    return {};
 }
 
 std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, uint32_t id, StateReaders &readers, bool refreshed) {
     const profile::CpuScope scope{"RestoreRecord"};
-    if (!Tracked || id >= Records.size() || !Records[id].Alive) return std::nullopt;
+    if (!Tracked || id >= Records.size() || !Records[id].Alive) return {};
     auto &reader = ReaderOf(*this, readers, state);
-    if (!reader.Held()) return std::nullopt;
+    const auto stored = reader.StoredRecord(id);
+    if (!stored) return {};
+    auto change = RestoreStored(reader, *stored, id, refreshed ? RestoreMode::ReplacePositions : RestoreMode::Replace);
+    if (!change) throw std::runtime_error("The recorded mesh state lost pages its record needs.");
+    return change;
+}
+
+std::optional<MeshStore::Change> MeshStore::RestoreStored(StoredState &reader, const Record &stored, uint32_t id, RestoreMode mode) {
+    const bool clone = mode == RestoreMode::Clone;
     const auto copy_differing = [&](const mtl::Buffer &buffer, uint64_t first, uint64_t end) {
         const auto k = reader.OwnerOf(buffer);
         bool any = false;
@@ -977,11 +893,11 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         });
         return any;
     };
-    const auto stored = PageRecord<Record>(reader.Slot(OwnerOf.at(&Tracked->Entries), id / store::RecordsPerPage), id % store::RecordsPerPage);
-    if (reader.Failed || !stored || !stored->Alive) return std::nullopt;
     auto &live = WriteRecord(id);
     Change change{id, EntryChanged};
-    bool placed = false;
+    const auto holds_selection = [&](const mtl::Buffer &buffer) {
+        return &buffer == &Buffers.SelectionSummary.Buffer || std::ranges::any_of(SelectionDomains, [&](Domain domain) { return &buffer == &SelectionArena(Buffers, domain).Buffer; });
+    };
     const auto changed_block = [&](Domain domain, uint32_t block) {
         const auto index = domain == Domain::Halfedge ? 3u : SelectableDomain(domain) ? SelectableIndex(domain) :
                                                                                         InvalidOffset;
@@ -1011,6 +927,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
             if (!info.Tracked() || info.RenderRange || info.Named || &arena.Buffer == &Buffers.VertexCorners.Buffer) return;
             if (render ? info.Render != render : info.Elements != domain || info.Render) return;
+            if (clone && holds_selection(arena.Buffer)) return;
             constexpr auto Stride = uint64_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
             const uint64_t block_bytes = info.BlockIndexed ? Stride : Stride * (render ? RenderBlockSize : MeshElementBlockSize);
             fn(arena.Buffer, info.Bits, block_bytes);
@@ -1067,7 +984,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         };
         if (!sc) {
             sc = arena.CloneMembership(header, stored_table, membership_of);
-            placed = true;
+            SyncMirrors();
             const auto entries = arena.Entries(sc);
             for (uint32_t local = 0u; local < stored_table.size(); ++local) {
                 if (stored_table[local] != InvalidOffset) move(local, entries[local]);
@@ -1088,7 +1005,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
                 change.Bits |= TopologyChanged;
             }
             const auto added = arena.Place(sc, locals);
-            placed = placed || !added.empty();
+            if (!added.empty()) SyncMirrors();
             for (uint32_t i = 0u; i < added.size(); ++i) move(locals[i], added[i]);
             const auto entries = arena.Entries(sc);
             for (uint32_t local = 0u; local < stored_table.size(); ++local) {
@@ -1183,7 +1100,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
             arena.Sets.GetMutable({sc.Index, 1u})[0] = live_header;
             change.Bits |= TopologyChanged;
         }
-        if (domain != Domain::Vertex) return;
+        if (domain != Domain::Vertex || kept.empty()) return;
         const auto corners = reader.OwnerOf(Buffers.VertexCorners.Buffer), items = reader.OwnerOf(Buffers.VertexFans.Items.Buffer);
         if (reader.Differing(corners).empty() && reader.Differing(items).empty()) return;
         // Restore unchanged fan items only on differing pages and replace rewritten fans in one run per block.
@@ -1224,7 +1141,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         for (const auto range : unchanged) copy_differing(Buffers.VertexFans.Items.Buffer, uint64_t(range.Offset) * sizeof(uvec2), uint64_t(range.Offset + range.Count) * sizeof(uvec2));
         copy_items(item_runs);
     };
-    const auto restore_domain = [&](Domain domain) { WithDomain(Buffers, domain, [&](auto &arena) { restore_set(arena, domain, std::nullopt, DomainSet(*stored, domain), DomainSet(live, domain)); }); };
+    const auto restore_domain = [&](Domain domain) { WithDomain(Buffers, domain, [&](auto &arena) { restore_set(arena, domain, std::nullopt, DomainSet(stored, domain), DomainSet(live, domain)); }); };
     for (const auto domain : ElementDomains) {
         if (domain != Domain::Triangle) restore_domain(domain);
     }
@@ -1241,24 +1158,24 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         const auto stored_attribute = [&](uint32_t attribute) { return reader.StoredAttribute(attribute); };
         const auto live_attribute = [&](uint32_t attribute) { return NamedAttributes[attribute]; };
         const auto same = [](const NamedAttribute &a, const NamedAttribute &b) { return a.Name == b.Name && a.Domain == b.Domain && a.Type == b.Type; };
-        return std::ranges::is_permutation(reader.StoredAttributesOf(id), reader.LiveAttributesOf(id), same, stored_attribute, live_attribute);
+        return std::ranges::is_permutation(reader.StoredAttributesOf(stored.StoreId), reader.LiveAttributesOf(id), same, stored_attribute, live_attribute);
     };
     // Clusters bake the hidden attributes' primitives, sharpness and custom normals.
     const auto hidden_match = [&] {
-        return std::ranges::all_of(reader.StoredAttributesOf(id), [&](uint32_t attribute) {
+        return std::ranges::all_of(reader.StoredAttributesOf(stored.StoreId), [&](uint32_t attribute) {
             const auto entry = reader.StoredAttribute(attribute);
             return entry.Name[0] != '.' || WithAttributeValues(Buffers.Named, entry.Type, [&](const auto &values) { return !values_differ(values, entry.Values, NamedAttributes[FindAttribute(id, entry.NameView())].Values); });
         });
     };
     // Retain live triangulation and render data if only positions changed among render inputs.
-    const bool live_render = refreshed && live.RenderTopologies != 0u && !(change.Bits & TopologyChanged) && stored->Classification == live.Classification && attributes_match() &&
-        hidden_match() && !values_differ(Buffers.PrimitiveMaterials, stored->PrimitiveMaterials, live.PrimitiveMaterials);
+    const bool live_render = mode == RestoreMode::ReplacePositions && live.RenderTopologies != 0u && !(change.Bits & TopologyChanged) && stored.Classification == live.Classification && attributes_match() &&
+        hidden_match() && !values_differ(Buffers.PrimitiveMaterials, stored.PrimitiveMaterials, live.PrimitiveMaterials);
     change.LiveRender = live_render;
-    if (!live_render) {
-        restore_domain(Domain::Triangle);
-        for (const auto set : RenderSets) {
-            WithRenderSet(Buffers.Render, set, [&](auto &arena) { restore_set(arena, Domain::None, set, RenderSetOf(*stored, set), RenderSetOf(live, set)); });
-        }
+    if (!live_render) restore_domain(Domain::Triangle);
+    // A clone keeps its empty render data.
+    const bool keeps_render = clone || live_render;
+    for (const auto set : keeps_render ? std::span<const RenderSet>{} : std::span{RenderSets}) {
+        WithRenderSet(Buffers.Render, set, [&](auto &arena) { restore_set(arena, Domain::None, set, RenderSetOf(stored, set), RenderSetOf(live, set)); });
     }
     const auto restore_range = [&](auto &arena, Range from, Range &to, uint32_t count) {
         constexpr auto Stride = uint64_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
@@ -1278,25 +1195,26 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
             arena.Release(to);
             to = {};
         }
-        if (!to.Count) to = arena.Reserve(from) ? from : arena.Allocate(from.Count);
-        if (to.Offset == from.Offset) return copy_differing(arena.Buffer, uint64_t(from.Offset) * Stride, uint64_t(from.Offset + count) * Stride);
+        if (!to.Count) to = !clone && arena.Reserve(from) ? from : arena.Allocate(from.Count);
+        // Copy a clone's values in full because `readers` can predate writes to its new range.
+        if (!clone && to.Offset == from.Offset) return copy_differing(arena.Buffer, uint64_t(from.Offset) * Stride, uint64_t(from.Offset + count) * Stride);
         reader.Copy(arena.Buffer, uint64_t(from.Offset) * Stride, uint64_t(to.Offset) * Stride, uint64_t(count) * Stride);
         return true;
     };
     ForEachLayer(Buffers, [&](auto &layer, const LayerInfo &info, auto &&, auto &&range) {
-        if (live_render && info.Render) return;
-        if (restore_range(layer.Values, *range(*stored), *range(live), range(*stored)->Count)) change.Bits |= info.Bits | AttributesChanged;
+        if (keeps_render && info.Render) return;
+        if (restore_range(layer.Values, *range(stored), *range(live), range(stored)->Count)) change.Bits |= info.Bits | AttributesChanged;
     });
     const auto record_range = [&](const ArenaInfo &info) { return info.Tracked() && info.Elements == Domain::None && !info.Render && !info.Named && info.Layer == Domain::None; };
     ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
-        if (!record_range(info) || (live_render && info.RenderRange)) return;
-        if constexpr (std::same_as<std::remove_cvref_t<decltype(*ranges(*stored))>, Range> && requires { arena.Reserve(Range{}); }) {
-            if (!ranges(*stored) || &arena.Buffer == &Buffers.Render.MeshletTriangleIds.Buffer || &arena.Buffer == &Buffers.Render.MeshletVertexCorners.Buffer || &arena.Buffer == &Buffers.Render.MeshletLocalTriangles.Buffer || &arena.Buffer == &Buffers.Render.GroupClusterIds.Buffer) return;
-            if (restore_range(arena, *ranges(*stored), *ranges(live), ranges(*stored)->Count)) change.Bits |= info.Bits ? info.Bits : EntryChanged;
+        if (!record_range(info) || (keeps_render && info.RenderRange) || (clone && holds_selection(arena.Buffer))) return;
+        if constexpr (std::same_as<std::remove_cvref_t<decltype(*ranges(stored))>, Range> && requires { arena.Reserve(Range{}); }) {
+            if (!ranges(stored) || &arena.Buffer == &Buffers.Render.MeshletTriangleIds.Buffer || &arena.Buffer == &Buffers.Render.MeshletVertexCorners.Buffer || &arena.Buffer == &Buffers.Render.MeshletLocalTriangles.Buffer || &arena.Buffer == &Buffers.Render.GroupClusterIds.Buffer) return;
+            if (restore_range(arena, *ranges(stored), *ranges(live), ranges(stored)->Count)) change.Bits |= info.Bits ? info.Bits : EntryChanged;
         }
     });
-    for (const auto payload : live_render ? std::span<const RenderPayload>{} : std::span{RenderPayloads}) {
-        WithPayload(Buffers.Render, *stored, payload, [&](auto &pool, const PayloadRange &from) {
+    for (const auto payload : keeps_render ? std::span<const RenderPayload>{} : std::span{RenderPayloads}) {
+        WithPayload(Buffers.Render, stored, payload, [&](auto &pool, const PayloadRange &from) {
             WithPayload(Buffers.Render, live, payload, [&](auto &, PayloadRange &to) {
                 Range capacity{to.Values.Offset, to.Capacity};
                 restore_range(pool, {from.Values.Offset, from.Capacity}, capacity, from.Values.Count);
@@ -1305,9 +1223,11 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         });
     }
     std::vector<std::pair<uint32_t, NamedAttribute>> live_attributes;
-    for (const auto attribute : reader.LiveAttributesOf(id)) live_attributes.emplace_back(attribute, NamedAttributes[attribute]);
+    if (!clone) {
+        for (const auto attribute : reader.LiveAttributesOf(id)) live_attributes.emplace_back(attribute, NamedAttributes[attribute]);
+    }
     std::vector<bool> matched(live_attributes.size());
-    for (const auto attribute : reader.StoredAttributesOf(id)) {
+    for (const auto attribute : reader.StoredAttributesOf(stored.StoreId)) {
         const auto entry = reader.StoredAttribute(attribute);
         const auto found = std::ranges::find_if(live_attributes, [&](const auto &candidate) { return candidate.second.NameView() == entry.NameView(); });
         const bool reuse = found != live_attributes.end() && found->second.Domain == entry.Domain && found->second.Type == entry.Type;
@@ -1332,27 +1252,26 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
             change.Bits |= AttributesChanged;
         }
     }
-    if (reader.Failed) throw std::runtime_error("The recorded mesh state lost pages its record needs.");
+    if (reader.Failed) return {};
     {
-        Record merged{*stored};
+        Record merged{stored};
         merged.StoreId = id;
         for (const auto domain : ElementDomains) DomainSet(merged, domain) = DomainSet(live, domain);
         for (const auto set : RenderSets) RenderSetOf(merged, set) = RenderSetOf(live, set);
         ForEachLayer(Buffers, [&](auto &, const LayerInfo &, auto &&, auto &&range) { *range(merged) = *range(live); });
         ForEachArena(Buffers, [&](auto &, const ArenaInfo &info, auto &&ranges) {
             if (!record_range(info)) return;
-            if constexpr (std::same_as<std::remove_cvref_t<decltype(*ranges(*stored))>, Range>) {
-                if (ranges(*stored)) *ranges(merged) = *ranges(live);
+            if constexpr (std::same_as<std::remove_cvref_t<decltype(*ranges(stored))>, Range>) {
+                if (ranges(stored)) *ranges(merged) = *ranges(live);
             }
         });
         for (const auto payload : RenderPayloads) WithPayload(Buffers.Render, merged, payload, [&](auto &, PayloadRange &range) { WithPayload(Buffers.Render, live, payload, [&](auto &, const PayloadRange &from) { range = from; }); });
         merged.ExtrasFaces = live.ExtrasFaces;
         merged.ExtrasEdges = live.ExtrasEdges;
-        if (live_render) CopyRender(merged, live);
+        if (keeps_render) CopyRender(merged, live);
         live = merged;
     }
-    if (live.PrimitiveMaterials.Offset != stored->PrimitiveMaterials.Offset) RebindPrimitiveMaterials(live);
-    if (placed) SyncMirrors();
+    if (live.PrimitiveMaterials.Offset != stored.PrimitiveMaterials.Offset) RebindPrimitiveMaterials(live);
     DerivedRecords[id] = {.NormalRevision = ++NextNormalRevision, .CreatedStep = DerivedRecords[id].CreatedStep};
     ReleaseBlockLists(id);
     for (auto &blocks : change.Blocks) SortUnique(blocks);

@@ -238,8 +238,8 @@ void MeshStore::ReconcileSelection(state::Registry &r, mtl::ComputeChain &chain,
                 if (table[i] != InvalidOffset && (i >= held.size() || held[i] != table[i])) update.Blocks[d].push_back(table[i]);
             }
         }
-        // Propagate position changes to incident face bounds and sharpness or connectivity changes to neighboring flags.
-        for (const auto d : {0u, 1u, SelectionHalfedgeDomain}) {
+        // Update the bounds of faces whose vertices moved or whose corners changed.
+        for (const auto d : {0u, SelectionHalfedgeDomain}) {
             for (const auto block : change.Blocks[d]) {
                 for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) update.Seeds.push_back({d, block * MeshElementBlockWords + w, ~0u});
             }
