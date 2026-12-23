@@ -15,8 +15,8 @@ struct MeshletBoundsRefitJob {
     ElementWork Meshlets;
 };
 
-// Records the refit of only the finest meshlets affected by canonical vertex-position writes.
+// Records the refit of the finest meshlets affected by canonical vertex-position writes and the traversal nodes above them.
 // The owners' spatial trees refit on the host once the chain submits.
 void RefitCanonicalMeshletBounds(state::Registry &, mtl::ComputeChain &, std::span<const MeshletBoundsRefitJob>);
-// Refit leaves of moved finest clusters and invalidate coarse ancestors.
+// Invalidate the coarse ancestors of moved finest clusters.
 void StageDirtyPositionMeshlets(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity>);

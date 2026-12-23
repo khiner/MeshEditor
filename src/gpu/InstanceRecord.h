@@ -10,13 +10,11 @@ struct InstanceRecord {
     uint32_t ObjectId DEFAULT();
     uint32_t ArmatureDeformOffset DEFAULT(InvalidOffset);
     uint32_t MorphWeightsOffset DEFAULT(InvalidOffset);
-    // Pose namespaces of an instance deformed apart from its mesh's other instances.
-    uint32_t PositionNamespace DEFAULT(InvalidOffset);
-    uint32_t MeshletBoundsNamespace DEFAULT(InvalidOffset);
-    uint32_t MorphNormalNamespace DEFAULT(InvalidOffset);
-    uint32_t VertexNormalNamespace DEFAULT(InvalidOffset);
-    uint32_t SectorNamespace DEFAULT(InvalidOffset);
-    uint32_t FaceNormalNamespace DEFAULT(InvalidOffset);
+    // First blocks of the instance's pose.
+    uint32_t FirstPositionBlock DEFAULT(InvalidOffset);
+    uint32_t FirstNormalBlock DEFAULT(InvalidOffset);
+    uint32_t FirstMorphNormalBlock DEFAULT(InvalidOffset);
+    uint32_t FirstBoundsBlock DEFAULT(InvalidOffset);
     uint32_t MaterialOffset DEFAULT(InvalidOffset);
     uint32_t MaterialLodPinned DEFAULT();
     uint32_t ExcitedVertex DEFAULT(InvalidOffset);

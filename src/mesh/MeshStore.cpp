@@ -40,17 +40,7 @@ constexpr std::array GroupLinkFields{
     RenderField{.Offset = offsetof(ClusterGroupLinks, MemberOffset), .RunCount = offsetof(ClusterGroupLinks, MemberCount), .Payload = RenderPayload::GroupClusters},
     RenderField{.Offset = offsetof(ClusterGroupLinks, ProxyOffset), .RunCount = offsetof(ClusterGroupLinks, ProxyCount), .Payload = RenderPayload::GroupClusters},
 };
-constexpr std::array LodNodeFields{
-    RenderField{offsetof(LodNode, ChildOffset), RenderSet::Nodes, offsetof(LodNode, ChildCount)},
-    RenderField{offsetof(LodNode, Members), RenderSet::Members, offsetof(LodNode, MeshletCount)},
-};
-constexpr std::array PrimitiveFields{
-    RenderField{offsetof(PrimitiveRecord, LodRootNode), RenderSet::Nodes},
-    RenderField{offsetof(PrimitiveRecord, LodFinestNode), RenderSet::Nodes},
-    RenderField{offsetof(PrimitiveRecord, PrimitiveMaterialOffset)},
-};
-constexpr std::array MeshletHandle{RenderField{0u, RenderSet::Meshlets}};
-constexpr std::array NodeHandle{RenderField{0u, RenderSet::Nodes}};
+constexpr std::array PrimitiveFields{RenderField{offsetof(PrimitiveRecord, PrimitiveMaterialOffset)}};
 constexpr std::array PrimitiveHandle{RenderField{0u, RenderSet::Primitives}};
 
 // Mirrors share allocations with earlier masters.
@@ -149,7 +139,6 @@ void ForEachArena(auto &b, auto &&f) {
     f(render.ExtrasFaces, ArenaInfo{0, "ExtrasFaces"}, NoAllocation);
     f(render.ExtrasEdges, ArenaInfo{0, "ExtrasEdges"}, NoAllocation);
     f(render.Meshlets, ArenaInfo{.Name = "Meshlets", .Render = RenderSet::Meshlets, .Fields = MeshletFields}, NoAllocation);
-    f(render.MeshletLodLeaves, ArenaInfo{.Name = "MeshletLodLeaves", .Mirror = true, .Render = RenderSet::Meshlets, .Fields = NodeHandle}, NoAllocation);
     f(render.PositionDirty, ArenaInfo{.Name = "PositionDirty", .Mirror = true, .BlockIndexed = true, .Render = RenderSet::Meshlets}, NoAllocation);
     f(render.MeshletTriangleIds, ArenaInfo{.Name = "MeshletTriangleIds", .RenderRange = true}, [](auto &e) { return &e.MeshletTriangles.Values; });
     f(render.MeshletVertexCorners, ArenaInfo{.Name = "MeshletVertexCorners", .RenderRange = true}, [](auto &e) { return &e.MeshletVertices.Values; });
@@ -158,9 +147,7 @@ void ForEachArena(auto &b, auto &&f) {
     f(render.GroupLinks, ArenaInfo{.Name = "GroupLinks", .Mirror = true, .Render = RenderSet::Groups, .Fields = GroupLinkFields}, NoAllocation);
     f(render.DirtyGroups, ArenaInfo{.Name = "DirtyGroups", .Mirror = true, .BlockIndexed = true, .Render = RenderSet::Groups}, NoAllocation);
     f(render.GroupClusterIds, ArenaInfo{.Name = "GroupClusterIds", .RenderRange = true}, [](auto &e) { return &e.GroupClusters.Values; });
-    f(render.LodNodes, ArenaInfo{.Name = "LodNodes", .Render = RenderSet::Nodes, .Fields = LodNodeFields}, NoAllocation);
-    f(render.LodParents, ArenaInfo{.Name = "LodParents", .Mirror = true, .Render = RenderSet::Nodes, .Fields = NodeHandle}, NoAllocation);
-    f(render.LodMembers, ArenaInfo{.Name = "LodMembers", .Render = RenderSet::Members, .Fields = MeshletHandle}, NoAllocation);
+    f(render.LodNodes, ArenaInfo{.Name = "LodNodes", .RenderRange = true}, [](auto &e) { return &e.LodNodes; });
     f(render.Primitives, ArenaInfo{.Name = "Primitives", .Render = RenderSet::Primitives, .Fields = PrimitiveFields}, NoAllocation);
     f(render.PrimitiveRoutes, ArenaInfo{.Name = "PrimitiveRoutes", .Fields = PrimitiveHandle, .RenderRange = true}, [](auto &e) { return &e.PrimitiveRoutes; });
     // Rebuild GPU runtime slots on restore and exclude them from history.
@@ -258,6 +245,7 @@ void CopyRender(MeshStore::Record &to, const MeshStore::Record &from) {
     for (const auto set : RenderSets) RenderSetOf(to, set) = RenderSetOf(from, set);
     to.Meshlets = from.Meshlets;
     to.PrimitiveRoutes = from.PrimitiveRoutes;
+    to.LodNodes = from.LodNodes;
     to.MeshletTriangles = from.MeshletTriangles;
     to.MeshletVertices = from.MeshletVertices;
     to.MeshletLocalTriangles = from.MeshletLocalTriangles;
@@ -265,7 +253,6 @@ void CopyRender(MeshStore::Record &to, const MeshStore::Record &from) {
     to.MeshletRevision = from.MeshletRevision;
     to.Level0Count = from.Level0Count;
     to.RenderTopologies = from.RenderTopologies;
-    to.LodDepth = from.LodDepth;
     to.ElementMeshlets = from.ElementMeshlets;
     to.ElementMeshletBlockCounts = from.ElementMeshletBlockCounts;
 }
@@ -286,7 +273,6 @@ RenderArenas::RenderArenas(mtl::BufferContext &ctx)
     : ExtrasFaces{ctx},
       ExtrasEdges{ctx},
       Meshlets{ctx},
-      MeshletLodLeaves{ctx},
       PositionDirty{ctx},
       MeshletTriangleIds{ctx},
       MeshletVertexCorners{ctx},
@@ -296,19 +282,15 @@ RenderArenas::RenderArenas(mtl::BufferContext &ctx)
       DirtyGroups{ctx},
       GroupClusterIds{ctx},
       LodNodes{ctx},
-      LodParents{ctx},
-      LodMembers{ctx},
       Primitives{ctx},
       PrimitiveRoutes{ctx},
       MeshRecords{ctx},
       ElementMeshlets{{{ctx, InvalidOffset}, {ctx, InvalidOffset}, {ctx, InvalidOffset}}} {}
 
 void RenderArenas::SyncMirrors() {
-    MeshletLodLeaves.Mirror({0, Meshlets.Capacity()});
     PositionDirty.Mirror({0, Meshlets.Capacity() / RenderBlockSize});
     GroupLinks.Mirror({0, ClusterGroups.Capacity()});
     DirtyGroups.Mirror({0, ClusterGroups.Capacity() / RenderBlockSize});
-    LodParents.Mirror({0, LodNodes.Capacity()});
 }
 
 bool MaskHas(const BufferArena<uint32_t> &masks, ElementAddress address) {
@@ -324,34 +306,34 @@ void MaskClear(BufferArena<uint32_t> &masks, ElementAddress address) {
 bool MeshStore::HasDirtyPositions(const Record &r) const { return MaskAny(Buffers.Render.PositionDirty, Buffers.Render.Meshlets, r.MeshletData); }
 bool MeshStore::HasDirtyGroups(const Record &r) const { return MaskAny(Buffers.Render.DirtyGroups, Buffers.Render.ClusterGroups, r.GroupData); }
 
-RenderRun RenderArenas::Insert(RenderSet which, ElementSetRef &set, uint32_t count) {
+namespace {
+// Return free handles for a run of meshlets: in the tree node of `near`, then in the last node, then in a gap of at least one node, then past the end.
+// Filling smaller gaps would put distant meshlets under one node.
+ElementHandle MeshletPlace(const auto &meshlets, ElementSetRef set, uint32_t count, uint32_t near) {
+    constexpr auto NodeBlocks = TreeWidth / RenderBlockSize;
+    const auto entries = meshlets.Entries(set);
+    const auto end = uint32_t(entries.size()), last = (end - 1u) / NodeBlocks;
+    for (const auto node : {near == InvalidOffset ? last : near / TreeWidth, last}) {
+        if (const auto handle = meshlets.FindFreeRun(set, {node * NodeBlocks, NodeBlocks}, count); handle != InvalidOffset) return {handle};
+    }
+    const auto gap = std::ranges::search_n(entries, std::max(meshlets.BlockCount(count), NodeBlocks), InvalidOffset);
+    return {uint32_t(gap.empty() ? end : gap.begin() - entries.begin()) * RenderBlockSize};
+}
+} // namespace
+
+RenderRun RenderArenas::Insert(RenderSet which, ElementSetRef &set, uint32_t count, uint32_t near) {
     if (!count) return {};
     const auto run = WithRenderSet(*this, which, [&](auto &arena) {
-        const auto handles = arena.Insert(set, count, nullptr).Handles;
-        return RenderRun{ElementHandle{handles.First}, arena.Address(set, ElementHandle{handles.First}), count};
+        const bool placed = which == RenderSet::Meshlets && set;
+        const auto first = placed ? MeshletPlace(arena, set, count, near) : ElementHandle{arena.Insert(set, count, nullptr).Handles.First};
+        if (placed) arena.InsertAt(set, first, count);
+        return RenderRun{first, arena.Address(set, first), count};
     });
     SyncMirrors();
     if (which == RenderSet::Meshlets || which == RenderSet::Groups) {
         for (uint32_t i = 0u; i < count; ++i) MaskClear(which == RenderSet::Meshlets ? PositionDirty : DirtyGroups, run.Address + i);
     }
     return run;
-}
-
-std::vector<uint32_t> RenderArenas::ListMembers(ElementSetRef &set, std::span<const uint32_t> clusters, std::span<const uint32_t> counts) {
-    std::vector<uint32_t> handles(counts.size(), InvalidOffset);
-    // Reserve half the list length as spare capacity after each list.
-    uint64_t slots = 0u;
-    for (const auto count : counts) slots += count + count / 2u;
-    const auto run = Insert(RenderSet::Members, set, uint32_t(std::min<uint64_t>(slots, InvalidOffset)));
-    if (!run.Count) return handles;
-    const auto members = LodMembers.GetMutable({run.Address.Value(), run.Count});
-    std::ranges::fill(members, InvalidOffset);
-    for (uint32_t i = 0u, slot = 0u, first = 0u; i < counts.size(); first += counts[i], slot += counts[i] + counts[i] / 2u, ++i) {
-        if (!counts[i]) continue;
-        handles[i] = run.Handle.Value + slot;
-        std::ranges::copy(clusters.subspan(first, counts[i]), members.begin() + slot);
-    }
-    return handles;
 }
 
 MeshletPayloadSlots RenderArenas::PayloadSlots() const {
@@ -382,7 +364,7 @@ MeshArenas::MeshArenas(mtl::BufferContext &ctx)
       EdgeHidden{ctx},
       FaceHidden{ctx},
       VertexAggregates{ctx}, EdgeAggregates{ctx}, FaceAggregates{ctx},
-      SelectionTree{ctx},
+      SelectionTrees{ctx},
       Query{ctx},
       SelectionSummary{ctx},
       EdgeSharpness{ctx},
@@ -1518,13 +1500,6 @@ std::vector<MeshStore::Change> MeshStore::TakeChanges() {
                     const auto root = stream.Kind == HistoryState::StreamKind::Sets ? uint32_t(block) : block < blocks.size() ? blocks[block].Owner :
                                                                                                                                 InvalidOffset;
                     const auto it = owners.find(root);
-                    if (stream.Kind != HistoryState::StreamKind::Sets && SelectableDomain(stream.Elements)) {
-                        const auto domain = SelectableIndex(stream.Elements);
-                        const auto previous = Buffers.SelectionTree.Owner(domain, uint32_t(block));
-                        if (previous != InvalidOffset && (it == owners.end() || previous / 3u != it->second)) {
-                            changed.push_back({previous / 3u, stream.Bits, {}, domain, uint32_t(block)});
-                        }
-                    }
                     if (it == owners.end()) continue;
                     Range vertices{};
                     if (stream.Bits == GeometryChanged) {
@@ -1914,26 +1889,24 @@ void MeshStore::EnsureSelectionState(state::Registry &r, mtl::ComputeChain &chai
 
 SelectionView MeshStore::GetSelectedElements(uint32_t id, Element element) const {
     const auto domain = SelectionDomain(element);
-    const auto &root = GetSelectionRoot(id, element);
     const auto leaves = AggregateArena(Buffers, domain).Buffer.GetSpan<SelectionAggregate>();
     return WithDomain(Buffers, domain, [&](const auto &arena) -> SelectionView {
-        return {SelectionArena(Buffers, domain).Buffer.GetSpan<uint32_t>(), arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(), arena.Entries(DomainSet(Records.at(id), domain)), Buffers.SelectionTree.Read(3u * id + SelectableIndex(domain), leaves), root.Selected};
+        return {SelectionArena(Buffers, domain).Buffer.GetSpan<uint32_t>(), arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(), arena.Entries(DomainSet(Records.at(id), domain)), Buffers.SelectionTrees.Read(3u * id + SelectableIndex(domain), leaves)};
     });
 }
 
 SelectionView MeshStore::GetHiddenElements(uint32_t id, Element element) const {
     auto view = GetSelectedElements(id, element);
     view.Bits = HiddenArena(Buffers, SelectionDomain(element)).Buffer.GetSpan<uint32_t>();
-    view.Selected = GetSelectionRoot(id, element).Hidden;
-    view.Kind = SelectionIndexMask::Hidden;
+    view.Marked = &SelectionAggregate::Hidden;
     return view;
 }
 uint32_t MeshStore::GetHiddenSlot(Element element) const { return HiddenArena(Buffers, SelectionDomain(element)).Buffer.Slot; }
 
 const SelectionAggregate &MeshStore::GetSelectionRoot(uint32_t id, Element element) const {
-    return Buffers.SelectionTree.Get(3u * id + SelectableIndex(SelectionDomain(element)));
+    return Buffers.SelectionTrees.Get(3u * id + SelectableIndex(SelectionDomain(element)));
 }
-SlotOffset MeshStore::GetVertexSelectionRoot(uint32_t id) const { return Buffers.SelectionTree.Ref(3u * id); }
+SlotOffset MeshStore::GetVertexSelectionRoot(uint32_t id) const { return Buffers.SelectionTrees.Ref(3u * id); }
 
 EditSelectionSummary &MeshStore::WriteSelectionSummary(uint32_t id) {
     CaptureSelectionSummary(id);
@@ -2009,19 +1982,18 @@ EditSelectionStorage MeshStore::GetEditSelectionStorage(uint32_t id) const {
 const EditSelectionSummary &MeshStore::GetSelectionSummary(uint32_t id) const { return Buffers.SelectionSummary.Get(Records.at(id).SelectionSummary)[0]; }
 
 vec3 ComposeCornerNormal(const MeshStore &meshes, uint32_t id, CornerAttributeView<uint32_t> sectors, ElementAttributeView<NormalSector> normal_sectors, std::span<const uint8_t> sharpness, uint32_t mode, uint32_t ci, TriangleVertexView vertices, TriangleFaceView face_ids, const CornerNormalSources &sources) {
+    const bool posed = sources.FirstNormalBlock != InvalidOffset;
+    const auto posed_normal = [&](std::span<const uint32_t> places, uint32_t address) { return sources.PosedNormals[PosedIndex(places, sources.FirstNormalBlock, address)]; };
     const auto face = meshes.HandleAddress(id, MeshStore::ElementDomain::Face, ElementHandle{face_ids[ci / 3u]}).Value();
     if (mode == UniformFaceMode || (mode == uint32_t(CornerClassMode::Mixed) && sharpness[face])) {
-        const auto posed = sources.PosedFaceNormals.Find(face);
-        return posed == InvalidOffset ? sources.FaceNormals[face] : sources.PosedFaceNormals.Values[posed];
+        return posed ? posed_normal(sources.FacePlaces, face) : sources.FaceNormals[face];
     }
     const auto root = mode == uint32_t(CornerClassMode::Mixed) ? sectors.GetOr(ci, InvalidOffset) : InvalidOffset;
     if (root == InvalidOffset) {
         const auto v = meshes.HandleAddress(id, MeshStore::ElementDomain::Vertex, ElementHandle{vertices[ci]}).Value();
-        const auto posed = sources.PosedVertexNormals.Find(v);
-        return posed == InvalidOffset ? sources.VertexNormals[v] : sources.PosedVertexNormals.Values[posed];
+        return posed ? posed_normal(sources.VertexPlaces, v) : sources.VertexNormals[v];
     }
-    const auto posed = sources.PosedSectorNormals.Find(meshes.HandleAddress(id, MeshStore::ElementDomain::Halfedge, ElementHandle{root}).Value());
-    return posed == InvalidOffset ? normal_sectors[root].Normal : sources.PosedSectorNormals.Values[posed];
+    return posed ? posed_normal(sources.CornerPlaces, meshes.HandleAddress(id, MeshStore::ElementDomain::Halfedge, ElementHandle{root}).Value()) : normal_sectors[root].Normal;
 }
 
 CornerNormalView MeshStore::GetCornerNormalView(uint32_t id) const {
@@ -3303,7 +3275,6 @@ void MeshStore::CloneRenderRecords(CloneCopies &copies, std::span<const uint32_t
         target.RenderTopologies = source.RenderTopologies;
         target.Level0Count = source.Level0Count;
         target.MeshletRevision = source.MeshletRevision;
-        target.LodDepth = source.LodDepth;
         target.Meshlets = source.Meshlets;
         target.ElementMeshletBlockCounts = source.ElementMeshletBlockCounts;
         for (const auto set : RenderSets) WithRenderSet(render, set, [&](auto &arena) { RenderSetOf(target, set) = arena.CloneMembership(RenderSetOf(source, set)); });
@@ -3436,7 +3407,7 @@ Domain ActiveDomain(const EditSelectionSummary &summary) {
     return selectable ? SelectionDomain(summary.Mode) : Domain::None;
 }
 constexpr std::array DomainNames{"none", "vertex", "halfedge", "edge", "face", "triangle"};
-constexpr std::array RenderSetNames{"meshlet", "primitive", "node", "group", "member"};
+constexpr std::array RenderSetNames{"meshlet", "primitive", "group"};
 } // namespace
 
 bool MeshStore::Audit(std::string &why) const {
@@ -3559,11 +3530,35 @@ bool MeshStore::Audit(std::string &why) const {
             }
         });
         if (!invalid.empty()) return fail("names a foreign render member in its " + invalid);
-        members[RenderSet::Nodes].ForEachLive([&](uint32_t handle, uint32_t address) {
-            const auto &node = render.LodNodes.Get({address, 1u})[0];
-            if (invalid.empty() && (node.ChildCount ? node.Members != InvalidOffset : node.MeshletCount && node.Members == InvalidOffset)) invalid = "node " + std::to_string(handle);
-        });
-        if (!invalid.empty()) return fail("has a malformed traversal " + invalid);
+        const auto nodes = render.LodNodes.Get(r.LodNodes);
+        const auto first_meshlet = TreeFirstItem(uint32_t(nodes.size()));
+        if (TreeNodeCount(render.Meshlets.HandleBound(r.MeshletData)) > nodes.size()) return fail("has meshlets past its traversal tree");
+        const auto child_of = [&](uint32_t child) -> LodNode {
+            if (child < first_meshlet) return child < nodes.size() ? nodes[child] : LodNode{};
+            if (!members[RenderSet::Meshlets].IsLive(child - first_meshlet)) return {};
+            const auto &meshlet = render.Meshlets.Get({members[RenderSet::Meshlets].Address(ElementHandle{child - first_meshlet}).Value(), 1u})[0];
+            const bool grouped = meshlet.GroupIndex != InvalidOffset;
+            return {
+                .Center = meshlet.Center,
+                .Radius = meshlet.Radius,
+                .Error = grouped ? render.ClusterGroups.Get({members[RenderSet::Groups].Address(ElementHandle{meshlet.GroupIndex}).Value(), 1u})[0].Error : std::numeric_limits<float>::infinity(),
+                .Finest = meshlet.RefinedGroup == InvalidOffset,
+                .Live = {1u, 0u},
+            };
+        };
+        for (uint32_t n = 0u; n < nodes.size(); ++n) {
+            const auto &node = nodes[n];
+            LodNode expected{};
+            bool encloses = true;
+            for (uint32_t c = 0u; c < TreeWidth; ++c) {
+                const auto child = child_of(TreeFirstChild(n) + c);
+                if (child.Live == uvec2{}) continue;
+                expected.Live[c / 32u] |= 1u << (c % 32u);
+                expected.Finest |= child.Finest;
+                encloses &= child.Error <= node.Error && Length(child.Center - node.Center) + child.Radius <= node.Radius * 1.0001f;
+            }
+            if (node.Live != expected.Live || node.Finest != expected.Finest || !encloses) return fail("has a stale traversal node " + std::to_string(n));
+        }
         // Use extras indices for triangle vertices and their positions in the index run for corners.
         const auto extras = r.ExtrasFaces;
         const auto triangle_ids = render.MeshletTriangleIds.Get(r.MeshletTriangles.Values), vertex_corners = render.MeshletVertexCorners.Get(r.MeshletVertices.Values);
@@ -3681,7 +3676,7 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
     }
     if (!HasRender(r)) return store::HashBytes(bytes);
     const RenderTables members{render, r};
-    put(r.RenderTopologies), put(r.Level0Count), put(r.MeshletRevision), put(r.LodDepth), put(r.Meshlets), put(r.ElementMeshletBlockCounts);
+    put(r.RenderTopologies), put(r.Level0Count), put(r.MeshletRevision), put(r.Meshlets), put(r.ElementMeshletBlockCounts);
     for (const auto set : RenderSets) put_shape(members[set]);
     ForEachRenderValue(Buffers, r, members, [&](const ArenaInfo &info, std::span<const std::byte> value) {
         const auto first = bytes.size();
@@ -3804,7 +3799,7 @@ void MeshStore::Release(std::span<const uint32_t> requested) {
         std::erase_if(hidden_blocks, [&](uint32_t block) { return block >= hidden.size() || std::ranges::none_of(hidden[block], [](uint32_t word) { return word != 0u; }); });
         EditHiddenBlocks(SelectionElements[d], hidden_blocks, [](uint32_t, auto &words) { words = {}; });
     }
-    ReleaseMeshes(Buffers.SelectionTree, ids);
+    Buffers.SelectionTrees.Release(ids);
     ForEachLayer(Buffers, [&](auto &layer, const LayerInfo &info, auto &&, auto &&range) {
         if (info.Render) return;
         std::vector<Range> ranges;
@@ -3864,18 +3859,36 @@ uint32_t MeshStore::AppendPayload(Record &record, RenderPayload payload, uint32_
     });
 }
 
-void MeshStore::ReleasePayloadRuns(Record &record, RenderPayload payload, std::vector<Range> runs) {
-    std::ranges::sort(runs, std::ranges::greater{}, &Range::Offset);
-    WithPayload(Buffers.Render, WriteRecord(record.StoreId), payload, [&](auto &, PayloadRange &range) {
-        for (const auto run : runs) {
-            if (run.Offset + run.Count == range.Values.Count) range.Values.Count = run.Offset;
+std::vector<uint32_t> MeshStore::PlacePayload(Record &record, RenderPayload payload, std::vector<Range> &freed, std::span<const uint32_t> counts) {
+    std::vector<uint32_t> offsets;
+    offsets.reserve(counts.size());
+    for (auto &run : freed) {
+        while (offsets.size() < counts.size() && counts[offsets.size()] <= run.Count) {
+            const auto count = counts[offsets.size()];
+            offsets.push_back(run.Offset);
+            run = {run.Offset + count, run.Count - count};
         }
-    });
+    }
+    const auto rest = counts.subspan(offsets.size());
+    const auto total = std::ranges::fold_left(rest, uint64_t{0}, std::plus{});
+    if (total >= InvalidOffset) throw std::length_error("Payload runs exceed their pool's address space.");
+    for (auto next = AppendPayload(record, payload, uint32_t(total)); const auto count : rest) offsets.push_back(std::exchange(next, next + count));
+    return offsets;
 }
 
-void MeshStore::ReleaseMeshletStorage(Record &owner, std::span<const uint32_t> handles) {
+std::vector<Range> MeshStore::ReleasePayloadRuns(Record &record, RenderPayload payload, std::vector<Range> runs) {
+    CoalesceRanges(runs);
+    WithPayload(Buffers.Render, WriteRecord(record.StoreId), payload, [&](auto &, PayloadRange &range) {
+        if (runs.empty() || runs.back().Offset + runs.back().Count != range.Values.Count) return;
+        range.Values.Count = runs.back().Offset;
+        runs.pop_back();
+    });
+    return runs;
+}
+
+MeshStore::PayloadRuns MeshStore::ReleaseMeshletStorage(Record &owner, std::span<const uint32_t> handles) {
     auto &render = Buffers.Render;
-    std::array<std::vector<Range>, RenderPayloads.size()> runs;
+    PayloadRuns runs;
     const auto entries = render.Meshlets.Entries(owner.MeshletData);
     const auto words = render.Meshlets.Buffer.GetSpan<uint32_t>();
     for (const auto handle : handles) {
@@ -3886,8 +3899,9 @@ void MeshStore::ReleaseMeshletStorage(Record &owner, std::span<const uint32_t> h
         }
         MaskClear(render.PositionDirty, address);
     }
-    for (const auto payload : RenderPayloads) ReleasePayloadRuns(owner, payload, std::move(runs[uint32_t(payload)]));
+    for (const auto payload : RenderPayloads) runs[uint32_t(payload)] = ReleasePayloadRuns(owner, payload, std::move(runs[uint32_t(payload)]));
     render.Meshlets.Erase(owner.MeshletData, handles);
+    return runs;
 }
 
 void MeshStore::ReleaseRender(std::span<Record *const> records) {
@@ -3895,7 +3909,7 @@ void MeshStore::ReleaseRender(std::span<Record *const> records) {
     auto &render = Buffers.Render;
     std::array<std::vector<ElementSetRef>, RenderSets.size()> sets;
     std::array<std::vector<uint32_t>, RenderSets.size()> blocks;
-    std::vector<Range> routes;
+    std::vector<Range> routes, nodes;
     std::array<std::vector<Range>, RenderPayloads.size()> payloads;
     std::array<std::vector<Range>, 3> owners;
     for (auto *record : records) {
@@ -3916,6 +3930,7 @@ void MeshStore::ReleaseRender(std::span<Record *const> records) {
         }
         for (uint32_t topology = 0u; topology < 3u; ++topology) AppendRange(owners[topology], b.ElementMeshlets[topology]);
         AppendRange(routes, b.PrimitiveRoutes);
+        AppendRange(nodes, b.LodNodes);
     }
     for (auto &list : blocks) std::ranges::sort(list);
     for (const auto set : RenderSets) ClearRenderMasks(Buffers, set, blocks[uint32_t(set)]);
@@ -3923,6 +3938,7 @@ void MeshStore::ReleaseRender(std::span<Record *const> records) {
     for (auto *record : records) ResetRender(*record);
     for (uint32_t i = 0u; i < owners.size(); ++i) render.ElementMeshlets[i].Values.Release(std::move(owners[i]));
     render.PrimitiveRoutes.Release(std::move(routes));
+    render.LodNodes.Release(std::move(nodes));
     render.MeshletTriangleIds.Release(std::move(payloads[0]));
     render.MeshletVertexCorners.Release(std::move(payloads[1]));
     render.MeshletLocalTriangles.Release(std::move(payloads[2]));
@@ -3954,7 +3970,7 @@ void Reset(MeshStore &m, state::Registry &) {
         m.Tracked->AllDirty = true;
     }
     m.Buffers.VertexFans.Reset();
-    m.Buffers.SelectionTree.Reset();
+    m.Buffers.SelectionTrees.Reset();
     ForEachArena(m.Buffers, [](auto &arena, const ArenaInfo &, auto &&) { arena.Reset(); });
     m.Records.clear();
     m.DerivedRecords.clear();
@@ -3981,7 +3997,7 @@ uint32_t MeshStore::AcquireId(Record &&record) {
         record.StoreId = reused;
         WriteRecord(reused) = std::move(record);
         DerivedRecords[reused] = {.CreatedStep = Step};
-        ReleaseMeshes(Buffers.SelectionTree, std::span{&reused, 1u});
+        Buffers.SelectionTrees.Release(std::span{&reused, 1u});
         return reused;
     }
     if (Tracked) {
@@ -3993,6 +4009,6 @@ uint32_t MeshStore::AcquireId(Record &&record) {
     const auto id = uint32_t(Records.size() - 1);
     Records[id].StoreId = id;
     Buffers.Render.MeshRecords.Mirror({0, uint32_t(Records.size())});
-    ReleaseMeshes(Buffers.SelectionTree, std::span{&id, 1u});
+    Buffers.SelectionTrees.Release(std::span{&id, 1u});
     return id;
 }

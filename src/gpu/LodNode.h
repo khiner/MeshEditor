@@ -2,17 +2,13 @@
 
 #include "gpu/Types.h"
 
-// Conservative bounds and maximum group error over a subtree.
-// Leaves list MeshletCount consecutive handles from Members, or InvalidOffset for an empty list.
-// Internal nodes list child handles from ChildOffset.
-// Use FirstMeshlet only during construction.
+// Summarizes 64 consecutive meshlet handles or 64 nodes of a mesh's traversal tree.
 struct LodNode {
+    // Encloses every meshlet below and the group each one simplifies into.
     vec3 Center DEFAULT();
     float Radius DEFAULT();
+    // The largest error of those groups, infinite above a meshlet without a group.
     float Error DEFAULT();
-    uint32_t FirstMeshlet DEFAULT();
-    uint32_t MeshletCount DEFAULT();
-    uint32_t ChildOffset DEFAULT();
-    uint32_t ChildCount DEFAULT();
-    uint32_t Members DEFAULT(InvalidOffset);
+    uint32_t Finest DEFAULT(); // Nonzero above original geometry
+    uvec2 Live DEFAULT(); // One bit per child that holds a meshlet
 };

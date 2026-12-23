@@ -10,7 +10,9 @@ struct BoundsEntry {
     EditSelectionStorage Selection DEFAULT();
     uint32_t VertexBlocksSlot DEFAULT(InvalidSlot);
     uint32_t VertexOwner DEFAULT(InvalidOffset);
-    uint32_t BoundsNamespace DEFAULT(InvalidOffset);
+    // The pose's boxes start with one per vertex block.
+    uint32_t FirstBoundsBlock DEFAULT(InvalidOffset);
+    uint32_t VertexBlockCount DEFAULT();
     uint32_t Surface DEFAULT(InvalidOffset);
     SlotOffset VertexRoot DEFAULT(); // The mesh's live vertex bounds, when it has selection state.
 };

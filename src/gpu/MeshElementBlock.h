@@ -9,7 +9,7 @@
 // Element blocks use 256 slots for vertices, halfedges, edges, faces and triangles.
 GPU_CONSTANT uint32_t MeshElementBlockSize = 256u;
 GPU_CONSTANT uint32_t MeshElementBlockWords = MeshElementBlockSize / 32u;
-// Use smaller blocks for the sparser render domains of clusters, cluster groups, LOD nodes, LOD members and primitives.
+// Use smaller blocks for the sparser render domains of clusters, cluster groups and primitives.
 GPU_CONSTANT uint32_t RenderBlockSize = 8u;
 
 // Local indexes this block in the owner set's table.

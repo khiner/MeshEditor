@@ -69,7 +69,7 @@ SpatialFaceWork::SpatialFaceWork(state::Registry &r, mtl::ComputeChain &chain, c
         CandidateBlocks = WorkBlockCount(chain.Scratch, candidates);
     } else if (record.FaceData && a.FaceTriangles.Count(record.FaceData)) {
         std::vector<uint32_t> blocks;
-        VisitedNodes = a.SelectionTree.VisitBounds(3u * task.SourceId + 2u, a.FaceAggregates.Buffer.GetSpan<SelectionAggregate>(), [&](const AABB &bounds) { return Overlaps(task, bounds); }, [&](uint32_t block) { blocks.push_back(block); CandidateCount += a.FaceTriangles.Blocks.Get({block, 1u})[0].Count; });
+        VisitedNodes = a.SelectionTrees.Read(3u * task.SourceId + 2u, a.FaceAggregates.Buffer.GetSpan<SelectionAggregate>()).Visit([&](const SelectionAggregate &totals) { return Overlaps(task, totals.Bounds); }, [&](uint32_t block) { blocks.push_back(block); CandidateCount += a.FaceTriangles.Blocks.Get({block, 1u})[0].Count; });
         if (!VisitedNodes) throw std::logic_error("Spatial face query requires canonical face aggregates.");
         CandidateBlocks = uint32_t(blocks.size());
         candidates = AllocateElementWork(chain.Scratch, a.FaceTriangles.HandleBound(record.FaceData), blocks.size());

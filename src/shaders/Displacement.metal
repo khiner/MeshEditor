@@ -17,7 +17,7 @@ kernel void Displace(
     if (!BoundsVertexLive(bindless, entry, tile.y, lane)) return;
     auto draw = scene.BoundsDraw(entry);
     if (!draw.SkinGroups && draw.MorphWeightsOffset == InvalidOffset && entry.Surface == InvalidOffset)
-        draw.PositionNamespace = draw.FaceNormalNamespace = draw.SectorNamespace = draw.VertexNormalNamespace = InvalidOffset;
+        draw.FirstPositionBlock = draw.FirstNormalBlock = InvalidOffset;
     const uint v = BindlessBuffer(MeshElementBlock, bindless, entry.VertexBlocksSlot)[tile.y].Local * MeshElementBlockSize + lane;
     const ConnectivityView conn{bindless, draw.Connectivity};
     const float3 position = scene.GetLocalPosition(draw, v);

@@ -12,12 +12,7 @@ struct NormalDerivePushConstants {
     uint32_t FirstTile DEFAULT();
     uint32_t Phase DEFAULT();
     uint32_t PositionSlot DEFAULT();
-    uint32_t PositionNodesSlot DEFAULT();
     uint32_t VertexNormalSlot DEFAULT();
-    uint32_t VertexNormalNodesSlot DEFAULT();
-    uint32_t PosedSectorNodesSlot DEFAULT();
-    uint32_t PosedSectorValuesSlot DEFAULT();
     uint32_t FaceNormalSlot DEFAULT();
-    uint32_t FaceNormalNodesSlot DEFAULT();
-    uint32_t BaseFaceNormalSlot DEFAULT();
+    uint32_t VertexPlacesSlot DEFAULT(), FacePlacesSlot DEFAULT(), CornerPlacesSlot DEFAULT();
 };

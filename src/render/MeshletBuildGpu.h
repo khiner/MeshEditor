@@ -18,6 +18,7 @@ struct MeshletBuildSource {
     // Existing primitive/group records are borrowed until the caller adopts the fragment.
     MeshStore::Record *Owner{};
     uint32_t Primitive{InvalidOffset}, Group{InvalidOffset};
+    uint32_t Near{InvalidOffset}; // Place the fragment's meshlets close to this one
 };
 
 void AppendRecordSources(std::vector<MeshletBuildSource> &, MeshStore &, uint32_t store_id);
@@ -40,6 +41,6 @@ MeshStore::Change DeferredRestore(const state::Registry &, const MeshStore::Chan
 // Returns a change to the positions alone of the record `mesh_entity` draws, for the caller to refresh.
 MeshStore::Change ReconcileRestoredStore(state::Registry &, state::Entity mesh_entity);
 
-// Create one empty primitive/LOD leaf only when a local build first uses its source material.
+// Create an empty primitive only when a local build first uses its source material.
 // Existing routes and every untouched primitive stay in place.
 uint32_t EnsureMeshletPrimitive(state::Registry &, MeshStore::Record &, uint32_t source_primitive, uint32_t topology);

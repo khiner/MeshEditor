@@ -649,8 +649,9 @@ def SkelRoot "Rig" (prepend apiSchemas = ["SkelBindingAPI"]) {
         f.Image();
         const auto &record = RecordOf(f.R, mesh);
         const auto &buffers = f.R.Resources.get<const GpuBuffers>();
-        const auto root = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(object).BufferIndex].PositionNamespace;
-        const auto actual = buffers.PosedPositions.View(root)[f.Store().Arenas().Vertices.Address(record.Vertices, ElementHandle{2}).Value()];
+        const auto root = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(object).BufferIndex].FirstPositionBlock;
+        const auto address = f.Store().Arenas().Vertices.Address(record.Vertices, ElementHandle{2}).Value();
+        const auto actual = buffers.PosedPositions.Buffer.GetSpan<vec3>()[PosedIndex(buffers.VertexPlaces.GetSpan<uint32_t>(), root, address)];
         expect(numeric::Length(actual - expected) < 1e-5f) << actual.x << actual.y;
     };
     check(true, {-.35355338f, 1.767767f, 0});

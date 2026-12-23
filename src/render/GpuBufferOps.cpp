@@ -14,20 +14,6 @@ std::span<const PBRMaterial> GetMaterials(const state::Registry &r) {
     return r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
 }
 
-void UpdatePosedMeshletBlocks(state::Registry &r, const MeshStore::Record &owner, std::span<const uint32_t> addresses) {
-    const auto &meshlets = r.Resources.get<const MeshStore>().Render().Meshlets;
-    // Posed bounds attach in blocks of MeshElementBlockSize addresses, each spanning several meshlet blocks.
-    constexpr auto Span = MeshElementBlockSize / RenderBlockSize;
-    std::vector<uint32_t> blocks;
-    for (const auto address : addresses) {
-        if (blocks.empty() || blocks.back() != address / MeshElementBlockSize) blocks.push_back(address / MeshElementBlockSize);
-    }
-    const auto members = meshlets.Blocks.Buffer.GetSpan<MeshElementBlock>();
-    r.Resources.get<GpuBuffers>().PosedMeshletBounds.UpdateBlocks(owner.StoreId, owner.MeshletRevision, blocks, [&](uint32_t block) {
-        const auto first = std::min<size_t>(members.size(), size_t(block) * Span);
-        return owner.MeshletData && std::ranges::any_of(members.subspan(first, std::min<size_t>(Span, members.size() - first)), [&](const MeshElementBlock &value) { return value.Owner == owner.MeshletData.Index && value.Count != 0u; }); }, owner.RenderTopologies);
-}
-
 namespace {
 void ForEachInstanceBuffer(state::Registry &r, auto &&fn) {
     auto &instances = r.Resources.get<GpuBuffers>().Instances;
@@ -138,13 +124,10 @@ void Reset(GpuBuffers &b, state::Registry &) {
     b.InstanceMaterials.Reset();
     b.InstanceMaterialHash = {};
     b.PosedPositions.Reset();
-    b.PosedMorphNormalDeltas.Reset();
-    b.PosedVertexNormals.Reset();
-    b.PosedFaceNormals.Reset();
-    b.PosedSectors.Reset();
-    b.PosedMeshletBounds.Reset();
+    b.PosedNormals.Reset();
+    b.PosedBounds.Reset();
+    for (auto *places : {&b.VertexPlaces, &b.FacePlaces, &b.CornerPlaces, &b.MeshletPlaces}) places->SetUsedSize(0u);
     b.GeometryWork.Reset();
-    b.VertexBounds.Reset();
     b.BoundsReduceEntries.Reset();
     b.NormalDeriveEntries.Reset();
     b.PreludeTiles.Reset();

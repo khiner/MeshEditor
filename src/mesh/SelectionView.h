@@ -2,24 +2,14 @@
 
 #include "mesh/SelectionIndex.h"
 
-// The blocks the tree marks as `kind`, in ascending local order.
-inline std::vector<uint32_t> MarkedBlocks(const SelectionIndexView &tree, SelectionIndexMask kind, std::span<const MeshElementBlock> membership) {
-    std::vector<uint32_t> blocks;
-    tree.Visit(kind, [&](uint32_t block) { blocks.push_back(block); });
-    const auto local = [&](uint32_t block) { return membership[block].Local; };
-    if (!std::ranges::is_sorted(blocks, {}, local)) std::ranges::sort(blocks, {}, local);
-    return blocks;
-}
-
 struct SelectionView {
     std::span<const uint32_t> Bits; // The domain's mask words, by arena address
     std::span<const MeshElementBlock> Membership;
     std::span<const uint32_t> Table;
-    SelectionIndexView Tree;
-    uint32_t Selected{};
-    SelectionIndexMask Kind{SelectionIndexMask::Selected};
+    SelectionTree Tree;
+    uint32_t SelectionAggregate::*Marked{&SelectionAggregate::Selected};
 
-    uint32_t Count() const { return Selected; }
+    uint32_t Count() const { return Tree.Nodes.empty() ? 0u : Tree.Nodes[0].*Marked; }
     bool Contains(uint32_t handle) const {
         if (handle / MeshElementBlockSize >= Table.size() || Table[handle / MeshElementBlockSize] == InvalidOffset) return false;
         const auto address = Resolve<MeshElementBlockSize>(Table, ElementHandle{handle}).Value();
@@ -28,11 +18,9 @@ struct SelectionView {
     // Visit marked blocks in local order with their exclusive marked counts and return the total.
     uint32_t ForEachBlock(auto &&visit) const {
         uint32_t before = 0u;
-        if (!Selected) return before;
-        for (const auto block : MarkedBlocks(Tree, Kind, Membership)) {
+        Tree.Visit([&](const SelectionAggregate &totals) { return totals.*Marked != 0u; }, [&](uint32_t block) {
             visit(block, before);
-            before += Kind == SelectionIndexMask::Hidden ? Tree.Leaves[block].Hidden : Tree.Leaves[block].Selected;
-        }
+            before += Tree.Leaves[block].*Marked; });
         return before;
     }
     void ForEach(auto &&visit) const {

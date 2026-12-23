@@ -8,7 +8,7 @@ inline RayDeformedSurface RayPreviousVisibleSurface(
     const thread RayMotionTransform &transform, device const packed_float3 *previous_positions
 ) {
     const auto draw = resolved.Draw;
-    if (MeshletCoarse(resolved.Meshlet)) return {};
+    if (MeshletCoarse(resolved.Meshlet) || draw.FirstPositionBlock == InvalidOffset) return {};
     const Scene scene{bindless, view, theme, workspace};
     const Affine world = MeshletWorld(scene, draw);
     const uint3 corners = MeshletCornerIds(bindless, resolved.Payloads, resolved.Meshlet, draw, resolved.Triangle, resolved.LocalTriangle);
@@ -17,8 +17,7 @@ inline RayDeformedSurface RayPreviousVisibleSurface(
     for (uint i = 0; i < 3; ++i) {
         const uint vertex_id = scene.CornerVertex(draw, corners[i]);
         const uint address = scene.VertexAddress(draw, vertex_id);
-        const uint posed = PoseAttributeIndex(bindless, view.PosedPositionNodesSlot, draw.PositionNamespace, address);
-        if (posed == InvalidOffset) return {};
+        const uint posed = PosedIndex(scene.Indices(view.VertexPlacesSlot), draw.FirstPositionBlock, address);
         const float3 current = TransformPoint(world, scene.GetLocalPosition(draw, vertex_id));
         clips[i] = scene.ViewProj() * float4(current, 1);
         const uint previous_block = reinterpret_cast<device const uint *>(previous_positions)[posed >> 8u];

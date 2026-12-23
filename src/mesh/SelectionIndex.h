@@ -2,102 +2,63 @@
 
 #include "gpu/MeshElementBlock.h"
 #include "gpu/SelectionAggregate.h"
+#include "gpu/WideTree.h"
 #include "metal/BufferArena.h"
 
-// Six radix-16 levels address the 24 bits of a canonical 256-element block.
-inline constexpr uint32_t SelectionIndexLevels = 6u;
-enum class SelectionIndexMask { Selected,
-                                Hidden };
-struct SelectionIndexNode {
-    std::array<uint32_t, 16> Children;
-    uint32_t Parent{InvalidOffset}, Slot{}, Active{}, Selected{}, Hidden{};
-};
+// Totals over the blocks of one element set in table order.
+struct SelectionTree {
+    std::span<const SelectionAggregate> Nodes, Leaves; // Leaves are indexed by arena block.
+    std::span<const uint32_t> Blocks;
 
-struct SelectionIndexView {
-    std::span<const SelectionIndexNode> Nodes;
-    std::span<const SelectionAggregate> Leaves;
-    uint32_t Root{InvalidOffset};
-
-    void Visit(SelectionIndexMask kind, auto &&visit) const {
-        if (Root == InvalidOffset) return;
-        const auto walk = [&](auto &&self, uint32_t id, uint32_t level) -> void {
-            const auto &node = Nodes[id];
-            for (auto mask = kind == SelectionIndexMask::Hidden ? node.Hidden : node.Selected; mask; mask &= mask - 1u) {
-                const auto child = node.Children[uint32_t(std::countr_zero(mask))];
-                if (level) self(self, child, level - 1u);
-                else visit(child);
-            }
+    // Pass each child's index, arena block and totals. Nodes have no block.
+    void ForEachChild(uint32_t node, auto &&visit) const {
+        const auto first = TreeFirstItem(uint32_t(Nodes.size()));
+        for (auto child = TreeFirstChild(node); child < TreeFirstChild(node + 1u); ++child) {
+            if (child < Nodes.size()) visit(child, InvalidOffset, Nodes[child]);
+            else if (child >= first && child - first < Blocks.size() && Blocks[child - first] != InvalidOffset) visit(child, Blocks[child - first], Leaves[Blocks[child - first]]);
+        }
+    }
+    // Visit blocks whose own totals and every ancestor's pass `enter` and return the number of nodes read.
+    uint32_t Visit(auto &&enter, auto &&visit) const {
+        uint32_t read = 0u;
+        const auto walk = [&](auto &&self, uint32_t node) -> void {
+            ++read;
+            ForEachChild(node, [&](uint32_t child, uint32_t block, const SelectionAggregate &totals) {
+                if (!enter(totals)) return;
+                if (block == InvalidOffset) self(self, child);
+                else visit(block);
+            });
         };
-        walk(walk, Root, SelectionIndexLevels - 1u);
+        if (!Nodes.empty()) walk(walk, 0u);
+        return read;
     }
 };
 
-// Derive block ownership and partial aggregates from canonical GPU aggregates.
+// Hold one tree per mesh and selectable domain, indexed by 3 × mesh + domain.
 struct SelectionIndex {
-    explicit SelectionIndex(mtl::BufferContext &ctx) : Aggregates{ctx} {}
-    SelectionIndexView Read(uint32_t root, std::span<const SelectionAggregate> leaves) const {
-        return {Nodes, leaves, root < Roots.size() ? Roots[root] : InvalidOffset};
+    explicit SelectionIndex(mtl::BufferContext &ctx) : Nodes{ctx} {}
+    SelectionTree Read(uint32_t tree, std::span<const SelectionAggregate> leaves = {}) const {
+        if (tree >= Trees.size()) return {};
+        return {Nodes.Get(Trees[tree].Nodes), leaves, Trees[tree].Blocks};
     }
-    // Visit leaves passing `overlap` at every ancestor and return the number of visited nodes or zero for an empty tree.
-    uint32_t VisitBounds(uint32_t root, std::span<const SelectionAggregate> leaves, auto &&overlap, auto &&visit) const {
-        if (root >= Roots.size() || Roots[root] == InvalidOffset) return 0u;
-        uint32_t visited = 0u;
-        const auto values = Aggregates.Buffer.GetSpan<SelectionAggregate>();
-        const auto walk = [&](auto &&self, uint32_t id, uint32_t level) -> void {
-            ++visited;
-            if (!overlap(values[id].Bounds)) return;
-            const auto &node = Nodes[id];
-            for (auto mask = node.Active; mask; mask &= mask - 1u) {
-                const auto child = node.Children[uint32_t(std::countr_zero(mask))];
-                if (level) self(self, child, level - 1u);
-                else if (overlap(leaves[child].Bounds)) visit(child);
-            }
-        };
-        walk(walk, Roots[root], SelectionIndexLevels - 1u);
-        return visited;
-    }
-    void ForEachBlock(uint32_t root, auto &&visit) const {
-        if (root >= Roots.size() || Roots[root] == InvalidOffset) return;
-        const auto walk = [&](auto &&self, uint32_t id, uint32_t level) -> void {
-            for (const auto child : Nodes[id].Children) {
-                if (child == InvalidOffset) continue;
-                if (level) self(self, child, level - 1u);
-                else visit(child);
-            }
-        };
-        walk(walk, Roots[root], SelectionIndexLevels - 1u);
-    }
-    const SelectionAggregate &Get(uint32_t root) const {
+    const SelectionAggregate &Get(uint32_t tree) const {
         static const SelectionAggregate empty{};
-        return root < Roots.size() && Roots[root] != InvalidOffset ? Aggregates.Get({Roots[root], 1u})[0] : empty;
+        const auto nodes = Read(tree).Nodes;
+        return nodes.empty() ? empty : nodes[0];
     }
-    SlotOffset Ref(uint32_t root) const {
-        return root < Roots.size() && Roots[root] != InvalidOffset ? SlotOffset{Aggregates.Buffer.Slot, Roots[root]} : SlotOffset{};
-    }
-    void Update(uint32_t root, std::span<const uint32_t> blocks, uint32_t owner, std::span<const MeshElementBlock> membership, std::span<const SelectionAggregate> leaves);
-    void Release(std::span<const uint32_t> roots);
-    uint32_t Owner(uint32_t domain, uint32_t block) const {
-        const auto found = Owners[domain].find(block);
-        return found == Owners[domain].end() ? InvalidOffset : found->second;
-    }
+    SlotOffset Ref(uint32_t tree) const { return Read(tree).Nodes.empty() ? SlotOffset{} : SlotOffset{Nodes.Buffer.Slot, Trees[tree].Nodes.Offset}; }
+    // Match the set's block table and recompute the ancestors of added, removed and `changed` blocks.
+    void Update(uint32_t tree, std::span<const uint32_t> table, std::span<const uint32_t> changed, std::span<const MeshElementBlock> membership, std::span<const SelectionAggregate> leaves);
+    void Release(std::span<const uint32_t> meshes);
     void Reset() {
-        Aggregates.Reset();
-        Nodes.clear();
-        Roots.clear();
-        for (auto &owners : Owners) owners.clear();
+        Nodes.Reset();
+        Trees.clear();
     }
 
-    BufferArena<SelectionAggregate> Aggregates;
-    std::vector<SelectionIndexNode> Nodes;
-    std::vector<uint32_t> Roots;
-    // Retain the previous owner to remove blocks from their former trees after restore.
-    std::array<std::unordered_map<uint32_t, uint32_t>, 3> Owners;
+    struct Tree {
+        Range Nodes;
+        std::vector<uint32_t> Blocks; // The block table at the last update.
+    };
+    BufferArena<SelectionAggregate> Nodes;
+    std::vector<Tree> Trees;
 };
-
-inline void ReleaseMeshes(SelectionIndex &index, std::span<const uint32_t> ids) {
-    std::vector<uint32_t> roots;
-    for (const auto id : ids) {
-        for (uint32_t d = 0u; d < 3u; ++d) roots.push_back(3u * id + d);
-    }
-    index.Release(roots);
-}

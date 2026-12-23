@@ -16,7 +16,7 @@
 #include "gpu/NamedAttributeRef.h"
 #include "gpu/NormalSector.h"
 #include "gpu/PBRMaterial.h"
-#include "gpu/PoseAttributeNode.h"
+#include "gpu/PosedIndex.h"
 #include "gpu/SceneViewUBO.h"
 #include "gpu/Vertex.h"
 #include "gpu/ViewportTheme.h"
@@ -103,6 +103,13 @@ template<uint BlockSize, typename SetT> inline uint HandleAddress(device const S
 template<typename SetT> inline device const uint *SetTable(device const SetT &b, SetArenaSlots arena, uint set) {
     return set == InvalidOffset ? nullptr : BindlessBuffer(uint, b, arena.Table) + BindlessBuffer(MeshElementSet, b, arena.Sets)[set].First;
 }
+// Return the arena address of a live render handle, or InvalidOffset.
+template<typename SetT> inline uint LiveAddress(device const SetT &b, SetArenaSlots arena, uint set, uint handle) {
+    const MeshElementSet header = BindlessBuffer(MeshElementSet, b, arena.Sets)[set];
+    if (handle / RenderBlockSize >= header.BlockCount) return InvalidOffset;
+    const uint block = BindlessBuffer(uint, b, arena.Table)[header.First + handle / RenderBlockSize], slot = handle % RenderBlockSize;
+    return block != InvalidOffset && SlotLive(BindlessBuffer(MeshElementBlock, b, arena.Blocks)[block], slot) ? block * RenderBlockSize + slot : InvalidOffset;
+}
 template<typename T> struct ElementValues {
     device T *Values;
     device const uint *Table;
@@ -143,16 +150,6 @@ inline void WriteNamedAttribute(device const BindlessSet &b, NamedAttributeRef a
     }
     const uint n = AttributeComponents(type);
     for (uint c = 0u; c < n; ++c) words[index * n + c] = value[c];
-}
-
-// Return the posed value index at record in the two-level radix tree or InvalidOffset.
-inline uint PoseAttributeIndex(device const BindlessSet &b, uint nodes_slot, uint root, uint record) {
-    if (root == InvalidOffset) return InvalidOffset;
-    device const PoseAttributeNode *nodes = BindlessBuffer(PoseAttributeNode, b, nodes_slot);
-    const uint child = nodes[root].Children[record >> (8u + PoseAttributeRadixBits)];
-    if (!child) return InvalidOffset;
-    const uint value = nodes[child - 1u].Children[(record >> 8u) & PoseAttributeRadixMask];
-    return value ? (value - 1u) * 256u + (record & 255u) : InvalidOffset;
 }
 
 // Return InvalidOffset for a missing sector root or root table.
@@ -206,11 +203,9 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
         .MorphTargetCount = display.MorphTargetCount,
         .MorphShadingAuthored = mesh.MorphShadingAuthored != 0u && instance.MorphWeightsOffset != InvalidOffset ? 1u : 0u,
         .SkinShadingAuthored = mesh.SkinShadingAuthored,
-        .PositionNamespace = instance.PositionNamespace,
-        .MorphNormalNamespace = instance.MorphNormalNamespace,
-        .VertexNormalNamespace = instance.VertexNormalNamespace,
-        .SectorNamespace = instance.SectorNamespace,
-        .FaceNormalNamespace = instance.FaceNormalNamespace,
+        .FirstPositionBlock = instance.FirstPositionBlock,
+        .FirstNormalBlock = instance.FirstNormalBlock,
+        .FirstMorphNormalBlock = instance.FirstMorphNormalBlock,
         .InstanceMaterialOffset = instance.MaterialOffset,
         .PrimitiveMaterialOffset = mesh.PrimitiveMaterialOffset,
         .ElementPrimitives = faces ? layers.FacePrimitives : layers.VertexPrimitives,
@@ -288,8 +283,13 @@ struct SceneT {
     float4 CornerColor(SlotOffset at, uint h) const { return float4(BindlessBuffer(packed_float4, B, at.Slot)[at.Offset + h]); }
     float2 CornerUv(SlotOffset at, uint h) const { return float2(BindlessBuffer(packed_float2, B, at.Slot)[at.Offset + h]); }
 
-    // Weight-summed authored morph normal deltas, indexed like the posed positions.
-    device const packed_float3 *PosedMorphNormalDeltas(uint slot) const { return BindlessBuffer(packed_float3, B, slot); }
+    float3 PosedPosition(uint first_block, uint address) const {
+        return float3(BindlessBuffer(packed_float3, B, View.PosedPositionSlot)[PosedIndex(Indices(View.VertexPlacesSlot), first_block, address)]);
+    }
+    // Pass the slot of the places in the address's element domain.
+    float3 PosedNormal(uint places_slot, uint first_block, uint address) const {
+        return float3(BindlessBuffer(packed_float3, B, View.PosedNormalSlot)[PosedIndex(Indices(places_slot), first_block, address)]);
+    }
 
     float4 SampleTex(uint slot, float2 uv) const { return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv); }
     float4 SampleTexLod(uint slot, float2 uv, float lod) const { return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv, level(lod)); }
@@ -315,24 +315,21 @@ struct SceneT {
 
     // Mesh-local position at a vertex's arena address: the pose pre-pass's current-pose position when the draw has one.
     float3 LocalPositionAt(DrawData draw, uint address) const {
-        const uint posed = PoseAttributeIndex(B, View.PosedPositionNodesSlot, draw.PositionNamespace, address);
-        return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedPositionSlot)[posed]) :
-                                        float3(Vertices(draw.VertexSlot)[address].Position);
+        return draw.FirstPositionBlock != InvalidOffset ? PosedPosition(draw.FirstPositionBlock, address) :
+                                                          float3(Vertices(draw.VertexSlot)[address].Position);
     }
     float3 GetLocalPosition(DrawData draw, uint v) const { return LocalPositionAt(draw, VertexAddress(draw, v)); }
 
     float3 GetVertexNormal(DrawData draw, uint v) const {
         const uint address = VertexAddress(draw, v);
-        const uint posed = PoseAttributeIndex(B, View.PosedVertexNormalNodesSlot, draw.VertexNormalNamespace, address);
-        return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedVertexNormalSlot)[posed]) :
-                                        float3(BindlessBuffer(packed_float3, B, View.BaseVertexNormalSlot)[address]);
+        return draw.FirstNormalBlock != InvalidOffset ? PosedNormal(View.VertexPlacesSlot, draw.FirstNormalBlock, address) :
+                                                        float3(BindlessBuffer(packed_float3, B, View.BaseVertexNormalSlot)[address]);
     }
 
     float3 GetFaceNormal(DrawData draw, uint face) const {
         const uint address = FaceAddress(draw, face);
-        const uint posed = PoseAttributeIndex(B, View.PosedFaceNormalNodesSlot, draw.FaceNormalNamespace, address);
-        return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedFaceNormalSlot)[posed]) :
-                                        float3(BindlessBuffer(packed_float3, B, View.BaseFaceNormalSlot)[address]);
+        return draw.FirstNormalBlock != InvalidOffset ? PosedNormal(View.FacePlacesSlot, draw.FirstNormalBlock, address) :
+                                                        float3(BindlessBuffer(packed_float3, B, View.BaseFaceNormalSlot)[address]);
     }
 
     // A pick id is an element's arena address plus one, unique across records, and zero means no hit.

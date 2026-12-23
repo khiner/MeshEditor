@@ -57,16 +57,10 @@ struct SceneViewUBO {
     uint32_t ArmatureDeformSlot DEFAULT();
     uint32_t MorphWeightsSlot DEFAULT();
     uint32_t PosedPositionSlot DEFAULT();
-    uint32_t PosedPositionNodesSlot DEFAULT();
-    uint32_t PosedVertexNormalSlot DEFAULT();
-    uint32_t PosedVertexNormalNodesSlot DEFAULT();
-    uint32_t PosedSectorNodesSlot DEFAULT();
-    uint32_t PosedSectorValuesSlot DEFAULT();
-    uint32_t PosedFaceNormalSlot DEFAULT();
-    uint32_t PosedFaceNormalNodesSlot DEFAULT();
-    // Weighted authored morph-normal deltas keyed by canonical vertex.
-    uint32_t PosedMorphNormalDeltaSlot DEFAULT();
-    uint32_t PosedMorphNormalNodesSlot DEFAULT();
+    uint32_t PosedNormalSlot DEFAULT();
+    uint32_t PosedBoundsSlot DEFAULT();
+    // Places of arena blocks in the poses of their mesh.
+    uint32_t VertexPlacesSlot DEFAULT(), FacePlacesSlot DEFAULT(), CornerPlacesSlot DEFAULT(), MeshletPlacesSlot DEFAULT();
     uint32_t ModelSlot DEFAULT(InvalidSlot);
     uint32_t MaterialSlot DEFAULT();
     uint32_t InstanceMaterialSlot DEFAULT(InvalidSlot);

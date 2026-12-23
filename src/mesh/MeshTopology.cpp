@@ -861,8 +861,6 @@ void MeshTopologyEdit::PrepareCounts(state::Registry &r, const MeshTopologyTask 
     plan.Core = core;
     if (!fresh) {
         plan.Neighborhood = neighborhood;
-        if (meshes.Get(StoreId).NormalSectors.Count) OldCornerBlocks = meshes.ArenaBlocks(StoreId, MeshStore::ElementDomain::Halfedge, chain.Scratch, neighborhood.Elements[1]);
-        SortUnique(OldCornerBlocks);
         ChangedTriangles = EncodeFaceTriangles(r, chain, StoreId, neighborhood.Seed(Element::Face));
     }
     auto &job = plan.Staged = initial_job;

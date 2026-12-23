@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/AABB.h"
 #include "gpu/BoundsEntry.h"
 #include "gpu/InstanceRecord.h"
 #include "gpu/LightRecord.h"
@@ -7,6 +8,7 @@
 #include "gpu/LodFrontierEntry.h"
 #include "gpu/LodFrontierState.h"
 #include "gpu/MeshDispatchArgs.h"
+#include "gpu/MeshElementBlock.h"
 #include "gpu/MeshletCullBlockState.h"
 #include "gpu/MeshletInstanceFlag.h"
 #include "gpu/MeshletRouteState.h"
@@ -20,11 +22,10 @@
 #include "gpu/Transform.h"
 #include "gpu/ViewportTheme.h"
 #include "gpu/VisibleMeshlet.h"
+#include "metal/BufferArena.h"
 #include "metal/Image.h"
 #include "project/store/Hash.h"
-#include "render/PoseAttributeStore.h"
 #include "render/RenderSchema.h"
-#include "render/VertexBoundsStore.h"
 
 #include <map>
 struct RayGeometryCache;
@@ -216,18 +217,18 @@ struct GpuBuffers {
 
     // One entry per run of mesh instance slots sharing a deform state, in each laid-out mesh's range.
     BufferArena<BoundsEntry> BoundsReduceEntries{Ctx};
-    VertexBoundsStore VertexBounds{Ctx};
-    PoseAttributeStore<vec3> PosedPositions{Ctx};
-    PoseAttributeStore<AABB> PosedMeshletBounds{Ctx};
+    // Current-pose values in blocks of element slots, in one run of blocks per pose.
+    BufferArena<std::array<vec3, MeshElementBlockSize>> PosedPositions{Ctx};
+    // Derived normals of vertices, then faces, then corners, or authored morph normal deltas of vertices.
+    BufferArena<std::array<vec3, MeshElementBlockSize>> PosedNormals{Ctx};
+    // One box per vertex block, padded to a whole block, then the boxes of the finest clusters.
+    BufferArena<std::array<AABB, RenderBlockSize>> PosedBounds{Ctx};
+    // The place of each arena block of a posed mesh in the runs of all the mesh's poses.
+    mtl::Buffer VertexPlaces{Ctx, 0}, FacePlaces{Ctx, 0}, CornerPlaces{Ctx, 0}, MeshletPlaces{Ctx, 0};
     // One entry per posed bounds entry whose normals derive, in each laid-out mesh's range.
     BufferArena<NormalDeriveEntry> NormalDeriveEntries{Ctx};
     BufferArena<uint32_t> PreludeTiles{Ctx};
-    // Derived normals keyed by canonical vertex, sector record, and face, respectively.
-    PoseAttributeStore<vec3> PosedVertexNormals{Ctx};
-    PoseAttributeStore<vec3> PosedSectors{Ctx};
-    PoseAttributeStore<vec3> PosedFaceNormals{Ctx};
-    PoseAttributeStore<vec3> PosedMorphNormalDeltas{Ctx};
-    // Use entry and node keys for bounds and entry and block keys for derivation, with face blocks first.
+    // Pairs of entry and block for poses and derivation, with face blocks first, and one entry per bounds group.
     mtl::Buffer SparseBoundsTiles{Ctx, 0}, SparseDeriveTiles{Ctx, 0}, SparsePosedMeshletBoundsJobs{Ctx, 0};
 
     // Visibility IDs index the visible list and require matching cull and raster generations for decoding.

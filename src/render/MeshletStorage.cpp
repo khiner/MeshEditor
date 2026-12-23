@@ -1,9 +1,8 @@
 #include "render/MeshletStorage.h"
-#include "render/GpuBufferOps.h"
 #include "state/Registry.h"
 
-void RetireMeshletStorage(state::Registry &r, MeshStore::Record &owner, std::span<const uint32_t> clusters) {
-    if (clusters.empty()) return;
+MeshStore::PayloadRuns RetireMeshletStorage(state::Registry &r, MeshStore::Record &owner, std::span<const uint32_t> clusters) {
+    if (clusters.empty()) return {};
     if (!owner.MeshletData) throw std::invalid_argument("Meshlet retirement requires owned canonical membership.");
     auto &meshes = r.Resources.get<MeshStore>();
     const auto &render = meshes.Render();
@@ -25,13 +24,8 @@ void RetireMeshletStorage(state::Registry &r, MeshStore::Record &owner, std::spa
     std::vector<uint32_t> sorted(clusters.begin(), clusters.end());
     std::ranges::sort(sorted);
     if (std::ranges::adjacent_find(sorted) != sorted.end()) throw std::invalid_argument("Meshlet retirement repeats cluster identities.");
-    // The posed bounds of the retired clusters' blocks update while their addresses still resolve.
-    std::vector<uint32_t> addresses;
-    addresses.reserve(sorted.size());
-    for (const auto id : sorted) addresses.push_back(render.Meshlets.Address(owner.MeshletData, ElementHandle{id}).Value());
-    std::ranges::sort(addresses);
-    meshes.ReleaseMeshletStorage(owner, sorted);
+    auto freed = meshes.ReleaseMeshletStorage(owner, sorted);
     owner.Level0Count -= finest;
     ++owner.MeshletRevision;
-    UpdatePosedMeshletBlocks(r, owner, addresses);
+    return freed;
 }

@@ -102,6 +102,8 @@ private:
     uint32_t New(Node value);
     void Release(uint32_t n);
     void Refit(uint32_t n);
+    // Return the start of the free storage that reaches the end, or the end if its last range is in use.
+    uint32_t TailStart() const;
     uint32_t Predecessor(uint32_t key) const;
     uint32_t Successor(uint32_t key) const;
     void Replace(uint32_t parent, uint32_t from, uint32_t to);

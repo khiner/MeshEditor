@@ -8,7 +8,7 @@ struct MeshletCullPushConstants {
     uint32_t WorkBlockCount DEFAULT();
     uint32_t WorkRangeSlot DEFAULT();
     uint32_t WorkBlockSlot DEFAULT();
-    // Traversal node arena, ping-pong frontiers, per-level sizes, and per-block prefixes.
+    // Traversal nodes, ping-pong frontiers, per-level sizes, and per-block prefixes.
     uint32_t LodNodeSlot DEFAULT();
     uint32_t LodFrontierSlot DEFAULT();
     uint32_t LodFrontierAltSlot DEFAULT();
@@ -29,12 +29,9 @@ struct MeshletCullPushConstants {
     uint32_t InstanceSlot DEFAULT();
     uint32_t PrimitiveSlot DEFAULT();
     uint32_t MeshletSlot DEFAULT();
-    uint32_t MemberSlot DEFAULT();
-    SetArenaSlots Primitives DEFAULT(), Nodes DEFAULT(), Groups DEFAULT(), Meshlets DEFAULT(), Members DEFAULT();
+    SetArenaSlots Primitives DEFAULT(), Groups DEFAULT(), Meshlets DEFAULT();
     uint32_t ClusterGroupSlot DEFAULT(InvalidSlot);
     uint32_t BoundsSlot DEFAULT();
-    uint32_t PosedMeshletBoundsSlot DEFAULT();
-    uint32_t PosedMeshletBoundsNodesSlot DEFAULT();
     uint32_t RouteStateSlot DEFAULT();
     uint32_t DispatchArgsSlot DEFAULT();
     uint32_t DispatchChunkCount DEFAULT();

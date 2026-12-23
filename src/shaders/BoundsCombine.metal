@@ -3,6 +3,7 @@
 #include "gpu/SelectionAggregate.h"
 #include "VertexBounds.metal"
 
+// Each group writes one entry's bounds to its instances, folding the vertex block boxes of a pose.
 kernel void BoundsCombineKernel(
     uint tid [[thread_position_in_threadgroup]],
     uint group_id [[threadgroup_position_in_grid]],
@@ -12,35 +13,25 @@ kernel void BoundsCombineKernel(
     constant BoundsReducePushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     const Scene scene{bindless, view, theme, workspace};
-    const uint2 tile=VertexBoundsTile(bindless,pc,group_id);
-    if (tile.y == InvalidOffset) return;
-    const BoundsEntry entry=scene.BoundsEntries(pc.BoundsEntrySlot)[tile.x];
-    if (entry.BoundsNamespace==InvalidOffset) {
-        AABB box{packed_float3(AabbEmptyMin),packed_float3(AabbEmptyMax)};
-        if (entry.VertexRoot.Slot!=InvalidSlot) {
-            const SelectionAggregate aggregate=BindlessBuffer(SelectionAggregate,bindless,entry.VertexRoot.Slot)[entry.VertexRoot.Offset];
-            if (aggregate.LiveCount) box=aggregate.Bounds;
-        }
-        for (uint k=tid;k<entry.InstanceCount;k+=256u)
-            BindlessBufferMutable(AABB,bindless,pc.BoundsSlot)[entry.FirstInstance+k]=box;
-        return;
-    }
-    const uint child=VertexBoundsIndex(bindless,pc,entry,pc.Level-1u,tile.y*256u+tid);
+    const BoundsEntry entry=scene.BoundsEntries(pc.BoundsEntrySlot)[VertexBoundsTile(bindless,pc,group_id).x];
     float3 lo=AabbEmptyMin, hi=AabbEmptyMax;
-    if (child != InvalidOffset) {
-        const AABB box=BindlessBuffer(AABB,bindless,pc.ValuesSlot)[child];
-        lo=float3(box.Min); hi=float3(box.Max);
+    if (entry.FirstBoundsBlock!=InvalidOffset) {
+        device const AABB *boxes=BindlessBuffer(AABB,bindless,view.PosedBoundsSlot)+entry.FirstBoundsBlock*RenderBlockSize;
+        for (uint k=tid;k<entry.VertexBlockCount;k+=BoundsFoldLanes) {
+            lo=min(lo,float3(boxes[k].Min));
+            hi=max(hi,float3(boxes[k].Max));
+        }
+    } else if (entry.VertexRoot.Slot!=InvalidSlot) {
+        const SelectionAggregate aggregate=BindlessBuffer(SelectionAggregate,bindless,entry.VertexRoot.Slot)[entry.VertexRoot.Offset];
+        if (aggregate.LiveCount) {
+            lo=float3(aggregate.Bounds.Min);
+            hi=float3(aggregate.Bounds.Max);
+        }
     }
     FoldSharedAabb(shared_min,shared_max,BoundsFoldLanes,tid,lo,hi);
     const AABB box{packed_float3(shared_min[0]),packed_float3(shared_max[0])};
-    if (tid == 0u) {
-        const uint destination=VertexBoundsIndex(bindless,pc,entry,pc.Level,tile.y);
-        if (destination != InvalidOffset) BindlessBufferMutable(AABB,bindless,pc.ValuesSlot)[destination]=box;
-    }
-    if (pc.Level == VertexBoundsLevels-1u) {
-        for (uint k=tid; k<entry.InstanceCount; k+=256u){
-            const uint slot=entry.Instances.Slot==InvalidSlot ? entry.FirstInstance+k : BindlessBuffer(uint,bindless,entry.Instances.Slot)[entry.Instances.Offset+k];
-            BindlessBufferMutable(AABB,bindless,pc.BoundsSlot)[slot]=box;
-        }
+    for (uint k=tid;k<entry.InstanceCount;k+=BoundsFoldLanes) {
+        const uint slot=entry.Instances.Slot==InvalidSlot ? entry.FirstInstance+k : BindlessBuffer(uint,bindless,entry.Instances.Slot)[entry.Instances.Offset+k];
+        BindlessBufferMutable(AABB,bindless,pc.BoundsSlot)[slot]=box;
     }
 }

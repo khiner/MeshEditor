@@ -5,11 +5,12 @@
 #include "metal/Dispatch.h"
 #include "render/GpuBufferOps.h"
 #include "render/GpuSceneState.h"
-#include "render/LodNodeEdit.h"
 #include "render/MeshletBuild.h"
 #include "render/MeshletStorage.h"
 #include "render/SceneUpdates.h"
 #include "state/Registry.h"
+
+#include <unordered_set>
 
 std::vector<uint32_t> ClusterGroupClosure(const RenderArenas &buffers, const MeshStore::Record &owner, std::span<const uint32_t> seeds) {
     std::vector<uint32_t> closure(seeds.begin(), seeds.end());
@@ -31,95 +32,14 @@ std::vector<uint32_t> ClusterGroupClosure(const RenderArenas &buffers, const Mes
     return closure;
 }
 
-void ReplaceGroupClusters(MeshStore &meshes, MeshStore::Record &owner, std::span<const uint32_t> removed, std::span<const uint32_t> added) {
-    auto &buffers = meshes.Render();
-    const auto meshlets = buffers.Meshlets.Entries(owner.MeshletData), group_entries = buffers.ClusterGroups.Entries(owner.GroupData);
-    const auto record_of = [&](uint32_t id) -> const MeshletRecord & { return buffers.Meshlets.Get({Resolve<RenderBlockSize>(meshlets, ElementHandle{id}).Value(), 1u})[0]; };
-    std::vector<uint32_t> groups;
-    for (const auto list : {removed, added}) {
-        for (const auto id : list) {
-            const auto &record = record_of(id);
-            if (record.GroupIndex != InvalidOffset) groups.push_back(record.GroupIndex);
-            if (record.RefinedGroup != InvalidOffset) groups.push_back(record.RefinedGroup);
-        }
-    }
-    if (groups.empty()) return;
-    std::ranges::sort(groups);
-    groups.erase(std::ranges::unique(groups).begin(), groups.end());
-    const std::unordered_set<uint32_t> removed_ids(removed.begin(), removed.end());
-    // Runs contain members first and proxies second, matching the two record fields.
-    struct Runs {
-        std::array<std::vector<uint32_t>, 2> Ids;
-        std::array<bool, 2> Changed{};
-    };
-    std::vector<Runs> runs(groups.size());
-    std::vector<uint32_t> addresses;
-    addresses.reserve(groups.size());
-    for (const auto group : groups) addresses.push_back(Resolve<RenderBlockSize>(group_entries, ElementHandle{group}).Value());
-    const auto run_of = [&](uint32_t group) -> Runs & { return runs[std::ranges::lower_bound(groups, group) - groups.begin()]; };
-    const auto group_ids = buffers.GroupClusterIds.Get(owner.GroupClusters.Values);
-    for (uint32_t i = 0; i < groups.size(); ++i) {
-        const auto links = buffers.GroupLinks.Get({addresses[i], 1u})[0];
-        const std::array before{Range{links.MemberOffset, links.MemberCount}, Range{links.ProxyOffset, links.ProxyCount}};
-        for (uint32_t side = 0; side < 2u; ++side) {
-            for (const auto id : group_ids.subspan(before[side].Offset, before[side].Count)) {
-                if (removed_ids.contains(id)) runs[i].Changed[side] = true;
-                else runs[i].Ids[side].push_back(id);
-            }
-        }
-    }
-    for (const auto id : added) {
-        const auto &record = record_of(id);
-        const std::array sides{record.GroupIndex, record.RefinedGroup};
-        for (uint32_t side = 0; side < 2u; ++side) {
-            if (sides[side] == InvalidOffset) continue;
-            auto &run = run_of(sides[side]);
-            run.Ids[side].push_back(id);
-            run.Changed[side] = true;
-        }
-    }
-    // Replace all rewritten ranges with a single append for one history capture.
-    uint64_t total = 0u;
-    std::vector<Range> replaced;
-    for (uint32_t i = 0; i < groups.size(); ++i) {
-        const auto links = buffers.GroupLinks.Get({addresses[i], 1u})[0];
-        const std::array before{Range{links.MemberOffset, links.MemberCount}, Range{links.ProxyOffset, links.ProxyCount}};
-        for (uint32_t side = 0; side < 2u; ++side) {
-            if (runs[i].Changed[side]) {
-                total += runs[i].Ids[side].size();
-                replaced.push_back(before[side]);
-            }
-        }
-    }
-    if (total > UINT32_MAX) throw std::length_error("Cluster group links exceed the canonical address domain.");
-    meshes.ReleasePayloadRuns(owner, RenderPayload::GroupClusters, std::move(replaced));
-    const auto first = meshes.AppendPayload(owner, RenderPayload::GroupClusters, uint32_t(total));
-    const auto ids = buffers.GroupClusterIds.GetMutable({owner.GroupClusters.Values.Offset + first, uint32_t(total)});
-    buffers.GroupLinks.Buffer.CaptureWriteElements(addresses, sizeof(ClusterGroupLinks));
-    uint32_t next = 0u;
-    for (uint32_t i = 0; i < groups.size(); ++i) {
-        auto links = buffers.GroupLinks.Get({addresses[i], 1u})[0];
-        const std::array offsets{&links.MemberOffset, &links.ProxyOffset};
-        const std::array counts{&links.MemberCount, &links.ProxyCount};
-        for (uint32_t side = 0; side < 2u; ++side) {
-            if (!runs[i].Changed[side]) continue;
-            std::ranges::copy(runs[i].Ids[side], ids.begin() + next);
-            *counts[side] = uint32_t(runs[i].Ids[side].size());
-            *offsets[side] = *counts[side] ? first + next : 0u;
-            next += *counts[side];
-        }
-        buffers.GroupLinks.GetMutable({addresses[i], 1u})[0] = links;
-    }
-}
-
-std::vector<std::vector<uint32_t>> InvalidateClusterGroups(state::Registry &r, std::span<const ClusterGroupSeeds> seeds) {
-    std::vector<std::vector<uint32_t>> members(seeds.size());
-    if (std::ranges::all_of(seeds, [](const auto &seed) { return seed.Groups.empty(); })) return members;
+std::vector<LodNodeChange> InvalidateClusterGroups(state::Registry &r, std::span<const ClusterGroupSeeds> seeds) {
+    std::vector<LodNodeChange> stale;
     const profile::CpuScope scope{"InvalidateClusterGroups"};
     auto &buffers = r.Resources.get<MeshStore>().Render();
     for (uint32_t i = 0u; i < seeds.size(); ++i) {
-        if (seeds[i].Groups.empty()) continue;
         const auto &owner = RecordOf(r, seeds[i].Entity);
+        auto &members = stale.emplace_back(LodNodeChange{.StoreId = owner.StoreId}).Meshlets;
+        if (seeds[i].Groups.empty()) continue;
         const auto entries = buffers.ClusterGroups.Entries(owner.GroupData);
         const auto closure = ClusterGroupClosure(buffers, owner, seeds[i].Groups);
         std::vector<uint32_t> addresses;
@@ -132,13 +52,12 @@ std::vector<std::vector<uint32_t>> InvalidateClusterGroups(state::Registry &r, s
             buffers.ClusterGroups.GetMutable({address.Value(), 1u})[0].Error = INFINITY;
             const auto links = buffers.GroupLinks.Get({address.Value(), 1u})[0];
             const auto ids = buffers.GroupClusterIds.Get(owner.GroupClusters.Values).subspan(links.MemberOffset, links.MemberCount);
-            members[i].insert(members[i].end(), ids.begin(), ids.end());
+            members.insert(members.end(), ids.begin(), ids.end());
             MaskSet(buffers.DirtyGroups, address);
         }
-        std::ranges::sort(members[i]);
         r.emplace_or_replace<ClusterLodDirty>(seeds[i].Entity);
     }
-    return members;
+    return stale;
 }
 
 namespace {
@@ -148,8 +67,8 @@ struct PoolBuild {
     float Scale{};
     // Members in level order, and each member's level relative to the lowest stale level.
     std::vector<uint32_t> Members, Levels;
-    // The lowest cluster that each level's stale groups simplified to before the repair.
-    std::vector<uint32_t> Replaced;
+    // The lowest coarse cluster the rebuild replaces.
+    uint32_t Near{InvalidOffset};
     // Each member triangle's canonical vertex corners, in member order.
     std::vector<uvec3> Corners;
     std::vector<ClusterLodSourceCluster> Clusters;
@@ -228,11 +147,12 @@ uint32_t GroupLevel(const RenderArenas &buffers, const OwnerTables &tables, uint
     return level;
 }
 
-void CommitPool(MeshStore &meshes, MeshStore::Record &owner, const PoolBuild &pool, std::vector<uint32_t> &added, std::vector<uint32_t> &new_groups) {
+// Append the added clusters and those that join new groups to `changed`.
+void CommitPool(MeshStore &meshes, MeshStore::Record &owner, const PoolBuild &pool, MeshStore::PayloadRuns &freed, std::vector<uint32_t> &changed) {
     auto &buffers = meshes.Render();
     const auto &build = pool.Build;
     RenderRun groups;
-    const auto allocation = PublishClusterLodStorage(meshes, owner, build, std::array{pool.Primitive}, groups);
+    const auto allocation = PublishClusterLodStorage(meshes, owner, build, std::array{pool.Primitive}, pool.Near, freed, groups);
     const OwnerTables tables{buffers, owner};
     const auto group_id = [&](uint32_t group) { return group == ClusterLodInvalid ? InvalidOffset : groups.Handle.Value + group; };
     std::vector<uint32_t> members;
@@ -243,21 +163,6 @@ void CommitPool(MeshStore &meshes, MeshStore::Record &owner, const PoolBuild &po
     for (uint32_t i = 0; i < pool.Members.size(); ++i) meshlets[members[i]].GroupIndex = group_id(build.Level0Groups[i]);
     const auto record_of = [&](uint32_t id) { return id < build.Level0Count() ? pool.Members[id] : allocation.Handle.Value + id - build.Level0Count(); };
 
-    // Process groups in level order to assign source levels before referencing new clusters.
-    std::vector<uint32_t> group_levels(build.Groups.size());
-    for (uint32_t g = 0; g < build.Groups.size(); ++g) {
-        const auto first = build.GroupClusters[build.Groups[g].FirstCluster];
-        group_levels[g] = first < build.Level0Count() ? pool.Levels[first] : group_levels[build.Clusters[first - build.Level0Count()].RefinedGroup] + 1u;
-    }
-    // Use the leaf of the lowest replaced cluster at each level or reuse the preceding level's leaf.
-    std::vector<uint32_t> anchors;
-    for (uint32_t level = 0, anchor = pool.Members.front(); level < build.LevelCount; ++level) {
-        if (level < pool.Replaced.size() && pool.Replaced[level] != InvalidOffset) anchor = pool.Replaced[level];
-        anchors.push_back(buffers.MeshletLodLeaves.Get({Resolve<RenderBlockSize>(tables.Meshlets, ElementHandle{anchor}).Value(), 1u})[0]);
-    }
-    const auto leaves = buffers.MeshletLodLeaves.GetMutable({allocation.Address.Value(), allocation.Count});
-    for (uint32_t c = 0; c < build.Clusters.size(); ++c) leaves[c] = anchors[group_levels[build.Clusters[c].RefinedGroup]];
-
     const auto links = std::span{reinterpret_cast<ClusterGroupLinks *>(buffers.GroupLinks.Buffer.Contents().data()) + groups.Address.Value(), groups.Count};
     auto *ids = reinterpret_cast<uint32_t *>(buffers.GroupClusterIds.Buffer.Contents().data()) + owner.GroupClusters.Values.Offset;
     for (uint32_t g = 0u; g < build.Groups.size(); ++g) {
@@ -267,8 +172,8 @@ void CommitPool(MeshStore &meshes, MeshStore::Record &owner, const PoolBuild &po
             ids[link.MemberOffset + link.MemberCount++] = record_of(id);
         }
     }
-    for (uint32_t i = 0; i < allocation.Count; ++i) added.push_back(allocation.Handle.Value + i);
-    for (uint32_t i = 0; i < groups.Count; ++i) new_groups.push_back(groups.Handle.Value + i);
+    changed.insert(changed.end(), pool.Members.begin(), pool.Members.end());
+    for (uint32_t i = 0; i < allocation.Count; ++i) changed.push_back(allocation.Handle.Value + i);
 }
 } // namespace
 
@@ -312,19 +217,18 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
             }
             // Repartition as in a full build and add retained members at their original levels.
             auto &pools = repair.Pools;
-            const auto first_level = by_level.begin()->first, level_count = by_level.rbegin()->first - first_level + 1u;
+            const auto first_level = by_level.begin()->first;
             const auto pool_of = [&](uint32_t id) -> PoolBuild & {
                 auto &pool = pools[record_of(id).Primitive];
                 pool.Primitive = record_of(id).Primitive;
-                pool.Replaced.resize(level_count, InvalidOffset);
                 return pool;
             };
             for (const auto &[level, groups] : by_level) {
                 for (const auto group : groups) {
                     const auto links = links_of(group);
                     for (const auto id : tables.GroupClusters.subspan(links.ProxyOffset, links.ProxyCount)) {
-                        auto &replaced = pool_of(id).Replaced[level - first_level];
-                        replaced = std::min(replaced, id);
+                        auto &near = pool_of(id).Near;
+                        near = std::min(near, id);
                     }
                     for (const auto id : tables.GroupClusters.subspan(links.MemberOffset, links.MemberCount)) {
                         const auto refined = record_of(id).RefinedGroup;
@@ -363,56 +267,25 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
                                            pool.Levels, pool.Scale);
         });
     }
-    std::vector<std::vector<uint32_t>> added(repairs.size()), new_groups(repairs.size()), touched(repairs.size());
-    {
-        const profile::CpuScope stage{"LodRepairCommit"};
-        for (uint32_t i = 0u; i < repairs.size(); ++i) {
-            auto &owner = EditRecordOf(r, repairs[i].Entity);
-            for (const auto &[primitive, pool] : repairs[i].Pools) {
-                CommitPool(meshes, owner, pool, added[i], new_groups[i]);
-                touched[i].insert(touched[i].end(), pool.Members.begin(), pool.Members.end());
-            }
-            std::ranges::sort(added[i]);
-        }
-    }
-    const profile::CpuScope stage{"LodRepairPublish"};
-    std::vector<LodNodeRefit> refits;
-    for (uint32_t i = 0u; i < repairs.size(); ++i) {
-        const auto &repair = repairs[i];
+    const profile::CpuScope stage{"LodRepairCommit"};
+    std::vector<LodNodeChange> changes;
+    for (auto &repair : repairs) {
         auto &owner = EditRecordOf(r, repair.Entity);
+        auto freed = RetireMeshletStorage(r, owner, repair.Removed);
+        const auto entries = buffers.ClusterGroups.Entries(owner.GroupData);
+        std::vector<Range> runs;
+        for (const auto group : repair.Closure) {
+            const auto address = Resolve<RenderBlockSize>(entries, ElementHandle{group});
+            const auto links = buffers.GroupLinks.Get({address.Value(), 1u})[0];
+            runs.insert(runs.end(), {Range{links.MemberOffset, links.MemberCount}, Range{links.ProxyOffset, links.ProxyCount}});
+            MaskClear(buffers.DirtyGroups, address);
+        }
+        freed[uint32_t(RenderPayload::GroupClusters)] = meshes.ReleasePayloadRuns(owner, RenderPayload::GroupClusters, std::move(runs));
+        buffers.ClusterGroups.Erase(owner.GroupData, repair.Closure);
+        auto &changed = changes.emplace_back(LodNodeChange{owner.StoreId, std::move(repair.Removed)}).Meshlets;
+        for (const auto &[primitive, pool] : repair.Pools) CommitPool(meshes, owner, pool, freed, changed);
         ++owner.MeshletRevision;
-        const auto meshlets = buffers.Meshlets.Entries(owner.MeshletData);
-        std::vector<uint32_t> addresses;
-        for (const auto id : added[i]) addresses.push_back(Resolve<RenderBlockSize>(meshlets, ElementHandle{id}).Value());
-        std::ranges::sort(addresses);
-        UpdatePosedMeshletBlocks(r, owner, addresses);
-        std::vector<LodClusterRun> runs;
-        for (const auto id : added[i]) {
-            const auto primitive = buffers.Meshlets.Get({Resolve<RenderBlockSize>(meshlets, ElementHandle{id}).Value(), 1u})[0].Primitive;
-            if (!runs.empty() && runs.back().First + runs.back().Count == id && runs.back().Primitive == primitive) ++runs.back().Count;
-            else runs.push_back({id, 1u, primitive, false});
-        }
-        refits.push_back(EditLodNodes(r, owner, repair.Removed, runs, touched[i]));
     }
-    RecordLodNodeRefits(r, chain, refits);
-    // Keep retired clusters and stale groups through refit completion and clear dirty groups on release.
-    chain.AfterSubmit([&r, repairs = std::move(repairs)] {
-        auto &meshes = r.Resources.get<MeshStore>();
-        auto &buffers = meshes.Render();
-        for (const auto &repair : repairs) {
-            auto &owner = EditRecordOf(r, repair.Entity);
-            RetireMeshletStorage(r, owner, repair.Removed);
-            const auto entries = buffers.ClusterGroups.Entries(owner.GroupData);
-            std::vector<Range> runs;
-            for (const auto group : repair.Closure) {
-                const auto address = Resolve<RenderBlockSize>(entries, ElementHandle{group});
-                const auto links = buffers.GroupLinks.Get({address.Value(), 1u})[0];
-                runs.insert(runs.end(), {Range{links.MemberOffset, links.MemberCount}, Range{links.ProxyOffset, links.ProxyCount}});
-                MaskClear(buffers.DirtyGroups, address);
-            }
-            meshes.ReleasePayloadRuns(owner, RenderPayload::GroupClusters, std::move(runs));
-            buffers.ClusterGroups.Erase(owner.GroupData, repair.Closure);
-            RetallyMesh(r, repair.Entity);
-        }
-    });
+    RefitLodNodes(r, chain, changes);
+    for (const auto &repair : repairs) RetallyMesh(r, repair.Entity);
 }

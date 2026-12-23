@@ -236,11 +236,11 @@ void RecordNearest(const MeshStore &meshes, const MeshPipelines &pipelines, mtl:
         if (query_points.empty()) continue;
         const auto all = meshes.GetBlockList(id, MeshStore::ElementDomain::Vertex).Blocks;
         for (const auto &point : query_points) {
-            const auto within = [&](const AABB &bounds) {
-                const auto delta = Max(Max(bounds.Min - point, point - bounds.Max), vec3{});
+            const auto within = [&](const SelectionAggregate &totals) {
+                const auto delta = Max(Max(totals.Bounds.Min - point, point - totals.Bounds.Max), vec3{});
                 return Dot(delta, delta) <= radius_squared;
             };
-            if (!a.SelectionTree.VisitBounds(3u * id, leaves, within, [&](uint32_t block) { blocks.push_back(block); })) blocks.insert(blocks.end(), all.begin(), all.end());
+            if (!a.SelectionTrees.Read(3u * id, leaves).Visit(within, [&](uint32_t block) { blocks.push_back(block); })) blocks.insert(blocks.end(), all.begin(), all.end());
             first.push_back(uint32_t(blocks.size()));
             squared.push_back(radius_squared);
         }

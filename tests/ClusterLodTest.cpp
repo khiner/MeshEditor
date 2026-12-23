@@ -154,7 +154,7 @@ std::vector<uint32_t> LodWords(const ClusterLodBuild &build) {
     std::vector<uint32_t> words;
     const auto put = [&](auto... values) { (words.push_back(std::bit_cast<uint32_t>(values)), ...); };
     const auto list = [&](const auto &values) { put(uint32_t(values.size())); for (const auto value:values) put(uint32_t(value)); };
-    put(build.LevelCount, build.NodeDepth, uint32_t(build.Clusters.size()));
+    put(build.LevelCount, uint32_t(build.Clusters.size()));
     for (const auto &c : build.Clusters) put(c.VertexOffset, c.VertexCount, c.LocalTriangleOffset, c.TriangleCount, c.Primitive, c.ConeAxisCutoff, c.Center.x, c.Center.y, c.Center.z, c.Radius, c.GroupIndex, c.RefinedGroup);
     list(build.VertexCorners);
     list(build.LocalTriangles);
@@ -162,10 +162,8 @@ std::vector<uint32_t> LodWords(const ClusterLodBuild &build) {
     for (const auto &g : build.Groups) put(g.Center.x, g.Center.y, g.Center.z, g.Radius, g.Error, g.FirstCluster, g.ClusterCount, g.Primitive);
     list(build.GroupClusters);
     list(build.Level0Groups);
-    put(uint32_t(build.Nodes.size()));
-    for (const auto &n : build.Nodes) put(n.Center.x, n.Center.y, n.Center.z, n.Radius, n.Error, n.FirstMeshlet, n.MeshletCount, n.ChildOffset, n.ChildCount, n.Members);
     put(uint32_t(build.PrimitiveRanges.size()));
-    for (const auto &p : build.PrimitiveRanges) put(p.FirstCluster, p.ClusterCount, p.FirstGroup, p.GroupCount, p.RootNode, p.FinestNode, p.SimplifyScale);
+    for (const auto &p : build.PrimitiveRanges) put(p.FirstCluster, p.ClusterCount, p.FirstGroup, p.GroupCount, p.SimplifyScale);
     return words;
 }
 
@@ -187,9 +185,6 @@ const boost::ut::suite ClusterLod = [] {
             expect(build.LevelCount > 2u);
             expect(build.Level0Count() == fixture.Clusters.size());
             expect(fatal(build.PrimitiveRanges.size() == 1u));
-            const auto &finest = build.Nodes.at(build.PrimitiveRanges.front().FinestNode);
-            expect(finest.FirstMeshlet == 0u);
-            expect(finest.MeshletCount == fixture.Clusters.size());
             if (c.Seam) {
                 expect(fatal(!build.Groups.empty()));
                 const auto terminal = uint32_t(build.Groups.size() - 1u);

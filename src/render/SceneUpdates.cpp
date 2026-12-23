@@ -14,7 +14,7 @@
 #include "render/ClusterLodRepair.h"
 #include "render/GpuBufferOps.h"
 #include "render/GpuSceneState.h"
-#include "render/LodNodeEdit.h"
+#include "render/LodNodeRefit.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialLodAttributes.h"
 #include "render/MaterialPatterns.h"
@@ -240,9 +240,9 @@ void RetallyMesh(state::Registry &r, state::Entity mesh_entity) {
                              .Flags = flags,
                              .Instances = uint32_t(std::ranges::count_if(std::views::iota(0u, range.Count), drawn)),
                              .Outlined = outlined(),
-                             .Nodes = meshes.LodNodeCount(*mb),
+                             .Nodes = (render.Meshlets.HandleBound(mb->MeshletData) + TreeWidth - 1u) / TreeWidth,
                              .Meshlets = meshes.MeshletCount(*mb),
-                             .Depth = mb->LodDepth,
+                             .Depth = TreeDepth(mb->LodNodes.Count),
                              .Topologies = mb->RenderTopologies,
                              .SharpEdges = (flags & uint32_t(MeshletInstanceFlag::EditOverlay)) != 0u && meshes.GetEdgeSharpnessSummary(*id).Any,
                          });
@@ -574,13 +574,7 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
             if (std::ranges::binary_search(changed, primitive)) groups.push_back(group.Value);
         });
     }
-    auto touched = InvalidateClusterGroups(r, seeds);
-    std::vector<LodNodeRefit> refits;
-    for (uint32_t i = 0u; i < seeds.size(); ++i) {
-        touched[i].erase(std::ranges::unique(touched[i]).begin(), touched[i].end());
-        refits.push_back(EditLodNodes(r, EditRecordOf(r, seeds[i].Entity), {}, {}, touched[i]));
-    }
-    RecordLodNodeRefits(r, chain, refits);
+    RefitLodNodes(r, chain, InvalidateClusterGroups(r, seeds));
 }
 
 void BuildMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::span<const state::Entity> mesh_entities, std::span<const state::Entity> bone_entities) {
@@ -635,37 +629,33 @@ bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
     const auto count = uint32_t(demanded.size());
     std::vector<MeshletBuildInputs> inputs;
     inputs.reserve(count);
-    std::vector<std::vector<uint32_t>> live_triangles(count), live_primitive_counts(count);
+    std::vector<std::vector<LodPrimitive>> primitives;
+    std::vector<std::vector<uint32_t>> live_triangles(count);
     for (uint32_t i = 0u; i < count; ++i) {
         const auto entity = demanded[i];
         const auto &mb = RecordOf(r, entity);
         const auto mesh = GetMesh(r, entity);
-        if (mb.MeshletRevision > 1u || mb.RenderTopologies != 1u) {
-            auto &triangles = live_triangles[i];
-            auto &primitive_counts = live_primitive_counts[i];
-            meshes.ForEachPrimitive(mb, [&](ElementHandle, const PrimitiveRecord &primitive) {
-                if (primitive.Topology != 0u) return;
-                const auto start = triangles.size();
-                if (primitive.LodFinestNode != InvalidOffset) {
-                    meshes.ForEachLodMember(mb, render.LodNodes.Get({render.LodNodes.Address(mb.NodeData, ElementHandle{primitive.LodFinestNode}).Value(), 1u})[0], [&](uint32_t cluster) {
-                        const auto &record = render.Meshlets.Get({render.Meshlets.Address(mb.MeshletData, ElementHandle{cluster}).Value(), 1u})[0];
-                        const auto ids = render.MeshletTriangleIds.Get(mb.MeshletTriangles.Values).subspan(record.TriangleOffset, record.TriangleCount);
-                        triangles.insert(triangles.end(), ids.begin(), ids.end());
-                    });
-                }
-                primitive_counts.push_back(uint32_t(triangles.size() - start));
-            });
-        }
+        primitives.push_back(LodPrimitives(meshes, mb));
+        const auto triangle_ids = render.MeshletTriangleIds.Get(mb.MeshletTriangles.Values);
         auto corners = meshes.GetTriangleCorners(mesh.GetStoreId());
-        corners.Handles = mb.MeshletRevision > 1u || mb.RenderTopologies != 1u ? std::span<const uint32_t>{live_triangles[i]} : render.MeshletTriangleIds.Get(mb.MeshletTriangles.Values);
+        // A first build of faces alone stores its triangles in meshlet order.
+        if (mb.MeshletRevision > 1u || mb.RenderTopologies != 1u) {
+            for (const auto &primitive : primitives[i]) {
+                for (const auto meshlet : primitive.Meshlets) {
+                    const auto &record = render.Meshlets.Get({render.Meshlets.Address(mb.MeshletData, ElementHandle{meshlet}).Value(), 1u})[0];
+                    live_triangles[i].append_range(triangle_ids.subspan(record.TriangleOffset, record.TriangleCount));
+                }
+            }
+            corners.Handles = live_triangles[i];
+        } else corners.Handles = triangle_ids;
         inputs.push_back(CaptureMeshletInputs(mesh, meshes, corners));
     }
     std::vector<ClusterLodBuild> lods(count);
-    ParallelFor(count, [&](uint32_t i) { lods[i] = BuildMeshletClusterLod(meshes, RecordOf(r, demanded[i]), inputs[i], live_primitive_counts[i]); });
+    ParallelFor(count, [&](uint32_t i) { lods[i] = BuildMeshletClusterLod(meshes, RecordOf(r, demanded[i]), inputs[i], primitives[i]); });
     std::vector<MeshStore::Record *> owners;
     owners.reserve(count);
     for (const auto entity : demanded) owners.push_back(&EditRecordOf(r, entity));
-    CommitClusterLods(r, owners, lods);
+    CommitClusterLods(r, chain, owners, primitives, lods);
     RepointMeshInstances(r, demanded);
     return true;
 }

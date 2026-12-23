@@ -599,10 +599,7 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
         std::array<std::vector<uint32_t>, 3> selected;
         if (replace || rederive || operation == EditSelectionOperation::CaptureBaseline) {
             for (uint32_t d = 0u; d < 3u; ++d) {
-                const auto view = meshes.GetSelectedElements(id, SelectionElements[d]);
-                if (view.Count()) {
-                    view.Tree.Visit(view.Kind, [&](uint32_t block) { selected[d].push_back(block); });
-                }
+                meshes.GetSelectedElements(id, SelectionElements[d]).ForEachBlock([&](uint32_t block, uint32_t) { selected[d].push_back(block); });
             }
         }
         if (operation == EditSelectionOperation::CaptureBaseline) {

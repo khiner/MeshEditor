@@ -12,8 +12,6 @@ struct MeshletBuildPushConstants {
     uint32_t LocalTrianglesSlot DEFAULT();
     uint32_t MeshletsSlot DEFAULT();
     uint32_t PrimitivesSlot DEFAULT();
-    uint32_t NodesSlot DEFAULT();
     uint32_t PrimitiveRoutesSlot DEFAULT();
-    uint32_t LodLeavesSlot DEFAULT(), LodParentsSlot DEFAULT();
     uint32_t FaceSharpnessSlot DEFAULT();
 };

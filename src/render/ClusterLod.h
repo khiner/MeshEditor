@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Range.h"
-#include "gpu/LodNode.h"
 #include "gpu/MeshletLimit.h"
 #include "gpu/MeshletPayloads.h"
 #include "mesh/CornerNormalView.h"
@@ -15,9 +14,6 @@ inline constexpr uint32_t ClusterLodMinTriangles{16};
 inline constexpr uint32_t ClusterLodPartitionSize{16};
 // A face mesh with more level-zero clusters than one partition carries a coarser level.
 constexpr bool ClusterLodApplies(bool face_topology, uint32_t level0_count) { return face_topology && level0_count > ClusterLodPartitionSize; }
-inline constexpr uint32_t ClusterLodSpanLeafRecords{64};
-// A wider tree reduces depth while increasing the granularity of pruned record runs.
-inline constexpr uint32_t ClusterLodSpanNodeWidth{64};
 inline constexpr uint32_t ClusterLodInvalid{~0u};
 
 struct meshopt_Bounds;
@@ -88,8 +84,6 @@ struct ClusterLodGroup {
 struct ClusterLodPrimitiveRange {
     uint32_t FirstCluster{}, ClusterCount{};
     uint32_t FirstGroup{}, GroupCount{};
-    // RootNode covers all records and FinestNode covers the original geometry prefix.
-    uint32_t RootNode{}, FinestNode{};
     // Converts normalized attribute weights to mesh units for every simplification of the primitive.
     float SimplifyScale{};
 };
@@ -101,13 +95,9 @@ struct ClusterLodBuild {
     std::vector<uint8_t> LocalTriangles;
     std::vector<ClusterLodGroup> Groups;
     std::vector<uint32_t> GroupClusters;
-    // Use one span tree per primitive with contiguous record ranges and conservative bounds and error.
-    // A zero child count marks a leaf.
-    std::vector<LodNode> Nodes;
     std::vector<uint32_t> Level0Groups;
     std::vector<ClusterLodPrimitiveRange> PrimitiveRanges;
     uint32_t LevelCount{};
-    uint32_t NodeDepth{};
 
     uint32_t Level0Count() const { return uint32_t(Level0Groups.size()); }
 };
@@ -119,6 +109,6 @@ ClusterLodBuild BuildClusterLod(const ClusterLodMesh &, bool serial = false);
 // The mesh's single primitive lists every cluster's local triangles in cluster order.
 // `levels` contains each cluster's level, and a cluster joins the pending pool at its level.
 // Preserve unshared boundary vertices to match untouched neighbors.
-// The result follows BuildClusterLod's layout with the existing clusters as its inputs, and contains no span tree.
+// The result follows BuildClusterLod's layout with the existing clusters as its inputs.
 // `scale` is the primitive's SimplifyScale.
 ClusterLodBuild RebuildClusterLod(const ClusterLodMesh &, std::span<const uint32_t> levels, float scale);

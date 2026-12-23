@@ -17,7 +17,8 @@ struct MeshletPatchInput {
 std::vector<uint32_t> ChangedClusters(state::Registry &, const MeshStore::Record &, const BufferArena<uint32_t> &storage, ElementWork changed, ElementWork removed, ElementWork replaced_corners, bool stable_keys);
 
 struct MeshletPatchPartition {
-    uint32_t Group{InvalidOffset}, Primitive{InvalidOffset}, Leaf{InvalidOffset};
+    uint32_t Group{InvalidOffset}, Primitive{InvalidOffset};
+    uint32_t Near{InvalidOffset}; // The lowest cluster the partition replaces
     std::vector<uint32_t> Elements;
 };
 
@@ -31,14 +32,9 @@ struct MeshletPatch {
 // Source owners and cluster/group records must remain live throughout.
 MeshletPatch PlanMeshletPatch(state::Registry &, MeshStore::Record &, const BufferArena<uint32_t> &storage, const MeshletPatchInput &);
 
-struct MeshletPatchAdoptJob {
-    uint32_t First{}, Count{};
-    uint32_t ElementCount{};
-    uint32_t Group{InvalidOffset}, Primitive{InvalidOffset};
-    uint32_t Leaf{InvalidOffset};
-};
-
 // Transfer primitive-bound finest meshlets and canonical blocks to one owner and empty the fragments.
 // Appends the owner writes of the adopted clusters to `owner_jobs`, which RecordMeshletOwners records.
-// Returns the adopted clusters in ascending order.
-std::vector<uint32_t> AdoptMeshletFragments(state::Registry &, MeshStore::Record &, uint32_t topology, std::span<MeshStore::Record> fragments, std::span<const MeshletPatchAdoptJob> jobs, std::span<const uint32_t> blocks, std::vector<MeshletOwnersJob> &owner_jobs);
+// Returns each partition's adopted clusters.
+std::vector<Range> AdoptMeshletFragments(state::Registry &, MeshStore::Record &, uint32_t topology, std::span<MeshStore::Record> fragments, std::span<const MeshletPatchPartition>, std::span<const uint32_t> blocks, std::vector<MeshletOwnersJob> &owner_jobs);
+// Replace the retired clusters in the member runs of the patch's groups with the clusters added for each partition.
+void ReplaceGroupClusters(MeshStore &, MeshStore::Record &, const MeshletPatch &, std::span<const uint32_t> retired, std::span<const Range> added);

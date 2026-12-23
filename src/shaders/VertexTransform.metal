@@ -20,7 +20,7 @@ inline float3 CornerNormal(
 ) {
     const bool authored = draw.MorphShadingAuthored != 0u || (draw.SkinGroups && draw.Skin.Slot != InvalidSlot && draw.SkinShadingAuthored);
     if (authored) {
-        draw.VertexNormalNamespace = draw.FaceNormalNamespace = draw.SectorNamespace = draw.PositionNamespace = InvalidOffset;
+        draw.FirstNormalBlock = draw.FirstPositionBlock = InvalidOffset;
     }
     const bool mixed = draw.CornerClassMode == uint(CornerClassMode::Mixed);
     const uint source_face = mixed ? scene.CornerFace(draw, vertex_id) : InvalidOffset;
@@ -34,9 +34,8 @@ inline float3 CornerNormal(
     } else if (root == InvalidOffset) {
         normal = scene.GetVertexNormal(draw, idx);
     } else {
-        const uint posed = PoseAttributeIndex(scene.B, scene.View.PosedSectorNodesSlot, draw.SectorNamespace, scene.CornerAddress(draw, root));
-        normal = posed != InvalidOffset ?
-            float3(BindlessBuffer(packed_float3, scene.B, scene.View.PosedSectorValuesSlot)[posed]) :
+        normal = draw.FirstNormalBlock != InvalidOffset ?
+            scene.PosedNormal(scene.View.CornerPlacesSlot, draw.FirstNormalBlock, scene.CornerAddress(draw, root)) :
             float3(BindlessBuffer(NormalSector, scene.B, draw.NormalSectors.Slot)[draw.NormalSectors.Offset + root].Normal);
     }
     if (draw.CustomNormals.Slot != InvalidSlot) {
@@ -45,7 +44,7 @@ inline float3 CornerNormal(
     }
     // The glTF morphed normal is normalize(N0 + sum(w_t * NormalDelta_t)).
     if (draw.MorphShadingAuthored != 0u) {
-        normal = NormalizeOrZero(normal + float3(scene.PosedMorphNormalDeltas(scene.View.PosedMorphNormalDeltaSlot)[PoseAttributeIndex(scene.B, scene.View.PosedMorphNormalNodesSlot, draw.MorphNormalNamespace, scene.VertexAddress(draw, idx))]));
+        normal = NormalizeOrZero(normal + scene.PosedNormal(scene.View.VertexPlacesSlot, draw.FirstMorphNormalBlock, scene.VertexAddress(draw, idx)));
     }
     return authored ? NormalizeOrZero(ApplyArmatureDeform<SkinVector::Normal>(scene, draw, normal, idx)) : normal;
 }

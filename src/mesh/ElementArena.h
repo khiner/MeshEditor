@@ -6,6 +6,7 @@
 #include "gpu/MeshElementSet.h"
 #include "metal/BufferArena.h"
 
+#include <ranges>
 #include <set>
 
 struct ElementSetRef {
@@ -412,6 +413,39 @@ struct ElementArena {
         allocation.Commit();
         for (const auto b : added) Index(b);
         return added;
+    }
+    // Return the first of `count` free handles within one block or a run of absent blocks among `locals`, or InvalidOffset.
+    uint32_t FindFreeRun(ElementSetRef set, Range locals, uint32_t count) const {
+        const auto entries = Entries(set);
+        const auto blocks = BlockCount(count);
+        uint32_t absent = 0u;
+        for (auto local = locals.Offset; local < locals.Offset + locals.Count; ++local) {
+            if (local >= entries.size() || entries[local] == InvalidOffset) {
+                if (++absent == blocks) return (local + 1u - blocks) * BlockSize;
+                continue;
+            }
+            absent = 0u;
+            if (blocks > 1u) continue;
+            if (const auto first = FreeRunStart(Blocks.Get({entries[local], 1u})[0].Live, count); first != InvalidOffset) return local * BlockSize + first;
+        }
+        return InvalidOffset;
+    }
+    // Occupy `count` free handles from `first`, which lie within one block or start a run of absent blocks.
+    void InsertAt(ElementSetRef set, ElementHandle first, uint32_t count) {
+        const auto local = first.Value / BlockSize, slot = first.Value % BlockSize, end = slot + count;
+        if (local >= Entries(set).size() || Entries(set)[local] == InvalidOffset) Place(set, std::views::iota(local, local + BlockCount(end)) | std::ranges::to<std::vector>());
+        const Range blocks{Entries(set)[local], BlockCount(end)};
+        const auto members = Blocks.GetMutable(blocks);
+        for (uint32_t i = 0u; i < blocks.Count; ++i) {
+            const auto before = Prefix(i ? 0u : slot), covered = Prefix(std::min(BlockSize, end - i * BlockSize));
+            for (uint32_t w = 0u; w < BlockWords; ++w) members[i].Live[w] |= covered[w] & ~before[w];
+            members[i].Count = LiveCount(members[i].Live);
+        }
+        auto &header = Sets.GetMutable({set.Index, 1u})[0];
+        header.Count += count;
+        ++header.Revision;
+        header.Flags = 0u;
+        Reindex(blocks);
     }
     void Release(ElementSetRef set) {
         if (!set) return;

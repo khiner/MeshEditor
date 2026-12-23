@@ -108,7 +108,6 @@ void EncodeDeriveBaseEntries(state::Registry &r, mtl::ComputeChain &chain, const
                                                                                                                                                                                                                           .FaceSharpnessSlot = meshes.Slots().FaceSharpness,
                                                                                                                                                                                                                           .VertexNormalSlot = meshes.Slots().BaseVertexNormal,
                                                                                                                                                                                                                           .FaceNormalSlot = meshes.Slots().BaseFaceNormal,
-                                                                                                                                                                                                                          .BaseFaceNormalSlot = meshes.Slots().BaseFaceNormal,
                                                                                                                                                                                                                       });
     });
 }

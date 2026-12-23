@@ -389,5 +389,10 @@ const boost::ut::suite State = [] {
         all.Free(std::move(ranges));
         const auto restored = all.Allocate(end);
         expect(restored.Offset == 0u && restored.Count == end);
+        // Free storage at the end grows to fit a larger range.
+        all.Free({end - 32u, 32u});
+        expect(all.Reserve({end - 32u, 100u}) && all.HighWaterMark() == end + 68u);
+        all.Free({end - 32u, 100u});
+        expect(all.Allocate(200u).Offset == end - 32u && all.HighWaterMark() == end + 168u);
     };
 };

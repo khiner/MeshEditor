@@ -4,7 +4,6 @@
 #include "MeshletShared.metal"
 #include "PyramidOcclusion.metal"
 #include "TransformUtils.metal"
-#include "VertexBounds.metal"
 #include "gpu/SelectionAggregate.h"
 #include "gpu/VertexBlockPushConstants.h"
 
@@ -22,15 +21,13 @@ struct VertexBlockLane {
 // Whether the block's live positions, placed by the instance, can reach the view.
 // A block without known bounds stays visible.
 inline bool VertexBlockVisible(
-    const thread Scene &scene, constant VertexBlockPushConstants &pc, uint block, Affine world, float margin
+    const thread Scene &scene, constant VertexBlockPushConstants &pc, InstanceRecord instance, uint block, Affine world, float margin
 ) {
     AABB bounds;
-    if (pc.LeafSlot != InvalidSlot) bounds = BindlessBuffer(SelectionAggregate, scene.B, pc.LeafSlot)[block].Bounds;
-    else {
-        const uint at = VertexBoundsFind(scene.B, pc.BoundsNodesSlot, pc.BoundsMembersSlot, pc.BoundsNamespace, VertexBoundsKey(0u, block));
-        if (at == InvalidOffset) return true;
-        bounds = BindlessBuffer(AABB, scene.B, pc.BoundsValuesSlot)[at];
-    }
+    if (instance.FirstBoundsBlock != InvalidOffset)
+        bounds = BindlessBuffer(AABB, scene.B, scene.View.PosedBoundsSlot)[PosedVertexBoundsIndex(scene.Indices(scene.View.VertexPlacesSlot), instance.FirstBoundsBlock, block)];
+    else if (pc.LeafSlot != InvalidSlot) bounds = BindlessBuffer(SelectionAggregate, scene.B, pc.LeafSlot)[block].Bounds;
+    else return true;
     const OrientedBounds box = TransformBounds(bounds, world);
     if (!box.Valid) return true;
     if (!in_frustum(scene.ViewProj(), box.Center, box.Ax, box.Ay, box.Az)) return false;
@@ -50,7 +47,7 @@ inline VertexBlockLane ResolveVertexBlockLane(
     const DrawData draw = ComposeDraw(mesh, instance, pc.Instance);
     uint visible = 0u;
     // An instance hidden in the view's scene shows none of its vertices.
-    if (simd_is_first()) visible = (scene.InstanceState(draw) & STATE_HIDDEN) == 0u && VertexBlockVisible(scene, pc, block, MeshletWorld(scene, draw), margin) ? 1u : 0u;
+    if (simd_is_first()) visible = (scene.InstanceState(draw) & STATE_HIDDEN) == 0u && VertexBlockVisible(scene, pc, instance, block, MeshletWorld(scene, draw), margin) ? 1u : 0u;
     visible = simd_broadcast_first(visible);
     const uint slot = (group % VertexBlockGroups) * VertexBlockLanes + lane;
     const MeshElementBlock members = BindlessBuffer(MeshElementBlock, scene.B, pc.MembershipSlot)[block];

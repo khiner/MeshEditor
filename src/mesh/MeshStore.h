@@ -14,12 +14,12 @@
 #include "gpu/LodNode.h"
 #include "gpu/MeshRecord.h"
 #include "gpu/MeshletRecord.h"
+#include "gpu/PosedIndex.h"
 #include "gpu/PrimitiveRecord.h"
 #include "gpu/SelectionUpdatePushConstants.h"
 #include "mesh/CornerNormalView.h"
 #include "mesh/ElementArena.h"
 #include "mesh/ElementAttribute.h"
-#include "mesh/PoseAttributeView.h"
 #include "mesh/SelectionQuery.h"
 #include "mesh/SelectionView.h"
 #include "mesh/VertexFanStore.h"
@@ -45,10 +45,12 @@ struct SharpnessSummary {
     bool Any, All;
 };
 
-// Borrows canonical normal arrays and optional sparse overrides for one pose.
+// Borrows canonical normal arrays, or the normals of one pose when FirstNormalBlock is set.
 struct CornerNormalSources {
     std::span<const vec3> VertexNormals, FaceNormals;
-    PoseAttributeView<vec3> PosedVertexNormals, PosedSectorNormals, PosedFaceNormals;
+    std::span<const vec3> PosedNormals{};
+    uint32_t FirstNormalBlock{InvalidOffset};
+    std::span<const uint32_t> VertexPlaces{}, FacePlaces{}, CornerPlaces{};
 };
 
 // Index material and attribute flags by source primitive.
@@ -66,10 +68,8 @@ struct CornerLayers {
 
 enum class RenderSet : uint8_t { Meshlets,
                                  Primitives,
-                                 Nodes,
-                                 Groups,
-                                 Members };
-constexpr std::array RenderSets{RenderSet::Meshlets, RenderSet::Primitives, RenderSet::Nodes, RenderSet::Groups, RenderSet::Members};
+                                 Groups };
+constexpr std::array RenderSets{RenderSet::Meshlets, RenderSet::Primitives, RenderSet::Groups};
 enum class RenderPayload : uint8_t { TriangleIds,
                                      VertexCorners,
                                      LocalTriangles,
@@ -93,8 +93,6 @@ struct RenderArenas {
 
     BufferArena<uint32_t> ExtrasFaces, ExtrasEdges; // Bone and joint indices as vertex handles
     ElementArena<MeshletRecord, RenderBlockSize> Meshlets;
-    // Index traversal leaves by meshlet.
-    BufferArena<uint32_t> MeshletLodLeaves;
     // One bit per meshlet slot marks positions changed since coarse repair.
     BufferArena<uint32_t> PositionDirty;
     // Store source elements, vertex corners and local triangle indices per cluster.
@@ -107,10 +105,7 @@ struct RenderArenas {
     // One bit per group slot marks coarse clusters for rebuild on leaving Edit mode.
     BufferArena<uint32_t> DirtyGroups;
     BufferArena<uint32_t> GroupClusterIds; // Meshlet handles
-    ElementArena<LodNode, RenderBlockSize> LodNodes;
-    BufferArena<uint32_t> LodParents; // Mirrors LodNodes
-    // Pad traversal leaf meshlet lists with InvalidOffset.
-    ElementArena<uint32_t, RenderBlockSize> LodMembers;
+    BufferArena<LodNode> LodNodes; // One tree per record over its meshlet handles
     ElementArena<PrimitiveRecord, RenderBlockSize> Primitives;
     // Use InvalidOffset for missing render handles.
     BufferArena<uint32_t> PrimitiveRoutes;
@@ -118,9 +113,8 @@ struct RenderArenas {
     // The drawing meshlet of each triangle, loose edge and isolated vertex.
     std::array<ElementAttribute<uint32_t>, 3> ElementMeshlets;
 
-    RenderRun Insert(RenderSet, ElementSetRef &, uint32_t count);
-    // Return the first member handle per ascending cluster run or InvalidOffset for an empty run.
-    std::vector<uint32_t> ListMembers(ElementSetRef &, std::span<const uint32_t> clusters, std::span<const uint32_t> counts);
+    // Place meshlets in the tree node of the meshlet `near` when it has room.
+    RenderRun Insert(RenderSet, ElementSetRef &, uint32_t count, uint32_t near = InvalidOffset);
     void SyncMirrors();
     MeshletPayloadSlots PayloadSlots() const;
 };
@@ -132,9 +126,7 @@ decltype(auto) WithRenderSet(auto &render, RenderSet set, auto &&fn) {
     switch (set) {
         case RenderSet::Meshlets: return fn(render.Meshlets);
         case RenderSet::Primitives: return fn(render.Primitives);
-        case RenderSet::Nodes: return fn(render.LodNodes);
         case RenderSet::Groups: return fn(render.ClusterGroups);
-        case RenderSet::Members: return fn(render.LodMembers);
     }
     std::unreachable();
 }
@@ -180,7 +172,7 @@ struct MeshArenas {
     BufferArena<SelectionBlock> VertexHidden, EdgeHidden, FaceHidden; // Persistent edit-mode visibility masks
     // Aggregate selection, positions, sharpness and connectivity per domain block.
     BufferArena<SelectionAggregate> VertexAggregates, EdgeAggregates, FaceAggregates;
-    SelectionIndex SelectionTree;
+    SelectionIndex SelectionTrees;
     SelectionQuery Query;
     BufferArena<EditSelectionSummary> SelectionSummary;
     BufferArena<uint8_t> EdgeSharpness; // One for a sharp edge
@@ -282,19 +274,19 @@ struct MeshStore {
         uint32_t Classification{uint32_t(CornerClassMode::UniformVertex)};
         bool MorphShadingAuthored{};
         Range ExtrasFaces{}, ExtrasEdges{}; // Bone and joint indices for extras records only
-        ElementSetRef MeshletData{}, PrimitiveData{}, NodeData{}, GroupData{}, MemberData{};
+        ElementSetRef MeshletData{}, PrimitiveData{}, GroupData{};
         // Cluster and group payload offsets are relative to these per-record ranges.
         PayloadRange MeshletTriangles{}, MeshletVertices{}, MeshletLocalTriangles{}, GroupClusters{};
         // Meshlet handles from the last build, relative to the render owner.
         Range Meshlets{};
         Range PrimitiveRoutes{}; // Three render primitive handles per source material, indexed by topology.
+        Range LodNodes{};
         uint64_t MeshletRevision{};
         uint32_t Level0Count{};
         uint32_t RenderTopologies{}; // Published triangle, line and point bits, zero before first build
         // Owner ranges and occupied-block counts for triangles, loose edges, and isolated vertices.
         std::array<Range, 3> ElementMeshlets{};
         std::array<uint32_t, 3> ElementMeshletBlockCounts{};
-        uint32_t LodDepth{};
         bool Alive{false};
     };
 
@@ -457,11 +449,15 @@ struct MeshStore {
     void Release(uint32_t id);
     void Release(std::span<const uint32_t> ids);
     void ReleaseRender(std::span<Record *const>);
-    void ReleaseMeshletStorage(Record &owner, std::span<const uint32_t> handles);
+    using PayloadRuns = std::array<std::vector<Range>, RenderPayloads.size()>;
+    // Erase the meshlets and release their payload runs as ReleasePayloadRuns does.
+    PayloadRuns ReleaseMeshletStorage(Record &owner, std::span<const uint32_t> handles);
     // Appends payload values and returns their record-relative offset.
     uint32_t AppendPayload(Record &, RenderPayload, uint32_t count);
-    // Trim trailing gaps and retain internal gaps until rebuild.
-    void ReleasePayloadRuns(Record &, RenderPayload, std::vector<Range> runs);
+    // Place consecutive runs of `counts` values in the freed runs, then past the used values, and return their record-relative offsets.
+    std::vector<uint32_t> PlacePayload(Record &, RenderPayload, std::vector<Range> &freed, std::span<const uint32_t> counts);
+    // Trim the run that ends the used values and return the others in ascending order for PlacePayload.
+    std::vector<Range> ReleasePayloadRuns(Record &, RenderPayload, std::vector<Range> runs);
     // Report the first ownership, attribute bounds or live reference violation in `why`.
     bool Audit(std::string &why) const;
     // Hash in table order to give clones the same hash as their sources.
@@ -486,19 +482,11 @@ struct MeshStore {
 
     uint32_t MeshletCount(const Record &r) const { return Buffers.Render.Meshlets.Count(r.MeshletData); }
     uint32_t PrimitiveCount(const Record &r) const { return Buffers.Render.Primitives.Count(r.PrimitiveData); }
-    uint32_t LodNodeCount(const Record &r) const { return Buffers.Render.LodNodes.Count(r.NodeData); }
     uint32_t ClusterGroupCount(const Record &r) const { return Buffers.Render.ClusterGroups.Count(r.GroupData); }
     // Visit primitives in ascending handle order.
     void ForEachPrimitive(const Record &r, auto &&fn) const {
         const auto &primitives = Buffers.Render.Primitives;
         primitives.ForEach(r.PrimitiveData, [&](ElementHandle handle, ElementAddress address) { fn(handle, primitives.Get({address.Value(), 1u})[0]); });
-    }
-    // Visit meshlets in leaf member order.
-    void ForEachLodMember(const Record &r, const LodNode &node, auto &&fn) const {
-        if (node.Members == InvalidOffset) return;
-        const auto &members = Buffers.Render.LodMembers;
-        const auto entries = members.Entries(r.MemberData);
-        for (uint32_t i = 0u; i < node.MeshletCount; ++i) fn(members.Get({Resolve<RenderBlockSize>(entries, ElementHandle{node.Members + i}).Value(), 1u})[0]);
     }
     bool HasDirtyPositions(const Record &) const;
     bool HasDirtyGroups(const Record &) const;
@@ -654,6 +642,7 @@ struct MeshStore {
 private:
     void PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t corners, uint32_t triangles, uint32_t words, uint32_t materials, bool colors);
     void RecordSelectionUpdate(state::Registry &, mtl::ComputeChain &, std::span<const SelectionUpdate>);
+    void UpdateSelectionTrees(uint32_t id, const std::array<std::vector<uint32_t>, 3> &changed);
     MeshArenas Buffers;
     MeshSlots SlotTable;
     std::vector<Record> Records{};
@@ -775,9 +764,7 @@ auto &RenderSetOf(auto &record, RenderSet set) {
     switch (set) {
         case RenderSet::Meshlets: return record.MeshletData;
         case RenderSet::Primitives: return record.PrimitiveData;
-        case RenderSet::Nodes: return record.NodeData;
         case RenderSet::Groups: return record.GroupData;
-        case RenderSet::Members: return record.MemberData;
     }
     std::unreachable();
 }

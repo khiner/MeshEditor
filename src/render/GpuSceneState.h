@@ -16,7 +16,6 @@ struct MeshDisplacement {
 };
 
 struct PosedLayout {
-    std::vector<uint32_t> VertexBounds; // Indexed by local instance for vertex overlays.
     std::vector<state::Entity> Armatures;
 };
 
@@ -42,12 +41,12 @@ struct MeshVertexOverlays {
 };
 
 // Static runs use one entry and no tile words.
-// Posed words contain bounds keys, derive blocks, then finest-node members and meshlet counts.
+// Posed words contain finest-node members and meshlet counts, then instance slots grouped by pose.
+// Each posed range holds the runs of all the mesh's poses.
 struct BoundsRun {
-    Range Entries, DeriveEntries, Tiles;
-    std::array<uint32_t, 4> BoundsKeys{}; // By vertex bounds level.
-    uint32_t FaceBlocks{}, VertexBlocks{}, MeshletJobs{};
-    bool Posed() const { return Tiles.Count != 0u; }
+    Range Entries, DeriveEntries, Tiles, Positions, Normals, Bounds;
+    uint32_t MeshletJobs{};
+    bool Posed() const { return Positions.Count != 0u; }
 };
 
 struct TalliedRecord {

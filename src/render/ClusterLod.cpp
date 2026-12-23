@@ -15,7 +15,6 @@ constexpr float SimplifyThreshold{0.85f};
 constexpr float ClusterConeWeight{0.5f};
 constexpr float ClusterSplitFactor{2.f};
 constexpr float ShadingAttributeScale{16.f};
-constexpr float SpanNodeSlack{1.f + 1e-5f};
 constexpr uint32_t ParallelPositionRemapVertices{256u * 1024u};
 
 uint32_t PositionHash(const std::array<float, 3> &position) {
@@ -86,22 +85,6 @@ Bounds MergeBounds(std::span<const Bounds> bounds) {
     const auto merged = meshopt_computeSphereBounds(&bounds.front().Center.x, bounds.size(), sizeof(Bounds), &bounds.front().Radius, sizeof(Bounds));
     Bounds result{.Center = std::bit_cast<vec3>(merged.center), .Radius = merged.radius};
     for (const auto &member : bounds) result.Error = std::max(result.Error, member.Error);
-    return result;
-}
-
-Bounds MergeSpanBounds(std::span<const Bounds> members) {
-    const auto merged = meshopt_computeSphereBounds(&members.front().Center.x, members.size(), sizeof(Bounds), &members.front().Radius, sizeof(Bounds));
-    Bounds result{.Center = std::bit_cast<vec3>(merged.center)};
-    for (const auto &member : members) {
-        const float dx = member.Center[0] - result.Center[0];
-        const float dy = member.Center[1] - result.Center[1];
-        const float dz = member.Center[2] - result.Center[2];
-        result.Radius = std::max(result.Radius, std::sqrt(dx * dx + dy * dy + dz * dz) + member.Radius);
-        result.Error = std::max(result.Error, member.Error);
-    }
-    // Rounding slack keeps a node from pruning a record that exceeds the projected-error budget.
-    result.Radius *= SpanNodeSlack;
-    result.Error *= SpanNodeSlack;
     return result;
 }
 
@@ -802,102 +785,6 @@ uint32_t BuildLevels(ClusterLodBuild &build, PrimitiveWeld &weld, std::vector<Wo
     clusters.clear();
     return depth;
 }
-
-void CollectSpanRecords(
-    const ClusterLodBuild &build, const ClusterLodMesh &mesh, uint32_t primitive, std::vector<Bounds> &records
-) {
-    records.clear();
-    const auto &source = mesh.Primitives[primitive];
-    const auto &range = build.PrimitiveRanges[primitive];
-    const auto push = [&](const vec3 &center, float radius, const ClusterLodGroup &group) {
-        records.push_back({.Center = center, .Radius = radius, .Error = group.Error});
-        records.push_back({.Center = group.Center, .Radius = group.Radius, .Error = group.Error});
-    };
-    for (uint32_t k = 0; k < source.ClusterCount; ++k) {
-        const auto &cluster = mesh.Clusters[source.FirstCluster + k];
-        push(cluster.Center, cluster.Radius, build.Groups[build.Level0Groups[source.FirstCluster + k]]);
-    }
-    for (uint32_t c = 0; c < range.ClusterCount; ++c) {
-        const auto &cluster = build.Clusters[range.FirstCluster + c];
-        push(cluster.Center, cluster.Radius, build.Groups[cluster.GroupIndex]);
-    }
-}
-
-void BuildSpanTree(
-    ClusterLodBuild &build, const ClusterLodMesh &mesh, uint32_t primitive, uint32_t first_record,
-    std::vector<Bounds> &records, std::vector<uint32_t> &row, std::vector<uint32_t> &next
-) {
-    auto &range = build.PrimitiveRanges[primitive];
-    const uint32_t level0_count = mesh.Primitives[primitive].ClusterCount;
-    const uint32_t count = level0_count + range.ClusterCount;
-    if (count == 0) {
-        range.RootNode = ClusterLodInvalid;
-        range.FinestNode = ClusterLodInvalid;
-        return;
-    }
-    range.FinestNode = uint32_t(build.Nodes.size());
-    build.Nodes.push_back(LodNode{
-        .Error = std::numeric_limits<float>::infinity(),
-        .FirstMeshlet = first_record,
-        .MeshletCount = level0_count,
-    });
-
-    CollectSpanRecords(build, mesh, primitive, records);
-    row.clear();
-    for (uint32_t i = 0; i < count; i += ClusterLodSpanLeafRecords) {
-        const uint32_t span = std::min(ClusterLodSpanLeafRecords, count - i);
-        const auto bounds = MergeSpanBounds(std::span{records}.subspan(size_t{i} * 2u, size_t{span} * 2u));
-        row.push_back(uint32_t(build.Nodes.size()));
-        build.Nodes.push_back(LodNode{
-            .Center = bounds.Center,
-            .Radius = bounds.Radius,
-            .Error = bounds.Error,
-            .FirstMeshlet = first_record + i,
-            .MeshletCount = span,
-        });
-    }
-
-    uint32_t depth = 0;
-    std::vector<Bounds> children;
-    while (row.size() > 1) {
-        next.clear();
-        for (size_t i = 0; i < row.size(); i += ClusterLodSpanNodeWidth) {
-            const uint32_t span = uint32_t(std::min(size_t{ClusterLodSpanNodeWidth}, row.size() - i));
-            children.clear();
-            for (uint32_t c = 0; c < span; ++c) {
-                const auto &child = build.Nodes[row[i + c]];
-                children.push_back({.Center = child.Center, .Radius = child.Radius, .Error = child.Error});
-            }
-            const auto bounds = MergeSpanBounds(children);
-            const auto &first = build.Nodes[row[i]];
-            const auto &last = build.Nodes[row[i + span - 1]];
-            next.push_back(uint32_t(build.Nodes.size()));
-            build.Nodes.push_back(LodNode{
-                .Center = bounds.Center,
-                .Radius = bounds.Radius,
-                .Error = bounds.Error,
-                .FirstMeshlet = first.FirstMeshlet,
-                .MeshletCount = last.FirstMeshlet + last.MeshletCount - first.FirstMeshlet,
-                .ChildOffset = row[i],
-                .ChildCount = span,
-            });
-        }
-        row.swap(next);
-        ++depth;
-    }
-    range.RootNode = row.front();
-    build.NodeDepth = std::max(build.NodeDepth, depth);
-}
-
-void BuildSpanTrees(ClusterLodBuild &build, const ClusterLodMesh &mesh) {
-    std::vector<Bounds> records;
-    std::vector<uint32_t> row, next;
-    uint32_t first_record = 0;
-    for (uint32_t p = 0; p < mesh.Primitives.size(); ++p) {
-        BuildSpanTree(build, mesh, p, first_record, records, row, next);
-        first_record += mesh.Primitives[p].ClusterCount + build.PrimitiveRanges[p].ClusterCount;
-    }
-}
 } // namespace
 
 // Disable cone culling on mixed normals using the cutoff sentinel.
@@ -980,7 +867,6 @@ ClusterLodBuild BuildClusterLod(const ClusterLodMesh &mesh, bool serial) {
         build.LevelCount = std::max(build.LevelCount, depth);
     }
 
-    BuildSpanTrees(build, mesh);
     return build;
 }
 

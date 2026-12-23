@@ -5,7 +5,7 @@
 #include "metal/Dispatch.h"
 #include "render/ClusterLodRepair.h"
 #include "render/ElementWorkOps.h"
-#include "render/LodNodeEdit.h"
+#include "render/LodNodeRefit.h"
 #include "state/Registry.h"
 
 void RefitCanonicalMeshletBounds(state::Registry &r, mtl::ComputeChain &chain, std::span<const MeshletBoundsRefitJob> jobs) {
@@ -16,20 +16,26 @@ void RefitCanonicalMeshletBounds(state::Registry &r, mtl::ComputeChain &chain, s
     refits.reserve(jobs.size());
     std::vector<Range> dense;
     std::vector<uint32_t> tiles, addresses;
+    std::vector<LodNodeChange> changes;
     for (const auto &job : jobs) {
         Range range{};
+        std::vector<uint32_t> meshlets;
         if (!job.Storage) {
             // Canonical point meshlets are built as one dense run with no triangle LOD.
             range = render.Meshlets.Dense(job.Owner->MeshletData);
             if (!range.Count) continue;
             dense.push_back(range);
+            meshlets.assign_range(std::views::iota(0u, range.Count));
         } else {
             if (ElementWorkEmpty(*job.Storage, job.Meshlets)) continue;
             CheckElementWork(*job.Storage, job.Meshlets);
-            const auto first = addresses.size();
-            ForEachWorkElement(*job.Storage, job.Meshlets, [&](uint32_t address) { addresses.push_back(address); });
-            range.Count = uint32_t(addresses.size() - first);
+            ForEachWorkElement(*job.Storage, job.Meshlets, [&](uint32_t address) {
+                addresses.push_back(address);
+                meshlets.push_back(render.Meshlets.Handle(ElementAddress::Stored(address)).Value);
+            });
+            range.Count = uint32_t(meshlets.size());
         }
+        changes.push_back({job.Owner->StoreId, std::move(meshlets)});
         refits.push_back({
             .MeshletAddresses = job.Meshlets,
             .Count = range.Count,
@@ -51,6 +57,7 @@ void RefitCanonicalMeshletBounds(state::Registry &r, mtl::ComputeChain &chain, s
     render.Meshlets.Buffer.CaptureWriteRanges(dense, sizeof(MeshletRecord));
     render.Meshlets.Buffer.CaptureWriteElements(addresses, sizeof(MeshletRecord));
     mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::MeshletBoundsRefit], std::span{refits}, tiles, MeshletBoundsTile);
+    RefitLodNodes(r, chain, changes);
 }
 
 void StageDirtyPositionMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::span<const state::Entity> entities) {
@@ -58,13 +65,11 @@ void StageDirtyPositionMeshlets(state::Registry &r, mtl::ComputeChain &chain, st
     auto &meshes = r.Resources.get<MeshStore>();
     auto &render = meshes.Render();
     std::vector<ClusterGroupSeeds> seeds;
-    std::vector<std::vector<uint32_t>> moved;
     for (const auto entity : entities) {
         const auto &owner = EditRecordOf(r, entity);
         if (!meshes.HasDirtyPositions(owner)) continue;
         const bool coarse = meshes.ClusterGroupCount(owner) != 0u;
         auto &groups = seeds.emplace_back(ClusterGroupSeeds{.Entity = entity}).Groups;
-        auto &owner_moved = moved.emplace_back();
         const auto entries = render.Meshlets.Entries(owner.MeshletData);
         for (const auto block : entries) {
             if (block == InvalidOffset) continue;
@@ -75,22 +80,10 @@ void StageDirtyPositionMeshlets(state::Registry &r, mtl::ComputeChain &chain, st
             if (!coarse) continue;
             for (auto bits = dirty; bits; bits &= bits - 1u) {
                 const auto slot = uint32_t(std::countr_zero(bits));
-                owner_moved.push_back(members.Local * RenderBlockSize + slot);
                 if (const auto group = render.Meshlets.Get({block * RenderBlockSize + slot, 1u})[0].GroupIndex; group != InvalidOffset) groups.push_back(group);
             }
         }
-        if (!coarse) {
-            seeds.pop_back();
-            moved.pop_back();
-        }
+        if (!coarse) seeds.pop_back();
     }
-    auto touched = InvalidateClusterGroups(r, seeds);
-    std::vector<LodNodeRefit> refits;
-    for (uint32_t i = 0u; i < seeds.size(); ++i) {
-        // Refit leaves for moved clusters and all stale group members.
-        touched[i].insert(touched[i].end(), moved[i].begin(), moved[i].end());
-        SortUnique(touched[i]);
-        refits.push_back(EditLodNodes(r, EditRecordOf(r, seeds[i].Entity), {}, {}, touched[i]));
-    }
-    RecordLodNodeRefits(r, chain, refits);
+    RefitLodNodes(r, chain, InvalidateClusterGroups(r, seeds));
 }

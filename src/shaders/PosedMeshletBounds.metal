@@ -14,14 +14,12 @@ kernel void PosedMeshletBoundsKernel(
     device const PosedMeshletBoundsJob *jobs = BindlessBuffer(PosedMeshletBoundsJob,bindless,pc.JobsSlot);
     const auto job = jobs[PartitionPoint(pc.JobCount, [&](uint k) { return jobs[k].FirstGroup <= group_id; }) - 1u];
     const uint instance_id = job.Instance;
-    const uint member = Resolve<RenderBlockSize>(SetTable(bindless,pc.Members,job.MemberSet),job.Members+group_id-job.FirstGroup);
-    const uint meshlet_address = Resolve<RenderBlockSize>(SetTable(bindless,pc.Meshlets,job.MeshletSet),BindlessBuffer(uint,bindless,pc.MemberSlot)[member]);
+    const uint meshlet_address = LiveAddress(bindless, pc.Meshlets, job.MeshletSet, job.First + group_id - job.FirstGroup);
     if (meshlet_address == InvalidOffset) return;
     const InstanceRecord instance = scene.InstanceRecords(view.InstanceRecordSlot)[instance_id];
     const MeshRecord mesh = scene.MeshRecords(view.MeshRecordSlot)[instance.Mesh];
-    const uint destination = PoseAttributeIndex(bindless,pc.PosedMeshletBoundsNodesSlot,instance.MeshletBoundsNamespace,meshlet_address);
-    if (destination == InvalidOffset) return;
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord,bindless,pc.MeshletSlot)[meshlet_address];
+    if (meshlet.RefinedGroup != InvalidOffset) return;
     const DrawData draw = ComposeDraw(mesh, instance, instance_id);
     float3 lo = AabbEmptyMin;
     float3 hi = AabbEmptyMax;
@@ -45,7 +43,7 @@ kernel void PosedMeshletBoundsKernel(
     lo = simd_min(lo);
     hi = simd_max(hi);
     if (tid == 0u) {
-        BindlessBufferMutable(AABB, bindless, pc.PosedMeshletBoundsSlot)[destination] = {
+        BindlessBufferMutable(AABB, bindless, view.PosedBoundsSlot)[PosedIndex<RenderBlockSize>(scene.Indices(view.MeshletPlacesSlot), instance.FirstBoundsBlock, meshlet_address)] = {
             packed_float3(lo), packed_float3(hi)
         };
     }

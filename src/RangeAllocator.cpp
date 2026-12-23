@@ -128,14 +128,19 @@ RangeAllocator::TrackedRecords TrackRecords(RangeAllocator &allocator, store::Hi
     return records;
 }
 
+uint32_t RangeAllocator::TailStart() const {
+    const auto last = Predecessor(S.End);
+    return last != Null && Nodes[last].First + Nodes[last].Count == S.End ? Nodes[last].First : S.End;
+}
 Range RangeAllocator::Allocate(uint32_t count) {
     if (count == 0) return {};
     Transaction transaction{*this};
     auto n = S.Root;
     if (n == Null || Nodes[n].Count < count) {
-        if (count > Null - S.End) throw std::length_error("Arena index space exhausted.");
-        const auto first = S.End;
-        WriteState().End += count;
+        const auto first = TailStart();
+        if (count > Null - first) throw std::length_error("Arena index space exhausted.");
+        if (first < S.End) Remove(first);
+        WriteState().End = first + count;
         transaction.Commit();
         return {first, count};
     }
@@ -178,10 +183,10 @@ bool RangeAllocator::Reserve(Range range) {
     if (range.Count > Null - range.Offset) return false;
     const auto end = range.Offset + range.Count;
     Transaction transaction{*this};
-    if (range.Offset >= S.End) {
-        const auto previous = S.End;
+    if (const auto tail = TailStart(); end > S.End && range.Offset >= tail) {
+        if (tail < S.End) Remove(tail);
         WriteState().End = end;
-        if (range.Offset > previous) Free({previous, range.Offset - previous});
+        if (range.Offset > tail) Insert(tail, range.Offset - tail);
         transaction.Commit();
         return true;
     }

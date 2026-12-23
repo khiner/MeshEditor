@@ -35,7 +35,16 @@ std::array<std::span<const MeshElementBlock>, 3> SelectionMembers(const MeshAren
 std::array<std::span<const SelectionAggregate>, 3> SelectionLeaves(const MeshArenas &a) {
     return {a.VertexAggregates.Buffer.GetSpan<SelectionAggregate>(), a.EdgeAggregates.Buffer.GetSpan<SelectionAggregate>(), a.FaceAggregates.Buffer.GetSpan<SelectionAggregate>()};
 }
+std::span<const uint32_t> SelectionTable(const MeshStore &meshes, uint32_t id, uint32_t d) {
+    return WithDomain(meshes.Arenas(), SelectionDomains[d], [&](const auto &arena) { return arena.Entries(DomainSet(meshes.Get(id), SelectionDomains[d])); });
+}
 } // namespace
+
+void MeshStore::UpdateSelectionTrees(uint32_t id, const std::array<std::vector<uint32_t>, 3> &changed) {
+    const auto members = SelectionMembers(Buffers);
+    const auto leaves = SelectionLeaves(Buffers);
+    for (uint32_t d = 0u; d < 3u; ++d) Buffers.SelectionTrees.Update(3u * id + d, SelectionTable(*this, id, d), changed[d], members[d], leaves[d]);
+}
 
 void MeshStore::UpdateSelection(state::Registry &r, mtl::ComputeChain &chain, std::span<const SelectionUpdate> updates) {
     if (updates.empty()) return;
@@ -137,14 +146,12 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
     }
     const profile::CpuScope update_scope{"SelectionUpdateBlocks"};
     chain.Indirect(pipelines[MeshPass::UpdateSelectionBlocks], pc, *work, uint64_t(list_range.Offset) * sizeof(uint32_t));
-    // Include removed blocks to update their former trees.
-    auto listed = updates | std::views::transform(&SelectionUpdate::Blocks) | std::ranges::to<std::vector>();
-    chain.AfterSubmit([this, work, list_range, staged_range, meshes = std::move(meshes), ids = std::move(ids), listed = std::move(listed)] {
+    chain.AfterSubmit([this, work, list_range, staged_range, meshes = std::move(meshes), ids = std::move(ids)] {
         const profile::CpuScope scope{"SelectionIndexUpdate"};
         const auto list = work->GetSpan<uint32_t>(list_range);
         profile::RecordCounter("SelectionUpdatedBlocks", list[0]);
         const auto members = SelectionMembers(Buffers);
-        auto blocks = listed;
+        std::vector<std::array<std::vector<uint32_t>, 3>> blocks(meshes.size());
         std::array<std::vector<std::pair<uint32_t, uint32_t>>, 3> derived;
         for (uint32_t i = 0u; i < list[0]; ++i) {
             const auto entry = list[3u + 2u * i], d = entry >> 30u, block = entry & ((1u << 30u) - 1u);
@@ -164,13 +171,7 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
                 });
             }
         }
-        const auto leaves = SelectionLeaves(Buffers);
-        for (uint32_t i = 0u; i < meshes.size(); ++i) {
-            for (uint32_t d = 0u; d < 3u; ++d) {
-                SortUnique(blocks[i][d]);
-                Buffers.SelectionTree.Update(3u * ids[i] + d, blocks[i][d], meshes[i].Owners[d], members[d], leaves[d]);
-            }
-        }
+        for (uint32_t i = 0u; i < meshes.size(); ++i) UpdateSelectionTrees(ids[i], blocks[i]);
     });
 }
 
@@ -229,23 +230,16 @@ void MeshStore::ReconcileSelection(state::Registry &r, mtl::ComputeChain &chain,
     for (const auto &change : changes) {
         const auto id = change.StoreId;
         if (id >= Records.size() || !Records[id].Alive || !Records[id].SelectionSummary.Count) {
-            ReleaseMeshes(Buffers.SelectionTree, std::span{&id, 1u});
+            Buffers.SelectionTrees.Release(std::span{&id, 1u});
             continue;
         }
         auto &update = updates.emplace_back(SelectionUpdate{.StoreId = id});
         std::ranges::copy(std::span{change.Blocks}.first(3u), update.Blocks.begin());
-        // Update both block lists when restored membership differs from tree membership.
-        if (change.Bits & EntryChanged) {
-            for (uint32_t d = 0u; d < 3u; ++d) {
-                std::vector<uint32_t> held;
-                Buffers.SelectionTree.ForEachBlock(3u * id + d, [&](uint32_t block) { held.push_back(block); });
-                std::ranges::sort(held);
-                auto current = GetBlockList(id, SelectionDomains[d]).Blocks | std::ranges::to<std::vector>();
-                std::ranges::sort(current);
-                if (held == current) continue;
-                update.Blocks[d].append_range(held);
-                update.Blocks[d].append_range(current);
-                SortUnique(update.Blocks[d]);
+        // Update restored blocks absent from the tree.
+        for (uint32_t d = 0u; d < 3u; ++d) {
+            const auto held = Buffers.SelectionTrees.Read(3u * id + d).Blocks, table = SelectionTable(*this, id, d);
+            for (uint32_t i = 0u; i < table.size(); ++i) {
+                if (table[i] != InvalidOffset && (i >= held.size() || held[i] != table[i])) update.Blocks[d].push_back(table[i]);
             }
         }
         // Propagate position changes to incident face bounds and sharpness or connectivity changes to neighboring flags.
@@ -259,15 +253,8 @@ void MeshStore::ReconcileSelection(state::Registry &r, mtl::ComputeChain &chain,
 }
 
 void MeshStore::RebuildSelectionIndex(std::span<const uint32_t> ids) {
-    const auto members = SelectionMembers(Buffers);
-    const auto leaves = SelectionLeaves(Buffers);
-    for (const auto id : ids) {
-        for (uint32_t d = 0u; d < 3u; ++d) {
-            const auto owner = DomainSet(Records.at(id), SelectionDomains[d]).Index;
-            Buffers.SelectionTree.Release(std::array{3u * id + d});
-            Buffers.SelectionTree.Update(3u * id + d, GetBlockList(id, SelectionDomains[d]).Blocks, owner, members[d], leaves[d]);
-        }
-    }
+    Buffers.SelectionTrees.Release(ids);
+    for (const auto id : ids) UpdateSelectionTrees(id, {});
 }
 
 Range MeshStore::GatherSelectedElements(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, Element element, BufferArena<uint32_t> &output) const {

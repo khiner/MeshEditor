@@ -97,7 +97,7 @@ struct RayGeometryCache {
         uint64_t VertexBuffer{};
         uint32_t VertexBase{}, VertexCount{};
         MTL::IndexType IndexType{MTL::IndexTypeUInt32};
-        std::tuple<uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t> Revision{};
+        std::tuple<uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t> Revision{};
         uint64_t PositionRevision{};
         // Increment the version on build or refit and the history version only on temporal invalidation.
         uint64_t Version{}, HistoryVersion{};
@@ -180,7 +180,7 @@ void RayTracingScene::BindPreviousPositions(mtl::Command &cmd) const { cmd.SetBu
 void RayTracingScene::CapturePositions(mtl::PassChain &chain, const GpuBuffers &buffers) {
     auto &out = *Data;
     if (!out.CapturePose) return;
-    const auto &source = buffers.PosedPositions.Values.Buffer;
+    const auto &source = buffers.PosedPositions.Buffer;
     // One address per source block precedes tightly packed 256-position blocks.
     const size_t map_bytes = (size_t(out.PositionBlocks.back()) + 1u) * sizeof(uint32_t);
     const size_t payload = (map_bytes + sizeof(vec3) - 1u) / sizeof(vec3) * sizeof(vec3);
@@ -369,7 +369,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         if (instance.Mesh == InvalidOffset || (states[slot] & InstanceStateHidden)) continue;
         const auto *record = meshes.TryGet(instance.Mesh);
         if (!record || !Traceable(meshes, *record)) continue;
-        const auto root = instance.PositionNamespace;
+        const auto root = instance.FirstPositionBlock;
         uint32_t geometry_root = root;
         if (root != InvalidOffset) {
             auto [entry, inserted] = position_roots.try_emplace({instance.Mesh, root}, root);
@@ -383,9 +383,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                 const auto display = meshes.Render().MeshRecords.Get({instance.Mesh, 1u})[0].Display.Flags;
                 if (!(display & uint32_t(MeshletInstanceFlag::Displaced)) && (!inputs.Skin.empty() || !inputs.Morph.empty())) geometry_root = pose_equivalents.try_emplace(inputs, root).first->second;
                 entry->second = geometry_root;
-                const auto positions = buffers.PosedPositions.View(root);
-                for (const auto block : meshes.GetBlockList(instance.Mesh, MeshStore::ElementDomain::Vertex).Blocks)
-                    position_blocks.push_back(positions.Index(block * 256u) / 256u);
+                position_blocks.append_range(std::views::iota(root, root + uint32_t(meshes.GetBlockList(instance.Mesh, MeshStore::ElementDomain::Vertex).Blocks.size())));
             }
         }
         const auto points = record->PointData.Count ? meshes.Arenas().Vertices.Count(record->Vertices) : 0u;
@@ -393,13 +391,13 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         auto &cached = cache.Entries[key];
         auto &used = out.Versions[key];
         if (used.Visit != out.Visit) {
-            const auto positions = buffers.PosedPositions.View(geometry_root);
-            const auto &vertices = positions.empty() ? meshes.Arenas().Vertices.Buffer : buffers.PosedPositions.Values.Buffer;
+            const bool posed = geometry_root != InvalidOffset;
+            const auto &vertices = posed ? buffers.PosedPositions.Buffer : meshes.Arenas().Vertices.Buffer;
             const auto vertex_buffer = (*vertices)->gpuAddress();
-            const auto revision = std::tuple{record->MeshletRevision, meshes.GetDerived(instance.Mesh).NormalRevision, record->Vertices.Index, record->TriangleData.Index, record->TriangleCount, meshes.Arenas().Vertices.Set(record->Vertices).Revision, positions.empty() ? 0u : buffers.PosedPositions.MappingRevision()};
+            const auto revision = std::tuple{record->MeshletRevision, meshes.GetDerived(instance.Mesh).NormalRevision, record->Vertices.Index, record->TriangleData.Index, record->TriangleCount, meshes.Arenas().Vertices.Set(record->Vertices).Revision};
             const bool same_geometry = cached.Acceleration.Handle && cached.Revision == revision;
-            has_pose |= !positions.empty();
-            history_invalid |= !positions.empty() && !out.PoseSnapshotValid;
+            has_pose |= posed;
+            history_invalid |= posed && !out.PoseSnapshotValid;
             bool same_indices = true;
             if (!same_geometry && points) {
                 same_indices = cached.VertexCount == points && !cached.Triangles;
@@ -411,6 +409,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
             } else if (!same_geometry) {
                 const TriangleVertexView triangles{meshes.GetTriangleCorners(instance.Mesh), meshes.Arenas().FaceCorners.Buffer.GetSpan<uint32_t>()};
                 const auto count = record->TriangleCount;
+                const auto places = buffers.VertexPlaces.GetSpan<uint32_t>();
                 words.clear();
                 words.reserve(std::bit_ceil(4ull * count));
                 words.resize(count);
@@ -419,7 +418,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                     words[next++] = h.Value;
                     for (const auto vertex : triangles.TriangleAtHandle(h.Value)) {
                         const auto address = meshes.Arenas().Vertices.Address(record->Vertices, ElementHandle{vertex}).Value();
-                        words.push_back(positions.empty() ? address : positions.Index(address));
+                        words.push_back(posed ? PosedIndex(places, geometry_root, address) : address);
                     }
                 });
                 const auto indices = std::span{words}.subspan(count);
@@ -451,7 +450,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
             const auto update = instance.Mesh < cache.PositionUpdates.size() ? cache.PositionUpdates[instance.Mesh] : 0u;
             // The pose prepass rewrites the same positions for each shutter sample.
             // Its last contents must also be refitted when returning to the live frame.
-            const bool sampled = pose && !positions.empty();
+            const bool sampled = pose && posed;
             if (!same_geometry || sampled || cached.PositionRevision != update) {
                 const bool refit = same_indices && cached.Acceleration.Handle;
                 pending.push_back({&cached, point_count, refit});
@@ -627,7 +626,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         const auto slot = mappings[i].InstanceSlot;
         const auto id = identity(buffers.Instances.Owners[slot]);
         identity_changed |= motion[slot].Identity != id;
-        const bool deformed = previous && instances[slot].PositionNamespace != InvalidOffset;
+        const bool deformed = previous && instances[slot].FirstPositionBlock != InvalidOffset;
         motion[slot] = previous ? motion_of(slot, id, previous[i], deformed) : RayMotionTransform{.Valid = RayMotionRigid, .Identity = id};
         out.DeformationHistory |= deformed;
     }

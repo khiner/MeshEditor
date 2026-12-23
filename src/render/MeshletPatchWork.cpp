@@ -2,10 +2,11 @@
 #include "Profile.h"
 
 #include "render/ElementWorkOps.h"
-#include "render/GpuBufferOps.h"
 #include "render/MeshletBuildGpu.h"
 #include "render/MeshletOwners.h"
 #include "state/Registry.h"
+
+#include <map>
 
 namespace {
 bool Contains(const BufferArena<uint32_t> &storage, ElementWork work, uint32_t element) {
@@ -50,7 +51,8 @@ MeshletPatch PlanMeshletPatch(state::Registry &r, MeshStore::Record &owner, cons
     for (const auto cluster : input.Clusters) {
         const auto &record = record_of(cluster);
         const bool grouped = record.GroupIndex != InvalidOffset;
-        partitions[{!grouped, grouped ? record.GroupIndex : record.Primitive}] = {.Group = record.GroupIndex, .Primitive = record.Primitive};
+        // Clusters ascend, so a partition's first one is its lowest.
+        partitions.try_emplace({!grouped, grouped ? record.GroupIndex : record.Primitive}, MeshletPatchPartition{.Group = record.GroupIndex, .Primitive = record.Primitive, .Near = cluster});
     }
     const auto place = [&](uint32_t triangle, uint32_t cluster) {
         if (cluster == InvalidOffset) {
@@ -60,21 +62,14 @@ MeshletPatch PlanMeshletPatch(state::Registry &r, MeshStore::Record &owner, cons
             const auto face = a.HalfedgeFaces.Get({meshes.HandleAddress(owner.StoreId, MeshStore::ElementDomain::Halfedge, ElementHandle{corner}).Value(), 1u})[0];
             const auto material = a.FacePrimitives.View(owner.FacePrimitives).GetOr(face);
             const auto primitive = EnsureMeshletPrimitive(r, owner, material, 0u);
-            const auto node_of = [&](uint32_t node) -> const LodNode & { return render.LodNodes.Get({render.LodNodes.Address(owner.NodeData, ElementHandle{node}).Value(), 1u})[0]; };
-            auto leaf = render.Primitives.Get({render.Primitives.Address(owner.PrimitiveData, ElementHandle{primitive}).Value(), 1u})[0].LodRootNode;
-            while (node_of(leaf).ChildCount) leaf = node_of(leaf).ChildOffset;
             auto &partition = partitions[{true, primitive}];
             partition.Primitive = primitive;
-            partition.Leaf = std::min(partition.Leaf, leaf);
             partition.Elements.push_back(triangle);
             return;
         }
         const auto &record = record_of(cluster);
         const bool grouped = record.GroupIndex != InvalidOffset;
-        auto &partition = partitions.at({!grouped, grouped ? record.GroupIndex : record.Primitive});
-        const auto leaf = render.MeshletLodLeaves.Get({Resolve<RenderBlockSize>(meshlet_entries, ElementHandle{cluster}).Value(), 1u})[0];
-        partition.Leaf = std::min(partition.Leaf, leaf);
-        partition.Elements.push_back(triangle);
+        partitions.at({!grouped, grouped ? record.GroupIndex : record.Primitive}).Elements.push_back(triangle);
     };
     for (const auto cluster : input.Clusters) {
         const auto &record = record_of(cluster);
@@ -92,38 +87,56 @@ MeshletPatch PlanMeshletPatch(state::Registry &r, MeshStore::Record &owner, cons
     return patch;
 }
 
-std::vector<uint32_t> AdoptMeshletFragments(state::Registry &r, MeshStore::Record &owner, uint32_t topology, std::span<MeshStore::Record> fragments, std::span<const MeshletPatchAdoptJob> jobs, std::span<const uint32_t> blocks, std::vector<MeshletOwnersJob> &owner_jobs) {
+std::vector<Range> AdoptMeshletFragments(state::Registry &r, MeshStore::Record &owner, uint32_t topology, std::span<MeshStore::Record> fragments, std::span<const MeshletPatchPartition> partitions, std::span<const uint32_t> blocks, std::vector<MeshletOwnersJob> &owner_jobs) {
     const profile::CpuScope scope{"MeshletAdoptFragments"};
-    auto &meshes = r.Resources.get<MeshStore>();
-    auto &render = meshes.Render();
-    std::vector<uint32_t> added;
-    std::vector<Range> ranges;
-    std::map<uint32_t, uint32_t> element_counts;
-    const auto primitive_of = [&](uint32_t primitive) -> PrimitiveRecord & { return render.Primitives.GetMutable({render.Primitives.Address(owner.PrimitiveData, ElementHandle{primitive}).Value(), 1u})[0]; };
+    auto &render = r.Resources.get<MeshStore>().Render();
+    std::vector<Range> added;
+    uint32_t count = 0u;
     for (uint32_t p = 0u; p < fragments.size(); ++p) {
-        const auto &job = jobs[p];
-        for (uint32_t i = 0u; i < job.Count; ++i) added.push_back(job.First + i);
-        ranges.push_back(fragments[p].Meshlets);
-        if (topology != 0u) element_counts[job.Primitive] += job.ElementCount;
+        added.push_back(fragments[p].Meshlets);
+        count += added.back().Count;
+        if (topology != 0u) render.Primitives.GetMutable({render.Primitives.Address(owner.PrimitiveData, ElementHandle{partitions[p].Primitive}).Value(), 1u})[0].TriangleCount += uint32_t(partitions[p].Elements.size());
+        // Transfer all payloads to the owner before exception cleanup.
+        fragments[p] = {};
     }
-    std::ranges::sort(added);
-    if (added.empty()) return added;
-    owner.Level0Count += uint32_t(added.size());
+    if (!count) return added;
+    owner.Level0Count += count;
     ++owner.MeshletRevision;
-    for (const auto &[primitive, count] : element_counts) primitive_of(primitive).TriangleCount += count;
-    // A fragment's clusters are a run of handles and of addresses alike.
-    std::vector<uint32_t> addresses;
-    addresses.reserve(added.size());
-    for (const auto &job : jobs) {
-        if (!job.Count) continue;
-        const auto first = render.Meshlets.Address(owner.MeshletData, ElementHandle{job.First}).Value();
-        std::ranges::fill(render.MeshletLodLeaves.GetMutable({first, job.Count}), job.Leaf);
-        for (uint32_t i = 0u; i < job.Count; ++i) addresses.push_back(first + i);
-    }
-    std::ranges::sort(addresses);
-    // Transfer all payloads to the owner before exception cleanup.
-    for (auto &fragment : fragments) fragment = {};
-    PrepareMeshletOwners(r, owner, topology, ranges, blocks, owner_jobs);
-    UpdatePosedMeshletBlocks(r, owner, addresses);
+    PrepareMeshletOwners(r, owner, topology, added, blocks, owner_jobs);
     return added;
+}
+
+void ReplaceGroupClusters(MeshStore &meshes, MeshStore::Record &owner, const MeshletPatch &patch, std::span<const uint32_t> retired, std::span<const Range> added) {
+    if (patch.Groups.empty()) return;
+    auto &render = meshes.Render();
+    const auto entries = render.ClusterGroups.Entries(owner.GroupData);
+    const auto members = render.GroupClusterIds.Get(owner.GroupClusters.Values);
+    std::vector<uint32_t> addresses, counts, ids;
+    std::vector<Range> replaced;
+    for (uint32_t p = 0u; const auto group : patch.Groups) {
+        addresses.push_back(Resolve<RenderBlockSize>(entries, ElementHandle{group}).Value());
+        const auto &links = render.GroupLinks.Get({addresses.back(), 1u})[0];
+        const auto first = ids.size();
+        for (const auto id : members.subspan(links.MemberOffset, links.MemberCount)) {
+            if (!std::ranges::binary_search(retired, id)) ids.push_back(id);
+        }
+        // Partitions follow the order of their groups, and a group left without triangles has none.
+        if (p < added.size() && patch.Partitions[p].Group == group) {
+            const auto run = added[p++];
+            ids.append_range(std::views::iota(run.Offset, run.Offset + run.Count));
+        }
+        counts.push_back(uint32_t(ids.size() - first));
+        replaced.push_back({links.MemberOffset, links.MemberCount});
+    }
+    // Replace all runs with a single append for one history capture.
+    meshes.ReleasePayloadRuns(owner, RenderPayload::GroupClusters, std::move(replaced));
+    auto next = meshes.AppendPayload(owner, RenderPayload::GroupClusters, uint32_t(ids.size()));
+    std::ranges::copy(ids, render.GroupClusterIds.GetMutable({owner.GroupClusters.Values.Offset + next, uint32_t(ids.size())}).begin());
+    render.GroupLinks.Buffer.CaptureWriteElements(addresses, sizeof(ClusterGroupLinks));
+    for (uint32_t i = 0u; i < addresses.size(); ++i) {
+        auto &links = render.GroupLinks.GetMutable({addresses[i], 1u})[0];
+        links.MemberOffset = counts[i] ? next : 0u;
+        links.MemberCount = counts[i];
+        next += counts[i];
+    }
 }

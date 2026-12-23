@@ -129,6 +129,6 @@ void ReleaseMeshEditWorkRanges(state::Registry &, state::Entity mesh_entity);
 
 // Rebuild dirty mesh layouts and mark bounds and display fields for recomputation.
 void LayOutMeshes(state::Registry &);
-// Release pose namespaces on BoundsRun destruction and defer range release until the next update.
+// Release pose ranges on BoundsRun destruction and defer range release until the next update.
 void ReleaseMeshLayout(state::Registry &, state::Entity mesh_entity);
 void RefreshMeshDisplays(state::Registry &);

@@ -38,8 +38,6 @@ void ForEachTriangleMaterial(const MeshStore &meshes, const GpuBuffers &buffers,
 }
 
 std::span<const PBRMaterial> GetMaterials(const state::Registry &);
-// Update posed bounds by block at the owner's meshlet revision from ascending meshlet addresses.
-void UpdatePosedMeshletBlocks(state::Registry &, const MeshStore::Record &owner, std::span<const uint32_t> addresses);
 
 // Keep arena slots, owners and shown scene states in sync.
 Range AllocateInstances(state::Registry &, uint32_t count);

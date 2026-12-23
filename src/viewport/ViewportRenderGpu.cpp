@@ -240,15 +240,13 @@ constexpr uint32_t AlignedThreadgroupBytes(uint32_t bytes) { return (bytes + 15u
 enum class PreludeSlot : uint32_t { PosePrepass,
                                     PosedMeshletBounds,
                                     DeriveFaces,
-                                    BoundsLevel1,
                                     DeriveGather,
-                                    BoundsLevel2,
-                                    BoundsLevel3,
+                                    BoundsCombine,
                                     Count };
 
 struct PreludeSource {
     uint32_t MeshletJobCount, SurfaceOffset, SurfaceSteps, SurfaceTiles;
-    std::array<uint32_t, VertexBoundsLevels> FirstTiles;
+    uint32_t FirstPoseTile, FirstBoundsTile;
     uint32_t DeriveGatherFirstTile;
     Range Displacement; // Scratch word offset and number of tiles at the start of level zero.
     uint32_t DisplacementBase;
@@ -264,16 +262,25 @@ struct PreludeSource {
     }
 };
 
-template<typename T>
-std::vector<uint32_t> PoseElementBlocks(const ElementArena<T> &arena, ElementSetRef set) {
-    std::vector<uint32_t> blocks;
-    arena.ForEachBlock(set, [&](uint32_t block, const auto &) { blocks.push_back(block); });
-    return blocks;
+// Return one past the last place.
+uint32_t PlaceBlocks(mtl::Buffer &places, std::span<const uint32_t> blocks, uint32_t first) {
+    if (blocks.empty()) return first;
+    places.SetUsedSize(std::max<uint64_t>(places.UsedSize, (uint64_t(std::ranges::max(blocks)) + 1u) * sizeof(uint32_t)));
+    const auto values = places.GetMutableSpan<uint32_t>();
+    for (const auto block : blocks) values[block] = first++;
+    return first;
 }
 
-std::vector<uint32_t> SectorBlocks(const MeshStore &meshes, uint32_t store_id) {
-    const auto &record = meshes.Get(store_id);
-    return record.NormalSectors.Count ? PoseElementBlocks(meshes.Arenas().FaceCorners, record.FaceCorners) : std::vector<uint32_t>{};
+struct PoseBlockCounts {
+    uint32_t Vertices, Normals;
+};
+// Place the blocks in a pose's runs in block list order, with vertices before faces and corners.
+PoseBlockCounts PlacePoseBlocks(GpuBuffers &buffers, const MeshStore &meshes, uint32_t store_id) {
+    using Domain = MeshStore::ElementDomain;
+    const auto vertices = PlaceBlocks(buffers.VertexPlaces, meshes.GetBlockList(store_id, Domain::Vertex).Blocks, 0u);
+    const auto faces = PlaceBlocks(buffers.FacePlaces, meshes.GetBlockList(store_id, Domain::Face).Blocks, vertices);
+    if (!meshes.Get(store_id).NormalSectors.Count) return {vertices, faces};
+    return {vertices, PlaceBlocks(buffers.CornerPlaces, meshes.GetBlockList(store_id, Domain::Halfedge).Blocks, faces)};
 }
 
 // The prelude recorders require scene bindings on the encoder.
@@ -284,15 +291,12 @@ NormalDerivePushConstants MakeNormalDerivePc(const GpuBuffers &buffers, const Me
         .EdgeSharpnessSlot = meshes.Slots().EdgeSharpness,
         .FaceSharpnessSlot = meshes.Slots().FaceSharpness,
         .TileMapSlot = buffers.SparseDeriveTiles.Slot,
-        .PositionSlot = buffers.PosedPositions.Values.Buffer.Slot,
-        .PositionNodesSlot = buffers.PosedPositions.Nodes.Buffer.Slot,
-        .VertexNormalSlot = buffers.PosedVertexNormals.Values.Buffer.Slot,
-        .VertexNormalNodesSlot = buffers.PosedVertexNormals.Nodes.Buffer.Slot,
-        .PosedSectorNodesSlot = buffers.PosedSectors.Nodes.Buffer.Slot,
-        .PosedSectorValuesSlot = buffers.PosedSectors.Values.Buffer.Slot,
-        .FaceNormalSlot = buffers.PosedFaceNormals.Values.Buffer.Slot,
-        .FaceNormalNodesSlot = buffers.PosedFaceNormals.Nodes.Buffer.Slot,
-        .BaseFaceNormalSlot = meshes.Slots().BaseFaceNormal,
+        .PositionSlot = buffers.PosedPositions.Buffer.Slot,
+        .VertexNormalSlot = buffers.PosedNormals.Buffer.Slot,
+        .FaceNormalSlot = buffers.PosedNormals.Buffer.Slot,
+        .VertexPlacesSlot = buffers.VertexPlaces.Slot,
+        .FacePlacesSlot = buffers.FacePlaces.Slot,
+        .CornerPlacesSlot = buffers.CornerPlaces.Slot,
     };
 }
 
@@ -315,9 +319,7 @@ void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, 
         .BoundsEntrySlot = buffers.BoundsReduceEntries.Buffer.Slot,
         .BoundsSlot = source.SurfaceOffset,
         .TileMapSlot = buffers.SparseBoundsTiles.Slot,
-        .ValuesSlot = shutter_positions != InvalidSlot ? InvalidSlot : buffers.VertexBounds.Values.Buffer.Slot,
-        .NodesSlot = buffers.VertexBounds.Nodes.Buffer.Slot,
-        .MembersSlot = buffers.VertexBounds.Members.Slot,
+        .PositionsOnly = shutter_positions != InvalidSlot,
     };
     const auto pose = [&](uint32_t first, uint32_t count) {
         if (!count) return;
@@ -333,10 +335,10 @@ void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, 
     // Static displacement reads the original mesh directly. Only deformed inputs need a base pose and normals.
     const auto [scratch, tiles] = source.Displacement;
     const auto skip = source.DisplacedDeformation ? 0u : tiles;
-    pose(source.FirstTiles[0] + skip, source.Groups[uint32_t(PreludeSlot::PosePrepass)] - skip);
+    pose(source.FirstPoseTile + skip, source.Groups[uint32_t(PreludeSlot::PosePrepass)] - skip);
     if (!tiles) return;
     if (source.DisplacedDeformation) RecordPosedNormals(encoder, mesh_pipelines, buffers, meshes, source, shutter_positions);
-    pc.FirstTile = source.FirstTiles[0];
+    pc.FirstTile = source.FirstPoseTile;
     pc.BoundsSlot = source.DisplacementBase;
     pc.Displacement = scratch;
     mtl::Bind(encoder, *pipelines.Displace, BufferIndex_Programs);
@@ -346,21 +348,17 @@ void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, 
     pose(pc.FirstTile, tiles);
 }
 
-void RecordBoundsPass(mtl::ComputeEncoder encoder, const mtl::ComputePipeline &pipeline, const GpuBuffers &buffers, uint32_t level, const PreludeSource &source, PreludeSlot slot) {
-    pipeline.Bind(encoder);
+void RecordInstanceBounds(mtl::ComputeEncoder encoder, const Pipelines &pipelines, const GpuBuffers &buffers, const PreludeSource &source) {
+    pipelines.BoundsCombine.Bind(encoder);
     encode::SetPushConstants(encoder, BoundsReducePushConstants{
                                           .BoundsEntrySlot = buffers.BoundsReduceEntries.Buffer.Slot,
                                           .BoundsSlot = buffers.Instances.BoundsBuffer.Slot,
                                           .TileMapSlot = buffers.SparseBoundsTiles.Slot,
-                                          .ValuesSlot = buffers.VertexBounds.Values.Buffer.Slot,
-                                          .NodesSlot = buffers.VertexBounds.Nodes.Buffer.Slot,
-                                          .MembersSlot = buffers.VertexBounds.Members.Slot,
-                                          .FirstTile = source.FirstTiles[level],
-                                          .Level = level,
+                                          .FirstTile = source.FirstBoundsTile,
                                       });
     SetThreadgroupMemoryLength(encoder, ThreadgroupMemory::BoundsFoldVector, 0);
     SetThreadgroupMemoryLength(encoder, ThreadgroupMemory::BoundsFoldVector, 1);
-    source.Dispatch(encoder, slot, ThreadgroupSize::Linear256);
+    source.Dispatch(encoder, PreludeSlot::BoundsCombine, ThreadgroupSize::Linear256);
 }
 
 void RecordPosedMeshletBounds(mtl::ComputeEncoder encoder, const Pipelines &pipelines, const GpuBuffers &buffers, const PreludeSource &source) {
@@ -370,11 +368,7 @@ void RecordPosedMeshletBounds(mtl::ComputeEncoder encoder, const Pipelines &pipe
                                           .JobCount = source.MeshletJobCount,
                                           .MeshletSlot = buffers.Render->Meshlets.Buffer.Slot,
                                           .MeshletVertexSlot = buffers.Render->MeshletVertexCorners.Buffer.Slot,
-                                          .PosedMeshletBoundsSlot = buffers.PosedMeshletBounds.Values.Buffer.Slot,
-                                          .PosedMeshletBoundsNodesSlot = buffers.PosedMeshletBounds.Nodes.Buffer.Slot,
-                                          .Members = buffers.Render->LodMembers.Slots(),
                                           .Meshlets = buffers.Render->Meshlets.Slots(),
-                                          .MemberSlot = buffers.Render->LodMembers.Buffer.Slot,
                                       });
     source.Dispatch(encoder, PreludeSlot::PosedMeshletBounds, ThreadgroupSize::Linear32);
 }
@@ -384,32 +378,27 @@ void RecordPrelude(mtl::ComputeEncoder compute, const Pipelines &pipelines, cons
     if (source.Has(PreludeSlot::PosePrepass)) RecordPosePrepass(compute, pipelines, mesh_pipelines, buffers, meshes, source);
     RecordPosedNormals(compute, mesh_pipelines, buffers, meshes, source);
     if (source.Has(PreludeSlot::PosedMeshletBounds)) RecordPosedMeshletBounds(compute, pipelines, buffers, source);
-    if (source.Has(PreludeSlot::BoundsLevel3)) {
-        RecordBoundsPass(compute, pipelines.BoundsCombine, buffers, 1u, source, PreludeSlot::BoundsLevel1);
-        mtl::ComputeBarrier(compute);
-        RecordBoundsPass(compute, pipelines.BoundsCombine, buffers, 2u, source, PreludeSlot::BoundsLevel2);
-        mtl::ComputeBarrier(compute);
-        RecordBoundsPass(compute, pipelines.BoundsCombine, buffers, 3u, source, PreludeSlot::BoundsLevel3);
-    }
+    if (source.Has(PreludeSlot::BoundsCombine)) RecordInstanceBounds(compute, pipelines, buffers, source);
 }
 
 PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
     auto &buffers = r.Resources.get<GpuBuffers>();
+    const auto &meshes = r.Resources.get<const MeshStore>();
     const auto entries = buffers.BoundsReduceEntries.Buffer.GetMutableSpan<BoundsEntry>();
     std::vector<SurfacePose> surfaces;
     std::vector<uvec2> control_tiles, displacement;
     uint32_t steps = 0, scratch = 0;
     bool displaced_deformation = false;
-    std::array<std::vector<uvec2>, VertexBoundsLevels> bounds;
-    std::vector<uvec2> faces, gathers;
+    std::vector<uvec2> poses, bounds, faces, gathers;
     std::vector<PosedMeshletBoundsJob> jobs;
     uint32_t groups = 0u;
     const auto gather = [&](state::Entity mesh_entity, const BoundsRun &run) {
+        for (uint32_t i = 0u; i < run.Entries.Count; ++i) bounds.push_back({run.Entries.Offset + i, 0u});
+        const auto &record = RecordOf(r, mesh_entity);
         if (!run.Posed()) {
-            bounds.back().push_back({run.Entries.Offset, 0u});
+            entries[run.Entries.Offset].VertexRoot = meshes.GetVertexSelectionRoot(record.StoreId);
             return;
         }
-        const auto &record = RecordOf(r, mesh_entity);
         InvalidateRayPositions(*buffers.RayGeometry, record.StoreId);
         SurfacePose pose;
         const bool skin = SurfacePoseOf(r, mesh_entity, pose);
@@ -430,30 +419,21 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
             // A hole may retire whole blocks that still contribute to an earlier refinement pass.
             for (uint32_t tile = 0; tile < TileCount(pose.Stride, 256u); ++tile) control_tiles.emplace_back(run.Entries.Offset + uint32_t(i), tile);
         }
-        auto words = buffers.PreludeTiles.Get(run.Tiles);
-        const auto take = [&](uint32_t count) {
-            const auto taken = words.first(count);
-            words = words.subspan(count);
-            return taken;
-        };
-        for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) {
-            const auto keys = take(run.BoundsKeys[level]);
-            auto &tiles = displaced && !level ? displacement : bounds[level];
-            for (uint32_t i = 0u; i < run.Entries.Count; ++i) {
-                for (const auto key : keys) tiles.push_back({run.Entries.Offset + i, key});
+        const auto pair = [&](std::vector<uvec2> &tiles, Range entries, MeshStore::ElementDomain domain) {
+            const auto blocks = meshes.GetBlockList(record.StoreId, domain).Blocks;
+            for (uint32_t i = 0u; i < entries.Count; ++i) {
+                for (const auto block : blocks) tiles.push_back({entries.Offset + i, block});
             }
-        }
-        const auto face_blocks = take(run.FaceBlocks), vertex_blocks = take(run.VertexBlocks);
-        for (uint32_t i = 0u; i < run.DeriveEntries.Count; ++i) {
-            for (const auto block : face_blocks) faces.push_back({run.DeriveEntries.Offset + i, block});
-            for (const auto block : vertex_blocks) gathers.push_back({run.DeriveEntries.Offset + i, block});
-        }
-        const auto job_words = take(2u * run.MeshletJobs);
+        };
+        pair(displaced ? displacement : poses, run.Entries, MeshStore::ElementDomain::Vertex);
+        pair(faces, run.DeriveEntries, MeshStore::ElementDomain::Face);
+        pair(gathers, run.DeriveEntries, MeshStore::ElementDomain::Vertex);
+        const auto job_words = buffers.PreludeTiles.Get(run.Tiles).first(2u * run.MeshletJobs);
         if (job_words.empty()) return;
-        // Pose only the first instance per shared pose and bounds namespace.
+        // Bound clusters once per pose through its first instance.
         for (const auto &entry : entries.subspan(run.Entries.Offset, run.Entries.Count)) {
             for (uint32_t j = 0u; j < job_words.size(); j += 2u) {
-                jobs.push_back({groups, job_words[j + 1u], entry.FirstInstance, job_words[j], record.MemberData.Index, record.MeshletData.Index});
+                jobs.push_back({groups, job_words[j + 1u], entry.FirstInstance, job_words[j], record.MeshletData.Index});
                 groups += job_words[j + 1u];
             }
         }
@@ -463,14 +443,13 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
         for (const auto [mesh_entity, run, _] : r.view<const BoundsRun, const PosedLayout>(state::Exclude<MeshBoundsDirty>).each()) gather(mesh_entity, run);
     }
     r.clear<MeshBoundsDirty>();
-    std::array<uint32_t, VertexBoundsLevels> first{};
     // Pack ping-pong positions first so their offsets are final during gather.
     const auto displaced_tiles = uint32_t(displacement.size());
     uint32_t tile_count = (scratch + 1u) / 2u + displaced_tiles;
-    for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) {
-        first[level] = tile_count;
-        tile_count += uint32_t(bounds[level].size());
-    }
+    const auto first_pose = tile_count - displaced_tiles;
+    tile_count += uint32_t(poses.size());
+    const auto first_bounds = tile_count;
+    tile_count += uint32_t(bounds.size());
     tile_count += uint32_t(control_tiles.size());
     const Range displaced{tile_count * 2u + uint32_t(surfaces.size() * sizeof(SurfacePose) / 4u), displaced_tiles};
     const auto bounds_tiles = buffers.SparseBoundsTiles.SetCount<uvec2>((displaced.Offset + 1u) / 2u + displaced.Count * MeshElementBlockSize * 3u / 2u);
@@ -478,9 +457,9 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
         std::ranges::copy(control_tiles, bounds_tiles.begin() + tile_count - control_tiles.size());
         std::memcpy(bounds_tiles.data() + tile_count, surfaces.data(), surfaces.size() * sizeof(SurfacePose));
     }
-    for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) std::ranges::copy(bounds[level], bounds_tiles.begin() + first[level]);
-    first[0] -= displaced_tiles;
-    std::ranges::copy(displacement, bounds_tiles.begin() + first[0]);
+    std::ranges::copy(displacement, bounds_tiles.begin() + first_pose);
+    std::ranges::copy(poses, bounds_tiles.begin() + first_pose + displaced_tiles);
+    std::ranges::copy(bounds, bounds_tiles.begin() + first_bounds);
     const auto derive_tiles = buffers.SparseDeriveTiles.SetCount<uvec2>(uint32_t(faces.size() + gathers.size()));
     std::ranges::copy(gathers, std::ranges::copy(faces, derive_tiles.begin()).out);
     std::ranges::copy(jobs, buffers.SparsePosedMeshletBoundsJobs.SetCount<PosedMeshletBoundsJob>(uint32_t(jobs.size())).begin());
@@ -489,12 +468,13 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
         tile_count * 2u,
         steps,
         uint32_t(control_tiles.size()),
-        first,
+        first_pose,
+        first_bounds,
         uint32_t(faces.size()),
         displaced,
         uint32_t(DisplacementRecords(r.Resources.get<const MaterialPatterns>()).size()),
         displaced_deformation,
-        {uint32_t(bounds[0].size()) + displaced.Count, groups, uint32_t(faces.size()), uint32_t(bounds[1].size()), uint32_t(gathers.size()), uint32_t(bounds[2].size()), uint32_t(bounds[3].size())},
+        {uint32_t(poses.size()) + displaced.Count, groups, uint32_t(faces.size()), uint32_t(gathers.size()), uint32_t(bounds.size())},
     };
 }
 
@@ -514,16 +494,11 @@ MeshletCullPushConstants MakeMeshletCullSlotsPc(const GpuBuffers &buffers, const
         .InstanceSlot = buffers.Instances.RecordBuffer.Slot,
         .PrimitiveSlot = buffers.Render->Primitives.Buffer.Slot,
         .MeshletSlot = buffers.Render->Meshlets.Buffer.Slot,
-        .MemberSlot = buffers.Render->LodMembers.Buffer.Slot,
         .Primitives = buffers.Render->Primitives.Slots(),
-        .Nodes = buffers.Render->LodNodes.Slots(),
         .Groups = buffers.Render->ClusterGroups.Slots(),
         .Meshlets = buffers.Render->Meshlets.Slots(),
-        .Members = buffers.Render->LodMembers.Slots(),
         .ClusterGroupSlot = buffers.Render->ClusterGroups.Buffer.Slot,
         .BoundsSlot = buffers.Instances.BoundsBuffer.Slot,
-        .PosedMeshletBoundsSlot = buffers.PosedMeshletBounds.Values.Buffer.Slot,
-        .PosedMeshletBoundsNodesSlot = buffers.PosedMeshletBounds.Nodes.Buffer.Slot,
         .RouteStateSlot = output.Routes.Slot,
         .DispatchArgsSlot = output.DispatchArgs.Slot,
         .DispatchChunkCount = output.ChunkCount,
@@ -721,7 +696,6 @@ BoundsEntry MeshBoundsEntry(const MeshStore &meshes, uint32_t store_id, const Mo
         .Selection = meshes.GetEditSelectionStorage(store_id),
         .VertexBlocksSlot = meshes.Arenas().Vertices.Blocks.Buffer.Slot,
         .VertexOwner = record.Vertices.Index,
-        .VertexRoot = record.SelectionSummary.Count ? meshes.GetVertexSelectionRoot(store_id) : SlotOffset{},
     };
 }
 
@@ -736,11 +710,11 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
     const auto &meshes = c.Meshes;
     MeshDisplay d{
         .PrimitiveSet = mb.PrimitiveData.Index,
-        .NodeSet = mb.NodeData.Index,
         .GroupSet = mb.GroupData.Index,
         .MeshletSet = mb.MeshletData.Index,
-        .MemberSet = mb.MemberData.Index,
-        .PrimitiveCount = c.Meshes.PrimitiveCount(mb),
+        .MeshletCount = c.Meshes.MeshletCount(mb),
+        .LodNodes = mb.LodNodes.Offset,
+        .LodFirstMeshlet = TreeFirstItem(mb.LodNodes.Count),
         .SkinGroups = mb.SkinGroups,
         .MorphTargetCount = mb.MorphTargetCount,
         .Payloads = PayloadBasesOf(mb),
@@ -857,12 +831,6 @@ void RefreshMeshDisplay(state::Registry &r, const DisplayContext &c, state::Enti
     if (changed || sharp != (mb.StoreId < tallies.size() && tallies[mb.StoreId].SharpEdges)) RetallyMesh(r, mesh_entity);
 }
 
-void ReleasePoses(GpuBuffers &buffers, state::Entity mesh_entity) {
-    for (auto *store : {&buffers.PosedPositions, &buffers.PosedMorphNormalDeltas, &buffers.PosedVertexNormals, &buffers.PosedFaceNormals, &buffers.PosedSectors}) store->Release(mesh_entity);
-    buffers.VertexBounds.Release(mesh_entity);
-    buffers.PosedMeshletBounds.Release(mesh_entity);
-}
-
 void ResizeRange(auto &arena, Range &range, uint32_t count) {
     if (range.Count == count) return;
     arena.Release(range);
@@ -931,15 +899,12 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
     const auto store_id = record->StoreId;
     const bool new_run = !r.all_of<BoundsRun>(mesh_entity);
     auto run = new_run ? BoundsRun{} : r.get<const BoundsRun>(mesh_entity);
-    run.BoundsKeys = {};
-    run.FaceBlocks = run.VertexBlocks = run.MeshletJobs = 0u;
+    run.MeshletJobs = 0u;
     std::vector<uint32_t> words;
     std::optional<NormalDeriveEntry> derive_entry;
     PosedLayout pose;
-    auto &indices = pose.VertexBounds; // Replace the grouping indices with their roots after scatter.
     std::span<InstanceRecord> records;
-    std::span<const uint32_t> bounds, positions, morph_normals, vertex_normals, sectors, face_normals, meshlet_bounds;
-    std::vector<uint32_t> first, sizes;
+    std::vector<uint32_t> indices, first, sizes; // The pose of each instance, then the first instance and size of each pose.
     const auto &target = r.get<const ShapeTarget>(state::Document);
     const bool sculpt = edit_mode && target.Mesh == mesh_entity && FindLayer(record->Shapes, target.Id);
     const auto *displaced = r.try_get<const MeshDisplacement>(mesh_entity);
@@ -984,55 +949,32 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
         }
         SortUnique(pose.Armatures);
     }
-    const bool posed = displaced || morphed || !pose.Armatures.empty();
+    const bool posed = record->Vertices && (displaced || morphed || !pose.Armatures.empty());
     const uint32_t count = posed ? uint32_t(first.size()) : 1u;
+    const bool authored_morph = posed && !displaced && morphed && record->MorphShadingAuthored;
+    PoseBlockCounts blocks{};
+    uint32_t normal_blocks = 0u, bounds_blocks = 0u;
     if (posed) {
-        const auto &arena = meshes.Arenas().Vertices;
-        const auto set = record->Vertices;
-        const auto vertex_revision = set ? arena.Set(set).Revision : 0u;
-        const auto vertex_blocks = PoseElementBlocks(arena, set);
-        const auto vertex_bounds = buffers.VertexBounds.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks);
-        bounds = vertex_bounds.Roots;
-        for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) {
-            run.BoundsKeys[level] = uint32_t(vertex_bounds.Nodes[level].size());
-            words.append_range(vertex_bounds.Nodes[level]);
-        }
-        const bool authored_morph = !displaced && morphed && record->MorphShadingAuthored;
-        positions = buffers.PosedPositions.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks).Roots;
-        if (authored_morph) morph_normals = buffers.PosedMorphNormalDeltas.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks).Roots;
-        else buffers.PosedMorphNormalDeltas.Release(mesh_entity);
-        if (!authored_morph) derive_entry = MakeDeriveEntryInputs(meshes, store_id);
-        if (derive_entry) {
-            vertex_normals = buffers.PosedVertexNormals.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks).Roots;
-            const auto &faces = meshes.Arenas().FaceTriangles;
-            const auto face_blocks = PoseElementBlocks(faces, record->FaceData);
-            face_normals = buffers.PosedFaceNormals.Prepare(mesh_entity, store_id, faces.Set(record->FaceData).Revision, count, face_blocks).Roots;
-            sectors = buffers.PosedSectors.Prepare(mesh_entity, store_id, meshes.GetDerived(store_id).NormalRevision, count, SectorBlocks(meshes, store_id)).Roots;
-            run.FaceBlocks = uint32_t(face_blocks.size());
-            run.VertexBlocks = uint32_t(vertex_blocks.size());
-            words.append_range(face_blocks);
-            words.append_range(vertex_blocks);
-        } else {
-            buffers.PosedVertexNormals.Release(mesh_entity);
-            buffers.PosedFaceNormals.Release(mesh_entity);
-            buffers.PosedSectors.Release(mesh_entity);
-        }
-        std::vector<uint32_t> meshlet_blocks;
-        const auto meshlets = render.Meshlets.Entries(record->MeshletData);
-        meshes.ForEachPrimitive(*record, [&](ElementHandle, const PrimitiveRecord &primitive) {
-            if (primitive.LodFinestNode == InvalidOffset) return;
-            const auto &node = render.LodNodes.Get({render.LodNodes.Address(record->NodeData, ElementHandle{primitive.LodFinestNode}).Value(), 1u})[0];
-            meshes.ForEachLodMember(*record, node, [&](uint32_t cluster) { meshlet_blocks.push_back(Resolve<RenderBlockSize>(meshlets, ElementHandle{cluster}).Value() / MeshElementBlockSize); });
-            if (node.Members == InvalidOffset || !node.MeshletCount) return;
-            words.insert(words.end(), {node.Members, node.MeshletCount});
-            ++run.MeshletJobs;
+        blocks = PlacePoseBlocks(buffers, meshes, store_id);
+        if (authored_morph) normal_blocks = blocks.Vertices;
+        else if ((derive_entry = MakeDeriveEntryInputs(meshes, store_id))) normal_blocks = blocks.Normals;
+        // Pin poses to original geometry and bound runs of blocks that hold it.
+        std::vector<uint32_t> cluster_blocks;
+        std::vector<Range> cluster_runs;
+        render.Meshlets.ForEach(record->MeshletData, [&](ElementHandle meshlet, ElementAddress address) {
+            const auto block = address.Value() / RenderBlockSize;
+            if (render.Meshlets.Get({address.Value(), 1u})[0].RefinedGroup != InvalidOffset || (!cluster_blocks.empty() && cluster_blocks.back() == block)) return;
+            cluster_blocks.push_back(block);
+            AppendRange(cluster_runs, {meshlet.Value / RenderBlockSize * RenderBlockSize, RenderBlockSize});
         });
-        SortUnique(meshlet_blocks);
-        meshlet_bounds = buffers.PosedMeshletBounds.Prepare(mesh_entity, store_id, record->MeshletRevision, count, meshlet_blocks, record->RenderTopologies).Roots;
-    } else if (old_pose) {
-        ReleasePoses(buffers, mesh_entity);
+        for (const auto run : cluster_runs) words.insert(words.end(), {run.Offset, run.Count});
+        run.MeshletJobs = uint32_t(cluster_runs.size());
+        std::ranges::sort(cluster_blocks);
+        bounds_blocks = PlaceBlocks(buffers.MeshletPlaces, cluster_blocks, TileCount(blocks.Vertices, RenderBlockSize));
     }
-
+    ResizeRange(buffers.PosedPositions, run.Positions, count * blocks.Vertices);
+    ResizeRange(buffers.PosedNormals, run.Normals, count * normal_blocks);
+    ResizeRange(buffers.PosedBounds, run.Bounds, count * bounds_blocks);
     ResizeRange(buffers.BoundsReduceEntries, run.Entries, count);
     ResizeRange(buffers.NormalDeriveEntries, run.DeriveEntries, derive_entry ? count : 0u);
     const bool scatter = posed && count > 1 && count < indices.size() && !std::ranges::is_sorted(indices);
@@ -1049,34 +991,31 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
     std::ranges::copy(words, buffers.PreludeTiles.GetMutable(run.Tiles).begin());
     auto entry = MeshBoundsEntry(meshes, store_id, *models);
 
-    const auto set_roots = [&](auto &out, uint32_t i) {
-        out.PositionNamespace = positions[i];
-        out.VertexNormalNamespace = vertex_normals.empty() ? InvalidOffset : vertex_normals[i];
-        out.SectorNamespace = sectors.empty() ? InvalidOffset : sectors[i];
-        out.FaceNormalNamespace = face_normals.empty() ? InvalidOffset : face_normals[i];
-    };
+    const auto first_block = [count](Range range, uint32_t i) { return range.Count ? range.Offset + range.Count / count * i : InvalidOffset; };
     const auto entries = buffers.BoundsReduceEntries.GetMutable(run.Entries);
     const auto derive_entries = derive_entry ? buffers.NormalDeriveEntries.GetMutable(run.DeriveEntries) : std::span<NormalDeriveEntry>{};
 
     for (uint32_t i = 0u; i < count; ++i) {
         auto &instance_entry = entries[i] = entry;
         if (posed) {
-            instance_entry.BoundsNamespace = bounds[i];
+            instance_entry.FirstBoundsBlock = first_block(run.Bounds, i);
+            instance_entry.VertexBlockCount = blocks.Vertices;
             instance_entry.FirstInstance += first[i];
             instance_entry.InstanceCount = sizes[i];
             if (scatter) instance_entry.Instances = {buffers.PreludeTiles.Buffer.Slot, run.Tiles.Offset + offsets[i]};
         }
         if (derive_entry) {
             derive_entries[i] = *derive_entry;
-            set_roots(derive_entries[i], i);
+            derive_entries[i].FirstPositionBlock = first_block(run.Positions, i);
+            derive_entries[i].FirstNormalBlock = first_block(run.Normals, i);
         }
     }
     if (posed) {
         for (auto [instance, i] : std::views::zip(records, indices)) {
-            set_roots(instance, i);
-            instance.MorphNormalNamespace = morph_normals.empty() ? InvalidOffset : morph_normals[i];
-            instance.MeshletBoundsNamespace = meshlet_bounds[i];
-            i = bounds[i];
+            instance.FirstPositionBlock = first_block(run.Positions, i);
+            instance.FirstNormalBlock = derive_entry ? first_block(run.Normals, i) : InvalidOffset;
+            instance.FirstMorphNormalBlock = authored_morph ? first_block(run.Normals, i) : InvalidOffset;
+            instance.FirstBoundsBlock = first_block(run.Bounds, i);
         }
     } else reset_records();
     r.emplace_or_replace<BoundsRun>(mesh_entity, run);
@@ -1288,7 +1227,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 const auto offset = GpuBuffers::SceneViewUboOffset(i + 1);
                 auto &positions = buffers.ShutterPositions[i];
                 if (!positions) positions.emplace(buffers.Ctx, 0);
-                positions->SetUsedSize(buffers.PosedPositions.Values.Buffer.UsedSize);
+                positions->SetUsedSize(buffers.PosedPositions.Buffer.UsedSize);
                 view_at(offset).PosedPositionSlot = positions->Slot;
                 encode::BindScene(compute, slots, buffers, viewport, offset);
                 RecordPosePrepass(compute, pipelines, GetMeshPipelines(r), buffers, meshes, prelude, positions->Slot);
@@ -2430,7 +2369,8 @@ void RecordMeshletCull(
     encode::BindScene(encoder, slots, buffers, viewport, config.UboOffset);
     constexpr uint32_t simd_groups = GpuBuffers::MeshletCullBlockSize / 32u;
     constexpr uint32_t prefix_stride = simd_groups + 1u;
-    const uint32_t level_count = buffers.MeshletLodDepth + 2u;
+    // Seed every root, then expand one level of nodes at a time and list the meshlets below the last one.
+    const uint32_t level_count = buffers.MeshletLodDepth + 1u;
     for (uint32_t level = 0; level < level_count; ++level) {
         const uint32_t index = level & 1u;
         auto level_pc = pc;
@@ -2531,24 +2471,16 @@ void DrawVertexBlocks(
     mtl::RenderEncoder encoder, const state::Registry &r, state::Entity mesh_entity, uint32_t instance, bool sound_points,
     uint32_t pyramid_slot, float min_diameter_pixels
 ) {
-    const auto &buffers = r.Resources.get<const GpuBuffers>();
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto store_id = *DrawnStoreId(r, mesh_entity);
     VertexBlockPushConstants pc{
         .Instance = instance,
         .MembershipSlot = meshes.Arenas().Vertices.Blocks.Buffer.Slot,
+        .LeafSlot = meshes.Get(store_id).SelectionSummary.Count ? meshes.Arenas().VertexAggregates.Buffer.Slot : InvalidSlot,
         .SoundPoints = sound_points ? 1u : 0u,
         .PyramidSamplerSlot = pyramid_slot,
         .MinDiameterPixels = min_diameter_pixels,
     };
-    if (const auto *posed = r.try_get<const PosedLayout>(mesh_entity)) {
-        pc.BoundsNamespace = posed->VertexBounds.at(instance - r.get<const ModelsBuffer>(mesh_entity).InstanceRange.Offset);
-        pc.BoundsNodesSlot = buffers.VertexBounds.Nodes.Buffer.Slot;
-        pc.BoundsValuesSlot = buffers.VertexBounds.Values.Buffer.Slot;
-        pc.BoundsMembersSlot = buffers.VertexBounds.Members.Slot;
-    } else if (meshes.Get(store_id).SelectionSummary.Count) {
-        pc.LeafSlot = meshes.Arenas().VertexAggregates.Buffer.Slot;
-    }
     // Each dispatch stays within the mesh grid's dimension limit.
     constexpr uint32_t BlocksPerDispatch{GpuBuffers::MeshletDispatchChunkSize / VertexBlockGroups};
     const auto list = meshes.GetBlockList(store_id, MeshStore::ElementDomain::Vertex);
@@ -2678,16 +2610,13 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .FaceTriangleStartSlot = mesh_slots.FaceTriangleStart,
         .ArmatureDeformSlot = buffers.ArmatureDeformBuffer.Buffer.Slot,
         .MorphWeightsSlot = buffers.ActiveShapes.Slot,
-        .PosedPositionSlot = buffers.PosedPositions.Values.Buffer.Slot,
-        .PosedPositionNodesSlot = buffers.PosedPositions.Nodes.Buffer.Slot,
-        .PosedVertexNormalSlot = buffers.PosedVertexNormals.Values.Buffer.Slot,
-        .PosedVertexNormalNodesSlot = buffers.PosedVertexNormals.Nodes.Buffer.Slot,
-        .PosedSectorNodesSlot = buffers.PosedSectors.Nodes.Buffer.Slot,
-        .PosedSectorValuesSlot = buffers.PosedSectors.Values.Buffer.Slot,
-        .PosedFaceNormalSlot = buffers.PosedFaceNormals.Values.Buffer.Slot,
-        .PosedFaceNormalNodesSlot = buffers.PosedFaceNormals.Nodes.Buffer.Slot,
-        .PosedMorphNormalDeltaSlot = buffers.PosedMorphNormalDeltas.Values.Buffer.Slot,
-        .PosedMorphNormalNodesSlot = buffers.PosedMorphNormalDeltas.Nodes.Buffer.Slot,
+        .PosedPositionSlot = buffers.PosedPositions.Buffer.Slot,
+        .PosedNormalSlot = buffers.PosedNormals.Buffer.Slot,
+        .PosedBoundsSlot = buffers.PosedBounds.Buffer.Slot,
+        .VertexPlacesSlot = buffers.VertexPlaces.Slot,
+        .FacePlacesSlot = buffers.FacePlaces.Slot,
+        .CornerPlacesSlot = buffers.CornerPlaces.Slot,
+        .MeshletPlacesSlot = buffers.MeshletPlaces.Slot,
         .ModelSlot = buffers.Instances.TransformBuffer.Slot,
         .MaterialSlot = r.Resources.get<const MaterialRecords>().Slot,
         .InstanceMaterialSlot = buffers.InstanceMaterials.Buffer.Slot,
@@ -2969,9 +2898,7 @@ void UpdateAuthoredMorphShading(state::Registry &r, mtl::ComputeChain &chain, st
     auto &buffers = r.Resources.get<GpuBuffers>();
     std::vector<NormalDeriveEntry> entries;
     std::vector<uint32_t> entry_ids;
-    PoseAttributeStore<vec3>::Temporary vertex_normals{buffers.PosedVertexNormals};
-    PoseAttributeStore<vec3>::Temporary face_normals{buffers.PosedFaceNormals};
-    PoseAttributeStore<vec3>::Temporary sectors{buffers.PosedSectors};
+    std::vector<Range> probes; // Normals of one pose per morph target.
     for (const auto entity : mesh_entities) {
         const auto store_id = *DrawnStoreId(r, entity);
         const Mesh mesh{meshes, store_id};
@@ -2982,9 +2909,7 @@ void UpdateAuthoredMorphShading(state::Registry &r, mtl::ComputeChain &chain, st
         if (!entry_inputs) continue;
         UpdateMorphShadingAuthored(meshes, mesh, {});
         if (meshes.Get(store_id).MorphShadingAuthored) continue;
-        const auto normal_blocks = SectorBlocks(meshes, store_id);
-        const auto vertex_blocks = PoseElementBlocks(meshes.Arenas().Vertices, record.Vertices);
-        const auto face_blocks = PoseElementBlocks(meshes.Arenas().FaceTriangles, record.FaceData);
+        const auto normal_blocks = PlacePoseBlocks(buffers, meshes, store_id).Normals;
         const auto &morph = meshes.Arenas().Morph;
         for (uint32_t t = 0; t < target_count; ++t) {
             bool has_position_delta = false;
@@ -2996,9 +2921,7 @@ void UpdateAuthoredMorphShading(state::Registry &r, mtl::ComputeChain &chain, st
             entry.Morph = morph.Ref(record.Morph);
             entry.MorphTargetIndex = t;
             entry.MorphTargetCount = target_count;
-            entry.VertexNormalNamespace = vertex_normals.Add(vertex_blocks);
-            entry.SectorNamespace = sectors.Add(normal_blocks);
-            entry.FaceNormalNamespace = face_normals.Add(face_blocks);
+            entry.FirstNormalBlock = probes.emplace_back(buffers.PosedNormals.Allocate(normal_blocks)).Offset;
             entries.emplace_back(entry);
             entry_ids.emplace_back(store_id);
         }
@@ -3016,13 +2939,16 @@ void UpdateAuthoredMorphShading(state::Registry &r, mtl::ComputeChain &chain, st
             poses.push_back({
                 .VertexNormals = meshes.Arenas().BaseVertexNormals.Buffer.GetSpan<vec3>(),
                 .FaceNormals = meshes.Arenas().BaseFaceNormals.Buffer.GetSpan<vec3>(),
-                .PosedVertexNormals = buffers.PosedVertexNormals.View(entry.VertexNormalNamespace),
-                .PosedSectorNormals = buffers.PosedSectors.View(entry.SectorNamespace),
-                .PosedFaceNormals = buffers.PosedFaceNormals.View(entry.FaceNormalNamespace),
+                .PosedNormals = buffers.PosedNormals.Buffer.GetSpan<vec3>(),
+                .FirstNormalBlock = entry.FirstNormalBlock,
+                .VertexPlaces = buffers.VertexPlaces.GetSpan<uint32_t>(),
+                .FacePlaces = buffers.FacePlaces.GetSpan<uint32_t>(),
+                .CornerPlaces = buffers.CornerPlaces.GetSpan<uint32_t>(),
             });
         }
         UpdateMorphShadingAuthored(meshes, Mesh{meshes, store_id}, poses);
     }
+    buffers.PosedNormals.Release(std::move(probes));
 }
 
 void FinalizeAuthoredShading(state::Registry &r, mtl::ComputeChain &chain) {
@@ -3343,7 +3269,10 @@ void ReleaseMeshLayout(state::Registry &r, state::Entity mesh_entity) {
     pending.BoundsEntryRanges.push_back(run.Entries);
     pending.DeriveEntryRanges.push_back(run.DeriveEntries);
     pending.PreludeTileRanges.push_back(run.Tiles);
-    if (run.Posed()) ReleasePoses(r.Resources.get<GpuBuffers>(), mesh_entity);
+    auto &buffers = r.Resources.get<GpuBuffers>();
+    buffers.PosedPositions.Release(run.Positions);
+    buffers.PosedNormals.Release(run.Normals);
+    buffers.PosedBounds.Release(run.Bounds);
 }
 
 void RefreshMeshDisplays(state::Registry &r) {

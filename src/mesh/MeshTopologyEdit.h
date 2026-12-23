@@ -39,8 +39,6 @@ struct MeshTopologyEdit {
     std::unique_ptr<ConnectivityEditWork> Repair;
     // Include previous triangles throughout the affected shading neighborhood.
     FaceTriangles ChangedTriangles;
-    // Track sector root blocks that repair may retire before pose caches update.
-    std::vector<uint32_t> OldCornerBlocks;
     ElementWork RetiredEdges{};
     uint32_t AddedTriangleCount{};
     uint32_t FirstTriangle{};

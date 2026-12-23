@@ -7,7 +7,6 @@
 #include "OrderedFloat.metal"
 #include "PointSpan.metal"
 #include "RadixSort.metal"
-#include "gpu/LodNode.h"
 #include "gpu/MeshletBuildJob.h"
 #include "gpu/MeshletBuildPushConstants.h"
 #include "gpu/PrimitiveRecord.h"
@@ -23,7 +22,8 @@ struct MeshletBuilder {
     device uint *S() const { return BindlessBufferMutable(uint, B, Pc.ScratchSlot); }
     device atomic_uint *A() const { return AtomicWord(S()); }
     device uint *Stats() const { return S() + J.StatsOffset; }
-    device uint *Prim(uint p) const { return S() + J.PrimitiveScratchOffset + 8u * p; }
+    // A primitive's element count and its first element, tile and record.
+    device uint *Prim(uint p) const { return S() + J.PrimitiveScratchOffset + 4u * p; }
     device uint *Tile(uint t) const { return S() + J.TileScratchOffset + 4u * t; }
     device uint *Counts(uint t) const { return S() + J.TileCountsOffset + 4u * t; }
     device MeshletRecord *Records() const { return reinterpret_cast<device MeshletRecord *>(S() + J.RecordScratchOffset); }
@@ -135,7 +135,7 @@ kernel void MeshletBuildInit(uint lane [[thread_index_in_threadgroup]], BUILD_AR
     BUILD_CONTEXT;
     const uint i=tile_entry.y*256u+lane;
     if (i < 16u) b.Stats()[i] = i < 3u ? OrderedBits(INFINITY) : i < 6u ? OrderedBits(-INFINITY) : 0u;
-    if (i < j.PrimitiveCount) for (uint k = 0u; k < 8u; ++k) b.Prim(i)[k] = 0u;
+    if (i < j.PrimitiveCount) for (uint k = 0u; k < 4u; ++k) b.Prim(i)[k] = 0u;
 }
 
 kernel void MeshletBuildBounds(uint lane [[thread_index_in_threadgroup]], uint sl [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], BUILD_ARGS) {
@@ -183,7 +183,7 @@ kernel void MeshletBuildKeys(uint lane [[thread_index_in_threadgroup]], BUILD_AR
     b.S()[j.KeysOffset + 2u * i] = key;
     b.S()[j.KeysOffset + 2u * i + 1u] = p;
     b.S()[j.OrderOffset + i] = i;
-    atomic_fetch_add_explicit(b.A() + j.PrimitiveScratchOffset + 8u * p, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(b.A() + j.PrimitiveScratchOffset + 4u * p, 1u, memory_order_relaxed);
 
 }
 
@@ -224,7 +224,7 @@ kernel void MeshletBuildSegments(uint lane [[thread_index_in_threadgroup]], BUIL
         device uint *prim = b.Prim(p);
         const uint n = prim[0], count = (n + MeshletBuildTileElements - 1u) / MeshletBuildTileElements;
         const uint bound = j.Topology == 0u ? (n / MeshletBuildTileElements) * MeshletBuildTileRecords + ((n % MeshletBuildTileElements) + 20u) / 21u : (n + 15u) / 16u;
-        prim[1] = elements; prim[2] = tiles; prim[3] = count; prim[4] = records; prim[5] = bound;
+        prim[1] = elements; prim[2] = tiles; prim[3] = records;
         elements += n; tiles += count; records += bound;
     }
     b.Stats()[6] = tiles; b.Stats()[7] = records;
@@ -243,7 +243,7 @@ kernel void MeshletBuildTiles(uint lane [[thread_index_in_threadgroup]], BUILD_A
     const uint tile = i - prim[2], first = tile * MeshletBuildTileElements;
     device uint *out = b.Tile(i);
     out[0] = lo; out[1] = prim[1] + first; out[2] = min(MeshletBuildTileElements, prim[0] - first);
-    out[3] = prim[4] + tile * (j.Topology == 0u ? MeshletBuildTileRecords : MeshletBuildTileElements / 16u);
+    out[3] = prim[3] + tile * (j.Topology == 0u ? MeshletBuildTileRecords : MeshletBuildTileElements / 16u);
 }
 
 inline float3 BuildVertexPosition(MeshletBuilder b, uint source) {
@@ -456,15 +456,10 @@ kernel void MeshletBuildOffsets(uint lane [[thread_index_in_threadgroup]], BUILD
     BUILD_CONTEXT;
     if (lane != 0u) return;
     uint records = 0u, vertices = 0u;
-    for (uint p = 0u; p < j.PrimitiveCount; ++p) {
-        device uint *prim = b.Prim(p);
-        prim[6] = records;
-        for (uint t = prim[2]; t < prim[2] + prim[3]; ++t) {
-            device uint *count = b.Counts(t);
-            count[2] = records; count[3] = vertices;
-            records += count[0]; vertices += count[1];
-        }
-        prim[7] = records - prim[6];
+    for (uint t = 0u; t < b.Stats()[6]; ++t) {
+        device uint *count = b.Counts(t);
+        count[2] = records; count[3] = vertices;
+        records += count[0]; vertices += count[1];
     }
     b.Stats()[8] = records; b.Stats()[9] = vertices;
 }
@@ -487,11 +482,9 @@ kernel void MeshletBuildEmit(uint lane [[thread_index_in_threadgroup]], BUILD_AR
         record.TriangleOffset += j.TriangleOffset;
         if (j.Topology == 0u) record.LocalTriangleOffset += j.LocalTriangleOffset;
         record.Topology = j.Topology;
-        if (j.ExistingPrimitive == InvalidOffset) BindlessBufferMutable(uint,bindless,pc.LodLeavesSlot)[j.MeshletAddress+counts[2]+m] = j.NodeHandle+record.Primitive;
         record.Primitive = j.ExistingPrimitive == InvalidOffset ? record.Primitive+j.PrimitiveHandle : j.ExistingPrimitive;
         record.GroupIndex = j.ExistingGroup;
         BindlessBufferMutable(MeshletRecord, bindless, pc.MeshletsSlot)[j.MeshletAddress + counts[2] + m] = record;
-
     }
 }
 
@@ -500,15 +493,11 @@ kernel void MeshletBuildPrimitives(uint lane [[thread_index_in_threadgroup]], BU
     const uint p=tile_entry.y*256u+lane;
     if (p >= j.PrimitiveCount || j.ExistingPrimitive != InvalidOffset) return;
     device const uint *prim = b.Prim(p);
-    const uint node = prim[7] ? j.NodeHandle + p : InvalidOffset;
-    BindlessBufferMutable(uint,bindless,pc.LodParentsSlot)[j.NodeAddress+p] = InvalidOffset;
     const uint source_primitive = WorkGroupElement(bindless,j.Materials,p);
     BindlessBufferMutable(uint,bindless,pc.PrimitiveRoutesSlot)[j.PrimitiveRoutes + 3u*source_primitive + j.Topology] = j.PrimitiveHandle+p;
     BindlessBufferMutable(PrimitiveRecord, bindless, pc.PrimitivesSlot)[j.PrimitiveAddress + p] = {
         .PrimitiveIndex = source_primitive, .Topology = j.Topology, .PrimitiveMaterialOffset = j.Mesh.PrimitiveMaterialOffset,
         .TriangleOffset = j.TriangleOffset + prim[1], .TriangleCount = prim[0],
-        .MeshletCount = prim[7], .Level0Count = prim[7], .LodRootNode = node, .LodFinestNode = node,
         .LodAttributes = ~0u,
     };
-    BindlessBufferMutable(LodNode, bindless, pc.NodesSlot)[j.NodeAddress + p] = {.Error = INFINITY, .FirstMeshlet = j.MeshletHandle + prim[6], .MeshletCount = prim[7], .Members = InvalidOffset};
 }

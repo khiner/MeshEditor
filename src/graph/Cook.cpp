@@ -263,51 +263,6 @@ struct SocketValue {
     };
     bool Borrowed() const { return Type == DataType::Geometry && MeshEntity != state::Null; }
 };
-// Edited arena blocks, gathered before erasure releases empty blocks.
-struct EditedBlocks {
-    std::vector<uint32_t> Vertices, Faces, Corners;
-};
-
-// Include surviving vertices and edges with changed incidence.
-void AppendEditedBlocks(EditedBlocks &edited, const MeshStore &meshes, const MeshTopologyEdit &edit) {
-    using Domain = MeshStore::ElementDomain;
-    const auto &storage = edit.Chain.Scratch;
-    edited.Corners.append_range(edit.OldCornerBlocks);
-    if (edit.Repair) {
-        edited.Vertices.append_range(meshes.ArenaBlocks(edit.StoreId, Domain::Vertex, storage, edit.Repair->Elements[0]));
-        edited.Faces.append_range(meshes.ArenaBlocks(edit.StoreId, Domain::Face, storage, edit.Repair->Elements[2]));
-        if (meshes.Get(edit.StoreId).NormalSectors.Count) edited.Corners.append_range(meshes.ArenaBlocks(edit.StoreId, Domain::Halfedge, storage, edit.Repair->Elements[1]));
-    }
-    edited.Vertices.append_range(meshes.ArenaBlocks(edit.StoreId, Domain::Vertex, storage, edit.Output->Retired[0]));
-    edited.Faces.append_range(meshes.ArenaBlocks(edit.StoreId, Domain::Face, storage, edit.Output->Retired[1]));
-}
-
-void UpdatePoseMembership(state::Registry &r, uint32_t store_id, EditedBlocks edited) {
-    auto &buffers = r.Resources.get<GpuBuffers>();
-    const auto &meshes = r.Resources.get<const MeshStore>();
-    const auto &a = meshes.Arenas();
-    const auto &record = meshes.Get(store_id);
-    auto &[vertices, faces, corners] = edited;
-    SortUnique(vertices);
-    SortUnique(faces);
-    SortUnique(corners);
-    const auto update = [&](const auto &arena, ElementSetRef set, const auto &blocks, auto &...stores) {
-        const auto members = arena.Blocks.Buffer.template GetSpan<MeshElementBlock>();
-        const auto present = [&](uint32_t block) {
-            return block < members.size() && members[block].Owner == set.Index && members[block].Count;
-        };
-        const auto revision = set ? arena.Set(set).Revision : 0u;
-        (stores.UpdateBlocks(store_id, revision, blocks, present), ...);
-    };
-    update(a.Vertices, record.Vertices, vertices, buffers.VertexBounds, buffers.PosedPositions, buffers.PosedMorphNormalDeltas, buffers.PosedVertexNormals);
-    update(a.FaceTriangles, record.FaceData, faces, buffers.PosedFaceNormals);
-    const auto corner_members = a.FaceCorners.Blocks.Buffer.GetSpan<MeshElementBlock>();
-    const auto has_sectors = [&](uint32_t block) {
-        return record.NormalSectors.Count && block < corner_members.size() && corner_members[block].Owner == record.FaceCorners.Index && corner_members[block].Count;
-    };
-    buffers.PosedSectors.UpdateBlocks(store_id, meshes.GetDerived(store_id).NormalRevision, corners, has_sectors);
-}
-
 // Allocate ElementRepairMark work from the repair chain's scratch space.
 struct ElementMarks {
     ElementWork Work;
@@ -322,10 +277,9 @@ std::array<ElementMarks, 4> RepairMarks(const MeshTopologyEdit &edit) {
 struct DrawnRepair {
     state::Entity Entity;
     uint32_t StoreId;
-    EditedBlocks Edited;
     std::vector<ElementMarks> Marked;
 };
-// Refresh pose membership, mesh bindings, point and line owners, and selection summaries after edits.
+// Refresh mesh bindings, point and line owners, and selection summaries after edits.
 void RepairDrawnElements(state::Registry &r, mtl::ComputeChain &chain, std::span<DrawnRepair> repairs) {
     auto &meshes = r.Resources.get<MeshStore>();
     const auto &a = meshes.Arenas();
@@ -336,7 +290,6 @@ void RepairDrawnElements(state::Registry &r, mtl::ComputeChain &chain, std::span
     uint32_t words = 0u;
     for (size_t i = 0u; i < repairs.size(); ++i) {
         auto &repair = repairs[i];
-        UpdatePoseMembership(r, repair.StoreId, std::move(repair.Edited));
         RefreshMeshBinding(r, repair.StoreId);
         if (repair.Marked.empty()) continue;
         const auto &owner = meshes.Get(repair.StoreId);
@@ -407,7 +360,6 @@ void RepairDrawnElements(state::Registry &r, mtl::ComputeChain &chain, std::span
 // Repair the final topology once per drawn record.
 struct AccumulatedTopologyEdits {
     AccumulatedTriangleEdits Triangles;
-    EditedBlocks Blocks;
     // Mark potential changes to point and line visibility by vertex, edge and representative halfedge handle.
     std::array<std::vector<uint32_t>, 3> Marked;
     bool Edited{};
@@ -474,7 +426,6 @@ void AccumulateEdit(state::Registry &r, AccumulatedTopologyEdits &accumulated, c
     accumulated.Edited |= bool(edit.Output);
     if (!edit.Output || RetiresAll(meshes, edit.StoreId, accumulated)) return;
     AccumulateTriangleEdits(r, accumulated.Triangles, edit);
-    AppendEditedBlocks(accumulated.Blocks, meshes, edit);
     if (!edit.Repair) return;
     for (const auto [work, domain] : RepairMarks(edit)) {
         auto &words = accumulated.Marked[domain];
@@ -800,7 +751,6 @@ void ExecuteStage(state::Registry &r, std::vector<StagedTask> &stage) {
         }
         if (!renders.empty()) RepairTopologyRender(r, chain, renders);
         for (const auto &[drawn, edit] : accumulated) AccumulateEdit(r, drawn->Topology, *edit);
-        for (size_t i = 0u; i < repairs.size(); ++i) AppendEditedBlocks(repairs[i].Edited, meshes, *repaired[i]);
         MeshTopologyEdit::FinishAll(r, edits | std::views::transform([](MeshTopologyEdit &edit) { return &edit; }) | std::ranges::to<std::vector>());
         for (size_t i = 0u; i < repairs.size(); ++i) {
             if (repaired[i]->Repair) repairs[i].Marked = RepairMarks(*repaired[i]) | std::ranges::to<std::vector>();
@@ -3791,7 +3741,7 @@ void RepairDrawn(state::Registry &r, std::span<PathRun *const> runs) {
             const auto local = w / MeshElementBlockWords;
             halfedges[w] &= local < entries.size() && entries[local] != InvalidOffset ? blocks[entries[local]].Live[w % MeshElementBlockWords] : 0u;
         }
-        auto &repair = repairs.emplace_back(DrawnRepair{edits.Entity, record, std::move(accumulated.Blocks)});
+        auto &repair = repairs.emplace_back(DrawnRepair{edits.Entity, record});
         if (std::ranges::any_of(accumulated.Marked, [](const auto &words) { return !words.empty(); })) {
             for (uint32_t d = 0u; d < 3u; ++d) repair.Marked.push_back({SeedElementWorkWords(chain->Scratch, accumulated.Marked[d]), d});
         }

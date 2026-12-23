@@ -176,7 +176,7 @@ mesheditor_library(MeshEditorRender
     src/render/Materials.cpp
     src/render/GpuScene.cpp
     src/render/MeshletPatchWork.cpp
-    src/render/LodNodeEdit.cpp
+    src/render/LodNodeRefit.cpp
     src/render/MeshTopologyRepair.cpp
     src/render/MeshletOwners.cpp
     src/render/MeshletStorage.cpp

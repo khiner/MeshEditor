@@ -3,9 +3,7 @@
 #include "mesh/MeshTopologyEdit.h"
 #include "metal/Dispatch.h"
 #include "render/ClusterLodRepair.h"
-#include "render/GpuBufferOps.h"
 #include "render/GpuSceneState.h"
-#include "render/LodNodeEdit.h"
 #include "render/MeshletBoundsRefit.h"
 #include "render/MeshletBuildGpu.h"
 #include "render/MeshletOwners.h"
@@ -13,6 +11,8 @@
 #include "render/MeshletStorage.h"
 #include "render/SceneUpdates.h"
 #include "state/Registry.h"
+
+#include <map>
 
 namespace {
 void PushBlock(std::vector<uint32_t> &blocks, uint32_t handle, size_t first) {
@@ -30,11 +30,6 @@ std::vector<Range> HandleRuns(std::span<const uint32_t> sorted) {
     return runs;
 }
 
-struct FragmentBuild {
-    std::vector<uint32_t> Added;
-    std::vector<LodClusterRun> Runs;
-};
-
 struct OwnerFragments {
     MeshStore::Record *Owner;
     std::span<const MeshletPatchPartition> Partitions;
@@ -42,7 +37,13 @@ struct OwnerFragments {
     uint32_t Topology{};
 };
 
-std::vector<FragmentBuild> BuildFragments(state::Registry &r, mtl::ComputeChain &chain, std::span<const OwnerFragments> owners, std::span<MeshletBuildSource> fresh = {}) {
+void AppendHandles(std::vector<uint32_t> &handles, std::span<const Range> runs) {
+    for (const auto run : runs) handles.append_range(std::views::iota(run.Offset, run.Offset + run.Count));
+}
+
+// Return the clusters added for each owner's partitions.
+// Their records are written when the chain is submitted.
+std::vector<std::vector<Range>> BuildFragments(state::Registry &r, mtl::ComputeChain &chain, std::span<const OwnerFragments> owners, std::span<MeshletBuildSource> fresh = {}) {
     auto &meshes = r.Resources.get<MeshStore>();
     size_t fragment_count = 0u;
     for (const auto &owner : owners) fragment_count += owner.Partitions.size();
@@ -70,7 +71,7 @@ std::vector<FragmentBuild> BuildFragments(state::Registry &r, mtl::ComputeChain 
                 seed_words += ElementWorkWords(domain, seed.Blocks);
                 auto &fragment = fragments[sources.size()];
                 fragment.StoreId = owner.StoreId;
-                sources.push_back({.Destination = &fragment, .Topology = topology, .ElementCount = uint32_t(partition.Elements.size()), .Owner = &owner, .Primitive = partition.Primitive, .Group = partition.Group});
+                sources.push_back({.Destination = &fragment, .Topology = topology, .ElementCount = uint32_t(partition.Elements.size()), .Owner = &owner, .Primitive = partition.Primitive, .Group = partition.Group, .Near = partition.Near});
             }
             if (!std::ranges::is_sorted(owner_blocks)) SortUnique(owner_blocks);
         }
@@ -80,27 +81,16 @@ std::vector<FragmentBuild> BuildFragments(state::Registry &r, mtl::ComputeChain 
             sources[i].Elements = SeedElementWorkHandles(chain.Scratch, seeds[i].Domain, seeds[i].Partition->Elements, seeds[i].Blocks);
         }
         BuildGpuMeshlets(r, chain, sources);
-        std::vector<FragmentBuild> results(owners.size());
+        std::vector<std::vector<Range>> added(owners.size());
         std::vector<MeshletOwnersJob> owner_jobs;
         for (uint32_t o = 0u, first = 0u; o < owners.size(); ++o) {
-            auto &owner = *owners[o].Owner;
-            const auto owner_partitions = owners[o].Partitions;
-            RetireMeshletOwners(r, owner, owners[o].Retired, {});
-            std::vector<MeshletPatchAdoptJob> jobs;
-            jobs.reserve(owner_partitions.size());
-            auto &result = results[o];
-            result.Runs.reserve(owner_partitions.size());
-            for (uint32_t i = 0u; i < owner_partitions.size(); ++i) {
-                const auto &partition = owner_partitions[i];
-                const auto range = fragments[first + i].Meshlets;
-                jobs.push_back({.First = range.Offset, .Count = range.Count, .ElementCount = uint32_t(partition.Elements.size()), .Group = partition.Group, .Primitive = partition.Primitive, .Leaf = partition.Leaf});
-                result.Runs.push_back({range.Offset, range.Count, partition.Primitive, true});
-            }
-            result.Added = AdoptMeshletFragments(r, owner, owners[o].Topology, std::span{fragments}.subspan(first, owner_partitions.size()), jobs, blocks[o], owner_jobs);
-            first += uint32_t(owner_partitions.size());
+            const auto &[owner, partitions, retired, topology] = owners[o];
+            RetireMeshletOwners(r, *owner, retired, {});
+            added[o] = AdoptMeshletFragments(r, *owner, topology, std::span{fragments}.subspan(first, partitions.size()), partitions, blocks[o], owner_jobs);
+            first += uint32_t(partitions.size());
         }
         RecordMeshletOwners(r, chain, owner_jobs);
-        return results;
+        return added;
     } catch (...) {
         std::vector<MeshStore::Record *> released;
         released.reserve(fragments.size());
@@ -111,7 +101,8 @@ std::vector<FragmentBuild> BuildFragments(state::Registry &r, mtl::ComputeChain 
 }
 
 // Appends the owner writes of the clusters that keep elements to `owner_jobs` and their bounds refits to `bounds`.
-LodNodeRefit RepairElementMeshletDeletion(state::Registry &r, BufferArena<uint32_t> &scratch, MeshStore::Record &owner, uint32_t topology, std::span<const uint32_t> elements, std::vector<MeshletOwnersJob> &owner_jobs, std::vector<MeshletBoundsRefitJob> &bounds) {
+// Return the retired clusters.
+std::vector<uint32_t> RepairElementMeshletDeletion(state::Registry &r, BufferArena<uint32_t> &scratch, MeshStore::Record &owner, uint32_t topology, std::span<const uint32_t> elements, std::vector<MeshletOwnersJob> &owner_jobs, std::vector<MeshletBoundsRefitJob> &bounds) {
     const profile::CpuScope scope{"ElementMeshletDeletion"};
     auto &meshes = r.Resources.get<MeshStore>();
     auto &render = meshes.Render();
@@ -122,10 +113,6 @@ LodNodeRefit RepairElementMeshletDeletion(state::Registry &r, BufferArena<uint32
     for (const auto element : elements) clusters.push_back(owners[element]);
     SortUnique(clusters);
     const auto address = [&](uint32_t cluster) { return render.Meshlets.Address(owner.MeshletData, ElementHandle{cluster}).Value(); };
-    std::vector<uint32_t> addresses;
-    addresses.reserve(clusters.size());
-    for (const auto cluster : clusters) addresses.push_back(address(cluster));
-    std::ranges::sort(addresses);
     RetireMeshletOwners(r, owner, clusters, elements);
     std::vector<uint32_t> kept, kept_addresses, empty, kept_blocks;
     std::vector<Range> id_tails, corner_tails;
@@ -162,21 +149,18 @@ LodNodeRefit RepairElementMeshletDeletion(state::Registry &r, BufferArena<uint32
     std::ranges::sort(kept_addresses);
     PrepareMeshletOwners(r, owner, topology, HandleRuns(kept), kept_blocks, owner_jobs);
     if (!kept.empty()) bounds.push_back({&owner, &scratch, SeedElementWorkHandles(scratch, render.Meshlets.Capacity(), kept_addresses)});
-    auto refit = EditLodNodes(r, owner, empty, {}, kept);
     RetireMeshletStorage(r, owner, empty);
     if (empty.empty()) ++owner.MeshletRevision;
-    UpdatePosedMeshletBlocks(r, owner, addresses);
-    return refit;
+    return empty;
 }
 } // namespace
 
 void RepairElementMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::span<const ElementMeshletRepair> repairs) {
     auto &meshes = r.Resources.get<MeshStore>();
-    auto &render = meshes.Render();
     const auto &a = meshes.Arenas();
     std::vector<std::vector<MeshletPatchPartition>> partitions(repairs.size());
     std::vector<OwnerFragments> additions;
-    std::vector<LodNodeRefit> refits;
+    std::vector<LodNodeChange> changes;
     std::vector<MeshletOwnersJob> owner_jobs;
     std::vector<MeshletBoundsRefitJob> bounds;
     for (uint32_t i = 0u; i < repairs.size(); ++i) {
@@ -186,7 +170,7 @@ void RepairElementMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::sp
         const auto domain = lines ? MeshStore::ElementDomain::Edge : MeshStore::ElementDomain::Vertex;
         const auto halfedge = [&](uint32_t h) { return meshes.HandleAddress(store_id, MeshStore::ElementDomain::Halfedge, ElementHandle{h}).Value(); };
         const auto &added = repairs[i].Added, &removed = repairs[i].Removed;
-        if (!removed.empty()) refits.push_back(RepairElementMeshletDeletion(r, chain.Scratch, owner, topology, removed, owner_jobs, bounds));
+        if (!removed.empty()) changes.push_back({store_id, RepairElementMeshletDeletion(r, chain.Scratch, owner, topology, removed, owner_jobs, bounds)});
         if (added.empty()) continue;
         // A line draws with the primitive of its first endpoint, where its first halfedge starts.
         const auto primitives = a.VertexPrimitives.View(owner.VertexPrimitives);
@@ -200,17 +184,17 @@ void RepairElementMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::sp
         owner_partitions.reserve(by_material.size());
         for (auto &[material, members] : by_material) {
             const auto primitive = EnsureMeshletPrimitive(r, owner, material, topology);
-            owner_partitions.push_back({.Primitive = primitive, .Leaf = render.Primitives.Get({render.Primitives.Address(owner.PrimitiveData, ElementHandle{primitive}).Value(), 1u})[0].LodFinestNode, .Elements = std::move(members)});
+            owner_partitions.push_back({.Primitive = primitive, .Elements = std::move(members)});
         }
         additions.push_back({&owner, owner_partitions, {}, topology});
     }
     RecordMeshletOwners(r, chain, owner_jobs);
     RefitCanonicalMeshletBounds(r, chain, bounds);
     if (!additions.empty()) {
-        const auto built = BuildFragments(r, chain, additions);
-        for (uint32_t o = 0u; o < additions.size(); ++o) refits.push_back(EditLodNodes(r, *additions[o].Owner, {}, built[o].Runs, {}));
+        const auto added = BuildFragments(r, chain, additions);
+        for (uint32_t o = 0u; o < additions.size(); ++o) AppendHandles(changes.emplace_back(LodNodeChange{.StoreId = additions[o].Owner->StoreId}).Meshlets, added[o]);
     }
-    RecordLodNodeRefits(r, chain, refits);
+    RefitLodNodes(r, chain, changes);
 }
 
 namespace {
@@ -236,27 +220,24 @@ void RepairTriangleRender(state::Registry &r, mtl::ComputeChain &chain, std::spa
     std::vector<OwnerFragments> owners;
     owners.reserve(patches.size());
     for (uint32_t i = 0u; i < patches.size(); ++i) owners.push_back({&EditRecordOf(r, repaired[i]->Entity), patches[i].Partitions, repaired[i]->Input.Clusters});
-    const auto built = BuildFragments(r, chain, owners, fresh);
+    const auto added = BuildFragments(r, chain, owners, fresh);
     std::vector<ClusterGroupSeeds> seeds;
     seeds.reserve(patches.size());
     for (uint32_t i = 0u; i < patches.size(); ++i) seeds.push_back({repaired[i]->Entity, patches[i].Groups});
-    auto stale = InvalidateClusterGroups(r, seeds);
-    std::vector<LodNodeRefit> refits;
-    for (uint32_t i = 0u; i < patches.size(); ++i) {
-        const auto clusters = repaired[i]->Input.Clusters;
-        profile::RecordCounter("TopologyAddedMeshlets", built[i].Added.size());
-        r.emplace_or_replace<ClusterLodDemand>(repaired[i]->Entity);
-        std::erase_if(stale[i], [&](uint32_t cluster) { return std::ranges::binary_search(clusters, cluster); });
-        refits.push_back(EditLodNodes(r, *owners[i].Owner, clusters, built[i].Runs, stale[i]));
-    }
-    RecordLodNodeRefits(r, chain, refits);
-    chain.Submit();
+    auto changes = InvalidateClusterGroups(r, seeds);
     for (uint32_t i = 0u; i < patches.size(); ++i) {
         auto &owner = *owners[i].Owner;
         const auto clusters = repaired[i]->Input.Clusters;
-        ReplaceGroupClusters(meshes, owner, clusters, built[i].Added);
+        r.emplace_or_replace<ClusterLodDemand>(repaired[i]->Entity);
+        ReplaceGroupClusters(meshes, owner, patches[i], clusters, added[i]);
         RetireMeshletStorage(r, owner, clusters);
+        changes[i].Meshlets.append_range(clusters);
+        const auto before = changes[i].Meshlets.size();
+        AppendHandles(changes[i].Meshlets, added[i]);
+        profile::RecordCounter("TopologyAddedMeshlets", changes[i].Meshlets.size() - before);
     }
+    RefitLodNodes(r, chain, changes);
+    chain.Submit();
 }
 } // namespace
 

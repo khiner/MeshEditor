@@ -33,10 +33,9 @@ struct MeshletBuildJob {
     uint32_t TriangleAddress DEFAULT(), TriangleOffset DEFAULT();
     uint32_t LocalTriangleAddress DEFAULT(), LocalTriangleOffset DEFAULT();
     uint32_t VertexAddress DEFAULT(), VertexOffset DEFAULT();
-    // The arena addresses and record-relative handles of the job's first cluster, primitive and traversal node.
+    // The arena addresses and record-relative handles of the job's first cluster and primitive.
     uint32_t MeshletAddress DEFAULT(), MeshletHandle DEFAULT();
     uint32_t PrimitiveAddress DEFAULT(), PrimitiveHandle DEFAULT();
-    uint32_t NodeAddress DEFAULT(), NodeHandle DEFAULT();
     uint32_t PrimitiveRoutes DEFAULT(); // The destination's first route, indexed by source material * 3 + topology
     // Canonical membership to gather, absent when a local edit supplies Elements.
     SlotOffset ElementBlockIds DEFAULT();

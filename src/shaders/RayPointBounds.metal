@@ -15,8 +15,8 @@ kernel void RayPointBoundsKernel(
     const auto draw = ComposeDraw(mesh, instance, job.Slot, 2u);
     const auto position = [&](uint v) {
         const uint address = HandleAddress<MeshElementBlockSize>(b, draw.Connectivity.Tables.Vertices, v);
-        const uint pose = PoseAttributeIndex(b, view.PosedPositionNodesSlot, draw.PositionNamespace, address);
-        if (pose != InvalidOffset) return float3(BindlessBuffer(packed_float3, b, view.PosedPositionSlot)[pose]);
+        if (draw.FirstPositionBlock != InvalidOffset)
+            return float3(BindlessBuffer(packed_float3, b, view.PosedPositionSlot)[PosedIndex(BindlessBuffer(uint, b, view.VertexPlacesSlot), draw.FirstPositionBlock, address)]);
         return float3(BindlessBuffer(Vertex, b, draw.VertexSlot)[address].Position);
     };
     const auto span = ReadSpan(b, mesh.PointData, i - job.First, position);

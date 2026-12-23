@@ -17,6 +17,8 @@
 #include "scene/SceneGraph.h"
 #include "viewport/InteractionComponents.h"
 
+#include <unordered_set>
+
 namespace graph {
 state::Entity GraphRoot(const state::Registry &r, state::Entity graph) {
     while (const auto *subgraph = r.try_get<const SubgraphItems>(graph)) graph = subgraph->ParentEntity;

@@ -1,95 +1,69 @@
 #include "Bindless.metal"
-#include "EnclosingSphere.metal"
+#include "BoundsShared.metal"
 #include "gpu/ClusterGroup.h"
 #include "gpu/LodNode.h"
-#include "gpu/LodNodeRefitPushConstants.h"
+#include "gpu/LodNodeRefitJob.h"
+#include "gpu/MeshletRecord.h"
+#include "gpu/WideTree.h"
 
-inline void RefitError(device const BindlessSet &b,constant LodNodeRefitPushConstants &pc) {
-    atomic_store_explicit(BindlessBufferMutable(atomic_uint,b,pc.ErrorSlot),1u,memory_order_relaxed);
-}
-
-struct RefitSet {
-    device const uint *Table;
-    device const MeshElementBlock *Blocks;
-    uint Set, BlockCount;
-    // The arena address of a live member, or InvalidOffset when the handle names none.
-    uint Address(uint handle) const {
-        if (handle==InvalidOffset || handle/RenderBlockSize>=BlockCount) return InvalidOffset;
-        const uint block=Table[handle/RenderBlockSize], slot=handle%RenderBlockSize;
-        return block!=InvalidOffset && Blocks[block].Owner==Set && (Blocks[block].Live[0]>>slot&1u) ? block*RenderBlockSize+slot : InvalidOffset;
-    }
+// A child's bounds, and those of the group it simplifies into for a meshlet.
+struct RefitChild {
+    float4 Sphere, Group;
+    float Error;
+    uint Finest;
+    bool Live;
 };
 
-inline RefitSet ReadRefitSet(device const BindlessSet &b, SetArenaSlots arena, uint set) {
-    const MeshElementSet header=set==InvalidOffset ? MeshElementSet{} : BindlessBuffer(MeshElementSet,b,arena.Sets)[set];
-    return {BindlessBuffer(uint,b,arena.Table)+header.First,BindlessBuffer(MeshElementBlock,b,arena.Blocks),set,header.BlockCount};
+inline RefitChild ReadRefitChild(device const BindlessSet &b, LodNodeRefitJob job, uint child) {
+    const uint first_meshlet = TreeFirstItem(job.NodeCount);
+    if (child < first_meshlet) {
+        if (child >= job.NodeCount) return {};
+        const LodNode node = BindlessBuffer(LodNode, b, job.Nodes.Slot)[job.Nodes.Offset + child];
+        const float4 sphere = float4(float3(node.Center), node.Radius);
+        return {sphere, sphere, node.Error, node.Finest, any(node.Live != 0u)};
+    }
+    const uint address = LiveAddress(b, job.MeshletSets, job.MeshletSet, child - first_meshlet);
+    if (address == InvalidOffset) return {};
+    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, b, job.MeshletSlot)[address];
+    const float4 sphere = float4(float3(meshlet.Center), meshlet.Radius);
+    const uint finest = meshlet.RefinedGroup == InvalidOffset;
+    if (meshlet.GroupIndex == InvalidOffset) return {sphere, sphere, INFINITY, finest, true};
+    const ClusterGroup group = BindlessBuffer(ClusterGroup, b, job.GroupSlot)[Resolve<RenderBlockSize>(SetTable(b, job.GroupSets, job.GroupSet), meshlet.GroupIndex)];
+    return {sphere, float4(float3(group.Center), group.Radius), group.Error, finest, true};
 }
 
-// Reads one node's refit samples, with the record's node, member, meshlet and group sets read once per thread.
-struct LodRefitReader {
-    device const BindlessSet &B;
-    constant LodNodeRefitPushConstants &Pc;
-    uint Id;
-    LodNode Node;
-    RefitSet Nodes, Members, Meshlets, Groups;
-
-    EnclosingSphereSample Read(uint i) const {
-        if (Node.ChildCount) {
-            const uint address=Nodes.Address(Node.ChildOffset+i);
-            if (address==InvalidOffset || BindlessBuffer(uint,B,Pc.ParentSlot)[address]!=Id) {
-                RefitError(B,Pc); return {float4(0.f),0.f};
-            }
-            const auto value=BindlessBuffer(LodNode,B,Pc.NodeSlot)[address];
-            if (!value.MeshletCount) return {float4(0.f,0.f,0.f,-1.f),0.f};
-            return {float4(float3(value.Center),value.Radius),value.Error};
+// One SIMD group reads two children per lane.
+kernel void LodNodeRefit(JOB_TABLE_ARGS(LodNodeRefitJob)) {
+    const LodNodeRefitJob job = jobs[group];
+    RefitChild children[2];
+    float3 lo = AabbEmptyMin, hi = AabbEmptyMax;
+    float error = 0.f;
+    uint finest = 0u;
+    uint2 live = 0u;
+    for (uint i = 0u; i < 2u; ++i) {
+        const RefitChild child = children[i] = ReadRefitChild(b, job, TreeFirstChild(job.Node) + i * 32u + lane);
+        if (!child.Live) continue;
+        lo = min(lo, min(child.Sphere.xyz - child.Sphere.w, child.Group.xyz - child.Group.w));
+        hi = max(hi, max(child.Sphere.xyz + child.Sphere.w, child.Group.xyz + child.Group.w));
+        error = max(error, child.Error);
+        finest |= child.Finest;
+        live[i] = 1u << lane;
+    }
+    live = simd_or(live);
+    LodNode node{};
+    if (any(live != 0u)) {
+        node.Live = live;
+        node.Finest = simd_or(finest);
+        // Rounding slack keeps a node from pruning a meshlet that exceeds the projected-error budget.
+        constexpr float Slack = 1.f + 1e-5f;
+        node.Error = simd_max(error) * Slack;
+        const float3 center = (simd_min(lo) + simd_max(hi)) * 0.5f;
+        float radius = 0.f;
+        for (thread const RefitChild &child : children) {
+            if (child.Live) radius = max(radius, max(distance(center, child.Sphere.xyz) + child.Sphere.w, distance(center, child.Group.xyz) + child.Group.w));
         }
-        const uint member=Members.Address(Node.Members+i/2u);
-        const uint cluster=member==InvalidOffset ? InvalidOffset : Meshlets.Address(BindlessBuffer(uint,B,Pc.MemberSlot)[member]);
-        if (cluster==InvalidOffset) {
-            RefitError(B,Pc); return {float4(0.f),0.f};
-        }
-        const auto record=BindlessBuffer(MeshletRecord,B,Pc.MeshletSlot)[cluster];
-        if (record.GroupIndex==InvalidOffset) return {float4(float3(record.Center),record.Radius),INFINITY};
-        const uint group_address=Groups.Address(record.GroupIndex);
-        if (group_address==InvalidOffset) {
-            RefitError(B,Pc); return {float4(0.f),0.f};
-        }
-        const auto group=BindlessBuffer(ClusterGroup,B,Pc.GroupSlot)[group_address];
-        return {i&1u ? float4(float3(group.Center),group.Radius) : float4(float3(record.Center),record.Radius),group.Error};
+        node.Center = packed_float3(center);
+        node.Radius = simd_max(radius) * Slack;
     }
-};
-
-// Use meshoptimizer computeSphereBounds seven-axis extrema and ordered Ritter expansion before ClusterLod containment.
-// The host dispatches only populated nodes that are not pinned finest nodes, and writes their member counts.
-kernel void LodNodeRefit(device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],
-    constant LodNodeRefitPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
-    uint job_id [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],uint simd [[simdgroup_index_in_threadgroup]]) {
-    if (job_id>=pc.Count) return;
-    const LodNodeRefitJob job=reinterpret_cast<device const LodNodeRefitJob *>(BindlessBuffer(uint,b,pc.Jobs.Slot)+pc.Jobs.Offset)[job_id];
-    const uint id=job.Node;
-    const RefitSet nodes=ReadRefitSet(b,pc.Nodes,job.NodeSet);
-    const uint address=nodes.Address(id);
-    if (address==InvalidOffset) {
-        if (!tid) RefitError(b,pc);
-        return;
-    }
-    device LodNode &output=BindlessBufferMutable(LodNode,b,pc.NodeSlot)[address];
-    const LodNode node=output;
-    threadgroup_barrier(mem_flags::mem_device);
-    if ((node.ChildCount && node.Members!=InvalidOffset) || (!node.ChildCount && node.Members==InvalidOffset)) {
-        if (!tid) RefitError(b,pc);
-        return;
-    }
-    const uint members=node.ChildCount ? 0u : node.MeshletCount;
-    const uint count=node.ChildCount ? node.ChildCount : members*2u;
-    if (!count || members>UINT_MAX/2u) { if (!tid) RefitError(b,pc); return; }
-    threadgroup EnclosingSphereScratch scratch;
-    const LodRefitReader reader{b,pc,id,node,nodes,ReadRefitSet(b,pc.Members,job.MemberSet),ReadRefitSet(b,pc.Meshlets,job.MeshletSet),ReadRefitSet(b,pc.Groups,job.GroupSet)};
-    const auto result=EncloseSpheres(reader,count,tid,lane,simd,scratch);
-    if (!tid) {
-        output.Center=result.Sphere.xyz;
-        output.Radius=result.Sphere.w;
-        output.Error=result.Error;
-    }
+    if (lane == 0u) BindlessBufferMutable(LodNode, b, job.Nodes.Slot)[job.Nodes.Offset + job.Node] = node;
 }

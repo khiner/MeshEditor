@@ -24,12 +24,10 @@ struct DrawData {
     uint32_t MorphTargetCount DEFAULT();
     // Authored morph normals combine base normals with weighted authored deltas.
     uint32_t MorphShadingAuthored DEFAULT(), SkinShadingAuthored DEFAULT();
-    // Current-pose values keyed by vertex, sector root and face arena addresses.
-    uint32_t PositionNamespace DEFAULT(InvalidOffset);
-    uint32_t MorphNormalNamespace DEFAULT(InvalidOffset);
-    uint32_t VertexNormalNamespace DEFAULT(InvalidOffset);
-    uint32_t SectorNamespace DEFAULT(InvalidOffset);
-    uint32_t FaceNormalNamespace DEFAULT(InvalidOffset);
+    // First blocks of the current pose.
+    uint32_t FirstPositionBlock DEFAULT(InvalidOffset);
+    uint32_t FirstNormalBlock DEFAULT(InvalidOffset);
+    uint32_t FirstMorphNormalBlock DEFAULT(InvalidOffset);
     uint32_t InstanceMaterialOffset DEFAULT(InvalidOffset);
     uint32_t PrimitiveMaterialOffset DEFAULT(InvalidOffset);
     SlotOffset ElementPrimitives DEFAULT();
