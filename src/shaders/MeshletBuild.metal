@@ -1,12 +1,13 @@
 #pragma once
 #include "ConnectivityRead.metal"
-#include "CornerRenderKey.metal"
+#include "CornerNormalOffset.metal"
 #include "ElementMembershipRead.metal"
 #include "ElementWorkShared.metal"
 #include "EnclosingSphere.metal"
 #include "OrderedFloat.metal"
 #include "PointSpan.metal"
 #include "RadixSort.metal"
+#include "gpu/CornerClassMode.h"
 #include "gpu/MeshletBuildJob.h"
 #include "gpu/MeshletBuildPushConstants.h"
 #include "gpu/PrimitiveRecord.h"
@@ -64,17 +65,20 @@ struct MeshletBuilder {
         return BindlessBuffer(uint,B,primitives.Slot)[primitives.Offset+owner];
     }
     uint Primitive(uint e) const { return WorkRank(B,J.Materials,SourcePrimitive(e)); }
-    CornerRenderKey Keys() const { return {B,J.Mesh,Pc.FaceSharpnessSlot}; }
+    // Every corner of a flat triangle reads the face normal.
     bool Flat(uint t) const {
-        const uint element=Element(t);
-        return Keys().Flat(uint3(TriangleCorner(element,0u),TriangleCorner(element,1u),TriangleCorner(element,2u)));
+        if (J.Mesh.MorphShadingAuthored != 0u || J.Mesh.CornerClassMode == uint(CornerClassMode::UniformVertex)) return false;
+        const uint element = Element(t), first = TriangleCorner(element, 0u);
+        if (J.Mesh.CornerClassMode != uint(CornerClassMode::UniformFace) &&
+            !LayerBit(B, J.Mesh.Layers.SharpFaces, Conn().HalfedgeFace(first))) return false;
+        for (uint c = 0u; c < 3u; ++c)
+            if (CustomNormalOffset(B, J.Mesh.Layers.CustomNormals, TriangleCorner(element, c)).x >= 0.f) return false;
+        return true;
     }
     uint AttributeHandle(uint corner) const {
         if (J.Topology != 0u) return VertexIndex(corner);
         return TriangleCorner(Element(corner/3u),corner%3u);
     }
-    uint Hash(uint c, bool flat) const { return Keys().Hash(AttributeHandle(c),flat); }
-    bool Equal(uint a, bool af, uint b, bool bf) const { return Keys().Equal(AttributeHandle(a),af,AttributeHandle(b),bf); }
     uint ElementAt(uint sorted) const { return S()[((J.RadixPassCount & 1u) ? J.TempOrderOffset : J.OrderOffset) + sorted]; }
 };
 
@@ -322,7 +326,7 @@ kernel void MeshletBuildClusters(uint lane [[thread_index_in_threadgroup]], uint
     }
     threadgroup atomic_uint table[BuildHashSlots/2u];
     // Tile-local corner and triangle indices fit in 11 and 9 bits.
-    // Hashes keep 16 bits and probe on their low 11, and equal hashes still compare full render keys.
+    // Hashes keep 16 bits and probe on their low 11, and equal hashes still compare vertices.
     threadgroup ushort hashes[MeshletBuildTileElements*3u], representative[MeshletBuildTileElements*3u], candidates[MeshletBuildTileElements];
     threadgroup uint sources[MeshletBuildTileElements], elements[MeshletBuildTileElements];
     // Triangle state bits: 1 flat, 2 chosen, 4 candidate, and 8 << c a physical boundary after corner c.
@@ -347,14 +351,14 @@ kernel void MeshletBuildClusters(uint lane [[thread_index_in_threadgroup]], uint
     }
     BuildClusterBarrier(simd_size,mem_flags::mem_threadgroup | mem_flags::mem_device);
     const auto corner_at = [&](uint c) { return sources[c / 3u] * 3u + c % 3u; };
-    for (uint c = lane; c < corners; c += BuildClusterThreads) hashes[c] = ushort(b.Hash(corner_at(c), (state[c / 3u] & 1u) != 0u));
+    for (uint c = lane; c < corners; c += BuildClusterThreads) hashes[c] = ushort((b.VertexIndex(corner_at(c)) * 0x9e3779b1u) >> 16u);
     BuildClusterBarrier(simd_size,mem_flags::mem_threadgroup);
     for (uint c = lane; c < corners; c += BuildClusterThreads) {
         uint slot = hashes[c] & (BuildHashSlots - 1u);
         for (;;) {
             const ushort other = ClusterTableInsert(table,slot,ushort(c));
             if (other == 0xffffu) break;
-            if (hashes[c] == hashes[other] && b.Equal(corner_at(c), (state[c / 3u] & 1u) != 0u, corner_at(other), (state[other / 3u] & 1u) != 0u)) {
+            if (hashes[c] == hashes[other] && b.VertexIndex(corner_at(c)) == b.VertexIndex(corner_at(other))) {
                 ClusterTableMin(table,slot,ushort(c)); break;
             }
             slot = (slot + 1u) & (BuildHashSlots - 1u);

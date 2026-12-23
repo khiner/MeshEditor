@@ -167,12 +167,14 @@ struct TopoContext {
     TopoOutputValues<Vertex> DstVertices(device const MeshTopologyJob &job) const { return {BindlessBufferMutable(Vertex, B, Pc.Destination.VertexSlot), DstTable(job, 0u), DstVertexDomain(job)}; }
     TopoOutputValues<uint> DstFaceTriangles(device const MeshTopologyJob &job) const { return {BindlessBufferMutable(uint, B, Pc.Destination.FaceTriangleStartSlot), DstTable(job, 2u), DstFaceDomain(job)}; }
     TopoOutputRun<packed_uint3> DstTriangles(device const MeshTopologyJob &job) const { return {BindlessBufferMutable(packed_uint3, B, Pc.Destination.TriangleSlot), DstTable(job, 4u), job.DstTriangleOffset}; }
-    TopoSourceValues<uchar> SrcEdgeSharpness(device const MeshTopologyJob &job) const { return {BindlessBuffer(uchar,B, Pc.Source.EdgeSharpnessSlot), SrcTable(job, 3u), SrcEdgeDomain(job)}; }
-    ElementValues<uchar> DstEdgeSharpness(device const MeshTopologyJob &job) const { return {BindlessBufferMutable(uchar, B, Pc.Destination.EdgeSharpnessSlot), DstTable(job, 3u)}; }
-    TopoSourceValues<uchar> SrcFaceSharpness(device const MeshTopologyJob &job) const { return {BindlessBuffer(uchar,B, Pc.Source.FaceSharpnessSlot), SrcTable(job, 2u), SrcFaceDomain(job)}; }
-    TopoOutputValues<uchar> DstFaceSharpness(device const MeshTopologyJob &job) const { return {BindlessBufferMutable(uchar, B, Pc.Destination.FaceSharpnessSlot), DstTable(job, 2u), DstFaceDomain(job)}; }
-    uint SrcElementPrimitive(device const MeshTopologyJob &job, uint f) const { return BindlessBuffer(uint, B, job.SrcLayers.FacePrimitives.Slot)[job.SrcLayers.FacePrimitives.Offset + SrcFaceDomain(job).Handle(f)]; }
-    void SetDstElementPrimitive(device const MeshTopologyJob &job, uint f, uint value) const { BindlessBufferMutable(uint, B, job.DstLayers.FacePrimitives.Slot)[job.DstLayers.FacePrimitives.Offset + DstFaceDomain(job).Handle(f)] = value; }
+    uint SrcElementPrimitive(device const MeshTopologyJob &job, uint f) const {
+        const SlotOffset from = job.SrcLayers.FacePrimitives;
+        return from.Slot == InvalidSlot ? 0u : BindlessBuffer(uint, B, from.Slot)[from.Offset + SrcFaceDomain(job).Handle(f)];
+    }
+    void SetDstElementPrimitive(device const MeshTopologyJob &job, uint f, uint value) const {
+        const SlotOffset to = job.DstLayers.FacePrimitives;
+        if (to.Slot != InvalidSlot) BindlessBufferMutable(uint, B, to.Slot)[to.Offset + DstFaceDomain(job).Handle(f)] = value;
+    }
     BoneDeformVertex SrcBoneDeform(device const MeshTopologyJob &job, uint v, uint group) const {
         return BindlessBuffer(BoneDeformVertex, B, job.SrcLayers.Skin.Slot)[LayerEntryIndex(job.SrcLayers.Skin, SrcVertexDomain(job).Handle(v), group, job.SkinGroups)];
     }
@@ -185,14 +187,6 @@ struct TopoContext {
     void SetDstMorphTarget(device const MeshTopologyJob &job, uint v, uint target, MorphTargetVertex value) const {
         BindlessBufferMutable(MorphTargetVertex, B, job.DstLayers.Morph.Slot)[LayerEntryIndex(job.DstLayers.Morph, DstVertexDomain(job).Handle(v), target, job.MorphTargetCount)] = value;
     }
-    float4 SrcCornerTangent(device const MeshTopologyJob &job, uint h) const { return float4(BindlessBuffer(packed_float4, B, job.SrcLayers.CornerTangent.Slot)[job.SrcLayers.CornerTangent.Offset + h]); }
-    void SetDstCornerTangent(device const MeshTopologyJob &job, uint h, float4 value) const { BindlessBufferMutable(packed_float4, B, job.DstLayers.CornerTangent.Slot)[job.DstLayers.CornerTangent.Offset + job.DstCornerOffset + h] = value; }
-    float4 SrcCornerColor(device const MeshTopologyJob &job, uint h) const { return float4(BindlessBuffer(packed_float4, B, job.SrcLayers.CornerColor.Slot)[job.SrcLayers.CornerColor.Offset + h]); }
-    void SetDstCornerColor(device const MeshTopologyJob &job, uint h, float4 value) const { BindlessBufferMutable(packed_float4, B, job.DstLayers.CornerColor.Slot)[job.DstLayers.CornerColor.Offset + job.DstCornerOffset + h] = value; }
-    float2 SrcCornerUv(device const MeshTopologyJob &job, uint set, uint h) const { return float2(BindlessBuffer(packed_float2, B, job.SrcLayers.CornerUvs[set].Slot)[job.SrcLayers.CornerUvs[set].Offset + h]); }
-    void SetDstCornerUv(device const MeshTopologyJob &job, uint set, uint h, float2 value) const { BindlessBufferMutable(packed_float2, B, job.DstLayers.CornerUvs[set].Slot)[job.DstLayers.CornerUvs[set].Offset + job.DstCornerOffset + h] = value; }
-    float4 SrcVertexColor(device const MeshTopologyJob &job, uint v) const { return float4(BindlessBuffer(packed_float4, B, job.SrcLayers.VertexColor.Slot)[job.SrcLayers.VertexColor.Offset + SrcVertexDomain(job).Handle(v)]); }
-    void SetDstVertexColor(device const MeshTopologyJob &job, uint v, float4 value) const { BindlessBufferMutable(packed_float4, B, job.DstLayers.VertexColor.Slot)[job.DstLayers.VertexColor.Offset + DstVertexDomain(job).Handle(v)] = value; }
     TopoSourceValues<packed_float3> SrcVertexNormals(device const MeshTopologyJob &job) const { return {BindlessBuffer(packed_float3,B, Pc.Source.BaseVertexNormalSlot), SrcTable(job, 0u), SrcVertexDomain(job)}; }
     TopoSourceValues<packed_float3> SrcFaceNormals(device const MeshTopologyJob &job) const { return {BindlessBuffer(packed_float3,B, Pc.Source.BaseFaceNormalSlot), SrcTable(job, 2u), SrcFaceDomain(job)}; }
     device const uint *Lists(device const MeshTopologyJob &job) const { return BindlessBuffer(uint, B, Pc.ListSlot) + job.ListOffset; }
@@ -687,7 +681,7 @@ inline void TopoEmitFace(TopoContext ctx, device const MeshTopologyJob &job, uin
 // New corners interpolate these normals, never their polar and azimuth angles.
 inline float3 TopoDerivedCornerNormal(TopoContext ctx, constant MeshTopologyArenas &arenas, ElementLayers layers, ConnectivityView conn, uint h) {
     const uint face = conn.FaceAddress(conn.HalfedgeFace(h));
-    if (BindlessBuffer(uchar,ctx.B, arenas.FaceSharpnessSlot)[face] != 0u) {
+    if (LayerBit(ctx.B, layers.SharpFaces, conn.HalfedgeFace(h))) {
         return float3(BindlessBuffer(packed_float3,ctx.B, arenas.BaseFaceNormalSlot)[face]);
     }
     const uint root = CornerSectorRoot(ctx.B, layers.CornerSectors, h);

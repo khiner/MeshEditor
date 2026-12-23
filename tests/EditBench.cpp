@@ -376,8 +376,8 @@ Result PlaceScene(Session &s) {
             source.Data.Positions.append_range(strip->Points);
             for (uint32_t i = 0u; i + (strip->Closed ? 0u : 1u) < n; ++i) source.Data.Edges.push_back({first + i, first + (i + 1u) % n});
         }
-        auto &uvs = source.Attrs.TexCoords0.emplace().Values;
-        for (const auto position : source.Data.Positions) uvs.push_back({position.x, position.y});
+        const auto uvs = source.Data.Positions | std::views::transform([](vec3 p) { return vec2{p.x, p.y}; }) | std::ranges::to<std::vector>();
+        source.Attrs.Custom.push_back(TexcoordAttribute("st", uvs, AttributeDomain::Vertex));
         place(std::move(source));
     } else if (scene.empty()) project::Do(p, action::MakeAction(action::object::AddMeshPrimitive{primitive::UVSphere{.Slices = slices, .Stacks = slices / 2}, std::make_unique<MeshObjectCreateInfo>()}));
     else {
@@ -763,7 +763,7 @@ Result BenchEdit(Session &s) {
             return Length(test::Position(original, test::ToVertex(original, selected_face_halfedge)) - test::Position(original, test::FromVertex(original, selected_face_halfedge))) + 1e-4f;
         };
         const auto toggle_sharp = [&] {
-            project::Do(p, action::MakeAction(action::object::SetSelectedSharp{.Element = Element::Face, .Sharp = !bool(meshes.Arenas().FaceSharpness.Get({test::Address(original, face), 1u})[0])}));
+            project::Do(p, action::MakeAction(action::object::SetSelectedSharp{.Element = Element::Face, .Sharp = !meshes.SharpFaces(original.GetStoreId()).GetOr(*face)}));
         };
         const auto edit_ms = Milliseconds([&] {
             if (single_edit == SingleEdit::MergeDistance) project::Do(p, Edit(action::mesh::Merge{.Mode = action::mesh::MergeMode::ByDistance, .Distance = pair_distance()}));

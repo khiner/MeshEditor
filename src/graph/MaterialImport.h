@@ -12,7 +12,6 @@
 namespace graph {
 struct ImportedMaterial {
     state::Entity Material;
-    std::vector<std::string> Primvars;
     std::vector<std::pair<state::Entity, AnimationChannel>> Channels;
 };
 struct ImageHead {
@@ -37,8 +36,6 @@ std::vector<TileFile> UdimTiles(std::string_view pattern, TileDirectories *direc
 struct MaterialImport {
     float MetersPerUnit{1.f};
     std::string DocumentColorSpace;
-    // Per-material assignment of named UV readers shared by all placements.
-    std::map<std::string, std::map<std::string, uint32_t>, std::less<>> Texcoords;
     std::map<std::string, state::Entity, std::less<>> Keyed;
     std::map<std::string, ImportedImage, std::less<>> Images; // By resolved file
     std::map<std::string, std::shared_ptr<ShadeNetwork>, std::less<>> Networks; // By Material prim path
@@ -52,10 +49,10 @@ std::expected<state::Entity, std::string> LinkUdim(state::Registry &, const std:
 const ImportedImage &ImportImage(state::Registry &, MaterialImport &, const std::string &file, const usd::HeldImage & = {});
 // Read material networks and prefetch their image headers.
 void ReadNetworks(MaterialImport &, std::span<const usd::Prim> materials);
-void AssignTextureSets(MaterialImport &, std::span<const std::vector<std::string_view>> bindings);
 // Consume a prefetched network unless the mesh also needs the other sidedness.
 // Report unsupported inputs and unresolved textures as action warnings.
-std::expected<ImportedMaterial, std::string> ImportMaterial(state::Registry &, usd::Prim material, MaterialImport &, bool reuse = false);
+// Ignore the display primvars held by the bound gprims unless the network multiplies by them.
+std::expected<ImportedMaterial, std::string> ImportMaterial(state::Registry &, usd::Prim material, MaterialImport &, uint8_t held_display = 0, bool reuse = false);
 // Report individual material failures through action::Errors and fail on unreadable or material-free documents.
 std::expected<std::vector<ImportedMaterial>, std::string> ImportMaterialX(state::Registry &, const std::filesystem::path &);
 } // namespace graph

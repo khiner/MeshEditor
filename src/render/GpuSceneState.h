@@ -3,6 +3,7 @@
 #include "Range.h"
 #include "gpu/ElementWork.h"
 #include "gpu/PbrFeature.h"
+#include "render/MaterialLodAttributes.h"
 #include "render/RenderSchema.h"
 #include "state/Entity.h"
 
@@ -77,8 +78,7 @@ struct DisplayUnion {
 };
 
 struct GpuSceneState {
-    // Required LOD attributes per material, without and with authored tangents.
-    std::vector<std::array<uint32_t, 2>> RequiredMaterialAttributes;
+    std::vector<::MaterialReads> MaterialReads;
     uint64_t PatternRevision{};
     uint32_t DisplacementNeeds{};
     bool HasDisplacementValues{}, AnimatedDisplacement{};

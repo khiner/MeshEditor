@@ -150,9 +150,8 @@ struct OperatorRow {
 };
 MeshSource AttributedGrid() {
     MeshSource source;
-    auto &uvs = source.Attrs.TexCoords0.emplace().Values;
-    auto &colors = source.Attrs.Colors0.emplace().Values;
-    source.Attrs.Colors0ComponentCount = 4u;
+    std::vector<vec2> uvs;
+    std::vector<vec4> colors;
     for (uint32_t z = 0u; z < 3u; ++z) {
         for (uint32_t x = 0u; x < 3u; ++x) {
             source.Data.Positions.emplace_back(3.f * (float(x) - 1.f), 0.f, 3.f * (float(z) - 1.f));
@@ -160,6 +159,8 @@ MeshSource AttributedGrid() {
             colors.emplace_back(float(x) / 2.f, float(z) / 2.f, .25f, 1.f);
         }
     }
+    source.Attrs.Custom.push_back(TexcoordAttribute("st", uvs, AttributeDomain::Vertex));
+    test::AddColors(source.Attrs, colors);
     for (uint32_t z = 0u; z < 2u; ++z) {
         for (uint32_t x = 0u; x < 2u; ++x) {
             const auto v = z * 3u + x;
@@ -281,13 +282,14 @@ MeshSource Sourced(std::vector<vec3> positions, std::vector<std::vector<uint32_t
     return source;
 }
 MeshSource Attributed(MeshSource source) {
-    auto &uvs = source.Attrs.TexCoords0.emplace().Values;
-    auto &colors = source.Attrs.Colors0.emplace().Values;
-    source.Attrs.Colors0ComponentCount = 4u;
+    std::vector<vec2> uvs;
+    std::vector<vec4> colors;
     for (const auto p : source.Data.Positions) {
         uvs.push_back({p.x / 3.f, p.y / 3.f});
         colors.push_back({p.x / 3.f, p.y / 3.f, .5f, 1.f});
     }
+    source.Attrs.Custom.push_back(TexcoordAttribute("st", uvs, AttributeDomain::Vertex));
+    test::AddColors(source.Attrs, colors);
     return source;
 }
 // A `size` by `size` grid of unit quads on the XY plane, its vertex at (x, y) at index x + (size + 1) y.
@@ -804,8 +806,8 @@ void RecordedOperators(GraphFixture &f, GraphFixture &other) {
         {.Name = "AbsentFaceLayers", .Shape = primitive::Cube{}, .Domain = Element::Face, .Kind = NoKind, .Gesture = [](GraphFixture &f, const Transform &) {
              f.Do(CycleCornerAttribute{.Attribute = CornerAttribute::Colors});
              f.Do(CycleCornerAttribute{.Attribute = CornerAttribute::Colors, .Cycle = CornerCycle::Reverse});
-             f.Do(CycleCornerAttribute{.UVSet = 3u});
-             f.Do(CycleCornerAttribute{.Cycle = CornerCycle::Reverse, .UVSet = 3u});
+             f.Do(CycleCornerAttribute{.UvMap = "st3"});
+             f.Do(CycleCornerAttribute{.Cycle = CornerCycle::Reverse, .UvMap = "st3"});
          }},
     };
     const auto add_cubes = [](GraphFixture &f) {
@@ -1161,15 +1163,16 @@ void Separations(GraphFixture &f, Fixture &other) {
             MeshSource source{.Weld = false};
             source.Data.Edges = c.Edges;
             for (const auto &face : c.Faces) source.Data.AddFace(face);
-            auto &uvs = source.Attrs.TexCoords0.emplace().Values;
-            auto &colors = source.Attrs.Colors0.emplace().Values;
-            source.Attrs.Colors0ComponentCount = 4u;
+            std::vector<vec2> uvs;
+            std::vector<vec4> colors;
             for (uint32_t i = 0u; i < c.Vertices; ++i) {
                 const vec3 p{float(i), float(i % 3u == 1u), 0.f};
                 source.Data.Positions.push_back(p);
                 uvs.push_back({p.x, p.y});
                 colors.push_back({p.x / 10.f, p.y, 0.f, 1.f});
             }
+            source.Attrs.Custom.push_back(TexcoordAttribute("st", uvs, AttributeDomain::Vertex));
+            test::AddColors(source.Attrs, colors, !c.Faces.empty());
             const auto material = r.Resources.get<MaterialRecords>().Append(PBRMaterial{});
             source.Primitives.MaterialIndices = {material, 0u, material};
             source.Primitives.ElementPrimitiveIndices.assign(c.Faces.empty() ? c.Vertices : c.Faces.size(), 0u);
@@ -1193,20 +1196,21 @@ void Separations(GraphFixture &f, Fixture &other) {
                 std::ranges::sort(vertices);
                 const auto &record = meshes.Get(evaluated.StoreId);
                 const auto palette = a.PrimitiveMaterials.Get(record.PrimitiveMaterials);
+                const auto corner_uvs = c.Faces.empty() ? NamedAttributeView<vec2>{} : test::Texcoords(meshes, evaluated.StoreId);
                 for (const auto face : output.faces()) {
                     const bool second = std::ranges::any_of(test::FaceVertices(output, face), [&](auto v) { return test::Position(output, v).x == 3.f; });
-                    expect(palette[a.FacePrimitives.Get(record.FacePrimitives, *face)] == (second ? 0u : material));
+                    expect(palette[meshes.FacePrimitives(evaluated.StoreId).GetOr(*face)] == (second ? 0u : material));
                     for (const auto h : test::FaceHalfedges(output, face)) {
                         const auto p = test::Position(output, test::ToVertex(output, h));
-                        expect(a.CornerUvs[0].Get(record.CornerUvs[0], *h) == vec2{p.x, p.y});
-                        expect(a.CornerColors.Get(record.CornerColors, *h) == vec4{p.x / 10.f, p.y, 0.f, 1.f});
+                        expect(corner_uvs[*h] == vec2{p.x, p.y});
+                        expect(test::ColorAt(meshes, evaluated.StoreId, *h) == vec4{p.x / 10.f, p.y, 0.f, 1.f});
                     }
                 }
                 if (c.Faces.empty())
                     for (const auto v : output.vertices()) {
                         const auto p = test::Position(output, v);
-                        expect(palette[a.VertexPrimitives.Get(record.VertexPrimitives, *v)] == material);
-                        expect(a.VertexColors.Get(record.VertexColors, *v) == vec4{p.x / 10.f, p.y, 0.f, 1.f});
+                        expect(palette[meshes.VertexPrimitives(evaluated.StoreId).GetOr(*v)] == material);
+                        expect(test::ColorAt(meshes, evaluated.StoreId, *v) == vec4{p.x / 10.f, p.y, 0.f, 1.f});
                     }
                 edges += output.EdgeCount();
                 faces += output.FaceCount();

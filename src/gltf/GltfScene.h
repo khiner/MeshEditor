@@ -51,7 +51,6 @@ struct SourceIndex {
 struct MeshSourceLayout {
     std::vector<uint32_t> AttributeFlags;
     std::vector<uint8_t> HasSourceIndices;
-    uint8_t Colors0ComponentCount{};
     // Target-major tangent deltas omitted from MorphTargetVertex.
     std::vector<vec3> MorphTangentDeltas;
     uint32_t Index{};
@@ -60,6 +59,8 @@ struct MeshSourceLayout {
 };
 
 namespace gltf {
+// A source layout's flags record each TEXCOORD set below 29 after the fixed attributes.
+constexpr uint32_t TexcoordBit(uint32_t set) { return set < 29u ? 8u << set : 0u; }
 struct LoadError {
     std::string Message;
     bool UnsupportedExtensions{false};

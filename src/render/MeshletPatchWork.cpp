@@ -55,7 +55,7 @@ MeshletPatch PlanMeshletPatch(state::Registry &r, MeshStore::Record &owner, cons
         partitions.try_emplace({!grouped, grouped ? record.GroupIndex : record.Primitive}, MeshletPatchPartition{.Group = record.GroupIndex, .Primitive = record.Primitive, .Near = cluster});
     }
     const auto &a = meshes.Arenas();
-    const auto face_materials = a.FacePrimitives.View(owner.FacePrimitives);
+    const auto face_materials = meshes.FacePrimitives(owner.StoreId);
     const auto corner_entries = a.FaceCorners.Entries(owner.FaceCorners);
     // Reuse the last material's partition because neighboring new triangles usually share one.
     uint32_t last_material = InvalidOffset;
@@ -63,7 +63,7 @@ MeshletPatch PlanMeshletPatch(state::Registry &r, MeshStore::Record &owner, cons
     const auto place = [&](uint32_t triangle, uint32_t cluster) {
         if (cluster == InvalidOffset) {
             uint32_t material = 0u;
-            if (owner.FacePrimitives.Count) {
+            if (!face_materials.empty()) {
                 const auto corner = a.Triangles.Get({Resolve<MeshElementBlockSize>(triangle_entries, ElementHandle{triangle}).Value(), 1u})[0].x;
                 material = face_materials.GetOr(a.HalfedgeFaces.Get({Resolve<MeshElementBlockSize>(corner_entries, ElementHandle{corner}).Value(), 1u})[0]);
             }

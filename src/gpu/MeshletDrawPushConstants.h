@@ -15,5 +15,4 @@ struct MeshletDrawPushConstants {
     uint32_t RequiredInstanceFlags DEFAULT();
     uint32_t EditEdgeCorner DEFAULT();
     uint32_t VisibilityTransmission DEFAULT();
-    uint32_t EdgeSharpnessSlot DEFAULT(InvalidSlot);
 };

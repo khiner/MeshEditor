@@ -48,8 +48,6 @@ struct SceneViewUBO {
     vec2 ViewportSize DEFAULT();
     // Cluster LOD error threshold in pixels, with zero for original geometry
     float LodErrorPixels DEFAULT();
-    uint32_t EdgeSharpnessSlot DEFAULT();
-    uint32_t FaceSharpnessSlot DEFAULT();
     // Derived base normals indexed by draw vertex and face offsets.
     uint32_t BaseVertexNormalSlot DEFAULT();
     uint32_t BaseFaceNormalSlot DEFAULT();
@@ -66,6 +64,9 @@ struct SceneViewUBO {
     uint32_t InstanceMaterialSlot DEFAULT(InvalidSlot);
     uint32_t PrimitiveMaterialSlot DEFAULT();
     uint32_t MeshRecordSlot DEFAULT();
+    // Rows of OpAttributeRef by mesh, with the columns FirstUvColumn describes.
+    // Decode TextureUv, the index of the texture coordinates most textures read, once per pixel.
+    uint32_t AttributeRowSlot DEFAULT(), AttributeColumns DEFAULT(), TextureUv DEFAULT();
     uint32_t InstanceRecordSlot DEFAULT();
     uint32_t InstanceStateSlot DEFAULT(InvalidSlot);
     uint32_t BoneXRay DEFAULT();

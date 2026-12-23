@@ -8,7 +8,7 @@ constexpr std::array CountPasses{TiledPass{MeshPass::CornerClassificationCount, 
 constexpr std::array WritePasses{TiledPass{MeshPass::CornerClassificationWrite, 0}};
 
 CornerClassificationPushConstants ClassificationConstants(const MeshArenas &a) {
-    return {.VertexBlocksSlot = a.Vertices.Blocks.Buffer.Slot, .EdgeSharpnessSlot = a.EdgeSharpness.Buffer.Slot, .FaceSharpnessSlot = a.FaceSharpness.Buffer.Slot};
+    return {.VertexBlocksSlot = a.Vertices.Blocks.Buffer.Slot};
 }
 } // namespace
 
@@ -34,12 +34,15 @@ CornerClassBatch MeshStore::EncodeCornerClassification(state::Registry &r, mtl::
         if (!vertex_count) continue;
         const auto incoming = all ? Buffers.FaceCorners.Count(record.FaceCorners) : request.Incoming;
         const auto block_bound = std::min(incoming, Buffers.FaceCorners.Set(record.FaceCorners).BlockCount);
+        const auto layers = Layers(id);
         const auto job = jobs.AddJob(
             {
                 .Connectivity = GetConnectivityRef(id),
                 .Vertices = all ? ElementWork{} : request.Vertices,
                 .VertexCount = vertex_count,
-                .CornerSectors = Buffers.CornerSectors.Ref(record.CornerSectors),
+                .CornerSectors = layers.CornerSectors,
+                .SharpFaces = layers.SharpFaces,
+                .SharpEdges = layers.SharpEdges,
                 .DirtyBlocks = AllocateElementWork(chain.Scratch, corner_blocks, block_bound),
                 .NeededBlocks = AllocateElementWork(chain.Scratch, corner_blocks, block_bound),
                 .State = jobs.AllocateScratch(2u),

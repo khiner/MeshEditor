@@ -55,29 +55,9 @@ void DisconnectLightInput(state::Registry &r, state::Entity e, uint32_t offset) 
         }
     }
 }
-void AssignUVs(const SceneMesh &mesh, std::span<std::string, 4> names) {
-    for (const auto &texcoords : mesh.Texcoords) {
-        if (!texcoords.Role || std::ranges::contains(names, texcoords.Name)) continue;
-        if (const auto free = std::ranges::find(names, std::string{}); free != names.end()) *free = texcoords.Name;
-    }
-}
-
-MeshSource TakeMeshSource(SceneMesh &mesh, std::span<std::string, 4> names) {
-    AssignUVs(mesh, names);
+MeshSource TakeMeshSource(SceneMesh &mesh) {
     MeshSource source{.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs), .Primitives = {.ElementPrimitiveIndices = std::move(mesh.FaceSlots)}, .FlatShaded = mesh.Faceted};
     if (!source.Data.FaceCount()) source.Primitives.ElementPrimitiveIndices.resize(source.Data.Positions.size());
-    const std::array sets{&source.Attrs.TexCoords0, &source.Attrs.TexCoords1, &source.Attrs.TexCoords2, &source.Attrs.TexCoords3};
-    for (auto &texcoords : mesh.Texcoords) {
-        const auto set = std::ranges::find(names, texcoords.Name);
-        if (!texcoords.Indices.empty()) source.Attrs.Custom.emplace_back(AttributeNameOf(CornerIndexName(set == names.end() ? texcoords.Name : UvChannel(uint32_t(set - names.begin())))), AttributeType::Int, std::move(texcoords.Indices), AttributeDomain::Corner, SurfaceInterpolation::FaceVarying);
-        if (set == names.end()) {
-            source.Attrs.Custom.push_back(CustomAttributeOf(texcoords.Name, AttributeType::Vec2, std::as_bytes(std::span{texcoords.Values.Values}), texcoords.Values.Domain, texcoords.Interpolation));
-            continue;
-        }
-        for (size_t i = 0; i < texcoords.Values.Values.size(); ++i) texcoords.Values.Values[i].y = texcoords.FlippedV[i];
-        source.Attrs.Interpolation[set - names.begin()] = texcoords.Interpolation;
-        *sets[set - names.begin()] = std::move(texcoords.Values);
-    }
     return source;
 }
 
@@ -109,22 +89,6 @@ MeshSource InstanceSource(const PointInstancer &data, const InstancerPoints &par
 }
 
 namespace {
-struct LoadedMaterial {
-    state::Entity Entity{state::Null};
-    std::vector<std::string> Primvars;
-};
-
-// Use retained UV names or set names through the material's last referenced set.
-std::vector<std::string> PrimvarsOf(const state::Registry &r, state::Entity material) {
-    if (const auto *sets = r.try_get<const MaterialUvSets>(material)) return sets->Names;
-    const auto &record = GetMaterials(r)[r.get<const Material>(material).Index];
-    uint32_t count = record.Anisotropy.Strength != 0.f ? 1u : 0u;
-    ForEachTexture(record, [&](const TextureInfo &texture) {
-        if (texture.Slot != InvalidSlot) count = std::max(count, texture.TexCoord + 1u);
-    });
-    return std::views::iota(0u, count) | std::views::transform(UvSetName) | std::ranges::to<std::vector>();
-}
-
 // Distinguish shader edits at the same instance-relative material path.
 uint64_t PrototypeMaterialHash(Prim material, const std::string &prototype) {
     std::vector<std::byte> bytes;
@@ -178,7 +142,8 @@ struct Loader {
         std::optional<Prim> Handle;
         PrimPath Source{};
         std::array<bool, 2> Sides{};
-        std::array<std::optional<LoadedMaterial>, 2> Loaded;
+        uint8_t HeldDisplay{}; // Display primvars of the gprims that bind it
+        std::array<std::optional<state::Entity>, 2> Loaded;
     };
     std::map<std::string, MaterialPrim> Materials{};
     std::map<std::string, std::string> PreviewSources{};
@@ -186,13 +151,11 @@ struct Loader {
         const auto ref = PreviewSources.find(path);
         return ref == PreviewSources.end() ? path : ref->second;
     }
-    std::map<decltype(MaterialSlot{}.DisplayKey()), LoadedMaterial> DisplayMaterials{};
+    std::map<decltype(MaterialSlot{}.DisplayKey()), state::Entity> DisplayMaterials{};
     std::vector<std::pair<state::Entity, AnimationChannel>> Channels{};
 
-    using PrimvarReads = std::vector<std::span<const std::string>>;
-
-    // Build materials for each bound side and return additional UV requirements per mesh.
-    std::vector<PrimvarReads> LoadMaterials() {
+    // Build materials for each bound side.
+    void LoadMaterials() {
         // Respect recorded material order and unbound sides.
         // Build remaining materials in first-binding order because prototype paths vary across stage opens.
         std::vector<decltype(Materials)::value_type *> ordered;
@@ -223,52 +186,38 @@ struct Loader {
                 both |= unbound == "double" || unbound == "both";
             }
         }
-        const auto note = [&](const std::string &path, bool double_sided) {
+        const auto note = [&](const std::string &path, const MaterialSlot &slot) {
             if (listed && !path.empty() && !Materials.contains(path) && !PreviewSources.contains(path)) {
                 const auto source = GeometrySource(S, path);
                 if (!source.empty() && Materials.contains(source) && SharesMaterialX(S, path, source)) PreviewSources.emplace(path, source);
             }
             auto *material = find(MaterialPath(path));
-            if (material) material->Sides[double_sided] = true;
+            if (material) {
+                material->Sides[slot.DoubleSided] = true;
+                material->HeldDisplay |= slot.HeldDisplay;
+            }
             return material != nullptr;
         };
         const auto note_slot = [&](const MaterialSlot &slot) {
             for (const auto &path : slot.Opinions) {
-                if (path) note(*path, slot.DoubleSided);
+                if (path) note(*path, slot);
             }
         };
         for (const auto &mesh : In.Meshes)
             for (const auto &slot : mesh.Slots) note_slot(slot);
 
-        struct Use {
-            const MaterialSlot &Slot;
-            const std::string &Path;
-            uint32_t Mesh;
-            bool Prewarm{};
-        };
-        std::vector<Use> uses;
+        // Bindings of existing variant Material prims.
+        std::vector<std::pair<const MaterialSlot *, const std::string *>> variants;
         for (const auto &node : In.Nodes) {
             if (const auto *shape = std::get_if<Shape>(&node.Content)) note_slot(shape->Slot);
-            const auto *mesh = std::get_if<uint32_t>(&node.Content);
-            if (!mesh) continue;
-            for (const auto &slot : MaterialSlotsOf(In, node)) {
-                if (!node.SharedSlots.empty()) note_slot(slot);
-                // On a shared mesh these reads follow the canonical slots in placement order.
-                for (const auto &path : slot.Opinions | std::views::drop(1)) {
-                    if (path && !path->empty()) uses.push_back({slot, *path, *mesh});
-                }
-                if (!node.SharedSlots.empty()) uses.push_back({slot, AllMaterialPath(slot), *mesh});
-            }
+            if (!std::holds_alternative<uint32_t>(node.Content) || node.SharedSlots.empty()) continue;
+            for (const auto &slot : MaterialSlotsOf(In, node)) note_slot(slot);
         }
         const auto note_bindings = [&](const auto &bindings) {
             for (const auto &binding : bindings) {
                 if (!binding.Material || binding.Material->empty()) continue;
-                const auto &node = In.Nodes[binding.Node];
-                const auto *mesh = std::get_if<uint32_t>(&node.Content);
-                const auto &slot = MaterialSlotsOf(In, node)[binding.Slot];
-                const bool exists = note(*binding.Material, slot.DoubleSided);
-                if (!exists && !mesh) continue;
-                uses.push_back({slot, *binding.Material, mesh ? *mesh : NoIndex, exists});
+                const auto &slot = MaterialSlotsOf(In, In.Nodes[binding.Node])[binding.Slot];
+                if (note(*binding.Material, slot)) variants.emplace_back(&slot, &*binding.Material);
             }
         };
         for (const auto &set : In.Variants) {
@@ -287,24 +236,16 @@ struct Loader {
                 const auto found = sources.find({path.Value, path.PrototypeMaterialHash});
                 if (found == sources.end()) continue;
                 const bool double_sided = records[material.Index].DoubleSided != 0u;
-                if (auto &loaded = found->second->Loaded[double_sided]; found->second->Sides[double_sided] && !loaded) loaded.emplace(e, PrimvarsOf(R, e));
+                if (auto &loaded = found->second->Loaded[double_sided]; found->second->Sides[double_sided] && !loaded) loaded = e;
             }
         }
         const auto builds = [](const MaterialPrim &material, bool double_sided) { return material.Sides[double_sided] && !material.Loaded[double_sided]; };
         graph::ReadNetworks(Context, ordered | std::views::filter([&](const auto *entry) { return builds(entry->second, false) || builds(entry->second, true); }) | std::views::transform([](const auto *entry) { return *entry->second.Handle; }) | std::ranges::to<std::vector>());
-        std::vector<std::vector<std::string_view>> bindings(In.Meshes.size());
-        for (size_t i = 0; i < In.Meshes.size(); ++i)
-            for (const auto &slot : In.Meshes[i].Slots)
-                for (const auto &path : slot.Opinions)
-                    if (path) bindings[i].push_back(MaterialPath(*path));
-        for (const auto &use : uses)
-            if (use.Mesh != NoIndex) bindings[use.Mesh].push_back(MaterialPath(use.Path));
-        graph::AssignTextureSets(Context, bindings);
         for (auto *entry : ordered) {
             auto &[path, material] = *entry;
             for (const bool double_sided : {false, true}) {
                 if (!builds(material, double_sided)) continue;
-                auto imported = graph::ImportMaterial(R, *material.Handle, Context, !double_sided && builds(material, true));
+                auto imported = graph::ImportMaterial(R, *material.Handle, Context, material.HeldDisplay, !double_sided && builds(material, true));
                 if (!imported) {
                     action::Warn(R, std::format("{}, so the gprims that bind it take their display color", imported.error()));
                     break;
@@ -315,23 +256,14 @@ struct Loader {
                     R.emplace<PrimPath>(imported->Material, material.Source);
                     R.emplace<::Path>(imported->Material, File);
                 }
-                material.Loaded[double_sided].emplace(imported->Material, std::move(imported->Primvars));
+                material.Loaded[double_sided] = imported->Material;
             }
         }
         // Existing variant Material prims that fail to build take their display fallback before other placements.
-        for (const auto &use : uses) {
-            if (use.Prewarm) MaterialOf(use.Slot, use.Path);
-        }
-        std::vector<PrimvarReads> placement_reads(In.Meshes.size());
-        for (const auto &use : uses) {
-            if (use.Mesh == NoIndex) continue;
-            const auto &primvars = MaterialOf(use.Slot, use.Path).Primvars;
-            if (!primvars.empty()) placement_reads[use.Mesh].push_back(primvars);
-        }
-        return placement_reads;
+        for (const auto &[slot, path] : variants) MaterialOf(*slot, *path);
     }
 
-    const LoadedMaterial &MaterialOf(const MaterialSlot &slot, const std::string &path) {
+    state::Entity MaterialOf(const MaterialSlot &slot, const std::string &path) {
         if (!path.empty()) {
             if (const auto found = Materials.find(MaterialPath(path)); found != Materials.end()) {
                 if (const auto &material = found->second.Loaded[slot.DoubleSided]) return *material;
@@ -341,7 +273,8 @@ struct Loader {
         const auto key = slot.DisplayKey();
         if (const auto found = DisplayMaterials.find(key); found != DisplayMaterials.end()) return found->second;
         const auto records = GetMaterials(R);
-        const auto record = DisplayColorRecord(records[0], c, c.w < 1.f || slot.Translucent || (slot.InstanceReads & ReadDisplayOpacity) ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque, slot.DoubleSided ? 1u : 0u);
+        const auto held = slot.HeldDisplay | slot.InstanceReads;
+        const auto record = DisplayColorRecord(records[0], c, c.w < 1.f || slot.Translucent || (slot.InstanceReads & DisplayOpacityBit) ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque, slot.DoubleSided ? 1u : 0u, !(held & DisplayColorBit), !(held & DisplayOpacityBit));
         auto entity = state::Null;
         if (Splice && !slot.InstanceReads) {
             for (const auto [e, material] : R.view<const Material>(state::Exclude<PrimPath, graph::MaterialGraph>).each()) {
@@ -353,30 +286,17 @@ struct Loader {
             if (slot.InstanceReads) {
                 action::nodes::Apply(R, action::nodes::Action{action::nodes::AddMaterialGraph{entity}});
                 const auto surface = graph::SurfaceNodeOf(R, entity);
-                if (slot.InstanceReads & ReadDisplayColor) LinkAttribute(entity, surface, "base_color", "displayColor", mx::Type::Color3, {std::bit_cast<uint32_t>(c.x), std::bit_cast<uint32_t>(c.y), std::bit_cast<uint32_t>(c.z)});
-                if (slot.InstanceReads & ReadDisplayOpacity) LinkAttribute(entity, surface, "alpha", "displayOpacity", mx::Type::Float, {std::bit_cast<uint32_t>(c.w)});
+                if (slot.InstanceReads & DisplayColorBit) LinkAttribute(entity, surface, "base_color", ColorName, mx::Type::Color3, {std::bit_cast<uint32_t>(c.x), std::bit_cast<uint32_t>(c.y), std::bit_cast<uint32_t>(c.z)});
+                if (slot.InstanceReads & DisplayOpacityBit) LinkAttribute(entity, surface, "alpha", OpacityName, mx::Type::Float, {std::bit_cast<uint32_t>(c.w)});
             }
             R.Resources.get<RenderChanges>().Materials.emplace(entity);
         }
-        return DisplayMaterials.emplace(key, LoadedMaterial{entity}).first->second;
+        return DisplayMaterials.emplace(key, entity).first->second;
     }
 
     state::Entity BindingMaterial(const MaterialSlot &slot, MaterialPurpose purpose, const std::string &path) {
         if (path.empty() && purpose != MaterialPurpose::All) return state::Null;
-        return MaterialOf(slot, path).Entity;
-    }
-
-    // Fill the four V-flipped UV slots with material inputs first, then typed UV sets in name order.
-    // Preserve remaining primvars as named attributes.
-    void AssignTexcoords(const SceneMesh &mesh, const PrimvarReads &reads, std::array<std::string, MeshStore::MaxUvSets> &names) {
-        for (const auto primvars : reads) {
-            for (uint32_t set = 0; set < std::min<size_t>(primvars.size(), MeshStore::MaxUvSets); ++set) {
-                const auto &name = primvars[set];
-                if (name.empty()) continue;
-                if (names[set].empty()) names[set] = name;
-                else if (names[set] != name) action::Warn(R, std::format("The materials of the mesh {} read texture coordinate set {} from both {} and {}, and the set takes {}", mesh.Path, set, names[set], name, names[set]));
-            }
-        }
+        return MaterialOf(slot, path);
     }
 
     state::Entity AppendNode(state::Entity mesh_entity, uint16_t kind) {
@@ -599,8 +519,8 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         if (!instancer) continue;
         uint8_t reads = 0;
         for (const auto &a : instancer->Attributes) {
-            if (a.Type == AttributeType::Vec3 && a.Name == AttributeNameOf("displayColor")) reads |= ReadDisplayColor;
-            if (a.Type == AttributeType::Float && a.Name == AttributeNameOf("displayOpacity")) reads |= ReadDisplayOpacity;
+            if (a.Type == AttributeType::Vec3 && a.Name == AttributeNameOf(ColorName)) reads |= DisplayColorBit;
+            if (a.Type == AttributeType::Float && a.Name == AttributeNameOf(OpacityName)) reads |= DisplayOpacityBit;
         }
         for (const auto &part : instancer->Points) display[part.Prototype] |= reads;
     }
@@ -613,25 +533,16 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     }
 
     Loader loader{.R = r, .S = stage, .In = scene, .File = path, .Splice = splice != nullptr};
-    const auto placement_reads = loader.LoadMaterials();
+    loader.LoadMaterials();
 
     // Batch gprims before instancer points grouped by prototype.
     std::vector<MeshSource> sources;
     std::vector<uint32_t> mesh_of_source;
-    std::vector<std::array<std::string, MeshStore::MaxUvSets>> uv_names(scene.Meshes.size());
     for (uint32_t m = 0; m < scene.Meshes.size(); ++m) {
         auto &mesh = scene.Meshes[m];
         if ((mesh.Kind == MeshKind::Polygons && mesh.Data.Positions.empty() && mesh.Samples.Times.empty()) || (splice && splice->Meshes.contains(m))) continue;
-        Loader::PrimvarReads reads;
-        std::vector<uint32_t> records;
-        for (const auto &slot : mesh.Slots) {
-            const auto &material = loader.MaterialOf(slot, AllMaterialPath(slot));
-            records.push_back(MaterialIndexOf(r, material.Entity));
-            if (!material.Primvars.empty()) reads.push_back(material.Primvars);
-        }
-        reads.append_range(placement_reads[m]);
-        loader.AssignTexcoords(mesh, reads, uv_names[m]);
-        auto source = TakeMeshSource(mesh, uv_names[m]);
+        auto records = mesh.Slots | std::views::transform([&](const auto &slot) { return MaterialIndexOf(r, loader.MaterialOf(slot, AllMaterialPath(slot))); }) | std::ranges::to<std::vector>();
+        auto source = TakeMeshSource(mesh);
         source.Primitives.MaterialIndices = std::move(records);
         AttachDeform(scene, m, source);
         sources.push_back(std::move(source));
@@ -675,7 +586,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             link.PrototypePath = scene.Prototypes[instancer->Points[part.Points].Prototype].Path;
             const auto [it, first] = controllers.try_emplace(part.Node, node);
             if (!first) link.Controller = it->second;
-        } else link.Texcoords = std::move(uv_names[mesh_of_source[i]]);
+        }
         link.Refresh({samples.Prim, samples, mesh, instancer}, scene.Animation.Time);
         r.emplace<graph::CacheLink>(node, std::move(link));
         return e;
@@ -689,9 +600,6 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
         const auto m = mesh_of_source[i];
         mesh_entities[m] = e;
-        if (scene.Meshes[m].Samples.Times.empty() && std::ranges::any_of(std::views::iota(0u, MeshStore::MaxUvSets), [&](uint32_t i) {
-                return !uv_names[m][i].empty() && uv_names[m][i] != UvSetName(i);
-            })) r.emplace<MaterialUvSets>(e, std::vector<std::string>{std::from_range, uv_names[m]});
         if (const auto &subdivision = scene.Meshes[m].Subdivision) {
             const auto node = loader.AppendNode(e, graph::KindOf<graph::SubdivisionSurface>);
             const auto &rules = subdivision->Rules;
@@ -751,7 +659,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
                     r.patch<graph::StoreNamedAttribute>(store, [&](auto &p) { p.Name = a.Name; });
                     action::nodes::Apply(r, action::nodes::Action{action::nodes::Link{mesh_entity, value, graph::InputCountOf(r, value), store, 1u}});
                 }
-                const auto material = loader.MaterialOf(shape->Slot, AllMaterialPath(shape->Slot)).Entity;
+                const auto material = loader.MaterialOf(shape->Slot, AllMaterialPath(shape->Slot));
                 r.emplace_or_replace<MeshMaterialAssignment>(mesh_entity, 0u, material);
                 if (!node.GeometrySource.empty()) shape_sources.emplace(node.GeometrySource, std::pair{mesh_entity, n});
             }
@@ -982,7 +890,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
                 object_materials[object].Base.emplace(MaterialBindingSlot{object, s, BindingPurpose(purpose)}, loader.BindingMaterial(slot, purpose, path));
             };
             const auto &all = AllMaterialPath(slot);
-            if ((s < retained.size() && retained[s] != MaterialIndexOf(r, loader.MaterialOf(slot, all).Entity)) ||
+            if ((s < retained.size() && retained[s] != MaterialIndexOf(r, loader.MaterialOf(slot, all))) ||
                 all != AllMaterialPath(base) || slot.DisplayKey() != base.DisplayKey() || (slot.Opinions[0] && all.empty())) add(MaterialPurpose::All, all);
             for (size_t p = 1u; p < ShadingPurposes.size(); ++p) {
                 if (const auto &path = slot.Opinions[p]) add(ShadingPurposes[p], *path);

@@ -124,7 +124,7 @@ kernel void MarkSelectionNeighbors(
 // Returns the block's aggregate in lane 0 and an empty aggregate in every other lane.
 inline SelectionAggregate ReduceSelectionAggregate(
     threadgroup SelectionAggregate *scratch, uint lane, uint simd_group,
-    float3 sum, float3 low, float3 high, uint selected, uint live, uint flags, uint hidden
+    float3 sum, float3 low, float3 high, uint selected, uint live, uint hidden
 ) {
     sum = float3(simd_sum(sum.x), simd_sum(sum.y), simd_sum(sum.z));
     low = float3(simd_min(low.x), simd_min(low.y), simd_min(low.z));
@@ -132,9 +132,8 @@ inline SelectionAggregate ReduceSelectionAggregate(
     selected = simd_sum(selected);
     live = simd_sum(live);
     hidden = simd_sum(hidden);
-    flags = simd_or(flags);
     if ((lane & 31u) == 0u) {
-        scratch[simd_group] = {packed_float3(sum), selected, {packed_float3(low), packed_float3(high)}, live, flags, hidden};
+        scratch[simd_group] = {packed_float3(sum), selected, {packed_float3(low), packed_float3(high)}, live, hidden};
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     SelectionAggregate result{};
@@ -147,7 +146,6 @@ inline SelectionAggregate ReduceSelectionAggregate(
         result.Selected += scratch[w].Selected;
         result.LiveCount += scratch[w].LiveCount;
         result.Hidden += scratch[w].Hidden;
-        result.Flags |= scratch[w].Flags;
     }
     result.PositionSum = packed_float3(total);
     result.Bounds = {packed_float3(lo), packed_float3(hi)};
@@ -183,26 +181,21 @@ kernel void UpdateSelectionBlocks(
     }
     if (pc.Leaves[domain] == InvalidSlot) return;
     float3 sum = 0.0f, low = FLT_MAX, high = -FLT_MAX;
-    uint flags = 0u;
     if (live && domain == 0u) {
         const float3 position = float3(BindlessBuffer(Vertex, b, pc.VerticesSlot)[address].Position);
         low = position;
         high = position;
         if (selected) sum = position;
-    } else if (live) {
-        const bool sharp = BindlessBuffer(uchar, b, domain == 1u ? pc.EdgeSharpnessSlot : pc.FaceSharpnessSlot)[address] != 0u;
-        flags = sharp ? SelectionLiveSharp : SelectionLiveSmooth;
-        if (domain != 1u) {
-            const uint2 loop = ctx.Conn.FaceHalfedges(handle);
-            device const Vertex *vertices = BindlessBuffer(Vertex, b, pc.VerticesSlot);
-            for (uint h = loop.x; h < loop.y; ++h) {
-                const float3 position = float3(vertices[ctx.Conn.VertexAddress(ctx.Corner(h))].Position);
-                low = min(low, position);
-                high = max(high, position);
-            }
+    } else if (live && domain != 1u) {
+        const uint2 loop = ctx.Conn.FaceHalfedges(handle);
+        device const Vertex *vertices = BindlessBuffer(Vertex, b, pc.VerticesSlot);
+        for (uint h = loop.x; h < loop.y; ++h) {
+            const float3 position = float3(vertices[ctx.Conn.VertexAddress(ctx.Corner(h))].Position);
+            low = min(low, position);
+            high = max(high, position);
         }
     }
-    const auto aggregate = ReduceSelectionAggregate(scratch, lane, simd_group, sum, low, high, uint(selected && live), uint(live), flags, uint(live && ctx.HiddenAt(domain,address)));
+    const auto aggregate = ReduceSelectionAggregate(scratch, lane, simd_group, sum, low, high, uint(selected && live), uint(live), uint(live && ctx.HiddenAt(domain,address)));
     if (lane == 0u) BindlessBufferMutable(SelectionAggregate, b, pc.Leaves[domain])[block] = aggregate;
 }
 

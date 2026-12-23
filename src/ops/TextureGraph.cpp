@@ -1,5 +1,6 @@
 #include "ops/TextureGraph.h"
 #include "Variant.h"
+#include "mesh/NamedAttribute.h"
 
 #include <cmath>
 #include <ranges>
@@ -31,7 +32,7 @@ std::tuple<TextureFilter, TextureFilter, MipFilter> FiltertypeFilters(std::strin
     return {TextureFilter::Linear, TextureFilter::Linear, MipFilter::Linear};
 }
 
-Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel, bool keyed, std::array<uint32_t, 3> *transform_nodes, bool implicit_uv) {
+Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, std::string_view uv_name, mx::Type type, std::optional<uint32_t> channel, bool keyed, std::array<uint32_t, 3> *transform_nodes) {
     Graph graph;
     std::vector<mx::Type> types;
     const auto type_of = [&](const Source &source) {
@@ -45,9 +46,10 @@ Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type 
     };
     const auto words = [](auto... values) { return mx::Value{std::vector<uint32_t>{std::bit_cast<uint32_t>(values)...}}; };
     const bool transform = keyed || texture.UvOffset != vec2{0} || texture.UvScale != vec2{1} || texture.UvRotation != 0.f;
-    const bool explicit_uv = !implicit_uv || texture.TexCoord || transform;
+    // An image reads the first coordinates by default.
+    const bool explicit_uv = uv_name != UvSetName(0) || transform;
     Source coordinates;
-    if (explicit_uv) coordinates = add("texcoord", {{"index", Literal{mx::Type::Integer, words(int32_t(texture.TexCoord))}}}, mx::Type::Vector2);
+    if (explicit_uv) coordinates = add("geompropvalue", {{"geomprop", Literal{mx::Type::String, std::string{uv_name}}}}, mx::Type::Vector2);
     if (transform) {
         const auto literal = [&](vec2 v) { return Literal{mx::Type::Vector2, words(v.x, v.y)}; };
         const auto binary = [&](std::string_view op, Source from, Source value) {

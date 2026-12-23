@@ -4,11 +4,9 @@ using std::views::transform, std::ranges::iota_view, std::ranges::to;
 
 namespace primitive {
 namespace {
-// Flip V when converting layout coordinates to storage.
-vec2 StoredUv(float u, float v) { return {u, 1.f - v}; }
-std::optional<SourceValues<vec2>> CornerUvs(std::vector<vec2> uvs) {
+std::vector<CustomAttribute> CornerUvs(std::span<const vec2> uvs) {
     if (uvs.empty()) return {};
-    return SourceValues<vec2>{std::move(uvs), AttributeDomain::Corner};
+    return {TexcoordAttribute(UvSetName(0), uvs)};
 }
 
 constexpr std::array<std::array<uint32_t, 2>, 4> CellCorners{{{0u, 0u}, {1u, 0u}, {1u, 1u}, {0u, 1u}}};
@@ -64,10 +62,10 @@ MeshSource Generate(const Plane &p, bool texcoords) {
             const uint32_t v = j * (n.x + 1) + i;
             faces.push_back({v, v + 1, v + n.x + 2, v + n.x + 1});
             if (!texcoords) continue;
-            for (const auto [a, b] : CellCorners) uvs.push_back(StoredUv(float(i + a) / float(n.x), float(j + b) / float(n.y)));
+            for (const auto [a, b] : CellCorners) uvs.push_back(vec2(float(i + a) / float(n.x), float(j + b) / float(n.y)));
         }
     }
-    return {.Data = {std::move(vertices), faces}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
+    return {.Data = {std::move(vertices), faces}, .Attrs{.Custom = CornerUvs(uvs)}};
 }
 
 // Fill the ring with one face or a center fan and append UVs when `ring_uvs` is available.
@@ -91,10 +89,10 @@ MeshSource Generate(const Circle &p, bool texcoords) {
     const auto [radius, n, fill] = p;
     MeshSource source{.Data = MeshData{iota_view{0u, n} | transform([radius, n](uint32_t i) { return vec3{radius * __cospi(2.f * i / n), 0, -radius * __sinpi(2.f * i / n)}; }) | to<std::vector>()}};
     // The disc projects from above onto the unit square.
-    const auto ring_uvs = iota_view{0u, texcoords ? n : 0u} | transform([n](uint32_t i) { return StoredUv(.5f + .5f * __cospi(2.f * i / n), .5f + .5f * __sinpi(2.f * i / n)); }) | to<std::vector>();
+    const auto ring_uvs = iota_view{0u, texcoords ? n : 0u} | transform([n](uint32_t i) { return vec2(.5f + .5f * __cospi(2.f * i / n), .5f + .5f * __sinpi(2.f * i / n)); }) | to<std::vector>();
     std::vector<vec2> uvs;
-    Close(source.Data, uvs, fill, iota_view{0u, n} | to<std::vector>(), ring_uvs, {0, 0, 0}, StoredUv(.5f, .5f));
-    source.Attrs.TexCoords0 = CornerUvs(std::move(uvs));
+    Close(source.Data, uvs, fill, iota_view{0u, n} | to<std::vector>(), ring_uvs, {0, 0, 0}, vec2(.5f, .5f));
+    source.Attrs.Custom = CornerUvs(uvs);
     if (fill == FillType::None) source.Data.Edges = iota_view{0u, n} | transform([n](uint32_t i) { return std::array{i, (i + 1) % n}; }) | to<std::vector>();
     return source;
 }
@@ -119,7 +117,7 @@ constexpr std::array<CubeFaceLayout, 6> CubeLayout{{
 vec2 CubeFaceUv(uint32_t axis, bool positive, std::array<uint32_t, 3> g, uint32_t n) {
     const auto &face = CubeLayout[2u * axis + uint32_t(positive)];
     const auto steps = [&](uint32_t a, bool forward) { return float(forward ? g[a] : n - g[a]); };
-    return StoredUv(face.Origin.x + .25f * steps(face.U, face.UPositive) / float(n), face.Origin.y + .25f * steps(face.V, face.VPositive) / float(n));
+    return vec2(face.Origin.x + .25f * steps(face.U, face.UPositive) / float(n), face.Origin.y + .25f * steps(face.V, face.VPositive) / float(n));
 }
 
 MeshSource Generate(const Cube &p, bool texcoords) {
@@ -147,7 +145,7 @@ MeshSource Generate(const Cube &p, bool texcoords) {
         if (!texcoords) continue;
         for (const auto v : face.Vertices) uvs.push_back(CubeFaceUv(face.Axis, face.Positive, Corners[v], 1u));
     }
-    source.Attrs.TexCoords0 = CornerUvs(std::move(uvs));
+    source.Attrs.Custom = CornerUvs(uvs);
     return source;
 }
 
@@ -237,9 +235,9 @@ MeshSource Generate(const IcoSphere &p, bool texcoords) {
     std::vector<vec2> corner_uvs;
     corner_uvs.reserve(3u * uvs.size());
     for (const auto &face : uvs) {
-        for (const auto uv : face) corner_uvs.push_back(StoredUv(uv.x, uv.y));
+        for (const auto uv : face) corner_uvs.push_back(uv);
     }
-    return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(corner_uvs))}};
+    return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.Custom = CornerUvs(corner_uvs)}};
 }
 
 // Emit the top pole, `rows` rings of `n_slices` vertices and then the bottom pole.
@@ -260,7 +258,7 @@ MeshSource PolarRings(float bottom, float pole, uint32_t n_slices, uint32_t rows
     vertices.emplace_back(0, bottom, 0);
     const uint32_t n_stacks = rows + 1u, seam = n_slices / 2u;
     const auto column = [&](uint32_t i) { return float((seam + n_slices - 1u - i) % n_slices); };
-    const auto uv = [&](float u_steps, uint32_t stack) { return StoredUv(u_steps / float(n_slices), 1.f - float(stack) / float(n_stacks)); };
+    const auto uv = [&](float u_steps, uint32_t stack) { return vec2(u_steps / float(n_slices), 1.f - float(stack) / float(n_stacks)); };
     std::vector<std::vector<uint32_t>> indices;
     indices.reserve(2 * n_slices + n_slices * (rows - 1u));
     std::vector<vec2> uvs;
@@ -281,7 +279,7 @@ MeshSource PolarRings(float bottom, float pole, uint32_t n_slices, uint32_t rows
         indices.push_back({bottom_i, 1 + (rows - 1u) * n_slices + i, 1 + (rows - 1u) * n_slices + (i + 1) % n_slices});
         if (texcoords) uvs.append_range(std::array{uv(column(i) + .5f, n_stacks), uv(column(i) + 1.f, n_stacks - 1u), uv(column(i), n_stacks - 1u)});
     }
-    return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
+    return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.Custom = CornerUvs(uvs)}};
 }
 
 MeshSource Generate(const UVSphere &p, bool texcoords) {
@@ -332,7 +330,7 @@ MeshSource Generate(const QuadSphere &p, bool texcoords) {
             }
         }
     }
-    return {.Data = {std::move(vertices), faces}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
+    return {.Data = {std::move(vertices), faces}, .Attrs{.Custom = CornerUvs(uvs)}};
 }
 
 MeshSource Generate(const Torus &p, bool texcoords) {
@@ -364,11 +362,11 @@ MeshSource Generate(const Torus &p, bool texcoords) {
             });
             if (!texcoords) continue;
             const uint32_t u = (start(n_major) + i) % n_major, v = (start(n_minor) + j) % n_minor;
-            for (const auto [a, b] : CellCorners) uvs.push_back(StoredUv(float(u + a) / float(n_major), float(v + b) / float(n_minor)));
+            for (const auto [a, b] : CellCorners) uvs.push_back(vec2(float(u + a) / float(n_major), float(v + b) / float(n_minor)));
         }
     }
 
-    return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
+    return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.Custom = CornerUvs(uvs)}};
 }
 
 MeshSource Generate(const Capsule &p, bool texcoords) {
@@ -406,28 +404,28 @@ MeshSource Generate(const Cylinder &p, bool texcoords) {
     const bool capped = cap != FillType::None;
     const float side_bottom = capped ? .5f : 0.f, disc_radius = capped ? .24f : .5f;
     const vec2 top_center{capped ? .25f : .5f, capped ? .25f : .5f}, bottom_center{capped ? .75f : .5f, top_center.y};
-    const auto disc = [&](vec2 center, uint32_t i) { return StoredUv(center.x + disc_radius * __cospi(2.f * i / slices), center.y - disc_radius * __sinpi(2.f * i / slices)); };
+    const auto disc = [&](vec2 center, uint32_t i) { return vec2(center.x + disc_radius * __cospi(2.f * i / slices), center.y - disc_radius * __sinpi(2.f * i / slices)); };
     const auto discs = [&](vec2 center, auto &&indices) { return texcoords ? indices | transform([&](uint32_t i) { return disc(center, i); }) | to<std::vector>() : std::vector<vec2>{}; };
 
     const uint32_t ring_top = bottom_tip ? 1 : slices;
-    if (!bottom_tip) Close(data, uvs, cap, iota_view{0u, slices} | to<std::vector>(), discs(bottom_center, iota_view{0u, slices}), {0, -height / 2, 0}, StoredUv(bottom_center.x, bottom_center.y));
+    if (!bottom_tip) Close(data, uvs, cap, iota_view{0u, slices} | to<std::vector>(), discs(bottom_center, iota_view{0u, slices}), {0, -height / 2, 0}, bottom_center);
     for (uint32_t i = 0; i < slices; ++i) {
         const uint32_t j = (i + 1) % slices;
         if (tip) {
             data.AddFace(std::array{i, ring_top, j});
-            if (texcoords) uvs.append_range(std::array{disc(top_center, i), StoredUv(top_center.x, top_center.y), disc(top_center, j)});
+            if (texcoords) uvs.append_range(std::array{disc(top_center, i), top_center, disc(top_center, j)});
         } else if (bottom_tip) {
             data.AddFace(std::array{0u, ring_top + i, ring_top + j});
-            if (texcoords) uvs.append_range(std::array{StoredUv(top_center.x, top_center.y), disc(top_center, i), disc(top_center, j)});
+            if (texcoords) uvs.append_range(std::array{top_center, disc(top_center, i), disc(top_center, j)});
         } else {
             data.AddFace(std::array{i, ring_top + i, ring_top + j, j});
             const float u0 = 1.f - float(i) / float(slices), u1 = 1.f - float(i + 1u) / float(slices);
-            if (texcoords) uvs.append_range(std::array{StoredUv(u0, side_bottom), StoredUv(u0, 1.f), StoredUv(u1, 1.f), StoredUv(u1, side_bottom)});
+            if (texcoords) uvs.append_range(std::array{vec2(u0, side_bottom), vec2(u0, 1.f), vec2(u1, 1.f), vec2(u1, side_bottom)});
         }
     }
     // Reverse the top loop for outward winding.
-    if (!tip) Close(data, uvs, cap, iota_view{0u, slices} | transform([ring_top](uint32_t i) { return ring_top + i; }) | std::views::reverse | to<std::vector>(), discs(top_center, iota_view{0u, slices} | std::views::reverse), {0, height / 2, 0}, StoredUv(top_center.x, top_center.y));
-    source.Attrs.TexCoords0 = CornerUvs(std::move(uvs));
+    if (!tip) Close(data, uvs, cap, iota_view{0u, slices} | transform([ring_top](uint32_t i) { return ring_top + i; }) | std::views::reverse | to<std::vector>(), discs(top_center, iota_view{0u, slices} | std::views::reverse), {0, height / 2, 0}, top_center);
+    source.Attrs.Custom = CornerUvs(uvs);
     return source;
 }
 } // namespace

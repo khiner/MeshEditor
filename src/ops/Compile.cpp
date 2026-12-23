@@ -4,6 +4,7 @@
 #include "gpu/OpPoint.h"
 #include "materialx/Flatten.h"
 #include "materialx/MetalSource.h"
+#include "mesh/NamedAttribute.h"
 #include "metal/MslSource.h"
 
 #include <algorithm>
@@ -29,8 +30,8 @@ constexpr std::array<NativeSource, 19> NativeSources{{
     {"normal", DomainBit(Domain::Vertex) | DomainBit(Domain::Face) | DomainBit(Domain::Corner), WeightedDomains, OpNeedsNormal, "normalize({}.Normal)"},
     {"tangent", DomainBit(Domain::Corner), WeightedDomains, OpNeedsTangent, "normalize({}.Tangent.xyz)"},
     {"bitangent", DomainBit(Domain::Corner), WeightedDomains, OpNeedsTangent | OpNeedsNormal, "OpTangent({}, false, true)"},
-    {"texcoord", DomainBit(Domain::Corner), WeightedDomains | DomainBit(Domain::Uv)},
-    {"geomcolor", DomainBit(Domain::Vertex) | DomainBit(Domain::Corner), WeightedDomains}, // Color storage domain varies by record
+    {"texcoord", MeshDomains, WeightedDomains},
+    {"geomcolor", MeshDomains, WeightedDomains},
     {"geompropvalue", MeshDomains, WeightedDomains},
     {"frame", AllDomains, {}, OpNeedsTime, "{}.Frame"},
     {"time", AllDomains, {}, OpNeedsTime, "{}.Time"},
@@ -129,7 +130,7 @@ std::optional<std::vector<std::optional<uint32_t>>> Conversions(const mx::Librar
 // Regenerate point-dependent expressions at neighboring samples for filtering and derivatives.
 struct Emitter {
     const mx::Library &Lib;
-    ops::Domain Domain, Colors;
+    ops::Domain Domain;
     std::string Body{};
     std::vector<uint32_t> Definitions{};
     std::vector<Attribute> Attributes{};
@@ -162,7 +163,7 @@ Split SplitOf(const Emitter &e, uint32_t root, Domain domain) {
         for (const auto &input : e.Recipe.Nodes[n].Inputs)
             if (const auto *link = std::get_if<Link>(&input.Source)) kept[link->Node] = true;
     }
-    Split split{.Graph = {.Colors = e.Colors}, .Domain = domain};
+    Split split{.Domain = domain};
     std::vector<uint32_t> index(root + 1u);
     for (uint32_t n = 0u; n <= root; ++n) {
         if (!kept[n]) continue;
@@ -249,20 +250,33 @@ std::string ImageSampler(Emitter &e, const Arg &file, const Arg *fallback, mx::T
     return std::format("img{}", t);
 }
 void AddFunction(Emitter &e, uint32_t declaration) { e.Definitions.append_range(std::get<mx::Native>(e.Lib.Implementations[declaration]).Definitions); }
-// Return a UV set index only for direct two-component texture coordinate outputs.
-std::optional<std::string> SurfaceTexcoordSet(const Emitter &e, const Arg &arg) {
+// Return the attribute slot expression. Surface programs index the mesh's row through their column list.
+std::string AttributeSlot(Emitter &e, std::string name, mx::Type type, uint32_t binding = ~0u) {
+    const auto it = std::ranges::find_if(e.Attributes, [&](const Attribute &a) { return !a.Source && a.Binding == binding && a.Name == name && a.Type == type; });
+    const auto slot = uint32_t(it - e.Attributes.begin());
+    if (it == e.Attributes.end()) e.Attributes.push_back({.Name = std::move(name), .Type = type, .Binding = binding});
+    return e.Domain == Domain::Surface ? std::format("{}.Columns[{}u]", e.Point, slot) : std::format("{}u", slot);
+}
+// Name the UV map a library graph reads by its fixed index. Other graphs read texture coordinates by name.
+std::string TexcoordSlot(Emitter &e, const Source &index) {
+    return AttributeSlot(e, UvSetName(std::get<std::vector<uint32_t>>(std::get<Literal>(index).Value)[0]), mx::Type::Vector2);
+}
+// Return the slot of a two-component attribute read directly at a surface point.
+std::optional<std::string> SurfaceTexcoordSlot(Emitter &e, const Arg &arg) {
     const auto *link = std::get_if<Link>(&arg.Recipe);
     if (e.Domain != Domain::Surface || e.Point != "p" || !link) return {};
     const auto &node = e.Recipe.Nodes[link->Node];
     const auto *declaration = std::get_if<uint32_t>(&node.Op);
-    if (!declaration || e.Lib.Declarations[*declaration].Node != "texcoord" || e.Lib.Declarations[*declaration].Outputs[0].Type != mx::Type::Vector2) return {};
-    const auto &index = node.Inputs.front().Source;
-    if (const auto *from = std::get_if<Link>(&index)) return e.RecipeCodes[from->Node][from->Output];
-    const auto &literal = std::get<Literal>(index);
-    return LiteralArg(literal.Type, literal.Value).Code;
+    if (!declaration || e.Lib.Declarations[*declaration].Outputs[0].Type != mx::Type::Vector2) return {};
+    const auto &name = e.Lib.Declarations[*declaration].Node;
+    if (name == "texcoord") return TexcoordSlot(e, node.Inputs.front().Source);
+    if (name != "geompropvalue") return {};
+    const auto property = std::ranges::find(node.Inputs, "geomprop", &Input::Name);
+    const auto *literal = property == node.Inputs.end() ? nullptr : std::get_if<Literal>(&property->Source);
+    return literal ? std::optional{AttributeSlot(e, std::get<std::string>(literal->Value), mx::Type::Vector2, literal->Binding)} : std::nullopt;
 }
-// Convert V-up coordinates to top-first image rows and filter using neighbor differences.
-// Use V-down coordinates and derivatives directly for surface UVs and default values for missing images.
+// Convert V-up coordinates to top-first image rows.
+// Filter with an attribute's own derivatives or neighbor differences and use default values for missing images.
 void EmitImage(Emitter &e, uint32_t declaration, auto &&input, const std::string &result) {
     AddFunction(e, declaration);
     const auto &d = e.Lib.Declarations[declaration];
@@ -271,11 +285,12 @@ void EmitImage(Emitter &e, uint32_t declaration, auto &&input, const std::string
     const auto &texcoord = *input("texcoord");
     const auto transform = [](const std::string &uv) { return std::format("mx_transform_uv({}, float2(1.0), float2(0.0))", uv); };
     const auto uv = std::format("uv{}", e.Temporaries++);
-    const auto set = SurfaceTexcoordSet(e, texcoord);
-    e.Body += std::format("    const float2 {} = {};\n", uv, set ? std::format("OpSurfaceTexcoord(p, {}, 0u)", *set) : transform(texcoord.Code));
+    e.Body += std::format("    const float2 {} = {};\n", uv, transform(texcoord.Code));
     auto lookup = std::format("texture({}, {})", image, uv);
-    if (set) {
-        lookup = std::format("textureGrad({0}, {1}, OpSurfaceTexcoord(p, {2}, 1u), OpSurfaceTexcoord(p, {2}, 2u))", image, uv, *set);
+    if (const auto slot = SurfaceTexcoordSlot(e, texcoord)) {
+        e.Needs |= OpNeedsDerivatives;
+        const auto derivative = [&](std::string_view axis) { return std::format("OpAttributeDerivative(p, {}, p.WeightsD{}) * float2(1.0, -1.0)", *slot, axis); };
+        lookup = std::format("textureGrad({}, {}, {}, {})", image, uv, derivative("x"), derivative("y"));
     } else if (Differentiable(e.Domain)) {
         const auto neighbors = NeighborArgs(e, texcoord);
         e.Body += std::format("    const float2 {0}x = {1}, {0}y = {2};\n", uv, transform(neighbors[0]), transform(neighbors[1]));
@@ -326,10 +341,14 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
     }
     const auto type = d.Outputs[0].Type;
     const auto &p = e.Point;
+    const std::string_view node{d.Node};
     // Read integer and Boolean fields from the corner of greatest weight.
-    const auto read = e.Domain == Domain::Texel && (type == mx::Type::Integer || type == mx::Type::Boolean) ? "OpLargestAttribute" : "OpAttribute";
-    if (!(Availability(e.Lib, declaration, e.Colors) & DomainBit(e.Domain))) {
-        const auto stored = StoredDomains(e.Lib, declaration, e.Colors);
+    const bool texel = e.Domain == Domain::Texel || e.Domain == Domain::Uv;
+    const auto read = !texel ? "OpAttribute" : type == mx::Type::Integer || type == mx::Type::Boolean ? "OpLargestAttribute" :
+        type == mx::Type::Vector2 || node == "texcoord"                                               ? "OpTexelAttribute" :
+                                                                                                        "OpAttribute";
+    if (!(Availability(e.Lib, declaration) & DomainBit(e.Domain))) {
+        const auto stored = StoredDomains(e.Lib, declaration);
         if (!ReadsFields(e.Domain) || !std::has_single_bit(stored)) {
             e.Failed = ReadsFields(e.Domain) && stored ? Fault::Ambiguous : Fault::Unavailable;
             return;
@@ -337,11 +356,11 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
         auto split = SplitOf(e, recipe, Domain(std::countr_zero(stored)));
         auto it = std::ranges::find(e.Attributes, std::optional{split}, &Attribute::Source);
         if (it == e.Attributes.end()) it = e.Attributes.insert(it, {std::format(".split.{}", e.Attributes.size()), type, std::move(split)});
+        // Only stored domains split, and none of them reads a surface row.
         e.Body += std::format("    {} = {}({}, {}u, {});\n", result, read, p, uint32_t(it - e.Attributes.begin()), ValueCode(type, [](uint32_t) { return std::string{"0u"}; }));
         e.RecipeVaries[recipe] = true;
         return;
     }
-    const std::string_view node{d.Node};
     if (node == "image") return EmitImage(e, declaration, input, result);
     if (!std::get<mx::Native>(e.Lib.Implementations[declaration]).Function.empty()) return EmitFunction(e, declaration, in, input, result);
     const auto *source = SourceOf(node);
@@ -358,22 +377,28 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
             return std::vformat(source->Code, std::make_format_args(p));
         }
         if (node == "texcoord") {
-            e.Needs |= OpNeedsTexcoords;
-            const auto uv = std::format("OpTexcoord({}, {})", p, input("index")->Code);
+            const auto uv = std::format("{}({}, {}, float2(0.0f))", read, p, TexcoordSlot(e, input("index")->Recipe));
             return type == mx::Type::Vector2 ? uv : std::format("float3({}, 0.0f)", uv);
         }
         if (node == "geomcolor") {
-            e.Needs |= OpNeedsColor;
-            return std::format("OpColor({}, {}){}", p, input("index")->Code, Channels(type));
+            // A surface hit holds its color, which a curve's fields can supply.
+            const auto color = [&]() -> std::string {
+                if (e.Domain == Domain::Surface) {
+                    e.Needs |= OpNeedsColor;
+                    return std::format("{}.Color{}", p, Channels(type));
+                }
+                const auto one = [&](std::string_view name, mx::Type of) { return std::format("OpAttribute({}, {}, {}(1.0f))", p, AttributeSlot(e, std::string{name}, of), mx::MetalType(of)); };
+                const auto rgb = one(ColorName, mx::Type::Color3);
+                return mx::Words(type) == 4u ? std::format("float4({}, {})", rgb, one(OpacityName, mx::Type::Float)) : rgb + std::string{Channels(type)};
+            }();
+            // Missing color sets read zero.
+            return std::format("({} == 0 ? {} : {}(0.0f))", input("index")->Code, color, mx::MetalType(type));
         }
         if (node == "geompropvalue") {
             const auto *property = input("geomprop");
             const auto *literal = std::get_if<Literal>(&property->Recipe);
-            const Attribute attribute{.Name = property->Text, .Type = type, .Binding = literal ? literal->Binding : ~0u};
-            const auto it = std::ranges::find_if(e.Attributes, [&](const Attribute &a) { return a.Binding == attribute.Binding && a.Name == attribute.Name && a.Type == attribute.Type; });
-            const auto slot = uint32_t(it - e.Attributes.begin());
-            if (it == e.Attributes.end()) e.Attributes.push_back(attribute);
-            return std::format("{}({}, {}u, {})", read, p, slot, input("default")->Code);
+            const auto slot = AttributeSlot(e, property->Text, type, literal ? literal->Binding : ~0u);
+            return std::format("{}({}, {}, {})", read, p, slot, input("default")->Code);
         }
         if (node == "transformnormal") return std::format("normalize({})", input("in")->Code);
         return input("in")->Code; // transformpoint and transformvector
@@ -451,18 +476,20 @@ std::optional<Resolution> Resolve(const mx::Library &lib, std::string_view node,
     return best;
 }
 
-Domains StoredDomains(const mx::Library &lib, uint32_t declaration, Domain colors) {
+Domains StoredDomains(const mx::Library &lib, uint32_t declaration) {
     const auto *source = SourceOf(lib.Declarations[declaration].Node);
-    if (!source) return {};
-    return source->Node == "geomcolor" ? DomainBit(colors) : source->Stored;
+    return source ? source->Stored : Domains{};
 }
 
-Domains Availability(const mx::Library &lib, uint32_t declaration, Domain colors) {
+Domains Availability(const mx::Library &lib, uint32_t declaration) {
     if (!std::holds_alternative<mx::Native>(lib.Implementations[declaration])) return AllDomains;
-    const auto stored = StoredDomains(lib, declaration, colors);
+    const auto stored = StoredDomains(lib, declaration);
     const auto through = std::popcount(uint32_t(stored & (DomainBit(Domain::Vertex) | DomainBit(Domain::Face)))) == 1;
-    const auto *source = SourceOf(lib.Declarations[declaration].Node);
-    return Domains((through ? stored | DomainBit(Domain::Corner) : stored) | (source ? source->Held : Domains{}));
+    const auto &d = lib.Declarations[declaration];
+    const auto *source = SourceOf(d.Node);
+    // A grid holds only coordinates.
+    const auto grid = d.Node == "texcoord" || (d.Node == "geompropvalue" && d.Outputs[0].Type == mx::Type::Vector2) ? DomainBit(Domain::Uv) : Domains{};
+    return Domains((through ? stored | DomainBit(Domain::Corner) : stored) | (source ? source->Held : Domains{}) | grid);
 }
 
 DomainReduction DefaultReduction(AttributeType type, Domain from, Domain to) {
@@ -472,7 +499,7 @@ DomainReduction DefaultReduction(AttributeType type, Domain from, Domain to) {
 }
 
 std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, const Graph &graph, Domain domain, const std::vector<Attribute> *surface_attributes) {
-    Emitter e{lib, domain, graph.Colors};
+    Emitter e{lib, domain};
     // Coverage and optical programs read the same attribute table as surface shading.
     if (surface_attributes) e.Attributes = *surface_attributes;
     Program program{};

@@ -2,7 +2,6 @@
 
 #include "Range.h"
 
-#include "gpu/CustomNormal.h"
 #include "mesh/MeshSchema.h"
 #include "state/Entity.h"
 
@@ -36,7 +35,7 @@ struct EvaluatedMesh {
 // Use existing custom offsets by halfedge for sources with explicit shading.
 struct AuthoredCornerNormals {
     std::vector<vec3> Corners;
-    std::vector<CustomNormal> Offsets{};
+    std::vector<vec2> Offsets{};
 };
 
 struct ObjectExtrasTag {};

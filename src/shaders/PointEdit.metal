@@ -219,9 +219,6 @@ template<class Job> struct PointOutput {
         reinterpret_cast<device packed_uint2 *>(Dst + Out.Ids)[at] = reinterpret_cast<device const packed_uint2 *>(W + G.Ids)[v];
     }
     uint Material(uint v) const { return J.Materials.Slot == InvalidSlot ? 0u : BindlessBuffer(uint, B, J.Materials.Slot)[J.Materials.Offset + v]; }
-    float4 Color(PointRow row) const {
-        return Sample(row, [&](uint v) { return float4(BindlessBuffer(packed_float4, B, J.Colors.Slot)[J.Colors.Offset + v]); });
-    }
     void Emit(uint at, PointRow row, uint owner = 0, bool copy = false, bool flip = false) const {
         const uint v = row.Source;
         const bool sweep = J.Op == PointOp::Sweep;
@@ -241,7 +238,6 @@ template<class Job> struct PointOutput {
             }
             if (Out.Ids && !copy) CopyId(at, v);
             if (J.OutMaterials.Slot != InvalidSlot) EditWords(B, J.OutMaterials)[at] = Material(v);
-            if (J.OutColors.Slot != InvalidSlot) BindlessBufferMutable(packed_float4, B, J.OutColors.Slot)[J.OutColors.Offset + at] = Color(row);
             const bool picked = J.Op == PointOp::Duplicate ? copy : PointPicked(B, J.Mask, v);
             if (J.Selection != InvalidSlot && picked) WriteMaskBit(BindlessBufferMutable(uint, B, J.Selection), J.Target + at, true);
             if (J.Copies.ValuesSlot != InvalidSlot && picked) WriteNamedAttribute(B, J.Copies, AttributeType::Bool, at, uint4(1));
@@ -450,20 +446,15 @@ kernel void PointSweep(JOB_TABLE_ARGS(PointEdit)) {
     const float r = max(0.f, p.Field(row, p.G.Radius, DefaultPointRadius));
     const float angle = 2 * M_PI_F * k / j.Sides;
     WritePointPosition(b, j, v, float3(center[at]) + r * (x * cos(angle) + cross(axis, x) * sin(angle)));
+    if (j.OutColor.ValuesSlot != InvalidSlot) WriteNamedAttribute(b, j.OutColor, AttributeType::Vec3, v, as_type<uint4>(float4(p.Field(row, p.G.Color, float3(1)), 0)));
+    if (j.OutOpacity.ValuesSlot != InvalidSlot) WriteNamedAttribute(b, j.OutOpacity, AttributeType::Float, v, as_type<uint4>(float4(p.Field(row, p.G.Opacity, 1.f))));
     if ((!cyclic && at + 1 == end) || (ribbon && k)) return;
     const uint f = (at - (cyclic ? 0 : p.Owner)) * (ribbon ? 1 : j.Sides) + k;
     const uint next = at + 1 == end ? first : at + 1, l = (k + 1) % j.Sides;
     const uint4 corners = uint4(v, at * j.Sides + l, next * j.Sides + l, next * j.Sides + k);
     BindlessBufferMutable(packed_uint2, b, j.Faces.Slot)[j.Faces.Offset + f] = packed_uint2(4 * f, 4 * f + 4);
-    EditWords(b, j.OutMaterials)[f] = p.Material(row.Source);
-    for (uint a = 0; a < 4; a++) {
-        EditWords(b, j.Corners)[4 * f + a] = corners[a];
-        if (j.OutColors.Slot != InvalidSlot) {
-            const auto sample = p.SampleAt(corners[a] / j.Sides);
-            const auto color = p.G.Color.Offset || p.G.Opacity.Offset ? float4(p.Field(sample, p.G.Color, float3(1)), p.Field(sample, p.G.Opacity, 1.f)) : p.Color(sample);
-            BindlessBufferMutable(packed_float4, b, j.OutColors.Slot)[j.OutColors.Offset + 4 * f + a] = color;
-        }
-    }
+    if (j.OutMaterials.Slot != InvalidSlot) EditWords(b, j.OutMaterials)[f] = p.Material(row.Source);
+    for (uint a = 0; a < 4; a++) EditWords(b, j.Corners)[4 * f + a] = corners[a];
 }
 
 kernel void PointJoin(JOB_TABLE_ARGS(PointPart)) {

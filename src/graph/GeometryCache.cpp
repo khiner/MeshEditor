@@ -51,10 +51,7 @@ void CacheLink::Refresh(const CacheSource &source, const usd::StageTime &time) {
     ClipsOnly = source.Samples.ClipsOnly;
     Origin = time.Start;
     Rate = time.TimeCodesPerSecond;
-    if (auto *mesh = source.Mesh) {
-        Deformed = mesh->Skin != usd::NoIndex || mesh->BlendShapes != usd::NoIndex;
-        usd::AssignUVs(*mesh, Texcoords);
-    }
+    if (auto *mesh = source.Mesh) Deformed = mesh->Skin != usd::NoIndex || mesh->BlendShapes != usd::NoIndex;
 }
 state::Entity CacheController(const state::Registry &r, state::Entity node) {
     if (const auto *link = r.try_get<const CacheLink>(node); link && r.valid(link->Controller) && r.all_of<CacheLink, GeometryCache>(link->Controller))
@@ -279,8 +276,7 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
     auto mesh = usd::SampleMesh((*reader)->Stage, link.Prim, time, motion, base);
     if (!mesh) return std::unexpected{mesh.error()};
     auto &source = sample.Source;
-    auto names = link.Texcoords;
-    source = usd::TakeMeshSource(*mesh, names);
+    source = usd::TakeMeshSource(*mesh);
     // Keep one slot per binding even if the current subset is empty.
     // Publishing the sample copies assignments from the live record.
     source.Primitives.MaterialIndices.resize(mesh->Slots.size());
@@ -440,7 +436,6 @@ void Apply(state::Registry &r, const EditCache &action) {
         if (at == index.end()) return Fail(r, std::format("No compatible geometry at {} in {}", link.Prim, link.File));
         const auto &source = at->second;
         if (link.Prim.empty()) link.Prim = source.Samples.Prim.empty() ? source.Path : source.Samples.Prim;
-        if (edit.Op == Op::Link) link.Texcoords = {};
         if (const auto *pi = source.Instancer) {
             const auto &prior = r.get<const CacheLink>(e);
             auto &target = link.PrototypePath;

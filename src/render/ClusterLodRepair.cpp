@@ -69,10 +69,9 @@ struct PoolBuild {
     std::vector<uint32_t> Members, Levels;
     // The lowest coarse cluster the rebuild replaces.
     uint32_t Near{InvalidOffset};
-    // Each member triangle's canonical vertex corners, in member order.
+    // Each member triangle's corners, in member order.
     std::vector<uvec3> Corners;
     std::vector<ClusterLodSourceCluster> Clusters;
-    std::span<const uint32_t> VertexCorners;
     std::span<const MeshletTriangle> LocalTriangles;
     ClusterLodPrimitive Triangles;
     MeshletBuildInputs Inputs;
@@ -94,12 +93,18 @@ void GatherPool(const RenderArenas &buffers, const OwnerTables &tables, const Me
     for (uint32_t i = 0; i < pool.Members.size(); ++i) first_triangles[i + 1u] = first_triangles[i] + record_of(pool.Members[i]).TriangleCount;
     pool.Corners.resize(first_triangles.back());
     pool.Clusters.resize(pool.Members.size());
+    auto triangle_corners = meshes.GetTriangleCorners(mesh.GetStoreId());
+    triangle_corners.Handles = buffers.MeshletTriangleIds.Get(meshes.Get(mesh.GetStoreId()).MeshletTriangles.Values);
     constexpr uint32_t MembersPerBlock{256u};
     ParallelFor((uint32_t(pool.Members.size()) + MembersPerBlock - 1u) / MembersPerBlock, [&](uint32_t block) {
         for (uint32_t i = block * MembersPerBlock; i < std::min(uint32_t(pool.Members.size()), (block + 1u) * MembersPerBlock); ++i) {
             const auto &record = record_of(pool.Members[i]);
             for (uint32_t t = 0; t < record.TriangleCount; ++t) {
                 auto &triangle = pool.Corners[first_triangles[i] + t];
+                if (record.RefinedGroup == InvalidOffset) {
+                    triangle = triangle_corners.Triangle(record.TriangleOffset + t);
+                    continue;
+                }
                 for (uint32_t c = 0; c < 3u; ++c) {
                     const auto vertex = tables.LocalTriangles[record.LocalTriangleOffset + t][c] & uint8_t(MeshletGeometryEncoding::LocalIndexMask);
                     triangle[c] = tables.VertexCorners[record.VertexOffset + vertex];
@@ -109,8 +114,6 @@ void GatherPool(const RenderArenas &buffers, const OwnerTables &tables, const Me
                 ClusterGroup{.Center = record.Center, .Radius = record.Radius} :
                 buffers.ClusterGroups.Get({Resolve<RenderBlockSize>(tables.Groups, ElementHandle{record.RefinedGroup}).Value(), 1u})[0];
             pool.Clusters[i] = {
-                .FirstVertex = record.VertexOffset,
-                .VertexCount = record.VertexCount,
                 .FirstLocalTriangle = record.LocalTriangleOffset,
                 .TriangleCount = record.TriangleCount,
                 .Center = sphere.Center,
@@ -122,14 +125,13 @@ void GatherPool(const RenderArenas &buffers, const OwnerTables &tables, const Me
     });
     const auto &primitive = buffers.Primitives.Get({Resolve<RenderBlockSize>(tables.Primitives, ElementHandle{pool.Primitive}).Value(), 1u})[0];
     pool.Scale = primitive.SimplifyScale;
-    pool.VertexCorners = tables.VertexCorners;
     pool.LocalTriangles = tables.LocalTriangles;
     pool.Triangles = {
         .TriangleCount = uint32_t(pool.Corners.size()),
         .ClusterCount = uint32_t(pool.Members.size()),
         .Attributes = primitive.LodAttributes,
     };
-    pool.Inputs = CaptureMeshletInputs(mesh, meshes, {ElementView<uvec3>{pool.Corners}, {}, {}, meshes.GetTriangleCorners(mesh.GetStoreId()).CornerTable});
+    pool.Inputs = CaptureMeshletInputs(mesh, meshes, {ElementView<uvec3>{pool.Corners}, {}, {}, triangle_corners.CornerTable});
 }
 
 // Original geometry starts at level zero and simplified groups start one level above their source groups.
@@ -261,7 +263,6 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
                                                .Weld = pool.Inputs.Weld,
                                                .Primitives = std::span{&pool.Triangles, 1u},
                                                .Clusters = pool.Clusters,
-                                               .SourceVertexCorners = pool.VertexCorners,
                                                .SourceLocalTriangles = pool.LocalTriangles,
                                            },
                                            pool.Levels, pool.Scale);

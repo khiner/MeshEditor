@@ -121,6 +121,12 @@ struct UpdateMaterial {
     uint16_t Offset;
     T Value;
 };
+// Set a texture's coordinates by name. Offset addresses its TexCoord field.
+struct SetTextureUv {
+    state::Entity Material;
+    uint16_t Offset;
+    std::string Name;
+};
 template<typename T> inline constexpr bool IsUpdateMaterial = false;
 template<typename T> inline constexpr bool IsUpdateMaterial<UpdateMaterial<T>> = true;
 // Targets the mesh entity.
@@ -158,7 +164,7 @@ using Action = std::variant<
     AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, ImportMesh,
     SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage, SetUdim,
-    UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<SurfaceModel>, UpdateMaterial<ColorChannel>,
+    UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<SurfaceModel>, UpdateMaterial<ColorChannel>, SetTextureUv,
     SetLightType, SetProjection, EditPlanes, AddOutput, EditOutput, SetActiveOutput>;
 
 void Apply(state::Registry &, const Action &);

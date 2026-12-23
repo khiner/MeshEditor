@@ -1170,8 +1170,8 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
         for (const auto &line : prim.Computed) {
             if (!line.starts_with("~ primvar ")) continue;
             const auto name = line.substr(10u, line.find(' ', 10u) - 10u);
-            if (name == "normals" || name == "displayColor" || name == "displayOpacity" || name.starts_with("skel:")) continue;
-            const bool held = std::ranges::any_of(mesh.Attrs.Custom, [&](const CustomAttribute &a) { return std::string_view{a.Name.data()} == name; }) || std::ranges::contains(mesh.Texcoords, name, &usd::Texcoords::Name) || (name == "tangents" && mesh.Attrs.Tangents);
+            if (name == "normals" || IsDisplayName(name) || name.starts_with("skel:")) continue;
+            const bool held = std::ranges::any_of(mesh.Attrs.Custom, [&](const CustomAttribute &a) { return NameView(a.Name) == name; });
             const bool reported = std::ranges::any_of(scene->Problems, [&](const std::string &problem) { return problem.contains(node.Path) || problem.starts_with("Primvars of type"); });
             // Preserve string and token primvars on their authoring prims.
             const auto owner = line.substr(line.rfind(' ') + 1u);

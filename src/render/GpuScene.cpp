@@ -26,7 +26,7 @@ MeshRecord BuildMeshRecord(const MeshStore &meshes, uint32_t store_id) {
         .PrimitiveMaterialOffset = OffsetOrInvalid(record.PrimitiveMaterials),
         .Layers = meshes.Layers(store_id),
         .PointData = meshes.PointBinding(record),
-        .SkinShadingAuthored = record.HasAuthoredNormals || record.CustomNormals.Count ? 1u : 0u,
+        .SkinShadingAuthored = record.HasAuthoredNormals || meshes.HasCustomNormals(store_id) ? 1u : 0u,
     };
 }
 
@@ -51,23 +51,21 @@ MeshletBuildInputs CaptureMeshletInputs(const Mesh &mesh, const MeshStore &meshe
         .Normals = meshes.GetCornerNormalView(store_id),
         .Weld = {
             .CornerClassMode = meshes.GetCornerClassMode(store_id),
-            .CornerSectors = {arenas.CornerSectors.View(record.CornerSectors), triangle_corners},
-            .FaceSharpness = arenas.FaceSharpness.Buffer.GetSpan<uint8_t>(),
-            .FaceTable = arenas.FaceTriangles.Entries(record.FaceData),
+            .CornerSectors = arenas.CornerSectors.View(record.CornerSectors),
+            .SharpFaces = meshes.SharpFaces(store_id),
             .TriangleFaces = {triangle_corners, arenas.HalfedgeFaces.Buffer.GetSpan<uint32_t>()},
-            .CustomNormals = {arenas.CustomNormals.View(record.CustomNormals), triangle_corners},
-            .CornerUvs = {
-                CornerAttributeView<vec2>{arenas.CornerUvs[0].View(record.CornerUvs[0]), triangle_corners},
-                CornerAttributeView<vec2>{arenas.CornerUvs[1].View(record.CornerUvs[1]), triangle_corners},
-                CornerAttributeView<vec2>{arenas.CornerUvs[2].View(record.CornerUvs[2]), triangle_corners},
-                CornerAttributeView<vec2>{arenas.CornerUvs[3].View(record.CornerUvs[3]), triangle_corners},
-            },
-            .CornerTangents = CornerAttributeView<vec4>{arenas.CornerTangents.View(record.CornerTangents), triangle_corners},
-            .CornerColors = CornerAttributeView<vec4>{arenas.CornerColors.View(record.CornerColors), triangle_corners},
+            .CustomNormals = meshes.CustomNormals(store_id),
             .MorphShadingAuthored = meshes.Get(store_id).MorphShadingAuthored,
         },
         .FaceTopology = face_topology,
     };
+    for (const auto attribute : meshes.SurfaceAttributesOf(store_id)) {
+        const auto &a = meshes.GetAttribute(attribute);
+        WithAttributeValues(arenas.Named, a.Type, [&](const auto &values) {
+            const auto bytes = std::as_bytes(values.Get(a.Values));
+            inputs.Weld.Attributes.push_back({a.Type, a.Domain == AttributeDomain::Vertex, {reinterpret_cast<const uint32_t *>(bytes.data()), bytes.size() / sizeof(uint32_t)}});
+        });
+    }
     return inputs;
 }
 
@@ -106,8 +104,6 @@ ClusterLodBuild BuildMeshletClusterLod(const MeshStore &meshes, const MeshStore:
         for (const auto meshlet : finest) {
             const auto &record = render.Meshlets.Get({Resolve<RenderBlockSize>(meshlets, ElementHandle{meshlet}).Value(), 1u})[0];
             clusters.push_back({
-                .FirstVertex = record.VertexOffset,
-                .VertexCount = record.VertexCount,
                 .FirstLocalTriangle = record.LocalTriangleOffset,
                 .TriangleCount = record.TriangleCount,
                 .Center = record.Center,
@@ -129,7 +125,6 @@ ClusterLodBuild BuildMeshletClusterLod(const MeshStore &meshes, const MeshStore:
         .Weld = in.Weld,
         .Primitives = primitives,
         .Clusters = clusters,
-        .SourceVertexCorners = render.MeshletVertexCorners.Get(mb.MeshletVertices.Values),
         .SourceLocalTriangles = render.MeshletLocalTriangles.Get(mb.MeshletLocalTriangles.Values),
     });
 }

@@ -110,10 +110,10 @@ std::vector<MeshTopologyTask> SeparateGeometryTasks(state::Registry &r, const Me
         element = Element::Face;
         const auto palette = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(id).PrimitiveMaterials);
         const auto faces = HandleList(mesh.faces());
-        const auto primitives = FacePrimitives(meshes, GetMeshPipelines(r), id, faces);
+        const auto primitives = meshes.FacePrimitives(id);
         std::unordered_map<uint32_t, uint32_t> materials;
         for (uint32_t f = 0u; f < faces.size(); ++f) {
-            const auto material = palette[primitives[f]];
+            const auto material = palette[primitives.GetOr(faces[f])];
             const auto [entry, inserted] = materials.try_emplace(material, uint32_t(groups.size()));
             if (inserted) groups.emplace_back();
             groups[entry->second].push_back(faces[f]);

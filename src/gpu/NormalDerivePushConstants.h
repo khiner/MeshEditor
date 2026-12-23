@@ -6,8 +6,6 @@
 // FirstTile and the buffer slots select the dispatch's tile range and posed or base storage.
 struct NormalDerivePushConstants {
     uint32_t EntriesSlot DEFAULT();
-    uint32_t EdgeSharpnessSlot DEFAULT();
-    uint32_t FaceSharpnessSlot DEFAULT();
     uint32_t TileMapSlot DEFAULT();
     uint32_t FirstTile DEFAULT();
     uint32_t Phase DEFAULT();

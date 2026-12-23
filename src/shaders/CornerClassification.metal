@@ -9,9 +9,7 @@ struct CornerClassificationContext {
     ConnectivityView Conn;
     uint Vertex;
     device atomic_uint *State() const { return BindlessBufferMutable(atomic_uint,B,Pc.StorageSlot)+Pc.ScratchOffset+Job.State; }
-    NormalSectorTraversal Sectors() const {
-        return {Conn, BindlessBuffer(uchar,B,Pc.FaceSharpnessSlot), BindlessBuffer(uchar,B,Pc.EdgeSharpnessSlot)};
-    }
+    NormalSectorTraversal Sectors() const { return {Conn, Job.SharpFaces, Job.SharpEdges}; }
     bool Flat(uint h) const { return Sectors().Flat(h); }
     bool Sharp(uint h) const { return Sectors().Sharp(h); }
     bool HasRoots() const { return Job.CornerSectors.Slot != InvalidSlot; }

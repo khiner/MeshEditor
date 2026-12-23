@@ -156,13 +156,13 @@ struct PointSurface {
 };
 
 inline float4 PointColor(const thread Scene &scene, DrawData draw, const thread PointSpan &span, float t) {
+    // Named attributes replace the curve's own fields.
     const auto g = span.Shape();
-    float4 color(EvaluateHull(span.Field(g.Color, float3(1)), t), EvaluateHull(span.Field(g.Opacity, 1.f), t));
-    if (draw.CornerColor.Slot != InvalidSlot) {
-        const auto colors = FieldHull(PointDomain::Vertex, span.Basis, span.Stencil, span.Owner, [&](uint i) { return scene.CornerColor(draw.CornerColor, i); });
-        color = EvaluateHull(colors, t);
-    }
-    return color;
+    const auto refs = scene.ColorsOf(draw);
+    const auto named = [&](auto read) { return FieldHull(PointDomain::Vertex, span.Basis, span.Stencil, span.Owner, read); };
+    const auto color = Held(refs.Color) ? named([&](uint i) { return scene.ColorAt(draw, refs.Color, i); }) : span.Field(g.Color, float3(1));
+    const auto opacity = Held(refs.Opacity) ? named([&](uint i) { return scene.OpacityAt(draw, refs.Opacity, i); }) : span.Field(g.Opacity, 1.f);
+    return float4(EvaluateHull(color, t), EvaluateHull(opacity, t));
 }
 
 inline float3 PointNormal(const thread PointSpan &span, float3 geometric) {

@@ -38,9 +38,9 @@ ModelResults::Request AnswerRequest(std::string node, std::string prompt, int32_
     auto identity = std::format("{}\n{}", seed, prompt);
     if (!picture.empty()) identity += IdentityOf("\n", picture, std::format("\n{}x{}", size.Width, size.Height));
     return {ModelResultName(node, identity, ".txt"), [node, prompt = std::move(prompt), seed, picture = std::move(picture), size](const fs::path &file) {
-        const auto answer = ml::Answer(node, prompt, seed, picture, size);
-        return answer && WriteValues(file, *answer);
-    }};
+                const auto answer = ml::Answer(node, prompt, seed, picture, size);
+                return answer && WriteValues(file, *answer);
+            }};
 }
 
 namespace {
@@ -88,16 +88,18 @@ ml::FacedMesh FacedMeshOf(const Mesh &mesh, bool uvs) {
     const auto &connectivity = mesh.GetConnectivity();
     const auto &arenas = mesh.GetStore().Arenas();
     const auto corners = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
-    const auto &uv_layer = mesh.GetStore().Get(mesh.GetStoreId()).CornerUvs[0];
+    const auto &store = mesh.GetStore();
+    const auto attribute = uvs ? store.FindTexcoords(mesh.GetStoreId(), UvSetName(0)) : InvalidOffset;
+    const auto coordinates = attribute != InvalidOffset ? store.AttributeView<vec2>(attribute) : NamedAttributeView<vec2>{};
     ml::FacedMesh faced{.Positions = PositionsOf(mesh)};
     for (const auto f : mesh.faces()) {
         const auto range = connectivity.FaceRange(*f);
         faced.Sizes.push_back(range.y - range.x);
         for (uint32_t h = range.x; h < range.y; ++h) {
             faced.Corners.push_back(mesh.VertexOrdinal(Mesh::VH{corners[connectivity.HalfedgeAddress(h).Value()]}));
-            if (!uvs) continue;
-            const auto uv = arenas.CornerUvs[0].Get(uv_layer, h);
-            faced.Uvs.insert(faced.Uvs.end(), {uv.x, uv.y});
+            if (attribute == InvalidOffset) continue;
+            const auto uv = coordinates[h];
+            faced.Uvs.insert(faced.Uvs.end(), {uv.x, 1.f - uv.y});
         }
     }
     return faced;
@@ -142,16 +144,16 @@ bool RequestRig(state::Registry &r, state::Entity object, state::Entity armature
         }
     }
     RequestCommand(r, {
-        ModelResultName("mesh2rig", IdentityOf(mesh, parents, joints), ".glb"),
-        [mesh = std::move(mesh), parents, joints](const fs::path &file) { return ml::RigMesh(mesh, parents, joints, file); },
-        object,
-        [object, armature, skins](const state::Registry &r) { return skins ? TakesSkin(r, object, armature) : TakesRig(r, object); },
-        [object, armature, bind, skins](fs::path asset) {
-            if (skins) action::Post(action::object::ApplySkin{object, armature, std::move(asset), std::make_unique<Affine>(bind)});
-            else action::Post(action::object::ApplyRig{object, std::move(asset)});
-        },
-        skins ? "The rigging model made no weights for the armature." : "The rigging model made no rig for the mesh.",
-    });
+                          ModelResultName("mesh2rig", IdentityOf(mesh, parents, joints), ".glb"),
+                          [mesh = std::move(mesh), parents, joints](const fs::path &file) { return ml::RigMesh(mesh, parents, joints, file); },
+                          object,
+                          [object, armature, skins](const state::Registry &r) { return skins ? TakesSkin(r, object, armature) : TakesRig(r, object); },
+                          [object, armature, bind, skins](fs::path asset) {
+                              if (skins) action::Post(action::object::ApplySkin{object, armature, std::move(asset), std::make_unique<Affine>(bind)});
+                              else action::Post(action::object::ApplyRig{object, std::move(asset)});
+                          },
+                          skins ? "The rigging model made no weights for the armature." : "The rigging model made no rig for the mesh.",
+                      });
     return true;
 }
 
@@ -175,13 +177,13 @@ bool RequestMotion(state::Registry &r, state::Entity object, std::string prompt,
     if (!rig || prompt.empty()) return false;
     seconds = std::clamp(seconds, ml::MinMotionSeconds, ml::MaxMotionSeconds);
     RequestCommand(r, {
-        ModelResultName("text2motion", std::format("{}\n{}\n{}\n{}", rig->File.filename().string(), seconds, seed, prompt), ".glb"),
-        [file = rig->File, prompt, seconds, seed](const fs::path &motion) { return ml::WriteMotion(prompt, seconds, seed, motion, file); },
-        rig->Armature,
-        [rig = *rig](const state::Registry &r) { return MotionRigOf(r, rig.Armature) == rig; },
-        [armature = rig->Armature, skin = rig->SkinSlot, prompt](fs::path asset) { action::Post(action::animation::ApplyMotion{armature, skin, std::move(asset), std::make_unique<std::string>(prompt)}); },
-        "The motion model made no motion for the armature. Its rig may not be a human's.",
-    });
+                          ModelResultName("text2motion", std::format("{}\n{}\n{}\n{}", rig->File.filename().string(), seconds, seed, prompt), ".glb"),
+                          [file = rig->File, prompt, seconds, seed](const fs::path &motion) { return ml::WriteMotion(prompt, seconds, seed, motion, file); },
+                          rig->Armature,
+                          [rig = *rig](const state::Registry &r) { return MotionRigOf(r, rig.Armature) == rig; },
+                          [armature = rig->Armature, skin = rig->SkinSlot, prompt](fs::path asset) { action::Post(action::animation::ApplyMotion{armature, skin, std::move(asset), std::make_unique<std::string>(prompt)}); },
+                          "The motion model made no motion for the armature. Its rig may not be a human's.",
+                      });
     return true;
 }
 
@@ -278,14 +280,14 @@ void PollModelResults(state::Registry &r, EventPass pass) {
             if (std::ranges::any_of(results.Jobs, [&](const auto &job) { return job.Result == result || job.Holder == holder; })) return false;
             if (!compute) return true;
             results.Jobs.push_back({result, holder, {result.filename().string(), [result, compute = std::move(request.Compute)](std::monostate) {
-                const auto writing = fs::path{result} += ".writing";
-                std::error_code failed;
-                fs::create_directories(result.parent_path(), failed);
-                fs::remove_all(writing, failed);
-                if (!compute(writing)) return false;
-                fs::rename(writing, result, failed);
-                return !failed;
-            }}});
+                                                         const auto writing = fs::path{result} += ".writing";
+                                                         std::error_code failed;
+                                                         fs::create_directories(result.parent_path(), failed);
+                                                         fs::remove_all(writing, failed);
+                                                         if (!compute(writing)) return false;
+                                                         fs::rename(writing, result, failed);
+                                                         return !failed;
+                                                     }}});
             return false;
         }
         if (!posts) return false;

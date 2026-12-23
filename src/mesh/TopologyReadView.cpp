@@ -71,28 +71,19 @@ void TopologyReadView::Add(state::Registry &r, uint32_t id, const MeshClosure &n
     Pages.Add(a.VertexFans.Items.Buffer, fans, BlockBytes<uvec2>);
     Pages.Add(a.VertexHidden.Buffer, vertices, sizeof(SelectionBlock));
     const auto vertex_members = a.Vertices.Blocks.Buffer.GetSpan<MeshElementBlock>(), corner_members = a.FaceCorners.Blocks.Buffer.GetSpan<MeshElementBlock>();
-    Pages.Layer(a.VertexColors.Values, record.VertexColors, vertex_members, vertices);
     Pages.Layer(a.Skin.Values, record.Skin, vertex_members, vertices, record.StoredSkinGroups());
     Pages.Layer(a.Morph.Values, record.Morph, vertex_members, vertices, record.StoredTargets());
     Pages.Add(a.FaceCorners.Buffer, corners, BlockBytes<uint32_t>);
     for (const auto *buffer : {&a.OppositeHalfedges.Buffer, &a.HalfedgeEdges.Buffer, &a.HalfedgeFaces.Buffer}) {
         Pages.Add(*buffer, halfedges, BlockBytes<uint32_t>);
     }
-    Pages.Layer(a.CornerTangents.Values, record.CornerTangents, corner_members, halfedges);
-    Pages.Layer(a.CornerColors.Values, record.CornerColors, corner_members, halfedges);
-    for (uint32_t uv = 0u; uv < 4u; ++uv) Pages.Layer(a.CornerUvs[uv].Values, record.CornerUvs[uv], corner_members, halfedges);
-    Pages.Layer(a.CustomNormals.Values, record.CustomNormals, corner_members, halfedges);
     Pages.Layer(a.CornerSectors.Values, record.CornerSectors, corner_members, halfedges);
     Pages.Layer(a.NormalSectors.Values, record.NormalSectors, corner_members, roots);
     Pages.Add(a.FaceTriangles.Buffer, faces, BlockBytes<uint32_t>);
     Pages.Add(a.FaceRanges.Buffer, faces, BlockBytes<uvec2>);
-    Pages.Add(a.FaceSharpness.Buffer, faces, BlockBytes<uint8_t>);
     Pages.Add(a.BaseFaceNormals.Buffer, faces, BlockBytes<vec3>);
     Pages.Add(a.FaceHidden.Buffer, faces, sizeof(SelectionBlock));
-    Pages.Layer(a.FacePrimitives.Values, record.FacePrimitives, a.FaceTriangles.Blocks.Buffer.GetSpan<MeshElementBlock>(), faces);
-    Pages.Layer(a.VertexPrimitives.Values, record.VertexPrimitives, vertex_members, vertices);
     Pages.Add(a.EdgeHalfedges.Buffer, edges, BlockBytes<uint32_t>);
-    Pages.Add(a.EdgeSharpness.Buffer, edges, BlockBytes<uint8_t>);
     Pages.Add(a.EdgeHidden.Buffer, edges, sizeof(SelectionBlock));
     // Bind named attributes at pre-insertion offsets.
     const std::array domain_blocks{&vertices, &edges, &faces, &halfedges}; // By AttributeDomain
@@ -110,8 +101,6 @@ void TopologyReadView::Clone(state::Registry &r) {
         {&a.Vertices.Buffer, &Arenas.VertexSlot},
         {&a.FaceCorners.Buffer, &Arenas.CornerSlot},
         {&a.FaceTriangles.Buffer, &Arenas.FaceTriangleStartSlot},
-        {&a.FaceSharpness.Buffer, &Arenas.FaceSharpnessSlot},
-        {&a.EdgeSharpness.Buffer, &Arenas.EdgeSharpnessSlot},
         {&a.BaseVertexNormals.Buffer, &Arenas.BaseVertexNormalSlot},
         {&a.BaseFaceNormals.Buffer, &Arenas.BaseFaceNormalSlot},
         {&a.OutgoingHalfedges.Buffer, &Connectivity.OutgoingSlot},
@@ -132,15 +121,8 @@ void TopologyReadView::Clone(state::Registry &r) {
         {&a.FaceHidden.Buffer, &Arenas.FaceHiddenSlot},
     };
     const auto layer = [&](const auto &source, SlotOffset &ref) { bindings.push_back({&source.Values.Buffer, &ref.Slot}); };
-    layer(a.FacePrimitives, Layers.FacePrimitives);
-    layer(a.VertexPrimitives, Layers.VertexPrimitives);
     layer(a.Skin, Layers.Skin);
     layer(a.Morph, Layers.Morph);
-    layer(a.CornerTangents, Layers.CornerTangent);
-    layer(a.CornerColors, Layers.CornerColor);
-    layer(a.VertexColors, Layers.VertexColor);
-    for (uint32_t uv = 0u; uv < 4u; ++uv) layer(a.CornerUvs[uv], Layers.CornerUvs[uv]);
-    layer(a.CustomNormals, Layers.CustomNormals);
     layer(a.CornerSectors, Layers.CornerSectors);
     layer(a.NormalSectors, Layers.NormalSectors);
     for (const auto type : AttributeTypes) WithAttributeValues(a.Named, type, [&](const auto &values) { bindings.push_back({&values.Buffer, &AttributeValues[uint32_t(type)]}); });
@@ -172,15 +154,14 @@ ConnectivityRef TopologyReadView::SourceConnectivity(const MeshStore &meshes, ui
 ElementLayers TopologyReadView::SourceLayers(const MeshStore &meshes, uint32_t id) const {
     auto layers = meshes.Layers(id);
     const auto at = [](SlotOffset &ref, SlotOffset clone) { ref.Slot = ref.Slot == InvalidSlot ? InvalidSlot : clone.Slot; };
-    at(layers.FacePrimitives, Layers.FacePrimitives);
-    at(layers.VertexPrimitives, Layers.VertexPrimitives);
     at(layers.Skin, Layers.Skin);
     at(layers.Morph, Layers.Morph);
-    at(layers.CornerTangent, Layers.CornerTangent);
-    at(layers.CornerColor, Layers.CornerColor);
-    at(layers.VertexColor, Layers.VertexColor);
-    for (uint32_t uv = 0u; uv < 4u; ++uv) at(layers.CornerUvs[uv], Layers.CornerUvs[uv]);
-    at(layers.CustomNormals, Layers.CustomNormals);
+    const auto named = [&](AttributeType type) { return SlotOffset{AttributeValues[uint32_t(type)], 0u}; };
+    at(layers.FacePrimitives, named(AttributeType::Int));
+    at(layers.VertexPrimitives, named(AttributeType::Int));
+    at(layers.CustomNormals, named(AttributeType::Vec2));
+    at(layers.SharpFaces, named(AttributeType::Bool));
+    at(layers.SharpEdges, named(AttributeType::Bool));
     at(layers.CornerSectors, Layers.CornerSectors);
     at(layers.NormalSectors, Layers.NormalSectors);
     return layers;

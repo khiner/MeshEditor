@@ -257,7 +257,7 @@ struct MeshJob {
         Array<int32_t> Indices; // Faces or points, or point pairs for edges
     };
     std::vector<ElementSet> ElementSets;
-    bool DisplayVertexColors{false}; // Map varying displayColor and displayOpacity to Colors0 for unbound or multiplicative materials.
+    bool DisplayVaries{false}; // An unbound gprim keeps its display primvars because one of them varies.
 };
 
 // Append Cylinder_1 and Capsule_1 after ShapeType values.
@@ -293,7 +293,6 @@ struct Reader {
     std::vector<SoundPrim> SoundPrims;
     std::vector<VariantPrim> VariantPrims;
     std::vector<std::array<std::string, 3>> SkeletalPrims;
-    std::map<std::string, bool, std::less<>> ColorMultiplied;
     std::vector<std::pair<Prim, uint32_t>> LightPrims;
     std::string Root;
     bool Reached{false};
@@ -490,50 +489,33 @@ struct Reader {
         return names;
     }
 
-    bool MultipliesDisplayColor(const std::string &material) {
-        if (const auto found = ColorMultiplied.find(material); found != ColorMultiplied.end()) return found->second;
-        const auto prim = PrimAt(S, material);
-        const auto surface = prim ? SurfaceOf(*prim) : std::nullopt;
-        bool multiplies = false;
-        if (surface) {
-            const auto shader = TokenOf(surface->Owner, "info:id");
-            const auto source = SourceOf(surface->Owner, shader == "ND_surface_unlit" ? "inputs:emission_color" : shader == "ND_UsdPreviewSurface_surfaceshader" ? "inputs:diffuseColor" :
-                                                                                                                                                                   "inputs:base_color");
-            const auto *product = std::get_if<ShaderOutput>(&source);
-            const auto factor = product ? SourceOf(product->Owner, "inputs:in2") : InputSource{};
-            const auto *reader = std::get_if<ShaderOutput>(&factor);
-            const auto geomprop = reader ? AttributeOf(reader->Owner, "inputs:geomprop") : std::nullopt;
-            const auto fallback = reader ? AttributeOf(reader->Owner, "inputs:default") : std::nullopt;
-            const auto unit = fallback ? Get<Float3>(*fallback) : std::nullopt;
-            multiplies = product && TokenOf(product->Owner, "info:id") == "ND_multiply_color3" && reader && TokenOf(reader->Owner, "info:id") == "ND_geompropvalue_color3" && geomprop && Get<std::string>(*geomprop) == "displayColor" && unit && *unit == Float3{1, 1, 1};
-        }
-        return ColorMultiplied.emplace(material, multiplies).first->second;
-    }
-
     void ReadGprimColors(MeshJob &job, std::span<const Primvar> primvars, std::span<MaterialSlot> slots, Time time = {}) {
         const auto find = [&](std::string_view name) { return std::ranges::find(primvars, name, &Primvar::Name); };
-        const auto color = find("displayColor"), opacity = find("displayOpacity");
+        const auto color = find(ColorName), opacity = find(OpacityName);
         const bool unbound = std::ranges::all_of(slots, [](const MaterialSlot &slot) { return FullMaterialPath(slot).empty(); });
         std::optional<FetchedPrimvar> fetched_color = color != primvars.end() ? FetchPrimvar(*color, time) : std::nullopt, fetched_opacity = opacity != primvars.end() ? FetchPrimvar(*opacity, time) : std::nullopt;
-        const auto single = [](const std::optional<FetchedPrimvar> &p) { return p && p->Interpolation == Interpolation::Constant && ValidElements(*p, 1); };
-        if (unbound && CurrentPrototype != NoIndex)
-            for (auto &slot : slots) slot.InstanceReads = (fetched_color ? 0 : ReadDisplayColor) | (fetched_opacity ? 0 : ReadDisplayOpacity);
-        // Use the mesh color set when all bound materials multiply by displayColor.
-        const bool multiplied = !unbound && (fetched_color || fetched_opacity) && std::ranges::all_of(slots, [&](const MaterialSlot &slot) { return MultipliesDisplayColor(FullMaterialPath(slot)); });
-        const auto animated = [&](const auto &it) { return it != primvars.end() && !TimeSamples(it->Value).empty(); };
-        if (multiplied || (unbound && (animated(color) || animated(opacity) || (fetched_color && !single(fetched_color)) || (fetched_opacity && !single(fetched_opacity))))) {
-            job.DisplayVertexColors = true;
-            for (auto &slot : slots) slot.DisplayColor = {1, 1, 1, 1};
-        } else if (unbound) {
-            const auto component = [](const FetchedPrimvar &p, uint32_t c) { return Component(p, p.Indices ? size_t(p.Indices->Elements.front()) * p.ElementSize : 0, c); };
-            for (auto &slot : slots) {
-                if (single(fetched_color) && fetched_color->Values.Components >= 3u) {
+        const auto varies = [&](const auto &it, const std::optional<FetchedPrimvar> &p) {
+            return (it != primvars.end() && !TimeSamples(it->Value).empty()) || (p && (p->Interpolation != Interpolation::Constant || !ValidElements(*p, 1)));
+        };
+        const bool constant = unbound && !varies(color, fetched_color) && !varies(opacity, fetched_opacity);
+        job.DisplayVaries = unbound && !constant;
+        const auto component = [](const FetchedPrimvar &p, uint32_t c) { return Component(p, p.Indices ? size_t(p.Indices->Elements.front()) * p.ElementSize : 0, c); };
+        const uint8_t held = (fetched_color ? DisplayColorBit : 0) | (fetched_opacity ? DisplayOpacityBit : 0);
+        for (auto &slot : slots) {
+            if (!FullMaterialPath(slot).empty()) {
+                slot.HeldDisplay = held;
+                continue;
+            }
+            if (CurrentPrototype != NoIndex) slot.InstanceReads = (DisplayColorBit | DisplayOpacityBit) & ~held;
+            if (!constant) slot.DisplayColor = fetched_color ? vec4{1} : DisplayColorFallback;
+            else {
+                if (fetched_color && fetched_color->Values.Components >= 3u) {
                     for (uint32_t c = 0; c < 3; ++c) slot.DisplayColor[c] = component(*fetched_color, c);
                 }
-                if (single(fetched_opacity)) slot.DisplayColor.w = component(*fetched_opacity, 0);
+                if (fetched_opacity) slot.DisplayColor.w = component(*fetched_opacity, 0);
             }
-            return;
         }
+        if (constant) return;
         if (fetched_color) job.Primvars.push_back(std::move(*fetched_color));
         if (fetched_opacity) job.Primvars.push_back(std::move(*fetched_opacity));
     }
@@ -776,7 +758,7 @@ struct Reader {
         });
         ReadGprimColors(job, primvars, mesh.Slots, time);
         for (const auto &primvar : primvars) {
-            if ((kind != MeshKind::Polygons && primvar.Name == "widths") || primvar.Name == "normals" || primvar.Name == "displayColor" || primvar.Name == "displayOpacity") continue;
+            if ((kind != MeshKind::Polygons && primvar.Name == "widths") || primvar.Name == "normals" || IsDisplayName(primvar.Name)) continue;
             if (primvar.Name.starts_with("skel:")) continue;
             if (auto fetched = FetchPrimvar(primvar, time)) job.Primvars.push_back(std::move(*fetched));
             else if (const auto storage = TypeOf(primvar.Value).Type; storage != UsdStorageString && storage != UsdStorageToken) Problem(std::format("Primvars of type {} are left out", TypeName(primvar.Value)));
@@ -824,10 +806,10 @@ struct Reader {
         const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
         ReadGprimColors(ignored, primvars, {&shape.Slot, 1u});
         for (const auto &pv : primvars) {
-            if ((pv.Name == "displayColor" || pv.Name == "displayOpacity") && FullMaterialPath(shape.Slot).empty()) continue;
+            if (IsDisplayName(pv.Name) && FullMaterialPath(shape.Slot).empty()) continue;
             if (auto a = ShapeAttribute(pv)) shape.Attributes.push_back(std::move(*a));
         }
-        if (ignored.DisplayVertexColors) Problem("Shapes take the first value of a displayColor that varies");
+        if (ignored.DisplayVaries) Problem("Shapes take the first value of a displayColor that varies");
         return shape;
     }
 
@@ -1421,20 +1403,19 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             return {};
         };
         if (auto ok = read(job.Normals, g.Orientation, [&](const auto &p, auto i) { return C.Direction(Float3{Component(p, i, 0), Component(p, i, 1), Component(p, i, 2)}); }); !ok) return ok;
-        if (job.DisplayVertexColors) {
-            for (const auto &p : job.Primvars) {
-                if (p.Name == "displayColor") {
-                    if (auto ok = read(&p, g.Color, [](const auto &p, auto i) { return vec3{float(Component(p, i, 0)), float(Component(p, i, 1)), float(Component(p, i, 2))}; }); !ok) return ok;
-                }
-                if (p.Name == "displayOpacity") {
-                    if (auto ok = read(&p, g.Opacity, [](const auto &p, auto i) { return float(Component(p, i, 0)); }); !ok) return ok;
-                    if (std::ranges::any_of(std::span{builder.At<float>(g.Opacity.Offset), g.Opacity.Count}, [](float a) { return a < 1; }))
-                        for (auto &slot : mesh.Slots) slot.Translucent = true;
-                }
+        // Named attributes of points and curves hold one value per control.
+        const auto packed = [&](const FetchedPrimvar &p) { return IsDisplayName(p.Name) && (job.DisplayVaries || p.Varying || p.Interpolation == Interpolation::Uniform); };
+        for (const auto &p : job.Primvars | std::views::filter(packed)) {
+            if (p.Name == ColorName) {
+                if (auto ok = read(&p, g.Color, [](const auto &p, auto i) { return vec3{float(Component(p, i, 0)), float(Component(p, i, 1)), float(Component(p, i, 2))}; }); !ok) return ok;
             }
-            std::erase_if(job.Primvars, [](const auto &p) { return p.Name == "displayColor" || p.Name == "displayOpacity"; });
-            job.DisplayVertexColors = false;
+            if (p.Name == OpacityName) {
+                if (auto ok = read(&p, g.Opacity, [](const auto &p, auto i) { return float(Component(p, i, 0)); }); !ok) return ok;
+                if (std::ranges::any_of(std::span{builder.At<float>(g.Opacity.Offset), g.Opacity.Count}, [](float a) { return a < 1; }))
+                    for (auto &slot : mesh.Slots) slot.Translucent = FullMaterialPath(slot).empty();
+            }
         }
+        std::erase_if(job.Primvars, packed);
         if (auto ok = read(job.Widths, g.Radius, [&](const auto &p, auto i) { return float(Component(p, i, 0) * C.Scale * .5); }); !ok) return ok;
         mesh.Attrs.PointData = builder.Finish();
     }
@@ -1508,7 +1489,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
         mark(shading.FlatFaces, job.FlatFaces);
         mark(shading.SharpEdges, job.SharpEdges);
         if (job.NormalOffsets && job.NormalOffsets->Elements.size() == corner_count) {
-            shading.CornerNormals = job.NormalOffsets->Elements | std::views::transform([](const Float2 &o) { return CustomNormal{.Offset = {o[0], o[1]}}; }) | std::ranges::to<std::vector>();
+            shading.CornerNormals = job.NormalOffsets->Elements | std::views::transform([](const Float2 &o) { return vec2{o[0], o[1]}; }) | std::ranges::to<std::vector>();
         }
         mesh.Attrs.Shading = std::move(shading);
     }
@@ -1523,39 +1504,9 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             });
         } else mesh.Faceted = true;
     }
-    const auto find_primvar = [&](std::string_view name) { return std::ranges::find(job.Primvars, name, &FetchedPrimvar::Name); };
-    if (const auto p = find_primvar("tangents"); polygons && p != job.Primvars.end() && components(*p) == 4u) {
-        if (const auto layout = valid_layout(*p)) {
-            auto &tangents = mesh.Attrs.Tangents.emplace(std::vector<vec4>(layout->Count), layout->Domain);
-            expand(*p, *layout, [&](uint32_t e, size_t v) { tangents.Values[e] = vec4{direction(*p, v), Component(*p, v, 3)}; });
-            job.Primvars.erase(p);
-        }
-    }
-
-    // Combine displayColor and displayOpacity in the finer domain.
-    if (job.DisplayVertexColors) {
-        const auto color = find_primvar("displayColor"), opacity = find_primvar("displayOpacity");
-        const auto rgb = color == job.Primvars.end() ? Interpolation::Constant : color->Interpolation;
-        const auto alpha = opacity == job.Primvars.end() ? Interpolation::Constant : opacity->Interpolation;
-        const bool mixed = polygons && rgb != alpha && rgb != Interpolation::Constant && alpha != Interpolation::Constant;
-        if (const auto layout = layout_of(mixed ? Interpolation::FaceVarying : std::max(rgb, alpha))) {
-            auto &colors = mesh.Attrs.Colors0.emplace(std::vector<vec4>(layout->Count, vec4{1, 1, 1, 1}), layout->Domain);
-            const auto fill = [&](const FetchedPrimvar &p, uint32_t first, uint32_t n) {
-                if (!valid_layout(p)) return;
-                mesh.Attrs.Interpolation[first ? 5 : 4] = semantic(p);
-                if (semantic(p) == SurfaceInterpolation::FaceVarying) mesh.Attrs.Custom.emplace_back(AttributeNameOf(CornerIndexName(p.Name)), AttributeType::Int, sharing(p, *layout), AttributeDomain::Corner, SurfaceInterpolation::FaceVarying);
-                expand(p, *layout, [&](uint32_t e, size_t v) {
-                    for (uint32_t c = 0; c < n; ++c) colors.Values[e][first + c] = Component(p, v, c);
-                });
-            };
-            if (color != job.Primvars.end() && color->Values.Components >= 3u) fill(*color, 0u, 3u);
-            if (opacity != job.Primvars.end()) fill(*opacity, 3u, 1u);
-            mesh.Attrs.Colors0ComponentCount = opacity != job.Primvars.end() ? 4u : 3u;
-            if (opacity != job.Primvars.end() && std::ranges::any_of(colors.Values, [](const vec4 &c) { return c.w < 1.f; })) {
-                for (auto &slot : mesh.Slots) slot.Translucent = true;
-            }
-        }
-        std::erase_if(job.Primvars, [](const FetchedPrimvar &p) { return p.Name == "displayColor" || p.Name == "displayOpacity"; });
+    const auto opacity = std::ranges::find(job.Primvars, OpacityName, &FetchedPrimvar::Name);
+    if (opacity != job.Primvars.end() && valid_layout(*opacity) && std::ranges::any_of(std::views::iota(size_t{0}, opacity->Values.Count()), [&](size_t v) { return Component(*opacity, v, 0) < 1.f; })) {
+        for (auto &slot : mesh.Slots) slot.Translucent = FullMaterialPath(slot).empty();
     }
 
     // Expand sparse USD edge data in the mesh's incoming corner order, followed by loose edges.
@@ -1625,22 +1576,24 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             left_out.push_back(std::format("the primvar {}, whose element count does not match its interpolation", p.Name));
             continue;
         }
-        if (n == 2u && !integral) {
-            Texcoords texcoords{.Name = p.Name, .Role = p.TexcoordRole, .Values = {std::vector<vec2>(layout->Count), layout->Domain}, .Indices = sharing(p, *layout), .Interpolation = semantic(p), .FlippedV = std::vector<float>(layout->Count)};
-            expand(p, *layout, [&](uint32_t e, size_t v) {
-                texcoords.Values.Values[e] = vec2{Component(p, v, 0), Component(p, v, 1)};
-                texcoords.FlippedV[e] = float(1 - Exact(p, v, 1));
-            });
-            mesh.Texcoords.push_back(std::move(texcoords));
-            continue;
-        }
         if (n > 4u || (integral && n != 1u)) {
             left_out.push_back(std::format("the primvar {} of {} components", p.Name, n));
             continue;
         }
-        auto attribute = NumericAttribute(p, layout->Count, n, layout->Domain, [&](auto write) { expand(p, *layout, write); });
+        const bool tangents = polygons && p.Name == TangentName && n == 4u;
+        const auto target = tangents ? Layout{corner_count, AttributeDomain::Corner} : *layout;
+        auto attribute = NumericAttribute(p, target.Count, n, target.Domain, [&](auto write) { expand(p, target, write); });
+        if (tangents) {
+            for (size_t i = 0; i < attribute.Words.size(); i += 4u) {
+                Float3 tangent;
+                std::memcpy(&tangent, &attribute.Words[i], sizeof tangent);
+                const auto t = C.Direction(tangent);
+                std::memcpy(&attribute.Words[i], &t, sizeof t);
+            }
+        }
         if (attribute.Domain == AttributeDomain::Corner && std::ranges::contains(job.EdgePrimvars, p.Name, &Token::Text)) attribute.Domain = AttributeDomain::Edge;
-        if (attribute.Domain != AttributeDomain::Edge) attribute.Interpolation = semantic(p);
+        if (attribute.Domain != AttributeDomain::Edge && !tangents) attribute.Interpolation = semantic(p);
+        attribute.OnCorners = tangents || (p.TexcoordRole && attribute.Type == AttributeType::Vec2 && polygons);
         if (attribute.Interpolation == SurfaceInterpolation::FaceVarying) mesh.Attrs.Custom.emplace_back(AttributeNameOf(CornerIndexName(p.Name)), AttributeType::Int, sharing(p, *layout), AttributeDomain::Corner, SurfaceInterpolation::FaceVarying);
         // Append loose-edge values after corners with zero for missing entries.
         if (attribute.Domain == AttributeDomain::Edge && polygons && !data.Edges.empty()) {
@@ -1654,7 +1607,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
     }
 
     for (const auto &set : job.ElementSets) {
-        if (set.Name.size() >= sizeof(AttributeName) || taken(set.Name) || std::ranges::contains(mesh.Texcoords, set.Name, &Texcoords::Name)) {
+        if (set.Name.size() >= sizeof(AttributeName) || taken(set.Name)) {
             left_out.push_back(std::format("the GeomSubset {}, whose name is too long or names another attribute", set.Name));
             continue;
         }

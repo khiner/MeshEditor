@@ -125,10 +125,10 @@ const std::vector<std::string_view> &TexcoordOps() {
     static const auto nodes = [] {
         const auto &lib = mx::Libraries();
         const auto defaults_texcoord = [&](const mx::Port &port) { return port.DefaultGeomProp && lib.Declarations[lib.GeomProps[*port.DefaultGeomProp].Declaration].Node == "texcoord"; };
-        std::vector<std::string_view> found;
+        std::vector<std::string_view> found{"texcoord"};
         for (const auto node : GeometryOps()) {
             const auto &declarations = lib.DeclarationsByNode.find(node)->second;
-            if (node == "texcoord" || std::ranges::any_of(declarations, [&](uint32_t d) { return std::ranges::any_of(lib.Declarations[d].Inputs, defaults_texcoord); })) found.push_back(node);
+            if (std::ranges::any_of(declarations, [&](uint32_t d) { return std::ranges::any_of(lib.Declarations[d].Inputs, defaults_texcoord); })) found.push_back(node);
         }
         return found;
     }();

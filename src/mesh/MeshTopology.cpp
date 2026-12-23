@@ -34,8 +34,6 @@ MeshTopologyPushConstants TopologyPushConstants(const MeshStore &meshes) {
         .CornerSlot = a.FaceCorners.Buffer.Slot,
         .FaceTriangleStartSlot = a.FaceTriangles.Buffer.Slot,
         .TriangleSlot = a.Triangles.Buffer.Slot,
-        .EdgeSharpnessSlot = a.EdgeSharpness.Buffer.Slot,
-        .FaceSharpnessSlot = a.FaceSharpness.Buffer.Slot,
         .BaseVertexNormalSlot = a.BaseVertexNormals.Buffer.Slot,
         .BaseFaceNormalSlot = a.BaseFaceNormals.Buffer.Slot,
         .VertexHiddenSlot = a.VertexHidden.Buffer.Slot,
@@ -269,13 +267,10 @@ MeshTopologyJob TopologyJob(const MeshStore &meshes, const MeshTopologyTask &tas
         .SrcHalfedgeWork = source.Elements[1],
         .SrcFaceWork = source.Elements[2],
         .SrcEdgeWork = source.Elements[3],
-        .SourceLayers = src.CornerAttributes | src.VertexAttributes << 16u,
         .Simplify = task.Simplify,
         .SelectionElement = task.SelectionElement,
         .SkinGroups = src.StoredSkinGroups(),
-        .HasVertexPrimitives = uint32_t(src.VertexPrimitivesReady),
-        .CornerAttributes = src.CornerAttributes,
-        .VertexAttributes = src.VertexAttributes,
+        .CornerAttributes = (meshes.HasCustomNormals(task.SourceId) ? MeshAttributeBit_Normal : 0u) | (meshes.FindTangents(task.SourceId) != InvalidOffset ? MeshAttributeBit_Tangent : 0u),
         .ListOffset = OffsetOrInvalid(list),
         .MorphTargetCount = src.StoredTargets(),
         .CollapseCount = collapse_count,
@@ -466,7 +461,7 @@ std::vector<std::pair<uint32_t, NamedAttributeRef>> SourceAttributeRefs(const Me
     return refs;
 }
 
-void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t output, uint32_t boundary_mask, std::span<const std::pair<uint32_t, NamedAttributeRef>> sources, BufferArena<uint32_t> &scratch, MeshTopologyJob &job) {
+void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t output, uint32_t boundary_mask, std::span<const std::pair<uint32_t, NamedAttributeRef>> sources, mtl::ComputeChain &chain, MeshTopologyJob &job) {
     const auto read = [&](const NamedAttribute &entry) {
         const auto attribute = meshes.FindAttribute(source, entry.NameView());
         if (attribute == InvalidOffset || meshes.GetAttribute(attribute).Type != entry.Type || meshes.GetAttribute(attribute).Domain != entry.Domain) return NamedAttributeRef{};
@@ -479,26 +474,20 @@ void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t
         const auto i = FindCornerIndices(meshes, source, channel);
         return i == InvalidOffset ? NamedAttributeRef{} : read(meshes.GetAttribute(i));
     };
-    if (subdivides) {
-        job.Interpolation = meshes.Get(source).Interpolation;
-        for (uint32_t set = 0; set < 4; ++set)
-            if (job.CornerAttributes & (MeshAttributeBit_TexCoord0 << set)) job.CornerIndices[set] = indices(UvChannel(set));
-        if (job.CornerAttributes & MeshAttributeBit_Color0) {
-            job.CornerIndices[4] = indices("displayColor");
-            job.CornerIndices[5] = indices("displayOpacity");
-        }
-    }
+    const auto tangents = meshes.FindTangents(output);
     const bool creased = subdivides && (job.Flags & TopologyFlagCreased);
     for (uint32_t d = 0u; d < job.AttributeEnds.size(); ++d) {
         meshes.ForEachNamedAttribute(output, [&](uint32_t attribute, const NamedAttribute &entry) {
-            if (uint32_t(entry.Domain) != d) return;
-            const auto index = uint32_t(attributes.size());
             const auto name = entry.NameView();
+            // TopologyCustomNormals and the face and vertex passes write these by their own rules.
+            if (uint32_t(entry.Domain) != d || name == CustomNormalName || name == FacePrimitiveName || name == VertexPrimitiveName) return;
+            const auto index = uint32_t(attributes.size());
             if (IsSubdivisionAttribute(entry)) {
                 if (creased && name == EdgeCreaseName) job.CreaseEdgeAttribute = index;
                 if (creased && name == VertexCreaseName) job.CreaseVertexAttribute = index;
             }
             if (attribute == boundary_mask) job.HoleAttribute = index;
+            if (attribute == tangents) job.TangentAttribute = index;
             auto &attr = attributes.emplace_back(TopologyAttribute{.Type = entry.Type, .Source = read(entry), .Destination = meshes.AttributeRef(attribute), .Default = entry.Default});
             if (subdivides) attr.Interpolation = entry.Interpolation;
             if (subdivides && entry.Domain == AttributeDomain::Face && name == CageFaceName) attr.IsIndex = 1;
@@ -509,9 +498,7 @@ void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t
         });
         job.AttributeEnds[d] = uint32_t(attributes.size());
     }
-    if (attributes.empty()) return;
-    const auto words = scratch.Allocate(std::span{reinterpret_cast<const uint32_t *>(attributes.data()), attributes.size() * sizeof(TopologyAttribute) / sizeof(uint32_t)});
-    job.Attributes = {scratch.Buffer.Slot, words.Offset};
+    job.Attributes = chain.Upload(BytesOf(attributes));
 }
 
 std::vector<uint32_t> InsertedBlocks(ElementHandleRange handles, const mtl::Buffer &list, std::span<const uint32_t> table) {
@@ -835,10 +822,9 @@ void MeshTopologyEdit::PrepareCounts(state::Registry &r, const MeshTopologyTask 
         std::vector<uint32_t> primitives;
         primitives.reserve(core.Counts[2] ? core.Counts[2] : core.Counts[0]);
         const bool faces = core.Counts[2] != 0u;
-        const auto &record = meshes.Get(StoreId);
-        const auto layer = faces ? meshes.Arenas().FacePrimitives.View(record.FacePrimitives) : meshes.Arenas().VertexPrimitives.View(record.VertexPrimitives);
+        const auto layer = faces ? meshes.FacePrimitives(StoreId) : meshes.VertexPrimitives(StoreId);
         ForEachWorkElement(chain.Scratch, core.Elements[faces ? 2u : 0u], [&](uint32_t handle) {
-            const auto primitive = layer.GetOr(handle);
+            const uint32_t primitive = layer.GetOr(handle);
             if (primitive >= palette.size()) throw std::out_of_range("Separated element has no primitive material.");
             primitives.push_back(primitive);
         });
@@ -877,6 +863,14 @@ void MeshTopologyEdit::PrepareCounts(state::Registry &r, const MeshTopologyTask 
     job.SrcConnectivity = fresh ? meshes.GetConnectivityRef(SourceId) : source_view->SourceConnectivity(meshes, SourceId);
     job.SrcLayers = fresh ? meshes.Layers(SourceId) : source_view->SourceLayers(meshes, SourceId);
     plan.SourceAttributes = SourceAttributeRefs(meshes, SourceId, fresh ? nullptr : source_view.get());
+    if (job.Flags & TopologyFlagDelimitUV) {
+        std::vector<TopologyAttribute> uvs;
+        for (const auto &[attribute, ref] : plan.SourceAttributes) {
+            if (IsTexcoord(meshes.GetAttribute(attribute))) uvs.push_back({.Type = AttributeType::Vec2, .Source = ref});
+        }
+        job.Attributes = chain.Upload(BytesOf(uvs));
+        job.AttributeEnds[uint32_t(AttributeDomain::Corner)] = uint32_t(uvs.size());
+    }
     plan.Iterates = TopologyIterates(task.Op) && !(TopologyIsDissolve(task.Op) && task.Op != MeshTopologyOp::DissolveLimited && !source_counts.Faces);
 }
 
@@ -929,9 +923,8 @@ std::vector<MeshTopologyEdit> MeshTopologyEdit::Construct(state::Registry &r, mt
     for (const auto &task : tasks) {
         if (!task.Places) continue;
         auto &meshes = r.Resources.get<MeshStore>();
-        const auto held = PlacementAttributes(meshes, task.SourceId);
-        for (uint32_t i = 0u; i < held.size(); ++i) {
-            if (held[i] != InvalidOffset) meshes.ReleaseAttribute(held[i]);
+        for (uint32_t i = 0u; i < PlacementAttributeNames.size(); ++i) {
+            meshes.RemoveAttribute(task.SourceId, PlacementAttributeNames[i]);
             meshes.AddAttribute(task.SourceId, AttributeDomain::Vertex, i < 2u ? AttributeType::Vec3 : AttributeType::Bool, PlacementAttributeNames[i]);
         }
     }
@@ -1118,11 +1111,6 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         auto &plan = *edit->Plan;
         if (plan.Identity == TopologyIdentityPolicy::Fresh) edit->StoreId = meshes.BeginTopologyOutput(edit->SourceId, plan.OutputMaterials);
         const auto counts = plan.Counts;
-        if (plan.Identity == TopologyIdentityPolicy::Fresh) {
-            auto &record = meshes.WriteRecord(edit->StoreId);
-            record.FacePrimitivesReady = counts.Faces != 0u;
-            record.VertexPrimitivesReady = counts.Faces == 0u;
-        }
         auto &job = plan.JobOf();
         edit->SourceTriangles = chain.Scratch.Allocate(edit->AddedTriangleCount);
         job.DstTriangleSources = {chain.Scratch.Buffer.Slot, edit->SourceTriangles.Offset};
@@ -1162,23 +1150,23 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         const auto inserted_vertices = InsertedBlocks(plan.NewVertices, chain.Scratch.Buffer, vertex_table), inserted_faces = InsertedBlocks(plan.NewFaces, chain.Scratch.Buffer, face_table);
         vertex_blocks = fresh ? inserted_vertices : Union(WorkBlocks(chain.Scratch, plan.Core.Elements[0], 0u, vertex_table), inserted_vertices);
         face_blocks = fresh ? inserted_faces : Union(WorkBlocks(chain.Scratch, plan.Core.Elements[2], 0u, face_table), inserted_faces);
-        job.HasVertexPrimitives |= uint32_t(meshes.Get(edit->StoreId).VertexPrimitivesReady) << 1u;
         job.DstVertexHandles = {chain.Scratch.Buffer.Slot, edit->Output->Vertices.Offset};
         job.DstFaceHandles = {chain.Scratch.Buffer.Slot, edit->Output->Faces.Offset};
         job.DstConnectivity = meshes.GetConnectivityRef(edit->StoreId);
+        // Full creases mark their edges sharp.
+        if (job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagCreased)) meshes.EnsureAttribute(edit->StoreId, AttributeDomain::Edge, AttributeType::Bool, SharpEdgeName);
         job.DstLayers = meshes.Layers(edit->StoreId);
         if (const auto &output = edit->SelectionOutput) {
             job.DstVertexBits = MaskBinding(output->Vertices);
             job.DstEdgeBits = MaskBinding(output->Edges);
             job.DstFaceBits = MaskBinding(output->Faces);
         }
-        UploadTopologyAttributes(meshes, edit->SourceId, edit->StoreId, edit->BoundaryHoleAttribute, plan.SourceAttributes, chain.Scratch, job);
+        UploadTopologyAttributes(meshes, edit->SourceId, edit->StoreId, edit->BoundaryHoleAttribute, plan.SourceAttributes, chain, job);
         // Initialize missing output masks to false and accumulate marks in existing masks.
         for (uint32_t o = 0u; o < edit->NodeOutputs.size(); ++o) {
             const auto &output = edit->NodeOutputs[o];
             if (!output) continue;
-            const auto held = meshes.FindAttribute(edit->StoreId, output->Name);
-            job.Outputs[o] = meshes.AttributeRef(held != InvalidOffset ? held : meshes.AddAttribute(edit->StoreId, output->Domain, AttributeType::Bool, output->Name, {0u}).value());
+            job.Outputs[o] = meshes.AttributeRef(meshes.EnsureAttribute(edit->StoreId, output->Domain, AttributeType::Bool, output->Name));
         }
         if (edit->Places) {
             const auto placement = PlacementAttributes(meshes, edit->StoreId);

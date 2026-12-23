@@ -1,6 +1,5 @@
 #include "ConnectivityRead.metal"
 #include "SimplifyQuadric.metal"
-#include "gpu/MeshAttributeBit.h"
 #include "gpu/Simplify.h"
 
 struct SimplifyAt {
@@ -161,7 +160,7 @@ kernel void SimplifyEdgeLocks(JOB_TABLE_ARGS(SimplifyPass)) {
     if (e == InvalidOffset) return;
     const SimplifyMesh m{at};
     device const SimplifyJob &pc = at.Job;
-    bool locked = BindlessBuffer(uchar, b, pc.Arenas.EdgeSharpnessSlot)[m.Conn.EdgeAddress(e)] != 0u;
+    bool locked = LayerBit(b, pc.Layers.SharpEdges, e);
     const uint h = m.Conn.EdgeHalfedge(e), o = m.Conn.Opposite(h);
     const uint2 faces = m.Conn.EdgeFaces(e), ends = m.Ends(e);
     locked = locked || m.Conn.FaceSides(ends.x, ends.y) > 2u;
@@ -174,18 +173,9 @@ kernel void SimplifyEdgeLocks(JOB_TABLE_ARGS(SimplifyPass)) {
         const uint2 pairs[2] = {uint2(h, m.Conn.Previous(o)), uint2(m.Conn.Previous(h), o)};
         for (uint side = 0u; side < 2u; ++side) {
             const uint c = pairs[side].x, k = pairs[side].y;
-            for (uint set = 0u; set < 4u; ++set) {
-                if (!(pc.CornerAttributes & (MeshAttributeBit_TexCoord0 << set))) continue;
-                device const packed_float2 *uvs = BindlessBuffer(packed_float2, b, pc.Layers.CornerUvs[set].Slot) + pc.Layers.CornerUvs[set].Offset;
-                locked = locked || any(float2(uvs[c]) != float2(uvs[k]));
-            }
-            if (pc.CornerAttributes & MeshAttributeBit_Color0) {
-                device const packed_float4 *colors = BindlessBuffer(packed_float4, b, pc.Layers.CornerColor.Slot) + pc.Layers.CornerColor.Offset;
-                locked = locked || any(float4(colors[c]) != float4(colors[k]));
-            }
-            if (pc.CornerAttributes & MeshAttributeBit_Tangent) {
-                device const packed_float4 *tangents = BindlessBuffer(packed_float4, b, pc.Layers.CornerTangent.Slot) + pc.Layers.CornerTangent.Offset;
-                locked = locked || any(float4(tangents[c]) != float4(tangents[k]));
+            for (uint i = 0u; i < pc.CornerValueCount; ++i) {
+                const CornerValuesRef a = reinterpret_cast<device const CornerValuesRef *>(BindlessBuffer(uint, b, pc.CornerValues.Slot) + pc.CornerValues.Offset)[i];
+                locked = locked || any(ReadNamedAttribute(b, a.Values, a.Type, c) != ReadNamedAttribute(b, a.Values, a.Type, k));
             }
         }
     }

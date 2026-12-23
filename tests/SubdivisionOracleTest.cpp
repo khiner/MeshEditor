@@ -45,7 +45,7 @@ MeshSource WithCornerValues(MeshData data, auto &&offset) {
             uvs.push_back(vec2{.25f * p.x, .25f * p.y} + offset(center, p));
         }
     }
-    return {.Data = std::move(data), .Attrs = {.TexCoords0 = SourceValues<vec2>{std::move(uvs), AttributeDomain::Corner}}};
+    return {.Data = std::move(data), .Attrs = {.Custom = {TexcoordAttribute("st", uvs)}}};
 }
 // Split corner values along a single path from the center to the boundary to create a dart.
 MeshSource DartGrid() {
@@ -144,20 +144,19 @@ std::vector<uint32_t> FaceVertexIndices(const Mesh &mesh) {
 // Refine without hole faces and match Blender by treating vertices shared by wire edges and faces as infinitely sharp.
 std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const SubdivisionRules &rules, uint32_t levels, bool limit) {
     const Mesh mesh{meshes, id};
-    const auto &a = meshes.Arenas();
-    const auto &record = meshes.Get(id);
     const auto index = FaceVertexIndices(mesh);
     std::vector<int> sizes;
     std::vector<Far::Index> loops, value_indices;
     std::vector<Value> values;
-    const auto indices = meshes.FindAttribute(id, CornerIndexName(UvChannel(0)));
+    const auto indices = meshes.FindAttribute(id, CornerIndexName("st"));
+    const auto uvs = test::Texcoords(meshes, id);
     std::map<std::tuple<uint32_t, int32_t, float, float>, Far::Index> value_of;
     for (const auto face : mesh.faces()) {
         sizes.push_back(int(test::Valence(mesh, face)));
         for (const auto h : test::FaceHalfedges(mesh, face)) {
             const auto v = index[mesh.VertexOrdinal(test::ToVertex(mesh, h))];
             loops.push_back(Far::Index(v));
-            const auto uv = a.CornerUvs[0].Get(record.CornerUvs[0], *h);
+            const auto uv = uvs[*h];
             const auto [it, inserted] = value_of.try_emplace({v, indices == InvalidOffset ? 0 : meshes.AttributeView<int32_t>(indices)[*h], uv.x, uv.y}, Far::Index(values.size()));
             if (inserted) values.push_back({Uv{uv.x, uv.y}});
             value_indices.push_back(it->second);
@@ -306,14 +305,14 @@ Refined Cooked(const MeshStore &meshes, uint32_t id, uint32_t holes = InvalidOff
             refined.Positions.emplace_back(test::Position(mesh, v));
             refined.Normals.emplace_back(a.BaseVertexNormals.Buffer.GetSpan<vec3>()[a.Vertices.Address(record.Vertices, ElementHandle{*v}).Value()]);
         }
-    const auto uv = meshes.AttributeView<vec2>(meshes.FindAttribute(id, CornerUv));
+    const auto uv = meshes.AttributeView<vec2>(meshes.FindAttribute(id, CornerUv)), st = test::Texcoords(meshes, id);
     for (const auto face : mesh.faces()) {
         if (holes != InvalidOffset && meshes.AttributeView<bool>(holes)[*face]) continue;
         auto &loop = refined.Faces.emplace_back();
         auto &values = refined.Values.emplace_back();
         for (const auto h : test::FaceHalfedges(mesh, face)) {
             loop.push_back(index[mesh.VertexOrdinal(test::ToVertex(mesh, h))]);
-            values.push_back({uv[*h].x, a.CornerUvs[0].Get(record.CornerUvs[0], *h).y});
+            values.push_back({uv[*h].x, st[*h].y});
         }
     }
     return refined;
@@ -405,12 +404,12 @@ void ExpectRefinesAsReference(GeometryFixture &f, uint32_t id, const Subdivision
     {
         const Mesh mesh{meshes, id};
         const auto uv = meshes.AddAttribute(id, AttributeDomain::Corner, AttributeType::Vec2, CornerUv).value();
-        const auto &record = meshes.Get(id);
+        const auto st = test::Texcoords(meshes, id);
         for (const auto face : mesh.faces())
-            for (const auto h : test::FaceHalfedges(mesh, face)) meshes.SetAttribute<vec2>(uv, *h, std::array{meshes.Arenas().CornerUvs[0].Get(record.CornerUvs[0], *h)});
+            for (const auto h : test::FaceHalfedges(mesh, face)) meshes.SetAttribute<vec2>(uv, *h, std::array{st[*h]});
     }
     if (label == "Dart grid")
-        for (const auto &name : {CornerIndexName(CornerUv), CornerIndexName(UvChannel(0))}) {
+        for (const auto &name : {CornerIndexName(CornerUv), CornerIndexName("st")}) {
             const Mesh mesh{meshes, id};
             const auto indices = meshes.AddAttribute(id, AttributeDomain::Corner, AttributeType::Int, name).value();
             for (const auto face : mesh.faces())
@@ -498,9 +497,15 @@ void RegisterSubdivisionOracleTests() {
                 if (!mesh.Subdivision || mesh.Kind != usd::MeshKind::Polygons || mesh.Data.Positions.empty()) continue;
                 ++compared;
                 loop |= mesh.Subdivision->Rules.Scheme == SubdivisionScheme::Loop;
-                // Use UV set zero for corner values or zeros when absent.
-                const auto corners = mesh.Data.FaceCorners.size();
-                mesh.Attrs.TexCoords0 = mesh.Texcoords.empty() ? SourceValues<vec2>{std::vector<vec2>(corners), AttributeDomain::Corner} : std::move(mesh.Texcoords.front().Values);
+                // Read the first UVs by value without their authored indices, or zeros when absent.
+                auto &custom = mesh.Attrs.Custom;
+                auto st = TexcoordAttribute("st", std::vector<vec2>(mesh.Data.FaceCorners.size()));
+                if (const auto uvs = std::ranges::find(custom, true, &CustomAttribute::OnCorners); uvs != custom.end()) {
+                    st.Words = std::move(uvs->Words);
+                    st.Domain = uvs->Domain;
+                }
+                std::erase_if(custom, [](const CustomAttribute &a) { return a.OnCorners || NameView(a.Name) == CornerIndexName("st"); });
+                custom.push_back(std::move(st));
                 const auto id = f.Create({.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs)});
                 ExpectRefinesAsReference(f, id, mesh.Subdivision->Rules, CorpusLevels, mesh.Path);
                 f.Store().Release(id);

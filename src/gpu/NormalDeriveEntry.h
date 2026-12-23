@@ -16,7 +16,7 @@ struct NormalDeriveEntry {
     uint32_t VertexBlocksSlot DEFAULT();
     ConnectivityRef Connectivity DEFAULT();
     uint32_t FaceBlocksSlot DEFAULT();
-    SlotOffset CornerSectors DEFAULT(), NormalSectors DEFAULT();
+    SlotOffset CornerSectors DEFAULT(), NormalSectors DEFAULT(), SharpFaces DEFAULT(), SharpEdges DEFAULT();
     uint32_t FirstNormalBlock DEFAULT(InvalidOffset);
     // Absent work uses tiles of live blocks.
     ElementWork VerticesWork DEFAULT(), FacesWork DEFAULT();

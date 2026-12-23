@@ -30,6 +30,8 @@ struct PBRMaterial {
     float AlphaCutoff DEFAULT(0.5);
     uint32_t DoubleSided DEFAULT();
     uint32_t Unlit DEFAULT();
+    uint32_t MeshColor DEFAULT(1);
+    uint32_t MeshOpacity DEFAULT(1);
     float Ior DEFAULT(1.5);
     float Dispersion DEFAULT(0);
     Sheen Sheen DEFAULT();
@@ -78,6 +80,8 @@ inline bool DeferredGlass(MaterialRead m) {
     return Transmissive(m) && !(m.GraphInputs & GraphDistribution);
 }
 #ifdef __METAL_VERSION__
+// Return the factors from a mesh's displayColor and displayOpacity.
+inline float4 MeshFactor(MaterialRead m, float4 color) { return float4(m.MeshColor ? color.rgb : float3(1), m.MeshOpacity ? color.a : 1.f); }
 inline bool TransparentSurface(device const PBRMaterial &m) {
     return m.Model == SurfaceModel::UsdPreview && !m.Presence && m.AlphaMode == MaterialAlphaMode::Blend;
 }
@@ -108,6 +112,8 @@ template<> inline constexpr field::SpecTable<PBRMaterial> Specs<PBRMaterial>{
     {&PBRMaterial::AlphaCutoff, {.Min = 0, .Max = 1, .Help = "Alpha below which Mask mode discards the surface"}},
     {&PBRMaterial::DoubleSided, {.Widget = FieldWidget::Checkbox, .Help = "Render back faces, lit with flipped normals"}},
     {&PBRMaterial::Unlit, {.Widget = FieldWidget::Checkbox, .Help = "Shade with the base color alone, ignoring lighting"}},
+    {&PBRMaterial::MeshColor, {.Widget = FieldWidget::Checkbox, .Label = "Mesh color", .Help = "Multiply the base color by the mesh's displayColor attribute"}},
+    {&PBRMaterial::MeshOpacity, {.Widget = FieldWidget::Checkbox, .Label = "Mesh opacity", .Help = "Multiply coverage by the mesh's displayOpacity attribute"}},
     {&PBRMaterial::Ior, {.Min = 1, .Max = 3, .Label = "IOR", .Help = "Index of refraction"}},
     {&PBRMaterial::Dispersion, {.Min = 0, .Max = 1, .Help = "Spread of the index of refraction across wavelengths, as 20 over the Abbe number"}},
     {&PBRMaterial::Sheen, {.Help = "Back-scattering layer of cloth-like materials (KHR_materials_sheen)"}},
@@ -120,7 +126,7 @@ template<> inline constexpr field::SpecTable<PBRMaterial> Specs<PBRMaterial>{
     {&PBRMaterial::Iridescence, {.Help = "Thin-film interference that shifts color with view angle (KHR_materials_iridescence)"}},
     {&PBRMaterial::SpecularWorkflow, {.Widget = FieldWidget::Checkbox, .Label = "Specular workflow", .Help = "Use the RGB specular color at normal incidence and white at grazing angles. Metallic has no effect in this workflow."}},
     {&PBRMaterial::Displacement, {.Help = "Move surface vertices along their normals in object space. Use subdivision for finer detail. A vector input uses the surface tangent frame."}},
-    {&PBRMaterial::DisplacementUV, {.Label = "Tangent offset", .Help = "Move vertices along the surface derivatives of the first UV set. The two components are measured in UV units."}},
+    {&PBRMaterial::DisplacementUV, {.Label = "Tangent offset", .Help = "Move vertices along the surface derivatives of the first UV map. The two components are measured in UV units."}},
     {&PBRMaterial::DisplacementScale, {.Label = "Displacement scale", .Help = "Multiply the displacement before moving vertices. Negative values reverse the direction."}},
     {&PBRMaterial::Presence, {.Widget = FieldWidget::Checkbox, .Label = "Presence", .Help = "Scale the entire surface by opacity. When off, reflection and emission remain visible. A positive opacity threshold overrides this choice."}},
     {&PBRMaterial::Model, {.Help = "The surface definition supplies the parameters and units"}},

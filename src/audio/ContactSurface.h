@@ -7,7 +7,7 @@
 // Tangent-space normal map giving a surface's mesoscale structure, mirroring glTF's normalTextureInfo.
 struct SurfaceNormalTexture {
     state::Entity ImageEntity{state::Null};
-    uint32_t TexCoord{0};
+    std::string Uv{"st"}; // The texture coordinate attribute it reads
     float Scale{1};
 
     bool operator==(const SurfaceNormalTexture &) const = default;

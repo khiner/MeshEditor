@@ -33,11 +33,14 @@ template<> inline constexpr field::SpecTable<MaterialPreview> Specs<MaterialPrev
     {&MaterialPreview::Shape, {.Help = "Object the preview draws the material on"}},
     {&MaterialPreview::World, {.Help = "Add the active scene's image light and visible dome lights to the preview lighting"}},
 };
-struct MaterialUvSets {
+// The document's names of the texture coordinates textures read, indexed by TextureInfo::TexCoord.
+// Names are only appended.
+struct TextureUvs {
     std::vector<std::string> Names;
 };
-// Default primvar names to "st" for set zero and "st<index>" otherwise.
-std::string UvSetName(uint32_t index);
+// A document without the component lists the first two generated names.
+std::vector<std::string> TextureUvNames(const state::Registry &);
+uint32_t InternTextureUv(state::Registry &, std::string_view name);
 // Preserve unevaluated surface inputs as value words in file order, text or a connected output path.
 struct SourceInput {
     std::string Name, Type; // The MaterialX input name and type

@@ -118,7 +118,7 @@ inline MeshletFaceValues MeshletCoarseFace(
 inline uint MeshletFaceMaterialIndex(
     const thread Scene &scene, DrawData draw, uint face_id
 ) {
-    if (draw.ElementPrimitives.Slot == InvalidSlot || face_id == InvalidOffset) return 0u;
+    if (face_id == InvalidOffset) return 0u;
     const uint primitive_index = scene.ElementPrimitive(draw.ElementPrimitives, face_id);
     return scene.SlotMaterial(draw.PrimitiveMaterialOffset, draw.InstanceMaterialOffset, primitive_index);
 }

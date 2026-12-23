@@ -275,8 +275,9 @@ const OpCatalog &Ops() {
         };
         OpCatalog catalog;
         for (const auto &[node, declarations] : lib.DeclarationsByNode) {
-            const auto *definition = DefinitionOf(node);
-            if (!definition || definition->Sockets.size() == definition->Inputs) continue;
+            const auto made = MakeOp(node);
+            if (!made) continue;
+            const auto *definition = DefinitionOf(made->Node);
             const auto titled = std::ranges::lower_bound(OpTitles, std::string_view{node}, {}, &std::pair<std::string_view, std::string_view>::first);
             OpEntry entry{.Node = node, .Title = titled != std::ranges::end(OpTitles) && titled->first == node ? std::string{titled->second} : Presented(node)};
             for (uint16_t s = 0; s < definition->Sockets.size(); ++s) {
@@ -1798,11 +1799,15 @@ void AppendSockets(const state::Registry &r, const AddEntry &entry, std::vector<
             },
             [&](const action::nodes::OpNode &node) {
                 const auto &op = *std::ranges::find(Ops().Ops, node.Node, &OpEntry::Node);
-                const auto &definition = *DefinitionOf(node.Node);
+                const auto made = *MakeOp(node.Node);
+                const auto &definition = *DefinitionOf(made.Node);
                 const bool varies = OpVaries(definition, Op{}, [](uint16_t) { return OpInput::Unset; });
                 for (uint16_t s = 0u; s < uint16_t(definition.Sockets.size()); ++s) {
                     auto socket = definition.Sockets[s];
-                    if (s >= definition.Inputs) socket.Varies = varies;
+                    if (s >= definition.Inputs) {
+                        socket.Varies = varies;
+                        if (made.Node != node.Node) socket.Types = TypeBit(*DataTypeOf(*made.Output));
+                    }
                     add(s, socket, op.Labels[s].c_str());
                 }
             },
@@ -2375,7 +2380,10 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
                 const auto &file = field::Get<M>(Value);
                 BeginGroup();
                 PushID(label);
-                if (Button(reads_link ? "Linked" : file.empty() ? "Choose file..." : file.filename().c_str(), {CalcItemWidth(), 0.f}) && Interactive) {
+                if (Button(reads_link ? "Linked" : file.empty() ? "Choose file..." :
+                                                                  file.filename().c_str(),
+                           {CalcItemWidth(), 0.f}) &&
+                    Interactive) {
                     FileDialog::ShowOpen(field::ChainSpecOf<M>.Files, [node = Node](const std::filesystem::path &path) { action::Emit(action::nodes::TextParameterOf<M>(node, path)); });
                 }
                 PopID();
@@ -2391,7 +2399,8 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
             ui::Hovered = {
                 .Label = label,
                 .Path = field::ChainPath<Prefix..., M>.c_str(),
-                .Type = std::same_as<F, std::filesystem::path> ? "file path" : std::same_as<F, AttributeName> || TextParameter<F> ? "string" : field::TypeName<F>.c_str(),
+                .Type = std::same_as<F, std::filesystem::path> ? "file path" : std::same_as<F, AttributeName> || TextParameter<F> ? "string" :
+                                                                                                                                    field::TypeName<F>.c_str(),
                 .Help = field::ChainSpecOf<Prefix..., M>.Help,
                 .Status = Status,
             };
@@ -3094,7 +3103,9 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     if (editable && (kind == KindOf<Speech> || kind == KindOf<Music> || kind == KindOf<Sound> || kind == KindOf<SeparateStems>)) {
         SeparatorText(kind == KindOf<SeparateStems> ? "Stems" : "Clip");
         const bool exists = AudioNodeClipExists(r, active);
-        TextWrapped("%s", kind == KindOf<SeparateStems> ? (exists ? "The drums, bass, other and vocals are separated. Each output gives one stem as a clip." : "The stems appear once the node has a file or a clip, and its model ends.") : exists ? "The model has made the clip. An audio input linked to the output plays it." : kind == KindOf<Speech> ? "An audio input linked to the output plays the speech as the model speaks it. The clip is whole once the model ends." : "The clip appears once the node has a description, and its model ends.");
+        TextWrapped("%s", kind == KindOf<SeparateStems> ? (exists ? "The drums, bass, other and vocals are separated. Each output gives one stem as a clip." : "The stems appear once the node has a file or a clip, and its model ends.") : exists ? "The model has made the clip. An audio input linked to the output plays it." :
+                        kind == KindOf<Speech>                                                                                                                                                                                                      ? "An audio input linked to the output plays the speech as the model speaks it. The clip is whole once the model ends." :
+                                                                                                                                                                                                                                                      "The clip appears once the node has a description, and its model ends.");
     }
     if (editable && kind == KindOf<Bake>) DrawNodeImage(r, panel, page, active, "The image appears once the geometry and value bake.");
     const auto *op = editable && kind == KindOf<Op> && page.Mesh != state::Null ? &r.get<const Op>(active) : nullptr;
@@ -3103,7 +3114,8 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
             auto path = page.Path;
             path.push_back(active);
             DrawNodeText(OccurrenceTextOf(r, page.Mesh, path).value_or(""), "The text appears once the node has a prompt, and its model ends.");
-        } else DrawNodeImage(r, panel, page, active, op->Node == "blur" ? "The image appears once the node blurs an image, or a field that varies, by a size above zero." : TakesModelResult(op->Node) ? "The image appears once the node has a prompt and its model has made the image." : "The image appears once the node reads an image.");
+        } else DrawNodeImage(r, panel, page, active, op->Node == "blur" ? "The image appears once the node blurs an image, or a field that varies, by a size above zero." : TakesModelResult(op->Node) ? "The image appears once the node has a prompt and its model has made the image." :
+                                                                                                                                                                                                         "The image appears once the node reads an image.");
     }
     if (editable && r.all_of<MaterialGraph>(page.Root) && (kind == KindOf<Surface> || kind == KindOf<Op>)) {
         auto path = page.Path;

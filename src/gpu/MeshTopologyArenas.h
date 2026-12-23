@@ -6,8 +6,6 @@ struct MeshTopologyArenas {
     uint32_t CornerSlot DEFAULT(InvalidSlot);
     uint32_t FaceTriangleStartSlot DEFAULT(InvalidSlot);
     uint32_t TriangleSlot DEFAULT(InvalidSlot);
-    uint32_t EdgeSharpnessSlot DEFAULT(InvalidSlot);
-    uint32_t FaceSharpnessSlot DEFAULT(InvalidSlot);
     uint32_t BaseVertexNormalSlot DEFAULT(InvalidSlot);
     uint32_t BaseFaceNormalSlot DEFAULT(InvalidSlot);
     uint32_t VertexHiddenSlot DEFAULT(InvalidSlot), EdgeHiddenSlot DEFAULT(InvalidSlot), FaceHiddenSlot DEFAULT(InvalidSlot);

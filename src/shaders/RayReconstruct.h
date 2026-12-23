@@ -136,7 +136,7 @@
                 if (reuse.Sample(i, direction)) reuse.Accumulate(reuse.Radiance, eevee_glass::pdf(cl, lobe_index, direction));
             }
         } else if (special) {
-            const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
+            const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures);
             PbrContext ctx{scene, decoded.V};
             ctx.SetSurface(decoded, PixelPatternWord(view, decoded.Topology, pixel));
             ShadeReuse(scene, ctx, rays, reuse);

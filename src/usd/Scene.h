@@ -19,16 +19,16 @@ using numeric::vec2, numeric::vec3, numeric::vec4;
 
 inline constexpr uint32_t NoIndex{~0u};
 
-inline constexpr uint8_t ReadDisplayColor = 1, ReadDisplayOpacity = 2;
 struct MaterialSlot {
     ShadingOpinions Opinions;
     bool DoubleSided;
     // Use constant displayColor and displayOpacity or fallback values for generated materials.
     vec4 DisplayColor{DisplayColorFallback};
     uint8_t InstanceReads{};
+    uint8_t HeldDisplay{}; // The primvars that a bound gprim keeps
     bool Translucent{false}; // At least one vertex of an unbound gprim has opacity below one.
 
-    auto DisplayKey() const { return std::tuple{std::array{DisplayColor.x, DisplayColor.y, DisplayColor.z, DisplayColor.w}, DoubleSided, Translucent, InstanceReads}; }
+    auto DisplayKey() const { return std::tuple{std::array{DisplayColor.x, DisplayColor.y, DisplayColor.z, DisplayColor.w}, DoubleSided, Translucent, HeldDisplay, InstanceReads}; }
 };
 
 inline const std::string &AllMaterialPath(const MaterialSlot &slot) {
@@ -39,16 +39,6 @@ inline const std::string &FullMaterialPath(const MaterialSlot &slot) {
     const auto &full = slot.Opinions[1];
     return full && !full->empty() ? *full : AllMaterialPath(slot);
 }
-
-// Preserve each two-component primvar's domain and original V.
-struct Texcoords {
-    std::string Name;
-    bool Role{false}; // Typed as texture coordinates
-    SourceValues<vec2> Values;
-    std::vector<uint32_t> Indices;
-    SurfaceInterpolation Interpolation{};
-    std::vector<float> FlippedV; // 1 - v of each value, rounded once from the stored v
-};
 
 enum class MeshKind : uint8_t {
     Polygons,
@@ -70,7 +60,6 @@ struct SceneMesh {
     std::string Path;
     MeshData Data;
     MeshAttributes Attrs;
-    std::vector<Texcoords> Texcoords;
     std::vector<uint32_t> FaceSlots; // Slot by face, empty with one slot
     std::vector<MaterialSlot> Slots;
     std::vector<std::string> SubsetNames; // Subset bindings follow slot zero for the gprim.

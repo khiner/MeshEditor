@@ -7,8 +7,7 @@
 struct ElementLayers {
     SlotOffset FacePrimitives DEFAULT(), VertexPrimitives DEFAULT();
     SlotOffset Skin DEFAULT(), Morph DEFAULT();
-    SlotOffset CornerTangent DEFAULT(), CornerColor DEFAULT(), VertexColor DEFAULT();
-    GpuArray<SlotOffset, 4> CornerUvs DEFAULT();
     SlotOffset CustomNormals DEFAULT();
+    SlotOffset SharpFaces DEFAULT(), SharpEdges DEFAULT(); // Offsets in bits
     SlotOffset CornerSectors DEFAULT(), NormalSectors DEFAULT();
 };

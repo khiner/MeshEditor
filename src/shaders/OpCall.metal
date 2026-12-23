@@ -56,7 +56,7 @@ inline void OpWriteTexel(device const BindlessSet &b, SlotOffset output, uint i,
 inline float3 OpCornerNormal(device const BindlessSet &b, OpGeometry g, ConnectivityView conn, uint corner, uint corner_vertex, uint face) {
     const bool mixed = g.ClassMode == uint(CornerClassMode::Mixed);
     const uint face_address = face == InvalidOffset ? InvalidOffset : conn.FaceAddress(face);
-    const bool flat = face_address != InvalidOffset && (g.ClassMode == uint(CornerClassMode::UniformFace) || (mixed && BindlessBuffer(uchar, b, g.FaceSharpness)[face_address] != 0u));
+    const bool flat = face_address != InvalidOffset && (g.ClassMode == uint(CornerClassMode::UniformFace) || (mixed && LayerBit(b, g.SharpFaces, face)));
     const uint root = mixed && !flat ? CornerSectorRoot(b, g.CornerSectors, corner) : InvalidOffset;
     float3 normal;
     if (flat) normal = float3(BindlessBuffer(packed_float3, b, g.FaceNormals)[face_address]);
@@ -71,15 +71,7 @@ inline float3 OpCornerNormal(device const BindlessSet &b, OpGeometry g, Connecti
 }
 
 // A corner's tangent, and zero without tangents.
-inline float4 OpCornerTangent(device const BindlessSet &b, OpGeometry g, uint corner) { return g.Tangents.Slot == InvalidSlot ? float4(0.0f) : float4(BindlessBuffer(packed_float4, b, g.Tangents.Slot)[g.Tangents.Offset + corner]); }
-// A corner's coordinates in the texture coordinate set with V up, and zero for an absent set.
-inline float2 OpCornerTexcoord(device const BindlessSet &b, SlotOffset uvs, uint corner) {
-    if (uvs.Slot == InvalidSlot) return float2(0.0f);
-    const float2 uv = float2(BindlessBuffer(packed_float2, b, uvs.Slot)[uvs.Offset + corner]);
-    return float2(uv.x, 1.0f - uv.y);
-}
-// The color of an element of the colors' domain, and ColorAbsent without colors.
-inline float4 OpElementColor(device const BindlessSet &b, OpGeometry g, uint element) { return g.Colors.Slot == InvalidSlot ? float4(g.ColorAbsent) : float4(BindlessBuffer(packed_float4, b, g.Colors.Slot)[g.Colors.Offset + element]); }
+inline float4 OpCornerTangent(device const BindlessSet &b, OpGeometry g, uint corner) { return g.Tangents.ValuesSlot == InvalidSlot ? float4(0.0f) : float4(BindlessBuffer(packed_float4, b, g.Tangents.ValuesSlot)[g.Tangents.Offset + corner]); }
 
 // Use the vertex position and include vertex and face handles for corner points.
 inline OpPoint OpPointAt(device const BindlessSet &b, constant OpCall &call, DomainElement e) {
@@ -100,10 +92,6 @@ inline OpPoint OpPointAt(device const BindlessSet &b, constant OpCall &call, Dom
     }
     if (needs & OpNeedsPosition) p.Position = float3(BindlessBuffer(Vertex, b, g.Positions)[position_address].Position);
     if (needs & OpNeedsTangent) p.Tangent = OpCornerTangent(b, g, e.Handle);
-    if (needs & OpNeedsTexcoords) {
-        for (uint s = 0u; s < 4u; ++s) p.Texcoords[s] = OpCornerTexcoord(b, g.Texcoords[s], e.Handle);
-    }
-    if (needs & OpNeedsColor) p.Color = OpElementColor(b, g, e.Handle);
     if (needs & OpNeedsIndex) p.Index = int(e.Ordinal);
     p.Elements[0] = e.Handle;
     p.Buffers = &b.Buffer[0];
@@ -126,19 +114,13 @@ inline OpPoint OpTrianglePoint(device const BindlessSet &b, constant OpCall &cal
     p.Vertex = p.Vertices[0];
     p.Position = p.Normal = float3(0.0f);
     p.Tangent = float4(0.0f);
-    p.Color = float4(0.0f);
-    for (uint s = 0u; s < 4u; ++s) p.Texcoords[s] = float2(0.0f);
+    p.Baked = {InvalidSlot, 0u};
     for (uint c = 0u; c < 3u; ++c) {
         const float w = weights[c];
         const uint corner = corners[c], corner_vertex = p.Vertices[c];
         if (needs & OpNeedsPosition) p.Position += w * float3(BindlessBuffer(Vertex, b, g.Positions)[conn.VertexAddress(corner_vertex)].Position);
         if (needs & OpNeedsNormal) p.Normal += w * OpCornerNormal(b, g, conn, corner, corner_vertex, p.Face);
-        if (needs & OpNeedsTangent && g.Tangents.Slot != InvalidSlot) p.Tangent += w * OpCornerTangent(b, g, corner);
-        if (needs & OpNeedsTexcoords) {
-            for (uint s = 0u; s < 4u; ++s)
-                if (g.Texcoords[s].Slot != InvalidSlot) p.Texcoords[s] += w * OpCornerTexcoord(b, g.Texcoords[s], corner);
-        }
-        if (needs & OpNeedsColor) p.Color += w * OpElementColor(b, g, corner);
+        if (needs & OpNeedsTangent && g.Tangents.ValuesSlot != InvalidSlot) p.Tangent += w * OpCornerTangent(b, g, corner);
     }
     p.Buffers = &b.Buffer[0];
     p.Attributes = reinterpret_cast<device const OpAttributeRef *>(OpWords(b, call.Program.Attributes));

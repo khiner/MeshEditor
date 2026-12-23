@@ -36,10 +36,9 @@ constexpr std::string_view SubjectMaterial{"Preview"};
 MeshSource Floor() {
     constexpr uint32_t Checks = 20u;
     constexpr float Check = 2.f / Checks;
-    constexpr std::array Colors{vec4{.1329f, .1329f, .1329f, 1.f}, vec4{.0331f, .0331f, .0331f, 1.f}};
+    constexpr std::array Colors{vec3{.1329f}, vec3{.0331f}};
     MeshSource floor{.FlatShaded = true};
-    auto &colors = floor.Attrs.Colors0.emplace().Values;
-    floor.Attrs.Colors0ComponentCount = 3;
+    std::vector<vec3> colors;
     for (uint32_t y = 0; y < Checks; ++y) {
         for (uint32_t x = 0; x < Checks; ++x) {
             const float x0 = -1.f + Check * float(x), y0 = -1.f + Check * float(y);
@@ -49,6 +48,7 @@ MeshSource Floor() {
             colors.insert(colors.end(), 4u, Colors[(x + y) % 2u]);
         }
     }
+    floor.Attrs.Custom.push_back(CustomAttributeOf(ColorName, AttributeType::Vec3, std::as_bytes(std::span{colors})));
     return floor;
 }
 
@@ -62,12 +62,14 @@ MaterialPreviewScene::ShapeObject LoadShape(state::Registry &b, PreviewShape sha
     MaterialPreviewScene::ShapeObject object{.Shape = shape};
     auto &primitives = file->Primitives;
     const auto subject = [&](uint32_t primitive) { return file->Materials[primitives.MaterialIndices[primitive]].Name == SubjectMaterial; };
-    auto &colors = file->Attrs.Colors0.emplace(std::vector<vec4>(file->Mesh.FaceCount(), vec4{1.f}), AttributeDomain::Face).Values;
-    file->Attrs.Colors0ComponentCount = 3;
+    std::vector<vec3> colors(file->Mesh.FaceCount(), vec3{1.f});
     for (uint32_t face = 0; face < file->Mesh.FaceCount(); ++face) {
         const auto primitive = primitives.ElementPrimitiveIndices[face];
-        if (!subject(primitive)) colors[face] = file->Materials[primitives.MaterialIndices[primitive]].BaseColorFactor;
+        if (subject(primitive)) continue;
+        const auto &color = file->Materials[primitives.MaterialIndices[primitive]].BaseColorFactor;
+        colors[face] = {color.x, color.y, color.z};
     }
+    file->Attrs.Custom.push_back(CustomAttributeOf(ColorName, AttributeType::Vec3, std::as_bytes(std::span{colors}), AttributeDomain::Face));
     for (uint32_t primitive = 0; primitive < primitives.MaterialIndices.size(); ++primitive) {
         if (subject(primitive)) object.Subject.push_back(primitive);
     }

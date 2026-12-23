@@ -1,6 +1,7 @@
 #pragma once
 // Adapted from KhronosGroup/glTF-Sample-Renderer.
 #include "PbrLobes.h"
+#include "TextureCoordinates.h"
 
 struct NormalInfo {
     float3 ng;
@@ -40,8 +41,7 @@ inline bool UsesPreview(device const PBRMaterial &m) { return EnableUsdPreview &
 struct PbrContext {
     Scene S;
     const thread MeshVaryings &In;
-    float2 UvDx[4];
-    float2 UvDy[4];
+    SurfaceUvs Uvs;
     bool ExplicitGradients;
     bool Secondary, Opaque;
     float3 Outgoing, PositionDx, PositionDy, GeometricNormal;
@@ -62,27 +62,19 @@ struct PbrContext {
         GeometricNormal = decoded.GeometricNormal;
         PositionDx = decoded.PositionDx;
         PositionDy = decoded.PositionDy;
-        for (uint set = 0; set < ShadedUvSets; ++set) {
-            UvDx[set] = decoded.UvDx[set];
-            UvDy[set] = decoded.UvDy[set];
-        }
+        Uvs = decoded.Uvs;
     }
 
     float3 ViewDirection() const { return Secondary ? Outgoing : normalize(TowardViewer(S.View, In.WorldPosition)); }
 
-    float2 GetUv(TextureInfo tex) const {
-        return ApplyUvTransform(RayUv(In, tex.TexCoord), float2(tex.UvOffset), float2(tex.UvScale), tex.UvRotation);
-    }
-    uint UvSet(TextureInfo tex) const { return ShadedUvSets > 1u ? min(uint(tex.TexCoord), 3u) : 0u; }
     float4 SampleTexture(TextureInfo tex) const {
         // A variant without the Textures feature compiles no texture sampling.
-        if (ShadedUvSets == 0u) return float4(1.0f);
-        const float2 uv = GetUv(tex);
+        if (!ReadsTextures) return float4(1.0f);
+        const auto coordinates = CoordinatesOf(S, Uvs, tex.TexCoord);
+        const float2 scale = float2(tex.UvScale), uv = ApplyUvTransform(coordinates.Value, float2(tex.UvOffset), scale, tex.UvRotation);
         if (!ExplicitGradients) return S.SampleImage(tex, uv);
-        const uint set = UvSet(tex);
-        const float2 scale = float2(tex.UvScale);
         const float footprint = Secondary ? Footprint : 1.0f;
-        return S.SampleImageGrad(tex, uv, TransformUvGradient(UvDx[set] * footprint, scale, tex.UvRotation), TransformUvGradient(UvDy[set] * footprint, scale, tex.UvRotation));
+        return S.SampleImageGrad(tex, uv, TransformUvGradient(coordinates.Dx * footprint, scale, tex.UvRotation), TransformUvGradient(coordinates.Dy * footprint, scale, tex.UvRotation));
     }
 
     uint64_t MaterialPatternInputs() const { return BindlessBuffer(MaterialPattern, S.B, S.View.PatternSlot)[In.MaterialIndex].Inputs; }
@@ -115,7 +107,7 @@ struct PbrContext {
     }
 
     // Sample the texture only for inputs without computed values.
-    bool Samples(TextureInfo tex, PbrInput input) const { return ShadedUvSets && tex.Slot != InvalidSlot && !Computes(input); }
+    bool Samples(TextureInfo tex, PbrInput input) const { return ReadsTextures && tex.Slot != InvalidSlot && !Computes(input); }
     bool Samples(TextureChannel tex, PbrInput input) const { return Samples(tex.Texture, input); }
 
     // Without the TextureChannels feature, metallic and roughness read the blue and green channels of one sample of the roughness texture.
@@ -136,11 +128,11 @@ struct PbrContext {
     float3 Value(PbrInput input, float3 value) const { return Computes(input) ? Computed3(input) : value; }
     float Value(PbrInput input, float factor, TextureChannel tex, ColorChannel packed) const {
         if (Computes(input)) return Computed(input);
-        return ShadedUvSets && tex.Texture.Slot != InvalidSlot ? factor * SampleChannel(tex, packed) : factor;
+        return ReadsTextures && tex.Texture.Slot != InvalidSlot ? factor * SampleChannel(tex, packed) : factor;
     }
     float3 Value(PbrInput input, float3 factor, TextureInfo tex) const {
         if (Computes(input)) return Computed3(input);
-        return ShadedUvSets && tex.Slot != InvalidSlot ? factor * SampleTexture(tex).rgb : factor;
+        return ReadsTextures && tex.Slot != InvalidSlot ? factor * SampleTexture(tex).rgb : factor;
     }
 
     float4 SpecularColorStrength(device const PBRMaterial &m) const {
@@ -177,7 +169,7 @@ struct PbrContext {
             const float occlusion = Computed(PbrInput::Occlusion);
             return {occlusion, occlusion};
         }
-        const bool textured = ShadedUvSets && m.OcclusionTexture.Texture.Slot != InvalidSlot;
+        const bool textured = ReadsTextures && m.OcclusionTexture.Texture.Slot != InvalidSlot;
         const float occlusion = textured ? SampleChannel(m.OcclusionTexture, ColorChannel::Red) : 1.0f;
         if (UsesPreview(m)) {
             const float value = m.OcclusionStrength * occlusion;
@@ -198,7 +190,6 @@ struct PbrContext {
             if (back) ng = -ng;
             return {.ng = ng, .n = ng, .ntex = float3(0.0f, 0.0f, 1.0f)};
         }
-        const float2 uv = RayUv(In, material.NormalTexture.TexCoord);
         float3 t;
         float3 b;
         if (length(In.WorldTangent.xyz) > 1e-8f) {
@@ -206,13 +197,13 @@ struct PbrContext {
             b = normalize(cross(ng, t) * In.WorldTangent.w);
         } else {
             float3 pos_dx = PositionDx, pos_dy = PositionDy;
-            float2 uv_dx = UvDx[UvSet(material.NormalTexture)];
-            float2 uv_dy = UvDy[UvSet(material.NormalTexture)];
+            const auto coordinates = CoordinatesOf(S, Uvs, material.NormalTexture.TexCoord);
+            float2 uv_dx = coordinates.Dx, uv_dy = coordinates.Dy;
             if constexpr (Raster) {
                 pos_dx = dfdx(In.WorldPosition);
                 pos_dy = dfdy(In.WorldPosition);
-                uv_dx = dfdx(uv);
-                uv_dy = dfdy(uv);
+                uv_dx = dfdx(coordinates.Value);
+                uv_dy = dfdy(coordinates.Value);
             }
             const float uv_scale = max(max(abs(uv_dx.x), abs(uv_dx.y)), max(abs(uv_dy.x), abs(uv_dy.y)));
             if (uv_scale > 0.0f) {
@@ -569,7 +560,7 @@ __attribute__((always_inline)) inline bool ShadeUnlit(const thread Scene &scene,
     }
     if (ctx.Computes(PbrInput::BaseColor)) base_color.rgb = ctx.Computed3(PbrInput::BaseColor);
     if (ctx.Computes(PbrInput::Alpha)) base_color.a = ctx.Computed(PbrInput::Alpha);
-    base_color *= in.VertexColor;
+    base_color *= MeshFactor(material, in.VertexColor);
     if (material.AlphaMode == MaterialAlphaMode::Blend) base_color.a = saturate(base_color.a);
     else if (material.AlphaMode == MaterialAlphaMode::Mask) {
         // Raster can reject the fragment here. Ray lighting needs the binary coverage

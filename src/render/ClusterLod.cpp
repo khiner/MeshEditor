@@ -15,6 +15,7 @@ constexpr float SimplifyThreshold{0.85f};
 constexpr float ClusterConeWeight{0.5f};
 constexpr float ClusterSplitFactor{2.f};
 constexpr float ShadingAttributeScale{16.f};
+constexpr uint32_t MaxSimplifyAttributes{32u}; // The simplifier's limit
 constexpr uint32_t ParallelPositionRemapVertices{256u * 1024u};
 
 uint32_t PositionHash(const std::array<float, 3> &position) {
@@ -283,42 +284,30 @@ void BuildWeld(const ClusterLodMesh &mesh, const ClusterLodPrimitive &primitive,
     }
 
     const uint32_t weld_count = weld.VertexCount();
-    weld.AttributeCount = 3u + 2u * uint32_t(std::ranges::count(key.Uvs, true)) +
-        (key.Tangents ? 4u : 0u) + (mesh.Weld.CornerColors.empty() ? 0u : 4u);
+    weld.AttributeCount = 3u;
+    // Integers and booleans only separate corners.
+    std::vector<AttributeWords> measured;
+    for (const auto *attributes : {&key.Named, &key.OnVertices}) {
+        for (const auto &a : *attributes) {
+            if (a.Type == AttributeType::Int || a.Type == AttributeType::Bool || weld.AttributeCount + a.Count() > MaxSimplifyAttributes) continue;
+            measured.push_back(a);
+            weld.AttributeCount += a.Count();
+        }
+    }
     weld.Attributes.resize(size_t(weld_count) * weld.AttributeCount);
     constexpr uint32_t AttributeBlock{16u * 1024u};
     ParallelRanges(weld_count, serial ? 1u : (weld_count + AttributeBlock - 1u) / AttributeBlock, [&](size_t first, size_t last) {
         for (auto v = uint32_t(first); v < last; ++v) {
-            const uint32_t handle = key.Handle(weld.Representative[v]);
+            const uint32_t handle = key.Handle(weld.Representative[v]), vertex = mesh.CornerVertices[first_index + weld.Representative[v]];
             float *attribute = &weld.Attributes[size_t(v) * weld.AttributeCount]; // NOLINT(misc-const-correctness)
             const auto normal = key.FlatFaceTriangle(weld.Representative[v] / 3u) ?
-                mesh.Normals.VertexNormals[SourceVertexIndex(mesh, mesh.CornerVertices[first_index + weld.Representative[v]])] / ShadingAttributeScale :
+                mesh.Normals.VertexNormals[SourceVertexIndex(mesh, vertex)] / ShadingAttributeScale :
                 mesh.Normals[handle];
             *attribute++ = normal.x;
             *attribute++ = normal.y;
             *attribute++ = normal.z;
-            for (uint32_t set = 0; set < MaxWeldUvSets; ++set) {
-                if (!key.Uvs[set]) continue;
-                const auto uv = mesh.Weld.CornerUvs[set].Attribute[handle];
-                *attribute++ = uv.x;
-                *attribute++ = uv.y;
-            }
-            if (key.Tangents) {
-                const auto tangent = mesh.Weld.CornerTangents.Attribute[handle];
-                const vec3 vector{tangent.x, tangent.y, tangent.z};
-                const auto direction = Dot(vector, vector) > 1e-8f ? Normalize(vector) : vec3{};
-                *attribute++ = direction.x;
-                *attribute++ = direction.y;
-                *attribute++ = direction.z;
-                *attribute++ = tangent.w;
-            }
-            if (!mesh.Weld.CornerColors.empty()) {
-                const auto color = mesh.Weld.CornerColors.Attribute[handle];
-                *attribute++ = color.x;
-                *attribute++ = color.y;
-                *attribute++ = color.z;
-                *attribute++ = color.w;
-            }
+            for (const auto &a : measured)
+                for (uint32_t i = 0; i < a.Count(); ++i) *attribute++ = std::bit_cast<float>(a.At(a.OnVertices ? vertex : handle, i));
             assert(attribute == &weld.Attributes[size_t(v + 1u) * weld.AttributeCount]);
         }
     });
@@ -352,6 +341,41 @@ struct WorkCluster {
 
     uint32_t TriangleCount() const { return uint32_t(LocalTriangles.size() / 3u); }
 };
+
+// Read clusters whose triangles follow one another in the weld's corners. Name them from `first_id`.
+void ReadClusters(const ClusterLodMesh &mesh, std::span<const ClusterLodSourceCluster> sources, uint32_t first_id, const PrimitiveWeld &weld, std::vector<WorkCluster> &clusters, bool serial) {
+    clusters.assign(sources.size(), WorkCluster{});
+    std::vector<uint32_t> first_corners(sources.size() + 1u);
+    for (uint32_t i = 0; i < sources.size(); ++i) first_corners[i + 1u] = first_corners[i] + sources[i].TriangleCount * 3u;
+    assert(first_corners.back() == weld.CornerVertices.size());
+    constexpr size_t ClustersPerBlock{16u};
+    ParallelRanges(sources.size(), serial ? 1u : (sources.size() + ClustersPerBlock - 1u) / ClustersPerBlock, [&](size_t first, size_t last) {
+        std::array<uint8_t, 256> slots;
+        for (size_t i = first; i < last; ++i) {
+            const auto &source = sources[i];
+            auto &cluster = clusters[i];
+            cluster.LocalTriangles.resize(size_t(source.TriangleCount) * 3u);
+            cluster.PhysicalBoundaries.resize(cluster.LocalTriangles.size());
+            slots.fill(0xffu);
+            for (uint32_t c = 0; c < cluster.LocalTriangles.size(); ++c) {
+                const uint32_t corner = first_corners[i] + c;
+                const uint32_t vertex = weld.CornerVertices[corner];
+                auto slot = (vertex * 0x9e3779b1u) >> 24u;
+                while (slots[slot] != 0xffu && cluster.Vertices[slots[slot]] != vertex) slot = (slot + 1u) & 255u;
+                if (slots[slot] == 0xffu) {
+                    slots[slot] = uint8_t(cluster.Vertices.size());
+                    cluster.Vertices.push_back(vertex);
+                    cluster.Corners.push_back(weld.CanonicalCorner(corner));
+                }
+                cluster.LocalTriangles[c] = slots[slot];
+                cluster.PhysicalBoundaries[c] = (mesh.SourceLocalTriangles[source.FirstLocalTriangle + c / 3u][c % 3u] & uint8_t(MeshletGeometryEncoding::PhysicalBoundaryBit)) != 0u;
+            }
+            cluster.Sphere = {.Center = source.Center, .Radius = source.Radius, .Error = source.Error};
+            cluster.Level0Id = first_id + uint32_t(i);
+            cluster.ConeSafe = source.ConeCullSafe;
+        }
+    });
+}
 
 struct GroupEdges {
     struct Entry {
@@ -520,7 +544,7 @@ std::vector<std::vector<uint32_t>> PartitionClusters(const PrimitiveWeld &weld, 
 std::vector<uint32_t> SimplifyGroup(const PrimitiveWeld &weld, std::span<const uint32_t> indices, size_t target_count, float *error) {
     if (target_count > indices.size()) return indices | std::ranges::to<std::vector>();
 
-    std::array<float, 3u + 2u * MaxWeldUvSets + 4u + 4u> attribute_weights;
+    std::array<float, MaxSimplifyAttributes> attribute_weights;
     attribute_weights.fill(weld.Scale * ShadingAttributeScale);
     constexpr uint32_t Options{meshopt_SimplifySparse | meshopt_SimplifyErrorAbsolute | meshopt_SimplifyPermissive};
     std::vector<uint32_t> lod(indices.size());
@@ -815,50 +839,9 @@ ClusterLodBuild BuildClusterLod(const ClusterLodMesh &mesh, bool serial) {
 
         BuildWeld(mesh, range, weld, serial);
         primitive_range.SimplifyScale = weld.Scale;
-        clusters.assign(range.ClusterCount, WorkCluster{});
         pending.resize(range.ClusterCount);
-        const CornerWeldKey key{mesh.Weld, range.FirstTriangle * 3u, range.Attributes};
-        const auto initialize_cluster = [&](uint32_t i) {
-            pending[i] = i;
-            const auto &source = mesh.Clusters[range.FirstCluster + i];
-            auto &cluster = clusters[i];
-            cluster.Vertices.resize(source.VertexCount);
-            const auto corners = mesh.SourceVertexCorners.subspan(source.FirstVertex, source.VertexCount);
-            cluster.Corners.assign(corners.begin(), corners.end());
-            std::vector<uint8_t> flat_vertices(source.VertexCount);
-            cluster.LocalTriangles.resize(size_t(source.TriangleCount) * 3u);
-            cluster.PhysicalBoundaries.resize(cluster.LocalTriangles.size());
-            for (uint32_t c = 0; c < source.TriangleCount * 3u; ++c) {
-                const auto &triangle = mesh.SourceLocalTriangles[source.FirstLocalTriangle + c / 3u];
-                const uint8_t local = triangle[c % 3u] & uint8_t(MeshletGeometryEncoding::LocalIndexMask);
-                cluster.LocalTriangles[c] = local;
-                cluster.PhysicalBoundaries[c] = (triangle[c % 3u] & uint8_t(MeshletGeometryEncoding::PhysicalBoundaryBit)) != 0u;
-                flat_vertices[local] = (triangle[0] & uint8_t(MeshletGeometryEncoding::FlatTriangleBit)) != 0u;
-            }
-            for (uint32_t v = 0; v < source.VertexCount; ++v) {
-                const uint32_t corner = cluster.Corners[v];
-                const uint32_t vertex = mesh.CornerVertices.Vertices[key.Address(corner)];
-                if (!weld.SourceVertices.empty()) {
-                    cluster.Vertices[v] = weld.SourceVertices[vertex - weld.VertexFirst];
-                } else {
-                    std::array<uint32_t, MaxWeldKeyWords> words;
-                    key.WriteHandle(corner, vertex, flat_vertices[v], words);
-                    cluster.Vertices[v] = *weld.Keys.Find(words.data());
-                }
-            }
-            cluster.Sphere = Bounds{.Center = source.Center, .Radius = source.Radius};
-            cluster.Level0Id = range.FirstCluster + i;
-            cluster.ConeSafe = source.ConeCullSafe;
-        };
-        if (serial || range.ClusterCount < 1024u) {
-            for (uint32_t i = 0u; i < range.ClusterCount; ++i) initialize_cluster(i);
-        } else {
-            constexpr uint32_t ClustersPerBlock{2048u};
-            ParallelFor((range.ClusterCount + ClustersPerBlock - 1u) / ClustersPerBlock, [&](uint32_t block) {
-                const uint32_t last = std::min((block + 1u) * ClustersPerBlock, range.ClusterCount);
-                for (uint32_t i = block * ClustersPerBlock; i < last; ++i) initialize_cluster(i);
-            });
-        }
+        ReadClusters(mesh, mesh.Clusters.subspan(range.FirstCluster, range.ClusterCount), range.FirstCluster, weld, clusters, serial);
+        std::iota(pending.begin(), pending.end(), 0u);
         const uint32_t depth = BuildLevels(build, weld, clusters, pending, {}, primitive, serial);
 
         primitive_range.ClusterCount = uint32_t(build.Clusters.size()) - primitive_range.FirstCluster;
@@ -879,38 +862,8 @@ ClusterLodBuild RebuildClusterLod(const ClusterLodMesh &mesh, std::span<const ui
         BuildWeld(mesh, mesh.Primitives.front(), weld, false);
     }
     weld.Scale = scale;
-    std::vector<WorkCluster> clusters(mesh.Clusters.size());
-    std::vector<uint32_t> first_corners(clusters.size() + 1u);
-    for (uint32_t i = 0; i < clusters.size(); ++i) first_corners[i + 1u] = first_corners[i] + mesh.Clusters[i].TriangleCount * 3u;
-    assert(first_corners.back() == mesh.Primitives.front().TriangleCount * 3u);
-    constexpr uint32_t ClustersPerBlock{16u};
-    ParallelFor((uint32_t(clusters.size()) + ClustersPerBlock - 1u) / ClustersPerBlock, [&](uint32_t block) {
-        const auto last = std::min(uint32_t(clusters.size()), (block + 1u) * ClustersPerBlock);
-        std::array<uint8_t, 256> slots;
-        for (uint32_t i = block * ClustersPerBlock; i < last; ++i) {
-            const auto &source = mesh.Clusters[i];
-            auto &cluster = clusters[i];
-            cluster.LocalTriangles.resize(size_t(source.TriangleCount) * 3u);
-            cluster.PhysicalBoundaries.resize(cluster.LocalTriangles.size());
-            slots.fill(0xffu);
-            for (uint32_t c = 0; c < cluster.LocalTriangles.size(); ++c) {
-                const uint32_t corner = first_corners[i] + c;
-                const uint32_t vertex = weld.CornerVertices[corner];
-                auto slot = (vertex * 0x9e3779b1u) >> 24u;
-                while (slots[slot] != 0xffu && cluster.Vertices[slots[slot]] != vertex) slot = (slot + 1u) & 255u;
-                if (slots[slot] == 0xffu) {
-                    slots[slot] = uint8_t(cluster.Vertices.size());
-                    cluster.Vertices.push_back(vertex);
-                    cluster.Corners.push_back(weld.CanonicalCorner(corner));
-                }
-                cluster.LocalTriangles[c] = slots[slot];
-                cluster.PhysicalBoundaries[c] = (mesh.SourceLocalTriangles[source.FirstLocalTriangle + c / 3u][c % 3u] & uint8_t(MeshletGeometryEncoding::PhysicalBoundaryBit)) != 0u;
-            }
-            cluster.Sphere = {.Center = source.Center, .Radius = source.Radius, .Error = source.Error};
-            cluster.Level0Id = i;
-            cluster.ConeSafe = source.ConeCullSafe;
-        }
-    });
+    std::vector<WorkCluster> clusters;
+    ReadClusters(mesh, mesh.Clusters, 0u, weld, clusters, false);
     std::vector<std::vector<uint32_t>> joining(*std::ranges::max_element(levels) + 1u);
     for (uint32_t i = 0; i < clusters.size(); ++i) joining[levels[i]].push_back(i);
     std::vector<uint32_t> pending;

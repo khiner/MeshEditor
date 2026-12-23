@@ -3,7 +3,7 @@
 #include "mesh/PrimitiveType.h"
 
 namespace primitive {
-// Return flat-shaded polygons with optional per-corner UV set zero.
+// Return flat-shaded polygons with optional corner texture coordinates.
 MeshSource CreateMesh(const PrimitiveParameters &, bool texcoords = false);
 // Return face handles or uncapped endpoint vertex handles in cylinder creation order.
 struct CylinderPart {

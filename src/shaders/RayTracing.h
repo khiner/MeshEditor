@@ -2,14 +2,10 @@
 #include "MaterialX.h"
 #include "RayHistory.h"
 #include "SurfacePoint.metal"
+#include "TextureCoordinates.h"
 #include "TiledAlpha.h"
-#include "gpu/PbrFeature.h"
 using namespace raytracing;
 
-// Select 0, 1 or 4 coordinate sets by Textures and UvSets and use 4 for unspecialized pipelines.
-constant uint ShadedUvSets = !is_function_constant_defined(TexturesConstant) ? 4u : !TexturesConstant ? 0u :
-    UvSetsConstant                                                                                    ? 4u :
-                                                                                                        1u;
 // Enable separate channels and metallic and opacity textures with TextureChannels or unspecialized pipelines.
 // Otherwise use glTF channels with metallic in roughness and opacity in base color.
 constant bool ReadsChannels = !is_function_constant_defined(TextureChannelsConstant) || TextureChannelsConstant;
@@ -136,9 +132,10 @@ __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &sc
     const auto hit = ResolveRayTriangle(scene, rt, instance_id, primitive_id);
     if (hit.Draw.PointData.Slot != InvalidSlot) return RayPointSurface(scene, hit, bary);
     const thread DrawData &draw = hit.Draw;
+    const uint3 corner_ids(hit.Corner(scene, 0u), hit.Corner(scene, 1u), hit.Corner(scene, 2u));
+    const auto tangents = ShadingTangents(scene, draw, ReadsTextures);
     const auto varyings = [&](uint i) {
-        const uint corner = hit.Corner(scene, i);
-        return TransformCorner(scene, draw, corner, scene.CornerVertex(draw, corner), ShadedUvSets);
+        return TransformCorner(scene, draw, corner_ids[i], scene.CornerVertex(draw, corner_ids[i]), tangents);
     };
     // Use constant corner indices for faster execution and repeatable ray results.
     const MeshVaryings corners[3] = {varyings(0u), varyings(1u), varyings(2u)};
@@ -152,34 +149,26 @@ __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &sc
     result.V.MaterialIndex = hit.Material(scene);
     const float3 scale = abs(AxisScale(MeshletWorld(scene, draw)));
     result.V.WorldScale = (scale.x + scale.y + scale.z) / 3.f;
-    InterpolateTriangle(result, corners, {weights, float3(-1, 1, 0), float3(-1, 0, 1)}, draw, ShadedUvSets);
+    InterpolateTriangle(scene, result, corners, corner_ids, {weights, float3(-1, 1, 0), float3(-1, 0, 1)}, draw, ReadsTextures);
     result.PositionDx = corners[1].WorldPosition - corners[0].WorldPosition;
     result.PositionDy = corners[2].WorldPosition - corners[0].WorldPosition;
     result.GeometricNormal = RayGeometricNormal(scene, draw, result.PositionDx, result.PositionDy);
     return result;
 }
-inline float2 RayUv(const thread MeshVaryings &v, uint set) {
-    if (ShadedUvSets > 1u) {
-        if (set == 1u) return v.TexCoord1;
-        if (set == 2u) return v.TexCoord2;
-        if (set == 3u) return v.TexCoord3;
-    }
-    return v.TexCoord0;
-}
-inline float4 RaySurfaceTexel(const thread Scene &scene, TextureInfo tex, float2 stored) {
-    if (ShadedUvSets == 0u) return float4(1.0f);
-    const float2 uv = ApplyUvTransform(stored, float2(tex.UvOffset), float2(tex.UvScale), tex.UvRotation);
+inline float4 RaySurfaceTexel(const thread Scene &scene, TextureInfo tex, float2 coordinates) {
+    if (!ReadsTextures) return float4(1.0f);
+    const float2 uv = ApplyUvTransform(coordinates, float2(tex.UvOffset), float2(tex.UvScale), tex.UvRotation);
     return scene.SampleImageLod(tex, uv, 0.0f);
 }
 // The value in the texture's channel, or in glTF's channel `packed` without the TextureChannels feature.
 inline float RaySurfaceChannel(const thread Scene &scene, const thread DecodedSurface &surface, TextureChannel tex, ColorChannel packed) {
-    return RaySurfaceTexel(scene, tex.Texture, RayUv(surface.V, tex.Texture.TexCoord))[uint(ReadsChannels ? tex.Channel : packed)];
+    return RaySurfaceTexel(scene, tex.Texture, CoordinatesOf(scene, surface.Uvs, tex.Texture.TexCoord).Value)[uint(ReadsChannels ? tex.Channel : packed)];
 }
-inline float RayOpacity(const thread Scene &scene, device const PBRMaterial &m, float vertex_alpha, float2 stored) {
+inline float RayOpacity(const thread Scene &scene, device const PBRMaterial &m, float vertex_alpha, float2 coordinates) {
     const auto tex = m.OpacityTexture;
     const float alpha = m.BaseColorFactor.a * vertex_alpha;
-    if (!ShadedUvSets || tex.Texture.Slot == InvalidSlot) return alpha;
-    return alpha * RaySurfaceTexel(scene, tex.Texture, stored)[uint(ReadsChannels ? tex.Channel : ColorChannel::Alpha)];
+    if (!ReadsTextures || tex.Texture.Slot == InvalidSlot) return alpha;
+    return alpha * RaySurfaceTexel(scene, tex.Texture, coordinates)[uint(ReadsChannels ? tex.Channel : ColorChannel::Alpha)];
 }
 // Offset by representable coordinates rather than a fixed scene-unit bias (Ray Tracing Gems, chapter 6).
 inline float3 RayOrigin(float3 p, float3 n, float3 direction) {
@@ -217,37 +206,38 @@ inline float RayBoundaryProgram(OpPrograms programs, const thread Scene &scene, 
     OpRun(programs, scene.B, pattern.Program, sample.Point, out);
     return (part.Needs & OpNeedsColor) ? sample.Point.Color.a : 1.f;
 }
-// Intersecting a cutout needs only vertex alpha and one texture coordinate set.
+// Intersecting a cutout needs only vertex alpha and one texture coordinate.
 inline float RayLayerAlpha(const thread Scene &scene, const thread RayTriangle &hit, float2 bary, uint index, device const PBRMaterial &m) {
     const thread DrawData &draw = hit.Draw;
     const uint word = EnableTiledAlpha ? TiledAlphaWord(scene, index) : 0u;
     const auto tex = m.OpacityTexture.Texture;
-    const bool textured = ShadedUvSets && tex.Slot != InvalidSlot;
-    if (!word && !textured && draw.PointData.Slot == InvalidSlot && draw.CornerColor.Slot == InvalidSlot) return m.BaseColorFactor.a;
+    const bool textured = ReadsTextures && tex.Slot != InvalidSlot;
+    const auto opacities = m.MeshOpacity ? scene.ColorAttribute(draw, OpacityColumn) : NoAttribute;
+    if (!word && !textured && draw.PointData.Slot == InvalidSlot && !Held(opacities)) return m.BaseColorFactor.a;
     TiledAlphaRead tiled;
     if (word) tiled = TiledAlphaOf(scene, index, word);
-    float2 stored(0);
+    float2 coordinates(0);
     float vertex_alpha = 1.f;
-    if (draw.PointData.Slot != InvalidSlot) vertex_alpha = PointColor(scene, draw, ReadPoint(scene, draw, hit.Triangle), bary.x).a;
+    if (draw.PointData.Slot != InvalidSlot) vertex_alpha = MeshFactor(m, PointColor(scene, draw, ReadPoint(scene, draw, hit.Triangle), bary.x)).a;
     else {
-        const auto set = draw.CornerUvs[word ? TiledAlphaSet(tiled) : (ShadedUvSets > 1u && tex.TexCoord < 4u ? tex.TexCoord : 0u)];
+        const auto uvs = word || textured ? scene.MeshAttribute(draw, word ? tiled.Column : FirstUvColumn + tex.TexCoord) : NoAttribute;
         const float3 weights(1.f - bary.x - bary.y, bary);
-        if (draw.CornerColor.Slot != InvalidSlot) vertex_alpha = 0.f;
+        if (Held(opacities)) vertex_alpha = 0.f;
         for (uint i = 0; i < 3; ++i) {
             const uint corner = hit.Corner(scene, i);
-            if ((word || textured) && set.Slot != InvalidSlot) stored += weights[i] * scene.CornerUv(set, corner);
-            if (draw.CornerColor.Slot != InvalidSlot) vertex_alpha += weights[i] * scene.CornerColor(draw.CornerColor, corner).a;
+            if (Held(uvs)) coordinates += weights[i] * scene.ImageUv(draw, uvs, corner);
+            if (Held(opacities)) vertex_alpha += weights[i] * scene.OpacityAt(draw, opacities, corner);
         }
     }
-    if (!word) return RayOpacity(scene, m, vertex_alpha, stored);
-    return vertex_alpha * TiledAlpha(tiled, stored, [&](texture2d<float> image, float2 uv, uint slot) { return image.sample(scene.B.Samplers[slot], uv, level(0.f)); });
+    if (!word) return RayOpacity(scene, m, vertex_alpha, coordinates);
+    return vertex_alpha * TiledAlpha(tiled, coordinates, [&](texture2d<float> image, float2 uv, uint slot) { return image.sample(scene.B.Samplers[slot], uv, level(0.f)); });
 }
 inline float RayCoverage(OpPrograms programs, const thread Scene &scene, const thread RayTriangle &hit, float2 bary, uint index, device const PBRMaterial &m) {
     if (!ProceduralCoverage(m)) return RayLayerAlpha(scene, hit, bary, index, m);
     const auto pattern = BindlessBuffer(MaterialPattern, scene.B, scene.View.PatternSlot)[index];
     uint value;
     const float alpha = RayBoundaryProgram(programs, scene, hit, bary, pattern, {pattern.Alpha ^ ProceduralAlpha, pattern.AlphaNeeds | OpNeedsColor}, 0, &value);
-    return saturate(as_type<float>(value) * alpha);
+    return saturate(as_type<float>(value) * (m.MeshOpacity ? alpha : 1.f));
 }
 inline bool RayAcceptLayer(OpPrograms programs, const thread Scene &scene, const thread RayTriangle &triangle, float2 bary, uint index, device const PBRMaterial &m, ray_data RayHitFilter &filter) {
     const auto mode = filter.Mode;
@@ -428,7 +418,8 @@ struct OpticalBoundary {
 inline DecodedSurface BoundarySurface(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &hit, uint instance, uint primitive, float2 coordinates, device const PBRMaterial &m) {
     const thread DrawData &draw = hit.Draw;
     if (draw.PointData.Slot != InvalidSlot) return RayPointSurface(scene, hit, coordinates);
-    if (draw.CornerColor.Slot != InvalidSlot || m.BaseColorTexture.Slot != InvalidSlot || m.MetallicTexture.Texture.Slot != InvalidSlot ||
+    const auto colors = MaterialColors(scene, draw, m);
+    if (Held(colors.Color) || Held(colors.Opacity) || m.BaseColorTexture.Slot != InvalidSlot || m.MetallicTexture.Texture.Slot != InvalidSlot ||
         m.Volume.ThicknessTexture.Texture.Slot != InvalidSlot || m.Transmission.Texture.Texture.Slot != InvalidSlot ||
         (EnableIridescence && (m.Iridescence.Texture.Texture.Slot != InvalidSlot || m.Iridescence.ThicknessTexture.Texture.Slot != InvalidSlot)))
         return DecodeRaySurface(scene, rt, instance, primitive, coordinates);
@@ -472,8 +463,8 @@ inline OpticalBoundary BoundaryAt(const thread Scene &scene, OpPrograms programs
         const auto medium = pbrlib::OpenPbrMedium(color, depth, values.Color(PbrInput::Scatter, float3(m.OpenPbr.TransmissionScatter)), values.Value(PbrInput::ScatterAnisotropy, m.OpenPbr.TransmissionScatterAnisotropy));
         extinction = medium.Absorption + medium.Scattering;
     } else {
-        tint = values.Color(PbrInput::BaseColor, m.BaseColorFactor.rgb) * surface.V.VertexColor.rgb;
-        if (!values.Has(PbrInput::BaseColor) && m.BaseColorTexture.Slot != InvalidSlot) tint *= RaySurfaceTexel(scene, m.BaseColorTexture, RayUv(surface.V, m.BaseColorTexture.TexCoord)).rgb;
+        tint = values.Color(PbrInput::BaseColor, m.BaseColorFactor.rgb) * MeshFactor(m, surface.V.VertexColor).rgb;
+        if (!values.Has(PbrInput::BaseColor) && m.BaseColorTexture.Slot != InvalidSlot) tint *= RaySurfaceTexel(scene, m.BaseColorTexture, CoordinatesOf(scene, surface.Uvs, m.BaseColorTexture.TexCoord).Value).rgb;
         extinction = Absorption(color, depth);
     }
     const float cosine = saturate(abs(dot(surface.GeometricNormal, direction)));

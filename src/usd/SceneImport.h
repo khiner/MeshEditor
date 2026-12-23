@@ -17,13 +17,13 @@ struct PointInstancer;
 struct InstancerPoints;
 
 // Use the same vertex and primvar layout on import and subsequent samples.
-void AssignUVs(const SceneMesh &, std::span<std::string, 4> names);
-MeshSource TakeMeshSource(SceneMesh &, std::span<std::string, 4> names);
+MeshSource TakeMeshSource(SceneMesh &);
 MeshSource InstanceSource(const PointInstancer &, const InstancerPoints &);
 
 // Use UsdPreviewSurface defaults with display color as diffuse color and display opacity as opacity.
-inline PBRMaterial DisplayColorRecord(PBRMaterial record, vec4 color, MaterialAlphaMode alpha_mode, uint32_t double_sided) {
+inline PBRMaterial DisplayColorRecord(PBRMaterial record, vec4 color, MaterialAlphaMode alpha_mode, uint32_t double_sided, uint32_t mesh_color, uint32_t mesh_opacity) {
     record.BaseColorFactor = color, record.MetallicFactor = 0, record.RoughnessFactor = 0.5f, record.AlphaMode = alpha_mode, record.DoubleSided = double_sided;
+    record.MeshColor = mesh_color, record.MeshOpacity = mesh_opacity;
     return record;
 }
 

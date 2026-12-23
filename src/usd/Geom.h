@@ -48,6 +48,8 @@ inline constexpr std::array<std::string_view, 2> TriangleSubdivisionTokens{"catm
 
 // Hydra defaults for unauthored display color and opacity.
 inline constexpr vec4 DisplayColorFallback{0.5f, 0.5f, 0.5f, 1.f};
+// Sets of display primvars.
+inline constexpr uint8_t DisplayColorBit = 1, DisplayOpacityBit = 2;
 // UsdGeomCamera defaults and orthographic aperture per unit of half extent.
 inline constexpr double CameraFocalLength{50}, CameraHorizontalAperture{20.955}, CameraVerticalAperture{15.2908}, CameraFarClip{1e6}, OrthographicAperturePerUnit{20};
 

@@ -214,7 +214,7 @@ inline void CheckLayout(Fixture &f) {
         if (std::ranges::any_of(states, [](uint8_t state) { return (state & InstanceStateHidden) == 0u; }) && meshes.MeshletCount(*record) > 0u) {
             for (uint32_t topology = 0u; topology < 3u; ++topology) topology_meshes[topology] += (record->RenderTopologies >> topology) & 1u;
             const auto flags = record->RenderTopologies ? render.MeshRecords.Get({record->StoreId, 1u})[0].Display.Flags : 0u;
-            if ((flags & uint32_t(MeshletInstanceFlag::EditOverlay)) && meshes.GetEdgeSharpnessSummary(record->StoreId).Any) ++sharp_meshes;
+            if ((flags & uint32_t(MeshletInstanceFlag::EditOverlay)) && meshes.HasSharpEdges(record->StoreId)) ++sharp_meshes;
         }
         if (!HasMesh(r, entity)) continue;
         const auto *run = r.try_get<const BoundsRun>(entity);

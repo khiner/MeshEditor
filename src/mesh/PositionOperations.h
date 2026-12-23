@@ -103,4 +103,6 @@ struct FaceAttributeOperationChange {
 };
 // Submission completes UV or color permutation and UV tangent invalidation.
 // Returned face work belongs to the caller's chain and requires no further refresh.
-std::optional<FaceAttributeOperationChange> EncodeFaceAttributeOperation(MeshStore &, MeshPipelines &, mtl::ComputeChain &, const PositionOperationTarget &, bool colors, uint32_t uv_set, uint32_t operation);
+// Colors and opacity, or the named texture coordinates, that a mesh stores on corners.
+std::vector<uint32_t> CycledAttributes(const MeshStore &, uint32_t id, bool colors, std::string_view uv_map);
+std::optional<FaceAttributeOperationChange> EncodeFaceAttributeOperation(MeshStore &, MeshPipelines &, mtl::ComputeChain &, const PositionOperationTarget &, bool colors, std::string_view uv_map, uint32_t operation);

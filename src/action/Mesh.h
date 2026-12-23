@@ -282,7 +282,7 @@ enum class CornerCycle : uint8_t { Forward,
 struct CycleCornerAttribute {
     CornerAttribute Attribute{CornerAttribute::UVs};
     CornerCycle Cycle{CornerCycle::Forward};
-    uint32_t UVSet{0};
+    std::string UvMap{"st"};
 };
 // Combine two selected objects into the active mesh in its local space, preserving the other object.
 struct Boolean {
@@ -395,7 +395,7 @@ template<> inline constexpr field::SpecTable<action::mesh::ToSphere> Specs<actio
 template<> inline constexpr field::SpecTable<action::mesh::CycleCornerAttribute> Specs<action::mesh::CycleCornerAttribute>{
     {&action::mesh::CycleCornerAttribute::Attribute, {.Help = "The corner attribute to permute"}},
     {&action::mesh::CycleCornerAttribute::Cycle, {.Help = "Shift each value one corner forward or backward, or reverse the order"}},
-    {&action::mesh::CycleCornerAttribute::UVSet, {.Min = 0, .Max = 3, .Help = "The UV set to permute"}},
+    {&action::mesh::CycleCornerAttribute::UvMap, {.Label = "UV map", .Help = "Name of the texture coordinates to permute"}},
 };
 template<> inline constexpr field::SpecTable<action::mesh::Shear> Specs<action::mesh::Shear>{{&action::mesh::Shear::Angle, {.Min = -2 * std::numbers::pi_v<float>, .Max = 2 * std::numbers::pi_v<float>, .Unit = FieldUnit::Radians}}};
 template<> inline constexpr field::SpecTable<action::mesh::Warp> Specs<action::mesh::Warp>{

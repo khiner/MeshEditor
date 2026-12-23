@@ -43,7 +43,6 @@ void RecordVertexEdges(const MeshStore &, const MeshPipelines &, mtl::ComputeCha
 std::vector<vec3> VertexPositions(const MeshStore &, uint32_t id, std::span<const uint32_t> vertices);
 std::vector<vec3> FaceNormals(const MeshStore &, uint32_t id, std::span<const uint32_t> faces);
 std::vector<vec3> VertexNormals(const MeshStore &, uint32_t id, std::span<const uint32_t> vertices);
-std::vector<uint32_t> FacePrimitives(const MeshStore &, const MeshPipelines &, uint32_t id, std::span<const uint32_t> faces);
 struct RecordElements {
     uint32_t Id;
     std::span<const uint32_t> Elements;
@@ -53,7 +52,6 @@ struct EdgeEnds {
     uint32_t From, To;
 };
 // Submit one batch per scratch budget in record order.
-std::vector<std::vector<uint32_t>> FacePrimitives(const MeshStore &, const MeshPipelines &, std::span<const RecordElements> faces);
 std::vector<std::vector<vec3>> VertexPositions(const MeshStore &, const MeshPipelines &, std::span<const RecordElements> vertices);
 std::vector<std::vector<vec3>> VertexNormals(const MeshStore &, const MeshPipelines &, std::span<const RecordElements> vertices);
 std::vector<std::vector<vec3>> FaceNormals(const MeshStore &, const MeshPipelines &, std::span<const RecordElements> faces);

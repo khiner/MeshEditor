@@ -5,10 +5,12 @@ struct BakeTriangle {
     float2 Q[3];
 };
 inline float2 BakeOrigin(uint tile) { return float2(tile % 10u, tile / 10u); }
-inline BakeTriangle BakeTriangleOf(device const BindlessSet &b, SlotOffset uvs, uint3 corners, uint width, uint height, uint tile) {
+inline BakeTriangle BakeTriangleOf(device const BindlessSet &b, NamedAttributeRef uvs, uint3 corners, uint width, uint height, uint tile) {
     BakeTriangle t;
-    const float2 origin = BakeOrigin(tile) * float2(1, -1);
-    for (uint c = 0u; c < 3u; ++c) t.Q[c] = (float2(BindlessBuffer(packed_float2, b, uvs.Slot)[uvs.Offset + corners[c]]) - origin) * float2(width, height);
+    for (uint c = 0u; c < 3u; ++c) {
+        const float2 uv = float2(BindlessBuffer(packed_float2, b, uvs.ValuesSlot)[uvs.Offset + corners[c]]) - BakeOrigin(tile);
+        t.Q[c] = float2(uv.x, 1.0f - uv.y) * float2(width, height);
+    }
     return t;
 }
 inline float BakeArea(BakeTriangle t) {

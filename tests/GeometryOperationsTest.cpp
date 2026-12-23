@@ -126,8 +126,8 @@ ExactShape ExactShapeOf(const MeshStore &meshes, uint32_t id) {
     for (const auto face : handles.Faces) {
         const auto address = mesh.GetConnectivity().FaceAddress(face).Value();
         for (uint32_t k = 0u; k + 2u < ranges[address].y - ranges[address].x; ++k) shape.Triangles.push_back(triangles[firsts[address] + k]);
-        if (const auto tangents = meshes.Get(id).CornerTangents; tangents.Count) {
-            for (uint32_t h = ranges[address].x; h < ranges[address].y; ++h) shape.Tangents.push_back(a.CornerTangents.Get(tangents, h));
+        if (const auto tangents = meshes.FindTangents(id); tangents != InvalidOffset) {
+            for (uint32_t h = ranges[address].x; h < ranges[address].y; ++h) shape.Tangents.push_back(meshes.AttributeView<vec4>(tangents)[h]);
         }
     }
     using Domain = MeshStore::ElementDomain;
@@ -243,9 +243,8 @@ std::pair<uint32_t, std::set<int32_t>> CreateAttributed(GeometryFixture &f, Mesh
         morph.PositionDeltas.push_back({.25f * float(i), .5f * float(i) + .25f, -.25f * float(i)});
         morph.NormalDeltas.push_back({3.f * float(i) - 7.f, 0.f, 0.f});
     }
-    source.Attrs.TexCoords0 = SourceValues<vec2>{std::move(uvs)};
-    source.Attrs.Colors0 = SourceValues<vec4>{std::move(colors)};
-    source.Attrs.Colors0ComponentCount = 4u;
+    source.Attrs.Custom.push_back(TexcoordAttribute("st", uvs, AttributeDomain::Vertex));
+    test::AddColors(source.Attrs, colors);
     std::vector<uint32_t> primitives(face_count);
     std::iota(primitives.begin(), primitives.end(), 0u);
     source.Primitives = {.ElementPrimitiveIndices = std::move(primitives), .MaterialIndices = std::vector<uint32_t>(face_count, 0u)};
@@ -281,20 +280,20 @@ std::pair<uint32_t, std::set<int32_t>> CreateAttributed(GeometryFixture &f, Mesh
     Fill<vec3>(meshes, id, "vertex_vec3", vertices.Count, [&](uint32_t v) { return a.Morph.Get(record.Morph, v).PositionDelta; });
     Fill<int32_t>(meshes, id, "vertex_int", vertices.Count, [&](uint32_t v) { return int32_t(a.Skin.Get(record.Skin, v).Joints.x); });
     Fill<bool>(meshes, id, "vertex_bool", vertices.Count, [&](uint32_t v) { return a.Skin.Get(record.Skin, v).Joints.y != 0u; });
-    const auto edge_value = [&](uint32_t e) { return int32_t(e) + (a.EdgeSharpness.Get({edges.Offset + e, 1u})[0] ? 1000 : 0); };
+    const auto edge_value = [&](uint32_t e) { return int32_t(e) + (meshes.SharpEdges(id).GetOr(e) ? 1000 : 0); };
     std::set<int32_t> edge_values;
     for (uint32_t e = 0u; e < edges.Count; ++e) edge_values.insert(edge_value(e));
     Fill<float>(meshes, id, "edge_float", edges.Count, [&](uint32_t e) { return EdgeFloat(edge_value(e)); });
     Fill<vec3>(meshes, id, "edge_vec3", edges.Count, [&](uint32_t e) { return EdgeVector(edge_value(e)); });
     Fill<int32_t>(meshes, id, "edge_int", edges.Count, edge_value);
-    Fill<bool>(meshes, id, "edge_bool", edges.Count, [&](uint32_t e) { return a.EdgeSharpness.Get({edges.Offset + e, 1u})[0] != 0u; });
-    const auto primitive = [&](uint32_t face) { return int32_t(a.FacePrimitives.Get(record.FacePrimitives, face)); };
+    Fill<bool>(meshes, id, "edge_bool", edges.Count, [&](uint32_t e) { return meshes.SharpEdges(id).GetOr(e); });
+    const auto primitive = [&](uint32_t face) { return int32_t(meshes.FacePrimitives(id).GetOr(face)); };
     Fill<float>(meshes, id, "face_float", faces.Count, [&](uint32_t face) { return FaceFloat(primitive(face)); });
     Fill<vec3>(meshes, id, "face_vec3", faces.Count, [&](uint32_t face) { return FaceVector(primitive(face)); });
     Fill<int32_t>(meshes, id, "face_int", faces.Count, primitive);
-    Fill<bool>(meshes, id, "face_bool", faces.Count, [&](uint32_t face) { return a.FaceSharpness.Get({faces.Offset + face, 1u})[0] != 0u; });
-    const auto uv = [&](uint32_t h) { return a.CornerUvs[0].Get(record.CornerUvs[0], h); };
-    const auto color = [&](uint32_t h) { return a.CornerColors.Get(record.CornerColors, h); };
+    Fill<bool>(meshes, id, "face_bool", faces.Count, [&](uint32_t face) { return meshes.SharpFaces(id).GetOr(face); });
+    const auto uv = [uvs = test::Texcoords(meshes, id)](uint32_t h) { return uvs[h]; };
+    const auto color = [&](uint32_t h) { return test::ColorAt(meshes, id, h); };
     Fill<float>(meshes, id, "corner_float", corners.Count, [&](uint32_t h) { return color(h).y; });
     Fill<vec3>(meshes, id, "corner_vec3", corners.Count, [&](uint32_t h) { return vec3{uv(h).x, uv(h).y, color(h).x}; });
     Fill<int32_t>(meshes, id, "corner_int", corners.Count, [&](uint32_t h) { return int32_t(color(h).z); });
@@ -321,32 +320,34 @@ void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_
         expect(vb[v] == (skin.Joints.y != 0u));
     });
     const auto [ef, ev, ei, eb] = views(1u);
-    a.EdgeHalfedges.ForEach(record.EdgeData, [&](ElementHandle handle, ElementAddress address) {
+    a.EdgeHalfedges.ForEach(record.EdgeData, [&](ElementHandle handle, ElementAddress) {
         const auto e = handle.Value;
         const auto value = ei[e];
-        const bool sharp = a.EdgeSharpness.Get({address.Value(), 1u})[0] != 0u;
+        const bool sharp = meshes.SharpEdges(id).GetOr(e);
         expect(edge_values.contains(value) || value == -1) << "edge" << e << "holds" << value;
         expect((value >= 1000) == sharp);
         expect(eb[e] == sharp);
         expect(ef[e] == EdgeFloat(value));
         expect(ev[e] == EdgeVector(value));
     });
+    const auto primitives = meshes.FacePrimitives(id);
     const auto [ff, fv, fi, fb] = views(2u);
-    a.FaceTriangles.ForEach(record.FaceData, [&](ElementHandle handle, ElementAddress address) {
+    a.FaceTriangles.ForEach(record.FaceData, [&](ElementHandle handle, ElementAddress) {
         const auto face = handle.Value;
         const auto value = fi[face];
         if (copied) expect(value >= 0 && uint32_t(value) < face_count);
-        else expect(value == int32_t(a.FacePrimitives.Get(record.FacePrimitives, face))) << "face" << face << "int" << value << "primitive" << a.FacePrimitives.Get(record.FacePrimitives, face);
+        else expect(value == int32_t(primitives.GetOr(face))) << "face" << face << "int" << value << "primitive" << primitives.GetOr(face);
         expect(ff[face] == FaceFloat(value)) << "face" << face << "int" << value << "float" << ff[face];
         expect(fv[face] == FaceVector(value));
-        expect(fb[face] == (a.FaceSharpness.Get({address.Value(), 1u})[0] != 0u));
+        expect(fb[face] == meshes.SharpFaces(id).GetOr(face));
     });
     const auto [cf, cv, ci, cb] = views(3u);
+    const auto uvs = test::Texcoords(meshes, id);
     const auto blue = [](float value) { return std::ranges::contains(Blues, value); };
     a.FaceCorners.ForEach(record.FaceCorners, [&](ElementHandle handle, ElementAddress) {
         const auto h = handle.Value;
-        const auto uv = a.CornerUvs[0].Get(record.CornerUvs[0], h);
-        const auto color = a.CornerColors.Get(record.CornerColors, h);
+        const auto uv = uvs[h];
+        const auto color = test::ColorAt(meshes, id, h);
         expect(cf[h] == color.y);
         expect(cv[h] == vec3{uv.x, uv.y, color.x});
         expect(blue(float(ci[h])));
@@ -702,8 +703,9 @@ void RegisterGeometryOperationsTests() {
         GeometryFixture f;
         // Both forms clear corner tangents on faces incident to moved vertices.
         const auto with_tangents = [](MeshSource source) {
-            source.Attrs.Tangents.emplace();
-            for (uint32_t v = 0u; v < source.Data.Positions.size(); ++v) source.Attrs.Tangents->Values.push_back({float(v % 7u) - 3.f, float(v % 5u) - 2.f, 1.f, 1.f});
+            std::vector<vec4> tangents;
+            for (uint32_t v = 0u; v < source.Data.Positions.size(); ++v) tangents.push_back({float(v % 7u) - 3.f, float(v % 5u) - 2.f, 1.f, 1.f});
+            test::AddTangents(source.Attrs, tangents);
             return source;
         };
         const std::array<std::pair<std::string_view, MeshSource>, 4> shapes{{
@@ -1046,12 +1048,13 @@ void RegisterGeometryOperationsTests() {
         GeometryFixture f;
         const auto flat = [] {
             MeshSource source{.Data = Patchwork()};
-            source.Attrs.TexCoords0.emplace();
+            std::vector<vec2> uvs;
             for (auto &position : source.Data.Positions) {
                 position.z = 0.f;
-                source.Attrs.TexCoords0->Values.push_back({.25f * position.x, .25f * position.y});
+                uvs.push_back({.25f * position.x, .25f * position.y});
             }
-            source.Attrs.Tangents = SourceValues<vec4>{std::vector<vec4>(source.Data.Positions.size(), vec4{1.f, 0.f, 0.f, 1.f})};
+            source.Attrs.Custom.push_back(TexcoordAttribute("st", uvs, AttributeDomain::Vertex));
+            test::AddTangents(source.Attrs, std::vector<vec4>(source.Data.Positions.size(), vec4{1.f, 0.f, 0.f, 1.f}));
             return source;
         };
         std::vector<TopologyCase> cases{TopologyCases.begin(), TopologyCases.end()};
@@ -1060,10 +1063,11 @@ void RegisterGeometryOperationsTests() {
         const auto expect_followed = [&](uint32_t result) {
             const auto &meshes = f.Store();
             const Mesh mesh{meshes, result};
-            const auto &record = meshes.Get(result);
-            if (!record.CornerTangents.Count) return;
+            const auto tangents = meshes.FindTangents(result);
+            if (tangents == InvalidOffset) return;
             const auto &a = meshes.Arenas();
             const auto ranges = a.FaceRanges.Buffer.GetSpan<uvec2>();
+            const auto uvs = test::Texcoords(meshes, result);
             uint32_t carried = 0u, stray = 0u;
             for (const auto face : mesh.faces()) {
                 const auto range = ranges[mesh.GetConnectivity().FaceAddress(*face).Value()];
@@ -1076,14 +1080,14 @@ void RegisterGeometryOperationsTests() {
                     const auto p1 = test::Position(mesh, vertices[k]) - test::Position(mesh, vertices[0]), p2 = test::Position(mesh, vertices[k + 1u]) - test::Position(mesh, vertices[0]);
                     if (Length(Cross(p1, p2)) <= 1e-8f) continue;
                     area = true;
-                    const auto uv0 = a.CornerUvs[0].Get(record.CornerUvs[0], range.x);
-                    const auto uv1 = a.CornerUvs[0].Get(record.CornerUvs[0], range.x + k) - uv0, uv2 = a.CornerUvs[0].Get(record.CornerUvs[0], range.x + k + 1u) - uv0;
+                    const auto uv0 = uvs[range.x];
+                    const auto uv1 = uvs[range.x + k] - uv0, uv2 = uvs[range.x + k + 1u] - uv0;
                     const float det = uv1.x * uv2.y - uv2.x * uv1.y;
                     if (std::abs(det) > 1e-8f) along = Normalize((p1 * uv2.y - p2 * uv1.y) * (det < 0.f ? -1.f : 1.f));
                 }
                 if (!area) continue;
                 for (uint32_t h = range.x; h < range.y; ++h) {
-                    const auto tangent = a.CornerTangents.Get(record.CornerTangents, h);
+                    const auto tangent = meshes.AttributeView<vec4>(tangents)[h];
                     const vec3 direction{tangent.x, tangent.y, tangent.z};
                     if (Length(direction) == 0.f) continue;
                     ++carried;
@@ -1116,21 +1120,21 @@ void RegisterGeometryOperationsTests() {
                 std::vector<vec2> texcoords;
                 const auto count = uint32_t(Patchwork().Positions.size());
                 for (uint32_t i = 0u; i < count; ++i) texcoords.push_back({float(i) / float(count), 1.f - float(i) / float(count)});
-                attributes.TexCoords0 = SourceValues<vec2>{std::move(texcoords)};
+                attributes.Custom.push_back(TexcoordAttribute("st", texcoords, AttributeDomain::Vertex));
                 return attributes;
             };
             const auto listed_id = f.Create({.Data = Patchwork(), .Attrs = uvs()}), masked_id = f.Create({.Data = Patchwork(), .Attrs = uvs()});
             const PositionOperationTarget listed{.StoreId = listed_id, .Selection = Region(f.Get(listed_id))};
             const PositionOperationTarget masked{.StoreId = masked_id, .Selection = masks.Write(f.Store(), masked_id, Region(f.Get(masked_id)))};
             mtl::ComputeChain chain{f.Store().BufferContext()};
-            expect(EncodeFaceAttributeOperation(f.Store(), GetMeshPipelines(f.Scene), chain, listed, false, 0u, 1u).has_value());
-            expect(EncodeFaceAttributeOperation(f.Store(), GetMeshPipelines(f.Scene), chain, masked, false, 0u, 1u).has_value());
+            expect(EncodeFaceAttributeOperation(f.Store(), GetMeshPipelines(f.Scene), chain, listed, false, "st", 1u).has_value());
+            expect(EncodeFaceAttributeOperation(f.Store(), GetMeshPipelines(f.Scene), chain, masked, false, "st", 1u).has_value());
             chain.Submit();
             f.Audit();
             const auto corner_uvs = [&](uint32_t id) {
                 std::vector<vec2> result;
                 for (const auto face : f.Get(id).faces())
-                    for (const auto corner : test::FaceHalfedges(f.Get(id), face)) result.push_back(f.Store().Arenas().CornerUvs[0].Get(f.Store().Get(f.Get(id).GetStoreId()).CornerUvs[0], *corner));
+                    for (const auto corner : test::FaceHalfedges(f.Get(id), face)) result.push_back(test::Texcoords(f.Store(), id)[*corner]);
                 return result;
             };
             expect(std::ranges::equal(corner_uvs(listed_id), corner_uvs(masked_id)));
@@ -1173,25 +1177,24 @@ void RegisterGeometryOperationsTests() {
                 expect(masked_change.has_value());
                 const auto sharpness = [&](uint32_t id) {
                     std::vector<uint8_t> result;
-                    for (const auto face : f.Get(id).faces()) result.push_back(f.Store().Arenas().FaceSharpness.Get({test::Address(f.Get(id), face), 1u})[0]);
-                    for (const auto edge : f.Get(id).edges()) result.push_back(f.Store().Arenas().EdgeSharpness.Get({test::Address(f.Get(id), edge), 1u})[0]);
+                    for (const auto face : f.Get(id).faces()) result.push_back(f.Store().SharpFaces(id).GetOr(*face));
+                    for (const auto edge : f.Get(id).edges()) result.push_back(f.Store().SharpEdges(id).GetOr(*edge));
                     return result;
                 };
                 expect(std::ranges::equal(sharpness(listed_id), sharpness(masked_id)));
                 const auto mesh = f.Get(listed_id);
                 bool sharp_face = false, sharp_edge = false;
                 for (const auto face : mesh.faces()) {
-                    const bool sharp = f.Store().Arenas().FaceSharpness.Get({test::Address(mesh, face), 1u})[0] != 0u;
+                    const bool sharp = f.Store().SharpFaces(listed_id).GetOr(*face);
                     expect((c.Domain == Element::Face && c.Sharp(mesh, region, *face)) == sharp) << "face" << *face;
                     sharp_face |= sharp;
                 }
                 for (const auto edge : mesh.edges()) {
-                    const bool sharp = f.Store().Arenas().EdgeSharpness.Get({test::Address(mesh, edge), 1u})[0] != 0u;
+                    const bool sharp = f.Store().SharpEdges(listed_id).GetOr(*edge);
                     expect((c.Domain == Element::Edge && c.Sharp(mesh, region, *edge)) == sharp) << "edge" << *edge;
                     sharp_edge |= sharp;
                 }
                 expect(!(sharp_face || sharp_edge) || f.Store().GetCornerClassMode(listed_id) != uint32_t(CornerClassMode::UniformVertex));
-                expect(!sharp_face || (f.Store().GetSelectionRoot(listed_id, Element::Face).Flags & SelectionLiveSharp) != 0u);
                 expect(face_normals(listed_id) == normals);
                 expect(f.Store().GetSelectedElements(listed_id, Element::Vertex).Count() == 0u);
                 expect(!f.Store().Get(listed_id).MeshletData);
@@ -1257,12 +1260,13 @@ void RegisterGeometryOperationsTests() {
             source.Data.Positions = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {2, 0, 0}, {3, 0, 0}, {0, 0, 0}};
             source.Data.AddFace(std::array{0u, 1u, 2u});
             source.Data.Edges = {{5, 3}, {3, 4}};
-            auto &uvs = source.Attrs.TexCoords0.emplace().Values;
+            std::vector<vec2> uvs;
             for (uint32_t i = 0u; i < source.Data.Positions.size(); ++i) uvs.push_back({float(i), .25f});
+            source.Attrs.Custom.push_back(TexcoordAttribute("st", uvs, AttributeDomain::Vertex));
             const auto id = f.Create(std::move(source));
             const auto mesh = f.Get(id);
             expect(mesh.VertexCount() == (weld ? 5u : 6u) && mesh.EdgeCount() == 5u && mesh.FaceCount() == 1u);
-            const auto uv = [&](he::HH h) { return f.Store().Arenas().CornerUvs[0].Get(f.Store().Get(id).CornerUvs[0], *h); };
+            const auto uv = [uvs = test::Texcoords(f.Store(), id)](he::HH h) { return uvs[*h]; };
             for (const auto face : mesh.faces())
                 for (const auto h : test::FaceHalfedges(mesh, face)) expect(uv(h) == vec2{float(mesh.VertexOrdinal(test::ToVertex(mesh, h))), .25f});
             for (const auto edge : mesh.edges()) {

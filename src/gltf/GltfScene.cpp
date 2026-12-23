@@ -73,7 +73,6 @@ vec4 ToVec4(const fastgltf::math::nvec4 &v) { return std::bit_cast<vec4>(v); }
 quat ToQuat(const fastgltf::math::fquat &q) { return std::bit_cast<quat>(q); }
 Transform TrsToTransform(const fastgltf::TRS &trs) { return {.P = ToVec3(trs.translation), .R = UnitRotation(ToQuat(trs.rotation)), .S = ToVec3(trs.scale)}; }
 
-// Import clamps out-of-range coordinate sets to the last available set.
 ::TextureInfo ToTextureIndex(const auto &opt, const fastgltf::Asset &asset, TextureTransformMeta *meta = nullptr) {
     if (!opt) return {};
     const auto texture_index = ToIndex(opt->textureIndex, asset.textures.size());
@@ -158,72 +157,78 @@ std::expected<SourceImage, std::string> ReadImage(const state::Registry &r, cons
     return out;
 }
 
-template<typename T>
-std::expected<void, std::string> AppendVertexAttr(
-    const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, std::string_view name,
-    std::optional<SourceValues<T>> &attr, uint32_t base_vertex, size_t count, T fill,
-    uint32_t *flags = nullptr, uint32_t bit = 0, bool check_count = false
-) {
-    const auto it = primitive.findAttribute(name);
-    if (it == primitive.attributes.end()) {
-        if (attr) attr->Values.resize(base_vertex + count, fill);
-        return {};
-    }
-    if (flags) *flags |= bit;
-    if (!attr) {
-        attr.emplace();
-        attr->Values.resize(base_vertex, fill);
-    }
-    const auto &accessor = asset.accessors[it->accessorIndex];
-    if (check_count && accessor.count != count) {
-        return std::unexpected{std::format("glTF primitive {} count ({}) must match POSITION count ({}).", name, accessor.count, count)};
-    }
-    attr->Values.resize(base_vertex + count, fill);
-    fastgltf::copyFromAccessor<T>(asset, accessor, &attr->Values[base_vertex]);
-    return {};
+bool IsTriangleType(fastgltf::PrimitiveType type) {
+    return type == fastgltf::PrimitiveType::Triangles || type == fastgltf::PrimitiveType::TriangleStrip || type == fastgltf::PrimitiveType::TriangleFan;
+}
+std::optional<uint32_t> TexcoordSet(std::string_view attribute) {
+    constexpr std::string_view Prefix{"TEXCOORD_"};
+    uint32_t set = 0;
+    if (!attribute.starts_with(Prefix) || std::from_chars(attribute.data() + Prefix.size(), attribute.data() + attribute.size(), set).ec != std::errc{}) return {};
+    return set;
 }
 
-std::expected<void, std::string> AppendColor0(
-    const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, ::MeshAttributes &attrs,
-    uint32_t base_vertex, size_t count, uint32_t *flags = nullptr
-) {
-    const auto color_it = primitive.findAttribute("COLOR_0");
-    if (color_it == primitive.attributes.end()) {
-        if (attrs.Colors0) attrs.Colors0->Values.resize(base_vertex + count, vec4{1.f});
-        return {};
-    }
-    if (flags) *flags |= MeshAttributeBit_Color0;
-    if (!attrs.Colors0) {
-        attrs.Colors0.emplace();
-        attrs.Colors0->Values.resize(base_vertex, vec4{1.f});
-    }
-    const auto &color_accessor = asset.accessors[color_it->accessorIndex];
-    if (flags && color_accessor.count != count) {
-        return std::unexpected{std::format("glTF primitive COLOR_0 count ({}) must match POSITION count ({}).", color_accessor.count, count)};
-    }
-    attrs.Colors0->Values.resize(base_vertex + count, vec4{1.f});
-    if (color_accessor.type == fastgltf::AccessorType::Vec3) {
-        if (attrs.Colors0ComponentCount == 0) attrs.Colors0ComponentCount = 3;
-        std::vector<vec3> colors(count);
-        fastgltf::copyFromAccessor<vec3>(asset, color_accessor, colors.data());
-        for (uint32_t i = 0; i < count; ++i) attrs.Colors0->Values[base_vertex + i] = vec4{colors[i], 1.f};
-    } else if (color_accessor.type == fastgltf::AccessorType::Vec4) {
-        attrs.Colors0ComponentCount = 4;
-        fastgltf::copyFromAccessor<vec4>(asset, color_accessor, &attrs.Colors0->Values[base_vertex]);
-    } else if (flags) {
-        return std::unexpected{std::format("glTF primitive COLOR_0 accessor type must be VEC3 or VEC4, got type {}.", int(color_accessor.type))};
-    }
-    return {};
+// The bit of a source layout's flags that records an attribute.
+uint32_t AttributeFlagOf(std::string_view attribute) {
+    if (attribute == "NORMAL") return MeshAttributeBit_Normal;
+    if (attribute == "TANGENT") return MeshAttributeBit_Tangent;
+    if (attribute == "COLOR_0") return MeshAttributeBit_Color0;
+    const auto set = TexcoordSet(attribute);
+    return set ? TexcoordBit(*set) : 0u;
 }
 
-std::expected<void, std::string> AppendCustomAttributes(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, ::MeshAttributes &attrs, uint32_t base_vertex, size_t count) {
+// Read normals, colors, application-specific attributes, and the tangents and texture coordinates of triangles.
+std::expected<void, std::string> AppendAttributes(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, ::MeshAttributes &attrs, uint32_t base_vertex, size_t count) {
+    const auto extend = [](CustomAttribute &custom, size_t vertices) {
+        const auto n = AttributeComponents(custom.Type);
+        // Vertices of primitives without texture coordinates sample the image origin.
+        const auto missing = custom.OnCorners && custom.Type == AttributeType::Vec2 ? AttributeValue{0u, std::bit_cast<uint32_t>(1.f)} : MissingValue(custom.Name.data());
+        for (auto i = custom.Words.size(); i < vertices * n; ++i) custom.Words.push_back(missing[i % n]);
+    };
+    const auto append = [&](std::string_view name, AttributeType type, bool on_corners, const auto &values) -> std::expected<void, std::string> {
+        auto custom = std::ranges::find_if(attrs.Custom, [&](const auto &c) { return NameView(c.Name) == name; });
+        if (custom == attrs.Custom.end()) {
+            custom = attrs.Custom.insert(attrs.Custom.end(), {.Name = AttributeNameOf(name), .Type = type, .Words = {}, .OnCorners = on_corners});
+            extend(*custom, base_vertex);
+        } else if (custom->Type != type) {
+            return std::unexpected{std::format("glTF attribute {} changes type between primitives of a mesh.", name)};
+        }
+        const auto bytes = std::as_bytes(std::span{values});
+        const auto first = custom->Words.size();
+        custom->Words.resize(first + bytes.size() / sizeof(uint32_t));
+        std::memcpy(custom->Words.data() + first, bytes.data(), bytes.size());
+        return {};
+    };
+    const bool triangles = IsTriangleType(primitive.type);
     for (const auto &attribute : primitive.attributes) {
-        const std::string_view name{attribute.name};
-        if (!name.starts_with('_')) continue;
+        const std::string_view source{attribute.name};
+        const auto uv_set = triangles ? TexcoordSet(source) : std::nullopt;
+        const bool normal = source == "NORMAL", color = source == "COLOR_0", tangent = triangles && source == "TANGENT";
+        if (!uv_set && !normal && !color && !tangent && !source.starts_with('_')) continue;
+        const auto name = uv_set ? UvSetName(*uv_set) : std::string{tangent ? TangentName : source};
         const auto &accessor = asset.accessors[attribute.accessorIndex];
-        if (accessor.count != count) return std::unexpected{std::format("glTF primitive {} count ({}) must match POSITION count ({}).", name, accessor.count, count)};
+        if (accessor.count != count) return std::unexpected{std::format("glTF primitive {} count ({}) must match POSITION count ({}).", source, accessor.count, count)};
         if (name.size() >= AttributeName{}.size()) {
             std::println(stderr, "Warning: glTF attribute {} exceeds {} bytes; ignoring it.", name, AttributeName{}.size() - 1u);
+            continue;
+        }
+        if (normal) {
+            if (!attrs.Normals) attrs.Normals.emplace();
+            attrs.Normals->Values.resize(base_vertex + count);
+            fastgltf::copyFromAccessor<vec3>(asset, accessor, &attrs.Normals->Values[base_vertex]);
+            continue;
+        }
+        if (color) {
+            const bool opaque = accessor.type == fastgltf::AccessorType::Vec3;
+            if (!opaque && accessor.type != fastgltf::AccessorType::Vec4) return std::unexpected{std::format("glTF primitive COLOR_0 accessor type must be VEC3 or VEC4, got type {}.", int(accessor.type))};
+            std::vector<vec3> colors(count);
+            if (opaque) fastgltf::copyFromAccessor<vec3>(asset, accessor, colors.data());
+            else {
+                std::vector<vec4> values(count);
+                fastgltf::copyFromAccessor<vec4>(asset, accessor, values.data());
+                std::ranges::transform(values, colors.begin(), [](const vec4 &c) { return vec3{c.x, c.y, c.z}; });
+                if (auto result = append(OpacityName, AttributeType::Float, false, values | std::views::transform(&vec4::w) | std::ranges::to<std::vector>()); !result) return result;
+            }
+            if (auto result = append(ColorName, AttributeType::Vec3, false, colors); !result) return result;
             continue;
         }
         const bool integer = accessor.type == fastgltf::AccessorType::Scalar && accessor.componentType != fastgltf::ComponentType::Float && !accessor.normalized;
@@ -235,26 +240,24 @@ std::expected<void, std::string> AppendCustomAttributes(const fastgltf::Asset &a
             case fastgltf::AccessorType::Vec4: type = AttributeType::Vec4; break;
             default: return std::unexpected{std::format("glTF attribute {} must be a scalar or a vector.", name)};
         }
-        auto custom = std::ranges::find_if(attrs.Custom, [&](const auto &c) { return std::string_view{c.Name.data()} == name; });
-        if (custom == attrs.Custom.end()) {
-            custom = attrs.Custom.insert(attrs.Custom.end(), {.Name = AttributeNameOf(name), .Type = type, .Words = std::vector<uint32_t>(size_t(base_vertex) * AttributeComponents(type), 0u)});
-        } else if (custom->Type != type) {
-            return std::unexpected{std::format("glTF attribute {} changes type between primitives of a mesh.", name)};
-        }
-        const auto n = AttributeComponents(type);
-        custom->Words.resize((size_t(base_vertex) + count) * n, 0u);
-        auto *words = custom->Words.data() + size_t(base_vertex) * n;
-        WithAttributeScalar(type, [&]<AttributeScalar T>() {
+        const auto appended = WithAttributeScalar(type, [&]<AttributeScalar T>() -> std::expected<void, std::string> {
             if constexpr (std::same_as<T, bool>) {
                 std::unreachable();
             } else {
                 std::vector<T> values(count);
                 fastgltf::copyFromAccessor<T>(asset, accessor, values.data());
-                std::memcpy(words, values.data(), values.size() * sizeof(T));
+                if constexpr (std::same_as<T, vec2>) {
+                    // Texture coordinates have V up on meshes and V down in glTF.
+                    if (uv_set)
+                        for (auto &uv : values) uv.y = 1.f - uv.y;
+                }
+                return append(name, type, uv_set || tangent, values);
             }
         });
+        if (!appended) return appended;
     }
-    for (auto &custom : attrs.Custom) custom.Words.resize((size_t(base_vertex) + count) * AttributeComponents(custom.Type), 0u);
+    if (attrs.Normals) attrs.Normals->Values.resize(base_vertex + count);
+    for (auto &custom : attrs.Custom) extend(custom, base_vertex + count);
     return {};
 }
 
@@ -282,9 +285,7 @@ std::expected<void, std::string> AppendNonTrianglePrimitive(const fastgltf::Asse
     target.Positions.resize(base_vertex + position_accessor.count);
     fastgltf::copyFromAccessor<vec3>(asset, position_accessor, &target.Positions[base_vertex]);
 
-    std::ignore = AppendVertexAttr(asset, primitive, "NORMAL", attrs.Normals, base_vertex, position_accessor.count, vec3{0.f});
-    std::ignore = AppendColor0(asset, primitive, attrs, base_vertex, position_accessor.count);
-    if (auto result = AppendCustomAttributes(asset, primitive, attrs, base_vertex, position_accessor.count); !result) return result;
+    if (auto result = AppendAttributes(asset, primitive, attrs, base_vertex, position_accessor.count); !result) return result;
 
     if (primitive.type == fastgltf::PrimitiveType::Points) return {};
 
@@ -310,10 +311,6 @@ std::expected<void, std::string> AppendNonTrianglePrimitive(const fastgltf::Asse
     return {};
 }
 
-bool IsTriangleType(fastgltf::PrimitiveType type) {
-    return type == fastgltf::PrimitiveType::Triangles || type == fastgltf::PrimitiveType::TriangleStrip || type == fastgltf::PrimitiveType::TriangleFan;
-}
-
 std::expected<void, std::string> AppendPrimitive(
     const fastgltf::Asset &asset,
     const fastgltf::Primitive &primitive,
@@ -321,8 +318,7 @@ std::expected<void, std::string> AppendPrimitive(
     ::MeshAttributes &attrs,
     std::optional<ArmatureDeformData> &deform,
     std::optional<MorphTargetData> &morph,
-    uint32_t total_vertex_count,
-    uint32_t &attribute_flags
+    uint32_t total_vertex_count
 ) {
     if (!IsTriangleType(primitive.type)) return {};
 
@@ -341,15 +337,7 @@ std::expected<void, std::string> AppendPrimitive(
     fastgltf::copyFromAccessor<vec3>(asset, position_accessor, &mesh.Positions[base_vertex]);
 
     const auto vertex_count = position_accessor.count;
-    if (auto result = AppendVertexAttr(asset, primitive, "NORMAL", attrs.Normals, base_vertex, vertex_count, vec3{0.f}, &attribute_flags, MeshAttributeBit_Normal); !result) return result;
-    if (auto result = AppendVertexAttr(asset, primitive, "TANGENT", attrs.Tangents, base_vertex, vertex_count, vec4{0.f, 0.f, 0.f, 1.f}, &attribute_flags, MeshAttributeBit_Tangent, true); !result) return result;
-    if (auto result = AppendColor0(asset, primitive, attrs, base_vertex, vertex_count, &attribute_flags); !result) return result;
-
-    const std::array uv_sets{&attrs.TexCoords0, &attrs.TexCoords1, &attrs.TexCoords2, &attrs.TexCoords3};
-    for (uint32_t set_index = 0; set_index < uv_sets.size(); ++set_index) {
-        if (auto result = AppendVertexAttr(asset, primitive, std::format("TEXCOORD_{}", set_index), *uv_sets[set_index], base_vertex, vertex_count, vec2{0.f}, &attribute_flags, MeshAttributeBit_TexCoord0 << set_index, true); !result) return result;
-    }
-    if (auto result = AppendCustomAttributes(asset, primitive, attrs, base_vertex, vertex_count); !result) return result;
+    if (auto result = AppendAttributes(asset, primitive, attrs, base_vertex, vertex_count); !result) return result;
 
     std::vector<std::pair<const fastgltf::Accessor *, const fastgltf::Accessor *>> influence_accessors;
     for (uint32_t set_index = 0; has_joints; ++set_index) {
@@ -632,15 +620,13 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
             if (m.variantIndex < mappings.size()) mappings[m.variantIndex] = ToIndex(m.materialIndex, material_count);
         }
 
-        auto &flags = layout.AttributeFlags[primitive_index];
+        for (const auto &attribute : primitive.attributes) layout.AttributeFlags[primitive_index] |= AttributeFlagOf(attribute.name);
         if (IsTriangleType(primitive.type)) {
             const auto prev_face_count = triangles.FaceCount();
-            if (auto appended = AppendPrimitive(asset, primitive, triangles, triangle_attrs, deform, morph, triangle_vertex_count, flags); !appended) return std::unexpected{std::move(appended.error())};
+            if (auto appended = AppendPrimitive(asset, primitive, triangles, triangle_attrs, deform, morph, triangle_vertex_count); !appended) return std::unexpected{std::move(appended.error())};
             face_primitives.insert(face_primitives.end(), triangles.FaceCount() - prev_face_count, primitive_index);
             continue;
         }
-        if (primitive.findAttribute("NORMAL") != primitive.attributes.end()) flags |= MeshAttributeBit_Normal;
-        if (primitive.findAttribute("TANGENT") != primitive.attributes.end()) flags |= MeshAttributeBit_Tangent;
         const bool is_points = primitive.type == fastgltf::PrimitiveType::Points;
         auto &data = is_points ? points : lines;
         auto &element_primitives = is_points ? point_primitives : line_primitives;
@@ -676,7 +662,7 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
                 shading.FlatFaces[c / 3u] = value(*sharpness, corners[c], 0u) != 0.f;
                 shading.SharpEdges[c] = value(*sharpness, corners[c], 1u) != 0.f;
             }
-            if (offsets) shading.CornerNormals = corners | std::views::transform([&](uint32_t v) { return CustomNormal{.Offset = {value(*offsets, v, 0u), value(*offsets, v, 1u)}}; }) | std::ranges::to<std::vector>();
+            if (offsets) shading.CornerNormals = corners | std::views::transform([&](uint32_t v) { return vec2{value(*offsets, v, 0u), value(*offsets, v, 1u)}; }) | std::ranges::to<std::vector>();
             triangle_attrs.Shading = std::move(shading);
             triangle_attrs.Normals.reset();
         }
@@ -1317,10 +1303,7 @@ ImportedMaterials ImportMaterials(state::Registry &r, const fastgltf::Asset &ass
         for (const auto &slot : MaterialTextureSlots) {
             auto &tex = slot.Get(gpu_material);
             if (tex.Slot == InvalidSlot) continue;
-            if (tex.TexCoord > 3u) {
-                std::println(stderr, "Warning: glTF material '{}' texture '{}' uses TEXCOORD_{}. MeshEditor currently supports TEXCOORD_0..3. Clamping to TEXCOORD_3.", material_name, slot.Label, tex.TexCoord);
-                tex.TexCoord = 3u;
-            }
+            tex.TexCoord = uint16_t(InternTextureUv(r, UvSetName(tex.TexCoord)));
             read_texture(tex, slot.Srgb);
         }
         UnpackGltfSlots(gpu_material);
@@ -1364,7 +1347,6 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
             if (!source) return;
             source->Primitives.MaterialIndices = records;
             auto part_layout = kind == last_kind ? std::move(layout) : layout;
-            part_layout.Colors0ComponentCount = source->Attrs.Colors0ComponentCount;
             part_layout.Kind = kind;
             layouts.emplace_back(std::move(part_layout));
             part_mappings.emplace_back(mappings);
@@ -1728,7 +1710,7 @@ void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const Importe
         if (const auto texture = s.normalTexture.has_value() ? ToIndex(s.normalTexture->textureIndex, sa.Textures.size()) : std::nullopt; texture && !sa.Textures[*texture].Images.empty()) {
             surface.NormalTexture = SurfaceNormalTexture{
                 .ImageEntity = sa.Textures[*texture].Images.front(),
-                .TexCoord = uint32_t(s.normalTexture->texCoordIndex),
+                .Uv = UvSetName(uint32_t(s.normalTexture->texCoordIndex)),
                 .Scale = float(s.normalTexture->scale),
             };
         }

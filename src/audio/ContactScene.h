@@ -39,7 +39,7 @@ inline std::optional<double> SurfaceCurvature(const state::Registry &r, state::E
     for (const auto &edge : edges.Items) positioned.push_back(edge.Other);
     const auto positions = VertexPositions(meshes, id, positioned);
     const auto normals = VertexNormals(meshes, id, hit.Vertices);
-    const auto sharpness = meshes.Arenas().EdgeSharpness.Buffer.GetSpan<uint8_t>();
+    const auto sharp_edges = meshes.SharpEdges(id);
     double local = 0;
     for (uint32_t i = 0, at = 3; i < 3; ++i) {
         const vec3 xi = positions[i], ni = Normalize(normals[i]);
@@ -47,8 +47,7 @@ inline std::optional<double> SurfaceCurvature(const state::Registry &r, state::E
         int count = 0;
         bool sharp = false;
         for (const auto &edge : edges.Of(i)) {
-            const auto address = meshes.HandleAddress(id, MeshStore::ElementDomain::Edge, ElementHandle{edge.Edge}).Value();
-            sharp |= sharpness[address] != 0;
+            sharp |= sharp_edges.GetOr(edge.Edge);
             if (edge.Sides >= 2u) {
                 const vec3 d = positions[at] - xi;
                 if (const double d2 = Dot(d, d); d2 >= 1e-20) {

@@ -296,18 +296,15 @@ std::vector<GraphEquivalence> GraphEquivalences() {
         return material; }, false));
     const auto textures = TextureCases();
     for (const auto &c : textures) rows.push_back(TextureRow(std::format("texture {}", c.Name), c, false));
-    // A named UV read uses the same minification gradients as the first texture coordinate set.
+    // A named UV read uses the same minification gradients as the default texture coordinates.
     const auto tiled = [](bool named, bool blend) -> Side {
         return [=](GraphFixture &f) {
             auto source = primitive::CreateMesh(primitive::Cube{}, true);
-            auto &uv = *source.Attrs.TexCoords0;
-            std::vector<uint32_t> words;
-            for (auto &value : uv.Values) {
-                value *= vec2{64.f};
-                words.push_back(std::bit_cast<uint32_t>(value.x));
-                words.push_back(std::bit_cast<uint32_t>(1.f - value.y));
-            }
-            source.Attrs.Custom.push_back({AttributeNameOf("st4"), AttributeType::Vec2, std::move(words), uv.Domain});
+            auto uv = source.Attrs.Custom.front();
+            for (auto &word : uv.Words) word = std::bit_cast<uint32_t>(64.f * std::bit_cast<float>(word));
+            source.Attrs.Custom.front().Words = uv.Words;
+            uv.Name = AttributeNameOf("st4");
+            source.Attrs.Custom.push_back(std::move(uv));
             f.AddSourced(std::move(source));
             const auto material = ActiveMaterial(f);
             if (blend) Blend(f, material);
@@ -526,11 +523,7 @@ std::optional<state::Entity> LoadMaterialX(GraphFixture &f, const std::filesyste
     if (!document || !rewritten) return material;
     LoadText(f, dir / "again.mtlx", *rewritten);
     const auto again = NewestMaterial(f);
-    const auto uv_sets = [&](state::Entity m) {
-        const auto *sets = f.R.try_get<const MaterialUvSets>(m);
-        return sets ? sets->Names : std::vector<std::string>{};
-    };
-    expect(again != material && MaterialXOf(f.R, again, f.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[MaterialIndexOf(f.R, again)]) == document && uv_sets(again) == uv_sets(material));
+    expect(again != material && MaterialXOf(f.R, again, f.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[MaterialIndexOf(f.R, again)]) == document);
     return material;
 }
 
@@ -992,6 +985,67 @@ void TestMaterialGraphs() {
             for (auto *scene : {&f, &g}) scene->Do(action::timeline::SetFrame{frame});
             expect(f.Image() == g.Image()) << path.filename().string() << frame;
         }
+    };
+    // An edit of the name in the graph or a subgraph and its undo and redo recompile the program.
+    boost::ut::test("material coordinate name") = [&] {
+        const Scratch scratch{f, "coordinate-name"};
+        const auto m = MaterialCube(f);
+        f.Do(AddMaterialGraph{m});
+        const auto reads = [&](std::string_view name) {
+            const auto &attributes = f.R.get<const MaterialProgram>(m).Attributes;
+            return attributes.size() == 1u && attributes[0].Name == name;
+        };
+        const auto follows = [&](auto &&edit) {
+            expect(reads("st"));
+            edit();
+            expect(reads("st1"));
+            f.Undo();
+            expect(reads("st"));
+            f.Redo();
+            expect(reads("st1"));
+            f.Undo();
+        };
+        const auto coordinates = f.Append(m, "texcoord");
+        LinkInput(f, m, f.Append(m, "separate2", {From("in", coordinates)}), PbrInput::Roughness);
+        const auto rename = [&] { Text("geomprop", "st1")(f, coordinates); };
+        follows(rename);
+        f.Do(action::nodes::Collapse{m, {coordinates}});
+        follows(rename);
+    };
+    // An imported index selects a UV map by name and exports as the same index.
+    boost::ut::test("materialx coordinate index") = [&] {
+        const Scratch scratch{f, "imported-index"}, reload{h, "imported-index-reload"};
+        MaterialCube(f);
+        MaterialCube(h);
+        const auto document = [](std::string_view index) {
+            return std::format(R"(<materialx version="1.39">
+              <constant name="one" type="integer"><input name="value" type="integer" value="1"/></constant>
+              <dot name="pass" type="integer"><input name="in" type="integer" nodename="one"/></dot>
+              <add name="sum" type="integer"><input name="in1" type="integer" nodename="one"/><input name="in2" type="integer" value="1"/></add>
+              <texcoord name="uv" type="vector2"><input name="index" type="integer" nodename="{}"/></texcoord>
+              <texcoord name="wide" type="vector3"><input name="index" type="integer" value="2"/></texcoord>
+              <separate2 name="xy" type="multioutput"><input name="in" type="vector2" nodename="uv"/></separate2>
+              <convert name="paint" type="color3"><input name="in" type="vector3" nodename="wide"/></convert>
+              <gltf_pbr name="s" type="surfaceshader"><input name="base_color" type="color3" nodename="paint"/><input name="roughness" type="float" nodename="xy" output="outx"/></gltf_pbr>
+              <surfacematerial name="m" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
+            </materialx>)",
+                               index);
+        };
+        const auto names = [](const Fixture &scene, state::Entity material) {
+            return scene.R.get<const MaterialProgram>(material).Attributes | std::views::transform(&ops::Attribute::Name) | std::ranges::to<std::set<std::string>>();
+        };
+        const std::set<std::string> read{"st1", "st2"};
+        LoadText(f, scratch.Dir.Path / "index.mtlx", document("pass"));
+        const auto material = NewestMaterial(f);
+        expect(names(f, material) == read);
+        const auto text = WriteMaterialX(f.R, material);
+        expect(text && text->contains("<texcoord") && !text->contains("<geompropvalue"));
+        if (const auto again = LoadMaterialX(h, reload.Dir.Path, f, material)) expect(names(h, *again) == read);
+        const auto computed = scratch.Dir.Path / "computed.mtlx";
+        const auto sum = document("sum");
+        expect(File::WriteAtomic(computed, std::as_bytes(std::span{sum})).has_value());
+        const auto errors = LoadReporting(f, computed);
+        expect(errors.size() == 1u && errors[0].contains("computes or animates its texture coordinate index")) << errors.size();
     };
     boost::ut::test("material animated graph") = [&] {
         const Scratch scratch{f, "animated"};

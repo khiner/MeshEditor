@@ -15,6 +15,7 @@
 #include "gpu/MorphTargetVertex.h"
 #include "gpu/NamedAttributeRef.h"
 #include "gpu/NormalSector.h"
+#include "gpu/OpPoint.h"
 #include "gpu/PBRMaterial.h"
 #include "gpu/PosedIndex.h"
 #include "gpu/SceneViewUBO.h"
@@ -31,6 +32,8 @@ constant uint STATE_HIDDEN = 1u << 2;
 
 inline device atomic_uint *AtomicWord(device uint *word) { return reinterpret_cast<device atomic_uint *>(word); }
 inline bool MaskBit(device const uint *words, uint i) { return (words[i / 32u] >> (i % 32u)) & 1u; }
+// An element layer's bit, or false for an absent layer.
+inline bool LayerBit(device const BindlessSet &b, SlotOffset layer, uint i) { return layer.Slot != InvalidSlot && MaskBit(BindlessBuffer(uint, b, layer.Slot), layer.Offset + i); }
 // Sets or clears bit i atomically, since neighboring bits share its word.
 inline void WriteMaskBit(device uint *words, uint i, bool value) {
     device atomic_uint *word = AtomicWord(words + i / 32u);
@@ -191,9 +194,9 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
         .TriangleSlot = faces ? mesh.TriangleSlot : InvalidSlot,
         .CornerClassMode = mesh.CornerClassMode,
         .CustomNormals = faces ? layers.CustomNormals : absent,
-        .CornerTangent = faces ? layers.CornerTangent : absent,
-        .CornerColor = faces ? layers.CornerColor : layers.VertexColor,
-        .CornerUvs = faces ? layers.CornerUvs : GpuArray<SlotOffset, 4>{absent, absent, absent, absent},
+        .SharpFaces = layers.SharpFaces,
+        .SharpEdges = layers.SharpEdges,
+        .AttributeRow = instance.Mesh,
         .Connectivity = mesh.Connectivity,
         .FaceCount = mesh.FaceCount,
         .Selection = selection ? display.Selection : NoEditSelection,
@@ -217,6 +220,13 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
     };
 }
 
+constant OpAttributeRef NoAttribute{{InvalidSlot, 0u}, OpElement::Own};
+inline bool Held(OpAttributeRef attribute) { return attribute.Values.ValuesSlot != InvalidSlot; }
+// A draw's color and opacity attributes, which read one where absent.
+struct ColorRefs {
+    OpAttributeRef Color, Opacity;
+};
+
 // Provides resources outside an entry point's explicit parameters because MSL has no global resource bindings.
 template<typename SetT>
 struct SceneT {
@@ -231,7 +241,6 @@ struct SceneT {
     device const Vertex *Vertices(uint slot) const { return BindlessBuffer(Vertex, B, slot); }
     Affine Model(uint instance) const { return BindlessBuffer(Affine, B, View.ModelSlot)[instance]; }
     device const uint *Indices(uint slot) const { return BindlessBuffer(uint, B, slot); }
-    device const uchar *Bytes(uint slot) const { return BindlessBuffer(uchar, B, slot); }
     device const uint *FaceTriangles(uint slot) const { return BindlessBuffer(uint, B, slot); }
     device const BoundsEntry *BoundsEntries(uint slot) const { return BindlessBuffer(BoundsEntry, B, slot); }
     device const MeshRecord *MeshRecords(uint slot) const { return BindlessBuffer(MeshRecord, B, slot); }
@@ -265,7 +274,7 @@ struct SceneT {
     uint CornerAddress(DrawData draw, uint h) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Halfedges, h); }
     uint EdgeAddress(DrawData draw, uint e) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Edges, e); }
     uint FaceAddress(DrawData draw, uint f) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Faces, f); }
-    uint ElementPrimitive(SlotOffset primitives, uint handle) const { return BindlessBuffer(uint, B, primitives.Slot)[primitives.Offset + handle]; }
+    uint ElementPrimitive(SlotOffset primitives, uint handle) const { return primitives.Slot == InvalidSlot ? 0u : BindlessBuffer(uint, B, primitives.Slot)[primitives.Offset + handle]; }
     uint CornerVertex(DrawData draw, uint corner) const {
         return Indices(draw.IndexSlotOffset.Slot)[CornerAddress(draw, corner)];
     }
@@ -278,10 +287,28 @@ struct SceneT {
     uint TriangleFace(DrawData draw, uint triangle) const {
         return TriangleFaceHandle(B, draw.Connectivity, draw.TriangleSlot, triangle);
     }
-    // Corner layers at a corner's handle, or a point or line draw's color at a vertex handle.
-    float4 CornerTangent(SlotOffset at, uint h) const { return float4(BindlessBuffer(packed_float4, B, at.Slot)[at.Offset + h]); }
-    float4 CornerColor(SlotOffset at, uint h) const { return float4(BindlessBuffer(packed_float4, B, at.Slot)[at.Offset + h]); }
-    float2 CornerUv(SlotOffset at, uint h) const { return float2(BindlessBuffer(packed_float2, B, at.Slot)[at.Offset + h]); }
+    OpAttributeRef MeshAttribute(DrawData draw, uint column) const { return BindlessBuffer(OpAttributeRef, B, View.AttributeRowSlot)[draw.AttributeRow * View.AttributeColumns + column]; }
+    // Index an attribute's values by a corner, or by a point or line draw's vertex.
+    uint AttributeIndex(DrawData draw, OpAttributeRef attribute, uint handle) const {
+        const bool at_vertex = attribute.Element == OpElement::Vertices && draw.TriangleSlot != InvalidSlot;
+        return attribute.Values.Offset + (at_vertex ? CornerVertex(draw, handle) : attribute.Element == OpElement::Face ? CornerFace(draw, handle) : handle);
+    }
+    // Texture coordinates store V up and images start at the top row.
+    float2 ImageUv(DrawData draw, OpAttributeRef uvs, uint corner) const {
+        const float2 uv = float2(BindlessBuffer(packed_float2, B, uvs.Values.ValuesSlot)[AttributeIndex(draw, uvs, corner)]);
+        return float2(uv.x, 1.0f - uv.y);
+    }
+    // Point and line draws read only vertex values.
+    OpAttributeRef ColorAttribute(DrawData draw, uint column) const {
+        auto attribute = MeshAttribute(draw, column);
+        if (draw.TriangleSlot == InvalidSlot && attribute.Element != OpElement::Vertices) attribute.Values.ValuesSlot = InvalidSlot;
+        return attribute;
+    }
+    ColorRefs ColorsOf(DrawData draw) const { return {ColorAttribute(draw, ColorColumn), ColorAttribute(draw, OpacityColumn)}; }
+    float3 ColorAt(DrawData draw, OpAttributeRef colors, uint handle) const { return Held(colors) ? float3(BindlessBuffer(packed_float3, B, colors.Values.ValuesSlot)[AttributeIndex(draw, colors, handle)]) : float3(1.0f); }
+    float OpacityAt(DrawData draw, OpAttributeRef opacities, uint handle) const { return Held(opacities) ? BindlessBuffer(float, B, opacities.Values.ValuesSlot)[AttributeIndex(draw, opacities, handle)] : 1.0f; }
+    float4 ColorAt(DrawData draw, ColorRefs colors, uint handle) const { return float4(ColorAt(draw, colors.Color, handle), OpacityAt(draw, colors.Opacity, handle)); }
+    float4 TangentAt(DrawData draw, OpAttributeRef tangents, uint corner) const { return Held(tangents) ? float4(BindlessBuffer(packed_float4, B, tangents.Values.ValuesSlot)[AttributeIndex(draw, tangents, corner)]) : float4(0.0f); }
 
     float3 PosedPosition(uint first_block, uint address) const {
         return float3(BindlessBuffer(packed_float3, B, View.PosedPositionSlot)[PosedIndex(Indices(View.VertexPlacesSlot), first_block, address)]);
@@ -305,10 +332,13 @@ struct SceneT {
 
     device const InstanceRecord *InstanceRecords(uint slot) const { return BindlessBuffer(InstanceRecord, B, slot); }
 
+    DrawData InstanceDraw(uint slot) const {
+        const InstanceRecord instance = InstanceRecords(View.InstanceRecordSlot)[slot];
+        return ComposeDraw(MeshRecords(View.MeshRecordSlot)[instance.Mesh], instance, slot);
+    }
     // Use the first instance's mesh and pose with the mesh's edit selection.
     DrawData BoundsDraw(BoundsEntry entry) const {
-        const InstanceRecord instance = InstanceRecords(View.InstanceRecordSlot)[entry.FirstInstance];
-        DrawData draw = ComposeDraw(MeshRecords(View.MeshRecordSlot)[instance.Mesh], instance, entry.FirstInstance);
+        DrawData draw = InstanceDraw(entry.FirstInstance);
         draw.Selection = entry.Selection;
         return draw;
     }

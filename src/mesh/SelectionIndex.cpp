@@ -38,7 +38,6 @@ void SelectionIndex::Update(uint32_t id, std::span<const uint32_t> table, std::s
             sum.Selected += value.Selected;
             sum.Hidden += value.Hidden;
             sum.LiveCount += value.LiveCount;
-            sum.Flags |= value.Flags;
         });
         nodes[node] = sum;
         if (node) dirty[TreeParent(node)] = true;

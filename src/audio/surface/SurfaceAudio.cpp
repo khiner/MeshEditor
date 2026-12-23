@@ -41,20 +41,20 @@ vec3 SampleNormal(const DecodedImage &image, float x, float y) {
     return Mix(top, bottom, fy);
 }
 
-float UvLengthScale(const MeshStore &meshes, const MeshPipelines &pipelines, const Mesh &mesh, uint32_t uv_set) {
-    const auto id = mesh.GetStoreId();
-    if (uv_set >= MeshStore::MaxUvSets || !(meshes.Get(id).CornerAttributes & (MeshAttributeBit_TexCoord0 << uv_set))) return 0.f;
-    const auto uvs = meshes.Arenas().CornerUvs[uv_set].View(meshes.Get(id).CornerUvs[uv_set]);
+float UvLengthScale(const MeshStore &meshes, const MeshPipelines &pipelines, const Mesh &mesh, std::string_view uv) {
+    const auto attribute = meshes.FindTexcoords(mesh.GetStoreId(), uv);
+    if (attribute == InvalidOffset) return 0.f;
+    const auto uvs = meshes.AttributeView<vec2>(attribute);
     const auto [faces, corners, positions] = ReadFaceLoops(meshes, pipelines, mesh);
     double area = 0.0, uv_area = 0.0;
     for (uint32_t f = 0u; f < faces.size(); ++f) {
         const auto loop = corners.Of(f);
         const auto p0 = positions[loop[0].Vertex];
-        const auto a = uvs.GetOr(loop[0].Halfedge);
+        const auto a = uvs[loop[0].Halfedge];
         for (uint32_t k = 1u; k + 1u < loop.size(); ++k) {
             const auto p1 = positions[loop[k].Vertex], p2 = positions[loop[k + 1u].Vertex];
             area += 0.5 * double(Length(Cross(p1 - p0, p2 - p0)));
-            const auto b = uvs.GetOr(loop[k].Halfedge), c = uvs.GetOr(loop[k + 1u].Halfedge);
+            const auto b = uvs[loop[k].Halfedge], c = uvs[loop[k + 1u].Halfedge];
             uv_area += 0.5 * std::abs(double((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)));
         }
     }
@@ -68,18 +68,18 @@ void UpdateSurfaceRelief(state::Registry &r, state::Entity node_entity, state::E
         if (!surface || !surface->NormalTexture) return MeshMaterialNormalMap(r, mesh_entity);
         const auto &nt = *surface->NormalTexture;
         if (nt.ImageEntity == state::Null) return {};
-        return NormalMapRef{.ImageEntity = nt.ImageEntity, .TexCoord = nt.TexCoord, .Scale = vec2{nt.Scale}};
+        return NormalMapRef{.ImageEntity = nt.ImageEntity, .Uv = nt.Uv, .Scale = vec2{nt.Scale}};
     }();
     if (!normal_map) {
         r.remove<SurfaceRelief>(node_entity);
         return;
     }
-    const auto source_key = HashParams(0xff51afd7ed558ccdull, state::Integral(normal_map->ImageEntity), normal_map->TexCoord, normal_map->Scale.x, normal_map->Scale.y);
+    const auto source_key = HashParams(0xff51afd7ed558ccdull, state::Integral(normal_map->ImageEntity), std::hash<std::string>{}(normal_map->Uv), normal_map->Scale.x, normal_map->Scale.y);
     const auto *existing = r.try_get<const SurfaceRelief>(node_entity);
     if (!geometry_changed && existing && existing->SourceKey == source_key) return;
 
     const auto mesh = TryGetMesh(r, mesh_entity);
-    const float length_per_uv = mesh ? UvLengthScale(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), *mesh, normal_map->TexCoord) : 0.f;
+    const float length_per_uv = mesh ? UvLengthScale(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), *mesh, normal_map->Uv) : 0.f;
     const auto key = HashParams(0x2545f4914f6cdd1dull, state::Integral(normal_map->ImageEntity), length_per_uv, normal_map->Scale.x, normal_map->Scale.y);
     if (existing && existing->Key == key) return;
     const auto image = length_per_uv > 0 ? DecodeImageRgba8(r, normal_map->ImageEntity) : std::nullopt;

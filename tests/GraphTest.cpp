@@ -313,8 +313,8 @@ void OperatorKinds(GraphFixture &f, Fixture &other) {
             const auto generator = f.Append(mesh, uint16_t(KindOf<primitive::Plane> + shape.index()));
             const auto subdivide = f.Append(mesh, KindOf<action::mesh::Subdivide>);
             f.Route(mesh, {generator, subdivide});
-            // Request UV set 0 through a material that samples it.
-            const auto texcoords = [&] { return (meshes.Get(f.Output(mesh)).CornerAttributes & MeshAttributeBit_TexCoord0) != 0u; };
+            // Request UVs through a material that samples them.
+            const auto texcoords = [&] { return meshes.FindTexcoords(f.Output(mesh), "st") != InvalidOffset; };
             expect(!texcoords());
             f.Do(action::object::AddMaterial{0u, mesh});
             const auto material = MaterialAt(f.R, meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(f.Output(mesh)).PrimitiveMaterials)[0]);
@@ -322,9 +322,9 @@ void OperatorKinds(GraphFixture &f, Fixture &other) {
             f.Do(action::object::UpdateMaterial<float>{material, strength, .5f});
             expect(texcoords());
             const Mesh output{meshes, f.Output(mesh)};
-            const auto &record = meshes.Get(f.Output(mesh));
+            const auto corner_uvs = test::Texcoords(meshes, f.Output(mesh));
             for (const auto face : output.faces()) {
-                const auto uvs = test::FaceHalfedges(output, face) | std::views::transform([&](Mesh::HH h) { return meshes.Arenas().CornerUvs[0].Get(record.CornerUvs[0], *h); }) | std::ranges::to<std::vector>();
+                const auto uvs = test::FaceHalfedges(output, face) | std::views::transform([&](Mesh::HH h) { return corner_uvs[*h]; }) | std::ranges::to<std::vector>();
                 float twice_area = 0.f;
                 for (size_t i = 0; i < uvs.size(); ++i) twice_area += uvs[i].x * uvs[(i + 1) % uvs.size()].y - uvs[(i + 1) % uvs.size()].x * uvs[i].y;
                 expect(std::ranges::all_of(uvs, [](vec2 uv) { return uv.x >= 0.f && uv.x <= 1.f && uv.y >= 0.f && uv.y <= 1.f; }));
@@ -1835,13 +1835,13 @@ void ExpectCornerNormals(GraphFixture &f, const BuiltGraph &g) {
 // Point-only meshes store colors on vertices.
 MeshSource ColoredPoints() {
     MeshSource points;
-    auto &colors = points.Attrs.Colors0.emplace().Values;
-    points.Attrs.Colors0ComponentCount = 4u;
+    std::vector<vec4> colors;
     for (uint32_t i = 0u; i < 4u; ++i) {
         points.Data.Positions.emplace_back(float(i), 0.f, 0.f);
         colors.emplace_back(float(i) / 4.f, .25f, .5f, 1.f);
     }
     points.Data.Edges = {{0u, 1u}, {1u, 2u}, {2u, 3u}};
+    test::AddColors(points.Attrs, colors, false);
     return points;
 }
 void ExpectVertexColors(GraphFixture &f, const BuiltGraph &g) {
@@ -1849,10 +1849,9 @@ void ExpectVertexColors(GraphFixture &f, const BuiltGraph &g) {
     const auto id = f.Output(g.Mesh);
     const auto stored = meshes.FindAttribute(id, "color");
     expect(fatal(stored != InvalidOffset));
-    const auto &a = meshes.Arenas();
     for (const auto v : Mesh{meshes, id}.vertices()) {
         const auto words = test::AttributeWords(meshes, stored, *v);
-        const auto expected = a.VertexColors.Get(meshes.Get(id).VertexColors, *v);
+        const auto expected = test::ColorAt(meshes, id, *v);
         for (uint32_t c = 0u; c < 4u; ++c) expect(std::bit_cast<float>(words[c]) == expected[c]);
     }
 }
@@ -2015,7 +2014,7 @@ const std::array<GraphData, 82> DataGraphs{{
     // The rim identifies the entire open box by connectivity and excludes the enclosed cube.
     // No face has only rim edges, so conversion to faces preserves both components.
     {"BoundaryLinkedDeletes", {primitive::Cube{}, {{"position"}, {"extract", {Literal("index", 2)}}, {"ifgreater", {Literal("value2", .9f)}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Faces)}}, {KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{.5f, .5f, .5f})}}, {KindOf<Join>}, {"boundary"}, {"linked"}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0, "in"}, {2, 3, 0, "value1"}, {3, 4, 1}, {0, 4, 0}, {4, 6, 0}, {5, 6, 0}, {7, 8, 0}, {8, 9, 1}, {6, 9, 0}}, 9}, nullptr, [](GraphFixture &f, state::Entity mesh) { Text("domain", "face")(f, f.Node(mesh, 8u)); }, {}, 6u, 11u},
-    {"Unwrap", {primitive::UVSphere{}, {{KindOf<Unwrap>, {Set<&Unwrap::Angle>(0.f), Set<&Unwrap::Padding>(64u)}}}, {{0, 1, 0}}, 1}, [](GraphFixture &f, const BuiltGraph &g) { expect(!f.Fault(g.Nodes[1]) && (f.Store().Get(f.Output(g.Mesh)).CornerAttributes & MeshAttributeBit_TexCoord0)); }, nullptr},
+    {"Unwrap", {primitive::UVSphere{}, {{KindOf<Unwrap>, {Set<&Unwrap::Angle>(0.f), Set<&Unwrap::Padding>(64u)}}}, {{0, 1, 0}}, 1}, [](GraphFixture &f, const BuiltGraph &g) { expect(!f.Fault(g.Nodes[1]) && f.Store().FindTexcoords(f.Output(g.Mesh), "st") != InvalidOffset); }, nullptr},
     // Supply smooth normals to prevent flat shading from introducing creases.
     {"SmoothSurfaceIcoSphere", {primitive::IcoSphere{.Subdivisions = 1}, {{KindOf<Shade>}, {KindOf<SmoothSurface>}}, {{0, 1, 0}, {1, 2, 0}}, 2}, ExpectSmoothedTowardSphere, [](GraphFixture &f, state::Entity mesh) {
          const auto vertices = Mesh{f.Store(), f.Output(mesh)}.VertexCount();
@@ -2076,7 +2075,7 @@ const std::array<GraphData, 82> DataGraphs{{
          const Mesh marked{meshes, f.Output(g.Mesh)};
          std::vector<vec3> smooth;
          for (const auto face : marked.faces()) {
-             if (!meshes.Arenas().FaceSharpness.Get({test::Address(marked, face), 1u})[0]) smooth.push_back(test::Normal(marked, face));
+             if (!meshes.SharpFaces(marked.GetStoreId()).GetOr(*face)) smooth.push_back(test::Normal(marked, face));
          }
          std::ranges::sort(smooth, {}, [](vec3 n) { return std::array{n.x, n.y, n.z}; });
          expect(smooth == std::vector<vec3>{{0.f, 0.f, 1.f}, {1.f, 0.f, 0.f}}); }, nullptr},
@@ -2190,7 +2189,7 @@ GraphCase JoinedMaterials(GraphFixture &f) {
         const auto &record = f.Store().Get(f.Output(mesh));
         const auto &a = f.Store().Arenas();
         std::map<uint32_t, uint32_t> faces;
-        for (const auto face : Mesh{f.Store(), f.Output(mesh)}.faces()) ++faces[a.FacePrimitives.Get(record.FacePrimitives, *face)];
+        for (const auto face : Mesh{f.Store(), f.Output(mesh)}.faces()) ++faces[f.Store().FacePrimitives(f.Output(mesh)).GetOr(*face)];
         return std::pair{faces, a.PrimitiveMaterials.Get(record.PrimitiveMaterials) | std::ranges::to<std::vector>()};
     };
     return {
@@ -2272,7 +2271,9 @@ void CalledEqualsStored(GraphFixture &f, const GraphData &row) {
     const bool fields = std::ranges::any_of(row.Description.Nodes, [](const auto &node) { return std::holds_alternative<std::string_view>(node.Kind) && DefinitionOf(std::get<std::string_view>(node.Kind))->Stored; });
     uint32_t released = 0u;
     f.Store().ForEachNamedAttribute(InvalidOffset, [&](uint32_t, const auto &) { ++released; });
-    expect(fields || released == 0u);
+    // Each part of a join releases its flat shading.
+    const auto parts = std::ranges::count_if(row.Description.Links, [&](const auto &link) { return link.To && row.Description.Nodes[link.To - 1u].Kind == decltype(GraphDescription::Node::Kind){uint16_t(KindOf<Join>)}; });
+    expect(fields || released == parts);
     const auto shape = f.Shaped(called.Mesh);
     const auto description = Stored(row.Description, *row.Called);
     const auto stored = Build(f, description);
@@ -2828,13 +2829,14 @@ std::map<uint32_t, uint32_t> Ordinals(const Mesh &mesh, AttributeDomain domain) 
 
 MeshSource UvGrid(uint32_t count, auto &&uv, auto &&position) {
     MeshSource source;
-    auto &uvs = source.Attrs.TexCoords0.emplace().Values;
+    std::vector<vec2> uvs;
     for (uint32_t z = 0u; z <= count; ++z) {
         for (uint32_t x = 0u; x <= count; ++x) {
             uvs.push_back(uv(x, z));
             source.Data.Positions.push_back(position(x, z));
         }
     }
+    source.Attrs.Custom.push_back(TexcoordAttribute("st", uvs, AttributeDomain::Vertex));
     for (uint32_t z = 0u; z < count; ++z) {
         for (uint32_t x = 0u; x < count; ++x) {
             const auto v = z * (count + 1u) + x;
@@ -2850,15 +2852,16 @@ MeshSource UvSquare(uint32_t quads) {
 // Use corner colors and two UV sets with exactly representable means.
 MeshSource UvColorGrid() {
     auto source = UvGrid(2u, [](uint32_t x, uint32_t z) { return vec2{float(x) / 2.f, float(z) / 2.f}; }, [](uint32_t x, uint32_t z) { return vec3{float(x) - 1.f, 0.f, float(z) - 1.f}; });
-    auto &second = source.Attrs.TexCoords1.emplace().Values;
-    auto &colors = source.Attrs.Colors0.emplace().Values;
-    source.Attrs.Colors0ComponentCount = 4u;
+    std::vector<vec2> second;
+    std::vector<vec4> colors;
     for (uint32_t z = 0u; z < 3u; ++z) {
         for (uint32_t x = 0u; x < 3u; ++x) {
             second.emplace_back(float(x), 2.f * float(z));
             colors.emplace_back(float(x) / 4.f, float(z) / 4.f, .5f, 1.f);
         }
     }
+    source.Attrs.Custom.push_back(TexcoordAttribute("st1", second, AttributeDomain::Vertex));
+    test::AddColors(source.Attrs, colors);
     return source;
 }
 // Store the last node's field under the row name and check its value per element.
@@ -2899,18 +2902,13 @@ std::vector<StoredFieldRow> StoredFieldRows() {
         }
     }
     // Average corner values when the consumer uses another domain.
-    // Check computed and nested reads of UV set 1, default ramp input from set 0 and direct and nested color reads.
-    // Use upward V as in the driver.
-    const auto texcoord = [](const Mesh &m, uint32_t set, uint32_t corner) {
-        const auto uv = m.GetStore().Arenas().CornerUvs[set].Get(m.GetStore().Get(m.GetStoreId()).CornerUvs[set], corner);
-        return vec2{uv.x, 1.f - uv.y};
-    };
-    const auto second = [texcoord](const Mesh &m, uint32_t corner) {
-        const auto uv = texcoord(m, 1u, corner);
+    // Check direct and nested reads of the second UVs, default ramp input from the first and direct and nested color reads.
+    const auto second = [](const Mesh &m, uint32_t corner) {
+        const auto uv = test::Texcoords(m.GetStore(), m.GetStoreId(), "st1")[corner];
         return vec4{uv.x, uv.y, 0.f, 0.f};
     };
-    const auto ramp = [texcoord](const Mesh &m, uint32_t corner) { return vec4{std::clamp(texcoord(m, 0u, corner).x, 0.f, 1.f), 0.f, 0.f, 0.f}; };
-    const auto color = [](const Mesh &m, uint32_t corner) { return m.GetStore().Arenas().CornerColors.Get(m.GetStore().Get(m.GetStoreId()).CornerColors, corner); };
+    const auto ramp = [](const Mesh &m, uint32_t corner) { return vec4{std::clamp(test::Texcoords(m.GetStore(), m.GetStoreId())[corner].x, 0.f, 1.f), 0.f, 0.f, 0.f}; };
+    const auto color = [](const Mesh &m, uint32_t corner) { return test::ColorAt(m.GetStore(), m.GetStoreId(), corner); };
     // Compare the requested components of each element's mean corner value.
     const auto reads = [&](std::string_view name, std::vector<GraphDescription::Node> nodes, std::vector<GraphDescription::Link> links, std::initializer_list<D> domains, uint32_t components, std::function<vec4(const Mesh &, uint32_t)> value) {
         for (const auto domain : domains) {
@@ -2926,7 +2924,7 @@ std::vector<StoredFieldRow> StoredFieldRows() {
                             }});
         }
     };
-    reads("second", {{"add", {Literal("in1", 0), Literal("in2", 1)}}, {"texcoord", {OutputType(mx::Type::Vector2)}}}, {{1, 2, 0, "index"}}, {D::Vertex, D::Face}, 2u, second);
+    reads("second", {{"texcoord", {Text("geomprop", "st1")}}}, {}, {D::Vertex, D::Face}, 2u, second);
     reads("nested second", {{"testsecondtexcoord"}}, {}, {D::Vertex, D::Face}, 2u, second);
     reads("ramp", {{"ramplr", {Literal("valuer", 1.f)}}}, {}, {D::Vertex, D::Face}, 1u, ramp);
     reads("color", {{"geomcolor", {OutputType(mx::Type::Color4)}}}, {}, {D::Vertex, D::Face, D::Edge}, 4u, color);
@@ -2995,7 +2993,7 @@ std::vector<state::Entity> BakeEach(GraphFixture &f, state::Entity mesh, std::sp
 }
 std::pair<state::Entity, state::Entity> UvComponents(GraphFixture &f) {
     const auto mesh = f.AddSourced(UvSquare(4)).first;
-    const auto uv = f.Append(mesh, "texcoord", {OutputType(mx::Type::Vector2)});
+    const auto uv = f.Append(mesh, "texcoord");
     return {uv, f.Append(mesh, "separate2", {From("in", uv)})};
 }
 state::Entity Step(GraphFixture &f, state::Entity components, std::string_view axis, float threshold) {
@@ -3422,7 +3420,7 @@ void RestoredRequests(GraphFixture &f) {
 
 void ModelScenes(GraphFixture &f) {
     const auto mesh = f.AddSourced(UvSquare(8)).first;
-    const auto uv = f.Append(mesh, "texcoord", {OutputType(mx::Type::Vector2)});
+    const auto uv = f.Append(mesh, "texcoord");
     const auto center = f.Append(mesh, "subtract", {From("in1", uv), Literal("in2", vec2{.5f, .5f})});
     const auto distance = f.Append(mesh, "magnitude", {From("in", center)});
     const auto images = BakeEach(f, mesh, std::array{distance, center}, 128u, 72u);

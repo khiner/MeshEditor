@@ -26,10 +26,9 @@ struct ClusterLodPrimitive {
 };
 
 // Describes one input cluster with the bounding sphere and error its group merges.
-// Its first vertex and local triangle index the mesh's source payloads.
+// Its first local triangle indexes the mesh's source payload.
 // A coarse cluster carries the sphere and error of the group it was simplified from.
 struct ClusterLodSourceCluster {
-    uint32_t FirstVertex{}, VertexCount{};
     uint32_t FirstLocalTriangle{}, TriangleCount{};
     vec3 Center{};
     float Radius{};
@@ -52,10 +51,7 @@ struct ClusterLodMesh {
 
     std::span<const ClusterLodPrimitive> Primitives;
     std::span<const ClusterLodSourceCluster> Clusters;
-    // Canonical corner handles (absolute index slots for external triangle soups).
-    // Only local triangle bytes carry render flags.
-    std::span<const uint32_t> SourceVertexCorners;
-    std::span<const MeshletTriangle> SourceLocalTriangles;
+    std::span<const MeshletTriangle> SourceLocalTriangles; // Read for their boundary flags
 };
 
 // Contains build-local offsets that integration rebases into mesh arenas.

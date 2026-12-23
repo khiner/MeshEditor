@@ -25,7 +25,7 @@ inline float3 CornerNormal(
     const bool mixed = draw.CornerClassMode == uint(CornerClassMode::Mixed);
     const uint source_face = mixed ? scene.CornerFace(draw, vertex_id) : InvalidOffset;
     const bool flat = draw.CornerClassMode == uint(CornerClassMode::UniformFace) ||
-        (mixed && BindlessBuffer(uchar, scene.B, scene.View.FaceSharpnessSlot)[scene.FaceAddress(draw, source_face)] != 0u);
+        (mixed && LayerBit(scene.B, draw.SharpFaces, source_face));
     const uint root = mixed && !flat ? CornerSectorRoot(scene.B, draw.CornerSectors, vertex_id) : InvalidOffset;
     float3 normal;
     if (flat) {
@@ -49,10 +49,10 @@ inline float3 CornerNormal(
     return authored ? NormalizeOrZero(ApplyArmatureDeform<SkinVector::Normal>(scene, draw, normal, idx)) : normal;
 }
 
-// Fetch the vertex channels shared by raster and ray triangle hits.
+// Fetch the position, normal and tangent shared by raster and ray triangle hits. Pass no tangents to leave the frame to its default.
 // Material, selection and scale belong to the face or instance.
 inline MeshVaryings TransformCorner(
-    const thread Scene &scene, DrawData draw, uint corner, uint idx, uint uv_sets,
+    const thread Scene &scene, DrawData draw, uint corner, uint idx, OpAttributeRef tangents,
     bool flat = false, bool coarse = false, float3 coarse_normal = float3(0)
 ) {
     const auto world = MeshletWorld(scene, draw);
@@ -63,8 +63,8 @@ inline MeshVaryings TransformCorner(
         normal = TransformNormal(world, CornerNormal(scene, draw, corner, idx, face, coarse, coarse_normal));
     }
     float4 world_tangent = float4(0, 0, 0, 1);
-    if (uv_sets && draw.CornerTangent.Slot != InvalidSlot) {
-        const float4 t = scene.CornerTangent(draw.CornerTangent, corner);
+    if (Held(tangents)) {
+        const float4 t = scene.TangentAt(draw, tangents, corner);
         if (dot(t.xyz, t.xyz) > 1e-8f) {
             if (!draw.SkinGroups && draw.MorphWeightsOffset == InvalidOffset) world_tangent = float4(normalize(TransformNormal(world, normalize(t.xyz))), t.w);
             else {
@@ -77,13 +77,6 @@ inline MeshVaryings TransformCorner(
         .Position = scene.ViewProj() * float4(world_pos, 1.0f),
         .WorldNormal = normal,
         .WorldPosition = world_pos,
-        .TexCoord0 = uv_sets > 0u && draw.CornerUvs[0].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[0], corner) : float2(0),
-        .TexCoord1 = uv_sets > 1u && draw.CornerUvs[1].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[1], corner) : float2(0),
-        .TexCoord2 = uv_sets > 2u && draw.CornerUvs[2].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[2], corner) : float2(0),
-        .TexCoord3 = uv_sets > 3u && draw.CornerUvs[3].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[3], corner) : float2(0),
-        .VertexColor = draw.CornerColor.Slot != InvalidSlot ?
-            scene.CornerColor(draw.CornerColor, corner) :
-            float4(1.0f),
         .WorldTangent = world_tangent,
     };
 }

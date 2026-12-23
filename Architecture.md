@@ -47,7 +47,7 @@
   Keep component definitions, registration and encoding in the owning domain's translation units.
 - A registry that draws another registry's materials borrows the owner's bindless set, material records, textures and environments read-only.
   The borrowing registry owns none of these resources.
-  It owns its pattern records to resolve named attributes on its own meshes.
+  It owns its pattern records and attribute rows to resolve named attributes on its own meshes.
 - Declare each component as Persistent, Workspace or Derived in its domain's snapshot registration.
   Use ordered containers in Persistent components.
   The Persistent component that defines an entity's kind owns its Workspace components.

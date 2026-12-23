@@ -120,11 +120,11 @@ inline float RayBlendAlpha(const thread Scene &scene, const thread DecodedSurfac
         PbrContext ctx{scene, surface.V};
         ctx.PatternWord = pattern_word;
         if (ctx.Computes(PbrInput::Alpha)) {
-            const float alpha = ctx.Computed(PbrInput::Alpha) * surface.V.VertexColor.a;
+            const float alpha = ctx.Computed(PbrInput::Alpha) * MeshFactor(m, surface.V.VertexColor).a;
             return DeferredMask(m) ? step(m.AlphaCutoff, alpha) : alpha;
         }
     }
-    return RayOpacity(scene, m, surface.V.VertexColor.a, RayUv(surface.V, m.OpacityTexture.Texture.TexCoord));
+    return RayOpacity(scene, m, MeshFactor(m, surface.V.VertexColor).a, CoordinatesOf(scene, surface.Uvs, m.OpacityTexture.Texture.TexCoord).Value);
 }
 struct RayCameraPixel {
     uint2 Pixel;
@@ -540,7 +540,7 @@ kernel void PbrOpaqueLayer(
     geometry.write(float4(0), pixel);
     const uint2 primary_pixel = min(uint2((float2(pixel) + 0.5f) * float2(primary_visibility.get_width(), primary_visibility.get_height()) / float2(visibility.get_width(), visibility.get_height())), uint2(primary_visibility.get_width(), primary_visibility.get_height()) - 1u);
     if (visibility.read(pixel).r == primary_visibility.read(primary_pixel).r) return;
-    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
+    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures);
     if (!decoded.Valid || (NonTriangleTopology && decoded.Topology != uint(MeshPrimitiveTopology::Triangle))) return;
     // Skip caching surfaces with computed inputs to evaluate them at ray hits.
     if (EnablePatterns && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[decoded.V.MaterialIndex].Program.Index != InvalidOffset) return;
@@ -614,9 +614,9 @@ kernel void PbrRayDirect(
     history_geometry.write(float4(0), pixel);
 #ifdef FILTER_AREA_SHADOWS
     const uint visibility_id = visibility.read(pixel).r;
-    const auto decoded = DecodeVisibilityId(visibility_id, float2(pixel) + 0.5f, bindless, view, theme, workspace, pc.Visibility, true, ShadedUvSets);
+    const auto decoded = DecodeVisibilityId(visibility_id, float2(pixel) + 0.5f, bindless, view, theme, workspace, pc.Visibility, ReadsTextures);
 #else
-    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
+    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures);
 #endif
     if (!decoded.Valid) {
         guide_image.write(float4(0, 0, -1, 0), pixel);
@@ -691,7 +691,7 @@ kernel void PbrRayGlassWeights(
 ) {
     const RayScene rays{acceleration, instances, intersections, programs, environment, lut};
     if (RayCameraState(rays).Count != 0u || !RayGuideGlass(guide_image.read(pixel))) return;
-    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
+    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures);
     const Scene scene{bindless, view, theme, workspace};
 
     PbrContext ctx{scene, decoded.V};
@@ -718,7 +718,7 @@ kernel void PbrRaySpecial(
     if (guide.w >= 0) return;
     const Scene scene{bindless, view, theme, workspace};
     const RayScene rays{acceleration, instances, intersections, programs, environment, lut, feedback, history_geometry, history_normal, history_material, motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
-    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
+    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures);
     const RayCameraPixel camera{pixel, pc.Visibility};
     const RayMediumState media = RayCameraState(rays);
     const float3 position = decoded.V.WorldPosition;
@@ -751,7 +751,7 @@ kernel void PbrRayGenerate(
     if (!RayGuideDeferred(guide) && (!directional || guide.w < 0)) return;
     const Scene scene{bindless, view, theme, workspace};
     const RayScene rays{acceleration, instances, intersections, programs, environment, lut};
-    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
+    const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures);
     PbrContext ctx{scene, decoded.V};
     ctx.SetSurface(decoded, PixelPatternWord(view, decoded.Topology, pixel));
     const RayMediumState camera_media = RayCameraState(rays);
@@ -857,7 +857,7 @@ kernel void PbrRayShade(
         const bool opaque_cache = EnableOpaqueReceiver && EnableTransmission && pc.OpaqueLayerActive != 0u && glass && lobe != 0u && camera_media.Count != 0u;
         bool cached = false;
         if (directional) {
-            position.xyz = PatternResume ? DecodeVisibility(float2(pixel) + .5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets).V.WorldPosition : origin.xyz;
+            position.xyz = PatternResume ? DecodeVisibility(float2(pixel) + .5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures).V.WorldPosition : origin.xyz;
             if (!PatternResume) origin.xyz = RayOrigin(position.xyz, DecodeRayNormal(guide.xy), ray.xyz);
         }
         const RayHit traced = PatternResume ? RayHit{PatternHitSurface(scene, rays.Geometry(), sample, entry.y), uint4(0u)} : EnableOpaqueReceiver ? TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u, nullptr, opaque_cache ? &incoming : nullptr, &cached) :
@@ -873,7 +873,7 @@ kernel void PbrRayShade(
         if (!cached) {
             // Reflection already samples the sky with the direct lights. Glass transmission follows the refracted path.
             const uint receiver = glass && lobe && view.LightCount > view.DomeStart ?
-                DecodeVisibility(float2(pixel) + .5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets).InstanceSlot :
+                DecodeVisibility(float2(pixel) + .5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures).InstanceSlot :
                 InvalidOffset;
             incoming = TraceRayRadiance(scene, rays, hit, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? distance : INFINITY, nullptr, PatternResume ? PatternRingWord(view, listed) : 0u, nullptr, uint4(InvalidOffset), receiver);
         }

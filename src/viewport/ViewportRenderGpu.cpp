@@ -285,11 +285,9 @@ PoseBlockCounts PlacePoseBlocks(GpuBuffers &buffers, const MeshStore &meshes, ui
 
 // The prelude recorders require scene bindings on the encoder.
 
-NormalDerivePushConstants MakeNormalDerivePc(const GpuBuffers &buffers, const MeshStore &meshes) {
+NormalDerivePushConstants MakeNormalDerivePc(const GpuBuffers &buffers) {
     return {
         .EntriesSlot = buffers.NormalDeriveEntries.Buffer.Slot,
-        .EdgeSharpnessSlot = meshes.Slots().EdgeSharpness,
-        .FaceSharpnessSlot = meshes.Slots().FaceSharpness,
         .TileMapSlot = buffers.SparseDeriveTiles.Slot,
         .PositionSlot = buffers.PosedPositions.Buffer.Slot,
         .VertexNormalSlot = buffers.PosedNormals.Buffer.Slot,
@@ -300,9 +298,9 @@ NormalDerivePushConstants MakeNormalDerivePc(const GpuBuffers &buffers, const Me
     };
 }
 
-void RecordPosedNormals(mtl::ComputeEncoder compute, const MeshPipelines &mesh_pipelines, const GpuBuffers &buffers, const MeshStore &meshes, const PreludeSource &source, uint32_t positions = InvalidSlot) {
+void RecordPosedNormals(mtl::ComputeEncoder compute, const MeshPipelines &mesh_pipelines, const GpuBuffers &buffers, const PreludeSource &source, uint32_t positions = InvalidSlot) {
     if (!source.Has(PreludeSlot::DeriveFaces)) return;
-    auto pc = MakeNormalDerivePc(buffers, meshes);
+    auto pc = MakeNormalDerivePc(buffers);
     if (positions != InvalidSlot) pc.PositionSlot = positions;
     mesh_pipelines[MeshPass::VertexNormalDerive].Bind(compute);
     for (auto slot : {PreludeSlot::DeriveFaces, PreludeSlot::DeriveGather}) {
@@ -314,7 +312,7 @@ void RecordPosedNormals(mtl::ComputeEncoder compute, const MeshPipelines &mesh_p
     }
 }
 
-void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, const MeshPipelines &mesh_pipelines, const GpuBuffers &buffers, const MeshStore &meshes, const PreludeSource &source, uint32_t shutter_positions = InvalidSlot) {
+void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, const MeshPipelines &mesh_pipelines, const GpuBuffers &buffers, const PreludeSource &source, uint32_t shutter_positions = InvalidSlot) {
     BoundsReducePushConstants pc{
         .BoundsEntrySlot = buffers.BoundsReduceEntries.Buffer.Slot,
         .BoundsSlot = source.SurfaceOffset,
@@ -337,7 +335,7 @@ void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, 
     const auto skip = source.DisplacedDeformation ? 0u : tiles;
     pose(source.FirstPoseTile + skip, source.Groups[uint32_t(PreludeSlot::PosePrepass)] - skip);
     if (!tiles) return;
-    if (source.DisplacedDeformation) RecordPosedNormals(encoder, mesh_pipelines, buffers, meshes, source, shutter_positions);
+    if (source.DisplacedDeformation) RecordPosedNormals(encoder, mesh_pipelines, buffers, source, shutter_positions);
     pc.FirstTile = source.FirstPoseTile;
     pc.BoundsSlot = source.DisplacementBase;
     pc.Displacement = scratch;
@@ -374,9 +372,9 @@ void RecordPosedMeshletBounds(mtl::ComputeEncoder encoder, const Pipelines &pipe
 }
 
 // Bindless dependencies require explicit barriers between pose and bounds levels.
-void RecordPrelude(mtl::ComputeEncoder compute, const Pipelines &pipelines, const MeshPipelines &mesh_pipelines, const GpuBuffers &buffers, const MeshStore &meshes, const PreludeSource &source) {
-    if (source.Has(PreludeSlot::PosePrepass)) RecordPosePrepass(compute, pipelines, mesh_pipelines, buffers, meshes, source);
-    RecordPosedNormals(compute, mesh_pipelines, buffers, meshes, source);
+void RecordPrelude(mtl::ComputeEncoder compute, const Pipelines &pipelines, const MeshPipelines &mesh_pipelines, const GpuBuffers &buffers, const PreludeSource &source) {
+    if (source.Has(PreludeSlot::PosePrepass)) RecordPosePrepass(compute, pipelines, mesh_pipelines, buffers, source);
+    RecordPosedNormals(compute, mesh_pipelines, buffers, source);
     if (source.Has(PreludeSlot::PosedMeshletBounds)) RecordPosedMeshletBounds(compute, pipelines, buffers, source);
     if (source.Has(PreludeSlot::BoundsCombine)) RecordInstanceBounds(compute, pipelines, buffers, source);
 }
@@ -526,8 +524,7 @@ void RecordMeshletCompaction(mtl::ComputeEncoder encoder, const Pipelines &pipel
 MeshletDrawPushConstants MakeMeshletDrawPc(
     const GpuBuffers &buffers, const MeshletCullOutput &output,
     uint32_t route, uint32_t required_instance_flags,
-    bool visibility_transmission, uint32_t edge_sharpness_slot,
-    uint32_t edit_edge_corner = 0u
+    bool visibility_transmission, uint32_t edit_edge_corner = 0u
 ) {
     return {
         .PrimitiveSlot = buffers.Render->Primitives.Buffer.Slot,
@@ -541,14 +538,12 @@ MeshletDrawPushConstants MakeMeshletDrawPc(
         .RequiredInstanceFlags = required_instance_flags,
         .EditEdgeCorner = edit_edge_corner,
         .VisibilityTransmission = visibility_transmission,
-        .EdgeSharpnessSlot = edge_sharpness_slot,
     };
 }
 
 void DrawMeshletList(
     mtl::RenderEncoder encoder, const GpuBuffers &buffers, uint32_t route, uint32_t required_instance_flags,
     bool visibility_transmission = false, bool fragment_pc = false,
-    uint32_t edge_sharpness_slot = InvalidSlot,
     uint32_t mesh_threads = 160u, uint32_t edit_edge_corner = 0u, const MeshletCullOutput *cull = nullptr
 ) {
     const auto &output = cull ? *cull : buffers.SceneCull;
@@ -560,7 +555,7 @@ void DrawMeshletList(
     }
     auto pc = MakeMeshletDrawPc(
         buffers, output, route, required_instance_flags,
-        visibility_transmission, edge_sharpness_slot, edit_edge_corner
+        visibility_transmission, edit_edge_corner
     );
     for (uint32_t chunk = 0; chunk < output.ChunkCount; ++chunk) {
         pc.VisibleOffset = chunk * GpuBuffers::MeshletDispatchChunkSize;
@@ -821,13 +816,13 @@ void RefreshMeshDisplay(state::Registry &r, const DisplayContext &c, state::Enti
         // Authored skin and morph normals describe the undisplaced pose.
         const bool displaced = display.Flags & uint32_t(MeshletInstanceFlag::Displaced);
         record.MorphShadingAuthored = !displaced && mb.MorphShadingAuthored;
-        record.SkinShadingAuthored = !displaced && (mb.HasAuthoredNormals || mb.CustomNormals.Count);
+        record.SkinShadingAuthored = !displaced && (mb.HasAuthoredNormals || c.Meshes.HasCustomNormals(mb.StoreId));
         record.Display = display;
         record.CageFaces = parents;
         record.CageTable = table;
     }
     const auto &tallies = c.Buffers.FlagTallies;
-    const bool sharp = (display.Flags & uint32_t(MeshletInstanceFlag::EditOverlay)) != 0u && c.Meshes.GetEdgeSharpnessSummary(mb.StoreId).Any;
+    const bool sharp = (display.Flags & uint32_t(MeshletInstanceFlag::EditOverlay)) != 0u && c.Meshes.HasSharpEdges(mb.StoreId);
     if (changed || sharp != (mb.StoreId < tallies.size() && tallies[mb.StoreId].SharpEdges)) RetallyMesh(r, mesh_entity);
 }
 
@@ -839,11 +834,11 @@ void ResizeRange(auto &arena, Range &range, uint32_t count) {
 
 // Include only the material slots and placement values read by displacement.
 // Equal inputs on repeated placements share one pose and one acceleration structure.
-void DisplacementKey(const state::Registry &r, const MeshStore &meshes, const MeshStore::Record &record, const GpuBuffers &buffers, uint32_t slot, uint32_t override_offset, std::vector<uint32_t> &key) {
+void DisplacementKey(const state::Registry &r, const MeshStore &meshes, uint32_t mesh, const GpuBuffers &buffers, uint32_t slot, uint32_t override_offset, std::vector<uint32_t> &key) {
     const auto &patterns = r.Resources.get<const MaterialPatterns>();
     const auto programs = DisplacementRecords(patterns);
     const auto materials = GetMaterials(r);
-    ForEachTriangleMaterial(meshes, buffers, record, override_offset, [&](uint32_t i) {
+    ForEachTriangleMaterial(meshes, buffers, meshes.Get(mesh), override_offset, [&](uint32_t i) {
         const auto *pattern = i < programs.size() && programs[i].Program.Index != InvalidOffset && materials[i].DisplacementScale != 0.f ? &programs[i] : nullptr;
         key.push_back(pattern ? i : InvalidOffset);
         if (!pattern) {
@@ -855,12 +850,14 @@ void DisplacementKey(const state::Registry &r, const MeshStore &meshes, const Me
             const auto &world = buffers.Instances.TransformBuffer.GetSpan<Affine>()[slot];
             key.append_range(std::bit_cast<std::array<uint32_t, sizeof(Affine) / sizeof(uint32_t)>>(world));
         }
-        if (pattern->Program.Attributes.Slot == InvalidSlot) return;
-        const auto words = patterns.Records->GetSpan<uint32_t>();
-        const auto binding = reinterpret_cast<const PatternBinding *>(words.data() + pattern->BindingOffset)[slot];
-        const auto *table = words.data() + pattern->Program.Attributes.Offset;
-        const auto *row = reinterpret_cast<const OpAttributeRef *>(table + 1) + binding.Row * table[0];
-        for (const auto &a : std::span{row, table[0]}) {
+        const auto columns = PatternColumns(patterns, *pattern);
+        if (columns.empty()) return;
+        auto binding = PatternBinding{InvalidOffset, 0u};
+        if (pattern->BindingOffset != InvalidOffset) binding = reinterpret_cast<const PatternBinding *>(patterns.Records->GetSpan<uint32_t>().data() + pattern->BindingOffset)[slot];
+        const auto width = uint32_t(patterns.Columns.size());
+        const auto row = patterns.Rows->GetSpan<OpAttributeRef>({(binding.Row != InvalidOffset ? binding.Row : mesh) * width, width});
+        for (const auto column : columns) {
+            const auto &a = row[column];
             key.push_back(uint32_t(a.Element));
             if (a.Element != OpElement::Placement && a.Element != OpElement::Constant) continue;
             const auto at = a.Values.Offset + (a.Element == OpElement::Placement ? binding.Point : 0u);
@@ -936,7 +933,7 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
             uint32_t group;
             if (displaced && displaced->PerInstance) {
                 key.assign({arm, weights});
-                DisplacementKey(r, meshes, *record, buffers, slots.Offset + i, instance.MaterialOffset, key);
+                DisplacementKey(r, meshes, instance.Mesh, buffers, slots.Offset + i, instance.MaterialOffset, key);
                 group = displaced_poses.try_emplace(key, next).first->second;
             } else group = poses.try_emplace((uint64_t(arm) << 32) | weights, next).first->second;
             if (group == next) {
@@ -1230,11 +1227,11 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 positions->SetUsedSize(buffers.PosedPositions.Buffer.UsedSize);
                 view_at(offset).PosedPositionSlot = positions->Slot;
                 encode::BindScene(compute, slots, buffers, viewport, offset);
-                RecordPosePrepass(compute, pipelines, GetMeshPipelines(r), buffers, meshes, prelude, positions->Slot);
+                RecordPosePrepass(compute, pipelines, GetMeshPipelines(r), buffers, prelude, positions->Slot);
             }
         }
         encode::BindScene(compute, slots, buffers, viewport, ubo_offset);
-        RecordPrelude(compute, pipelines, GetMeshPipelines(r), buffers, meshes, prelude);
+        RecordPrelude(compute, pipelines, GetMeshPipelines(r), buffers, prelude);
         for (const auto [_, other] : r.view<Viewport>().each()) other.OcclusionStale = true;
     }
     if (is_edit_mode && std::exchange(scene_state.EditPositionsPending, false))
@@ -2104,13 +2101,13 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
 
         const auto draw_meshlet_overlay = [&](
                                               const mtl::RenderPipeline &pipeline, MeshletRoute route, MeshletInstanceFlag flag,
-                                              uint32_t threads, uint32_t corner = 0u, uint32_t sharpness_slot = InvalidSlot,
+                                              uint32_t threads, uint32_t corner = 0u,
                                               const MeshletCullOutput *cull = nullptr
                                           ) {
             pipeline.Bind(encoder);
             DrawMeshletList(
                 encoder, buffers,
-                uint32_t(route), uint32_t(flag), false, false, sharpness_slot, threads, corner, cull
+                uint32_t(route), uint32_t(flag), false, false, threads, corner, cull
             );
         };
 
@@ -2119,7 +2116,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             for (uint32_t corner = 0u; corner < 3u; ++corner) {
                 draw_meshlet_overlay(
                     edit_edges, MeshletRoute::EditOverlay, MeshletInstanceFlag::EditOverlay,
-                    160u, corner, meshes.Slots().EdgeSharpness, &buffers.EditCull
+                    160u, corner, &buffers.EditCull
                 );
             }
         }
@@ -2449,7 +2446,7 @@ void RecordSilhouetteDepthPass(
     encode::SetFragmentPushConstants(encoder, decode_pc);
     const auto draw_route = [&](MeshletRoute route, MTL::CullMode cull) {
         SetCullMode(encoder, cull);
-        DrawMeshletList(encoder, buffers, uint32_t(route), 0u, false, false, InvalidSlot, 160u, 0u, &buffers.SilhouetteCull);
+        DrawMeshletList(encoder, buffers, uint32_t(route), 0u, false, false, 160u, 0u, &buffers.SilhouetteCull);
     };
     for (const auto [route, cull] : VisibilityRoutes) draw_route(route, cull);
     draw_route(MeshletRoute::Blend, MTL::CullModeNone);
@@ -2462,7 +2459,7 @@ void DrawMeshlets(
 ) {
     DrawMeshletList(
         encoder, buffers,
-        route, required_instance_flags, false, false, InvalidSlot,
+        route, required_instance_flags, false, false,
         mesh_threads, edit_edge_corner
     );
 }
@@ -2603,8 +2600,6 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .EditElement = r.get<const EditMode>(state::Document).Value,
         .EditingPositions = r.all_of<PendingTransform>(state::Document),
         .LodErrorPixels = settings.RayTracing.Enabled && is_pbr_mode ? 0.f : settings.LodErrorPixels,
-        .EdgeSharpnessSlot = mesh_slots.EdgeSharpness,
-        .FaceSharpnessSlot = mesh_slots.FaceSharpness,
         .BaseVertexNormalSlot = mesh_slots.BaseVertexNormal,
         .BaseFaceNormalSlot = mesh_slots.BaseFaceNormal,
         .FaceTriangleStartSlot = mesh_slots.FaceTriangleStart,
@@ -2622,6 +2617,9 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .InstanceMaterialSlot = buffers.InstanceMaterials.Buffer.Slot,
         .PrimitiveMaterialSlot = mesh_slots.PrimitiveMaterial,
         .MeshRecordSlot = render.MeshRecords.Buffer.Slot,
+        .AttributeRowSlot = patterns.Rows->Slot,
+        .AttributeColumns = uint32_t(patterns.Columns.size()),
+        .TextureUv = patterns.TextureUv,
         .InstanceRecordSlot = buffers.Instances.RecordBuffer.Slot,
         .InstanceStateSlot = scene_buffers.States.Slot,
         .BoneXRay = settings.ViewportShading == ViewportShadingMode::Wireframe ? 1u : 0u,
@@ -2928,7 +2926,7 @@ void UpdateAuthoredMorphShading(state::Registry &r, mtl::ComputeChain &chain, st
     }
     if (entries.empty()) return;
 
-    EncodeDeriveNormals(r, chain, entry_ids, entries, MakeNormalDerivePc(buffers, meshes));
+    EncodeDeriveNormals(r, chain, entry_ids, entries, MakeNormalDerivePc(buffers));
     chain.Submit();
 
     for (size_t i = 0; i < entry_ids.size();) {

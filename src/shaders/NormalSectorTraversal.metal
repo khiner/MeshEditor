@@ -5,10 +5,9 @@
 // VisitOthers skips the root, which the caller handles.
 struct NormalSectorTraversal {
     ConnectivityView Conn;
-    device const uchar *FaceSharpness;
-    device const uchar *EdgeSharpness;
-    bool Flat(uint h) const { return FaceSharpness[Conn.FaceAddress(Conn.HalfedgeFace(h))] != 0u; }
-    bool Sharp(uint h) const { return EdgeSharpness[Conn.EdgeAddress(Conn.Edge(h))] != 0u; }
+    SlotOffset SharpFaces, SharpEdges;
+    bool Flat(uint h) const { return LayerBit(Conn.B, SharpFaces, Conn.HalfedgeFace(h)); }
+    bool Sharp(uint h) const { return LayerBit(Conn.B, SharpEdges, Conn.Edge(h)); }
 
     template<typename Visit>
     void VisitOthers(uint root, uint limit, Visit visit) const {

@@ -3,11 +3,6 @@
 #include "gpu/ConnectivityRef.h"
 #include "gpu/ElementWork.h"
 
-struct NeighborhoodRecord {
-    ElementTables Tables DEFAULT();
-    SlotOffset FacePrimitives DEFAULT();
-};
-
 // Gather connectivity with one thread per listed element.
 // The host scans per-element counts into offsets between count and fill passes.
 // A face corner item is (halfedge, vertex, edge, opposite halfedge, opposite face, face sides, other side, its face, its vertex).
@@ -24,8 +19,7 @@ struct NeighborhoodPushConstants {
     uint32_t Counts DEFAULT(); // Per listed element: its item count, or its first item once the host has scanned them
     uint32_t Items DEFAULT();
     uint32_t Positions DEFAULT(); // Per listed vertex or face: its position or normal
-    SlotOffset FacePrimitives DEFAULT(); // The record's face primitive indices by handle
-    // For multiple records, index NeighborhoodRecord per element to override Connectivity tables and FacePrimitives.
+    // For multiple records, index ElementTables per element to override those of Connectivity.
     // Use InvalidOffset with a single record.
     uint32_t Records DEFAULT(InvalidOffset), RecordTable DEFAULT();
 };

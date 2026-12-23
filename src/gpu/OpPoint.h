@@ -6,7 +6,7 @@
 GPU_CONSTANT uint32_t OpNeedsPosition = 1u << 0;
 GPU_CONSTANT uint32_t OpNeedsNormal = 1u << 1;
 GPU_CONSTANT uint32_t OpNeedsTangent = 1u << 2;
-GPU_CONSTANT uint32_t OpNeedsTexcoords = 1u << 3;
+GPU_CONSTANT uint32_t OpNeedsDerivatives = 1u << 3;
 GPU_CONSTANT uint32_t OpNeedsColor = 1u << 4;
 GPU_CONSTANT uint32_t OpNeedsIndex = 1u << 5;
 GPU_CONSTANT uint32_t OpNeedsImages = 1u << 6;
@@ -33,6 +33,8 @@ struct OpAttributeRef {
     NamedAttributeRef Values DEFAULT();
     OpElement Element DEFAULT();
 };
+// Columns of a mesh's row of attribute references: colors, opacities, tangents, then texture coordinates by index and names programs read.
+GPU_CONSTANT uint32_t ColorColumn = 0u, OpacityColumn = 1u, TangentColumn = 2u, FirstUvColumn = 3u;
 struct OpProgramRef {
     uint32_t Index DEFAULT(InvalidOffset), Needs DEFAULT();
     SlotOffset Values DEFAULT(), Attributes DEFAULT(), Images DEFAULT();
@@ -52,21 +54,23 @@ struct OpImageTexture; // Defined by the source that samples images
 struct OpPoint {
     float3 Position, Normal;
     float4 Tangent; // xyz and handedness
-    float2 Texcoords[4]; // With V up
+    float2 Texcoord; // The texel center's coordinates with V up in a grid or inside a baked triangle
+    NamedAttributeRef Baked; // The attribute whose value Texcoord replaces, or no slot
     float4 Color;
     int Index; // Element ordinal for geometry programs or placement point handle at a surface hit
     float Frame, Time;
     uint Elements[3];
-    float Weights[3];
+    float Weights[3], WeightsDx[3], WeightsDy[3]; // Surface points hold weight derivatives per pixel or ray footprint
     uint Vertex, Face; // A corner's vertex and face, and InvalidOffset for a wire corner's face
     device const uchar *device const *Buffers;
-    device const OpAttributeRef *Attributes; // The program's named attributes in its order, and no values slot for an absent one
+    // The program's named attributes in its order, or for a surface program the mesh's row, which Columns indexes in program order.
+    // An absent attribute has no values slot.
+    device const OpAttributeRef *Attributes;
+    device const uint *Columns;
     uint Vertices[3];
     device const OpImageTexture *Images;
     device const Affine *World; // Instance transform for surface programs
     thread const OpPoint *Neighbors;
-    // A surface point's texture coordinates in each set with V down, then their derivatives along x in each set, then along y.
-    thread const float2 *SurfaceTexcoords;
     device uint *SurfaceOutput;
     float3 ViewDirection;
 };

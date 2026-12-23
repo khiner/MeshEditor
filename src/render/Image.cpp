@@ -5,6 +5,7 @@
 #include "mesh/MeshStore.h"
 #include "project/Assets.h"
 #include "render/GpuBuffers.h"
+#include "render/MaterialComponents.h"
 
 #include "state/Registry.h"
 
@@ -175,5 +176,5 @@ std::optional<NormalMapRef> MeshMaterialNormalMap(const state::Registry &r, stat
     const auto &pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[material];
     const auto image = ImageAt(r, pbr.NormalTexture.Slot);
     if (image == state::Null) return {};
-    return NormalMapRef{.ImageEntity = image, .TexCoord = pbr.NormalTexture.TexCoord, .Scale = pbr.NormalScale};
+    return NormalMapRef{.ImageEntity = image, .Uv = TextureUvNames(r)[pbr.NormalTexture.TexCoord], .Scale = pbr.NormalScale};
 }

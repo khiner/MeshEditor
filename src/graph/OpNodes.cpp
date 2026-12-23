@@ -70,7 +70,8 @@ ops::Domains AddNativeReads(const mx::Library &lib, uint32_t declaration, OpDefi
 std::optional<OpDefinition> Define(std::string_view node) {
     const auto &lib = mx::Libraries();
     const auto declarations = mx::NodeDeclarations(lib, node);
-    if (declarations.empty()) return {};
+    // Graphs read texture coordinates by name through geompropvalue.
+    if (declarations.empty() || node == "texcoord") return {};
     // Treat an input as uniform only when all declarations require a scalar, image or secondary filter parameter.
     // A filter's non-uniform string inputs and its string outputs are text sockets, and an unlinked input reads its own text.
     // Selection defaults to the node's selection outside MaterialX.
@@ -235,6 +236,14 @@ const OpDefinition *DefinitionOf(std::string_view node) {
     return found->second ? &*found->second : nullptr;
 }
 
+std::expected<Op, const char *> MakeOp(std::string_view node) {
+    if (node == "texcoord") return Op{.Node = "geompropvalue", .Output = mx::Type::Vector2, .Texts = {{"geomprop", UvSetName(0)}}};
+    const auto *definition = DefinitionOf(node);
+    if (!definition || definition->Sockets.size() == definition->Inputs) return std::unexpected{"Name a MaterialX node with a value output"};
+    const auto &lib = mx::Libraries();
+    return Op{.Node = std::string{node}, .Output = definition->StoresOutput ? std::optional{lib.Declarations[mx::NodeDeclarations(lib, node).front()].Outputs.front().Type} : std::nullopt};
+}
+
 bool OpVaries(const state::Registry &r, state::Entity node) {
     std::vector<state::Entity> visited;
     // Revisiting a node implies a uniform result because varying inputs end traversal.
@@ -284,7 +293,9 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
         if (reads_fault) continue;
         for (const auto &[name, text] : op.Texts)
             if (const auto type = TextType(*definition, name); type && name != "sourceColorSpace" && !std::ranges::contains(given, std::string_view{name}, &mx::TypedInput::Name)) given.push_back({name, *type});
-        const auto resolution = ops::Resolve(lib, op.Node, given, op.Output);
+        // A value sets the type of an op whose input and output types vary together, and Output sets it while no input has a value.
+        const bool typed = !definition->StoresOutput && std::ranges::any_of(given, [](const auto &input) { return mx::Words(input.Type) != 0u; });
+        const auto resolution = ops::Resolve(lib, op.Node, given, typed ? std::nullopt : op.Output);
         if (!resolution || !HasResults(lib.Declarations[resolution->Declaration], definition->Filter)) continue;
         const auto &declaration = lib.Declarations[resolution->Declaration];
         auto &resolved = layout.Nodes[n];
@@ -443,8 +454,12 @@ bool ReadsAsImage(const state::Registry &r, const CookPlan &plan, const OpLayout
     const auto &definition = *DefinitionOf(OpOf(r, plan, node).Node);
     return definition.Filter && NodeSockets(plan, node)[definition.Inputs].Varies && !std::ranges::contains(unheld, node);
 }
-uint32_t FirstTexcoord(const state::Registry &r, const CookPlan &plan, const std::vector<bool> &read) {
-    const auto texcoord = std::ranges::find_if(plan.Order, [&](uint32_t n) { return read[n] && IsOp(plan, n) && OpOf(r, plan, n).Node == "texcoord"; });
+uint32_t FirstTexcoord(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, const std::vector<bool> &read) {
+    const auto texcoord = std::ranges::find_if(plan.Order, [&](uint32_t n) {
+        if (!read[n] || !IsOp(plan, n)) return false;
+        const auto &resolved = layout.Nodes[n];
+        return OpOf(r, plan, n).Node == "geompropvalue" && resolved.Declaration && resolved.Outputs[0] == mx::Type::Vector2;
+    });
     return texcoord == plan.Order.end() ? NoNode : *texcoord;
 }
 // Trace required outputs through non-image inputs and include only the first UV node for a sampled filter.
@@ -457,7 +472,7 @@ void MarkRead(const state::Registry &r, const CookPlan &plan, const OpLayout &la
         if (ReadsAsImage(r, plan, layout, n, unheld)) {
             std::vector<bool> input(plan.Nodes.size());
             MarkRead(r, plan, layout, std::array{plan.Inputs[plan.InputFirst[n]].FromNode}, input, unheld);
-            if (const auto texcoord = FirstTexcoord(r, plan, input); texcoord != NoNode) stack.push_back(texcoord);
+            if (const auto texcoord = FirstTexcoord(r, plan, layout, input); texcoord != NoNode) stack.push_back(texcoord);
             continue;
         }
         const auto sockets = NodeSockets(plan, n);
@@ -466,44 +481,6 @@ void MarkRead(const state::Registry &r, const CookPlan &plan, const OpLayout &la
             if (IsInlineOp(r, plan, from) && sockets[s].Types != TypeBit(DataType::Image)) stack.push_back(from);
         }
     }
-}
-
-static std::optional<uint32_t> CoordinateSet(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, auto &&nodes) {
-    const auto &lib = mx::Libraries();
-    std::optional<uint32_t> set;
-    bool defaults = false;
-    for (const auto n : nodes) {
-        if (!IsOp(plan, n)) continue;
-        const auto &op = OpOf(r, plan, n);
-        const auto &definition = *DefinitionOf(op.Node);
-        const auto unset = [&](std::string_view name) {
-            const auto &link = plan.Inputs[plan.InputFirst[n] + *InputSocket(definition, name)];
-            return link.FromNode == NoNode && !link.Constant && !op.Literals.contains(name);
-        };
-        if (op.Node == "texcoord") {
-            const auto &link = plan.Inputs[plan.InputFirst[n] + *InputSocket(definition, "index")];
-            // Linked indices resolve at cook time.
-            if (link.FromNode != NoNode) return {};
-            const auto index = link.Constant ? link.Constant->Words[0] : unset("index") ? 0u :
-                                                                                          LiteralWords(Authored(r, plan.Nodes[n]), plan.Nodes[n].Entity, "index", mx::Type::Integer)[0];
-            if (set && *set != index) return {};
-            set = index;
-        } else if (const auto declaration = layout.Nodes[n].Declaration) {
-            for (const auto &port : lib.Declarations[*declaration].Inputs) defaults |= port.DefaultGeomProp && lib.Declarations[lib.GeomProps[*port.DefaultGeomProp].Declaration].Node == "texcoord" && unset(port.Name);
-        }
-    }
-    if (defaults && set.value_or(0u)) return {};
-    return set.value_or(0u);
-}
-
-std::optional<uint32_t> GridSet(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, const OpGraph &graph) {
-    return CoordinateSet(r, plan, layout, graph.Nodes);
-}
-
-bool ReadsOneCoordinateSet(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, uint32_t node, std::span<const uint32_t> unheld) {
-    std::vector<bool> input(plan.Nodes.size());
-    MarkRead(r, plan, layout, std::array{plan.Inputs[plan.InputFirst[node]].FromNode}, input, unheld);
-    return CoordinateSet(r, plan, layout, plan.Order | std::views::filter([&](uint32_t n) { return input[n]; })).has_value();
 }
 
 OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, std::span<const std::pair<uint32_t, uint16_t>> outputs, std::span<const uint32_t> unheld) {
@@ -528,7 +505,7 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
             graph.Images.push_back({.From = n, .Socket = definition->Inputs});
             std::vector<bool> input(plan.Nodes.size());
             MarkRead(r, plan, layout, std::array{plan.Inputs[plan.InputFirst[n]].FromNode}, input, unheld);
-            if (const auto texcoord = FirstTexcoord(r, plan, input); texcoord != NoNode) node.Inputs.push_back({"texcoord", ops::Link{index[texcoord], 0u}});
+            if (const auto texcoord = FirstTexcoord(r, plan, layout, input); texcoord != NoNode) node.Inputs.push_back({"texcoord", ops::Link{index[texcoord], 0u}});
         } else if (filter) {
             node.Op = std::string{"dot"};
         }
@@ -954,15 +931,15 @@ void Apply(state::Registry &r, const SetOpOutputType &a) {
 }
 void Apply(state::Registry &r, const ChangeOp &a) {
     const auto *op = r.try_get<const Op>(a.Node);
-    const auto *definition = DefinitionOf(a.Op);
     if (!op) return Fail(r, "The node is not an op");
-    if (!definition || definition->Sockets.size() == definition->Inputs) return Fail(r, "Name a MaterialX node with a value output");
+    auto made = MakeOp(a.Op);
+    if (!made) return Fail(r, made.error());
+    const auto *definition = DefinitionOf(made->Node);
     const auto *prior = DefinitionOf(op->Node);
     const auto graph = GraphOf(r, a.Node);
     for (const auto e : NodesOf(r, graph)) DetachChoices(r, e, [&](state::Entity source) { return source == a.Node; });
-    const auto &lib = mx::Libraries();
-    Op changed{.Node = a.Op};
-    if (definition->StoresOutput) changed.Output = op->Output && std::ranges::contains(definition->OutputTypes, *op->Output) ? *op->Output : lib.Declarations[mx::NodeDeclarations(lib, a.Op).front()].Outputs.front().Type;
+    auto &changed = *made;
+    if (a.Op != "texcoord" && definition->StoresOutput && op->Output && std::ranges::contains(definition->OutputTypes, *op->Output)) changed.Output = op->Output;
     for (const auto &[name, type] : op->Literals) {
         const auto socket = InputSocket(*definition, name);
         if (socket && definition->Sockets[*socket].Types & TypeBit(*DataTypeOf(type))) changed.Literals.emplace(name, type);

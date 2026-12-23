@@ -11,10 +11,8 @@ struct DrawData {
     uint32_t TriangleSlot DEFAULT(InvalidSlot);
     uint32_t CornerClassMode DEFAULT(InvalidOffset);
     // Omit layer slots absent from the draw topology.
-    SlotOffset CustomNormals DEFAULT();
-    SlotOffset CornerTangent DEFAULT();
-    SlotOffset CornerColor DEFAULT();
-    GpuArray<SlotOffset, 4> CornerUvs DEFAULT();
+    SlotOffset CustomNormals DEFAULT(), SharpFaces DEFAULT(), SharpEdges DEFAULT();
+    uint32_t AttributeRow DEFAULT(); // The mesh's row of named attribute references
     ConnectivityRef Connectivity DEFAULT();
     uint32_t FaceCount DEFAULT();
     EditSelectionStorage Selection DEFAULT();

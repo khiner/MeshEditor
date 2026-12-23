@@ -47,9 +47,8 @@ struct DeriveContext {
 
     // The two subdominant subdivision modes span the tangent plane. Walk a sector in face order,
     // using Fourier weights on closed fans and a boundary tangent and inward derivative on open ones.
-    float3 LimitNormal(LimitSamples samples, thread const ConnectivityView &conn, uint root, uint bound, float3 fallback) const {
-        const NormalSectorTraversal sectors{conn,
-            BindlessBuffer(uchar,B,Pc.FaceSharpnessSlot), BindlessBuffer(uchar,B,Pc.EdgeSharpnessSlot)};
+    float3 LimitNormal(NormalDeriveEntry entry, thread const ConnectivityView &conn, uint root, uint bound, float3 fallback) const {
+        const NormalSectorTraversal sectors{conn, entry.SharpFaces, entry.SharpEdges};
         const auto across = [&](uint h) {
             if (sectors.Sharp(h)) return InvalidOffset;
             const uint other = conn.Opposite(h);
@@ -75,8 +74,8 @@ struct DeriveContext {
         const float frequency = (closed ? 2.f : 1.f)/float(n);
         const float c = cospi(frequency);
         const float lambda = (5.f+c+sqrt((1.f+c)*(9.f+c)))/16.f;
-        const float3 center = Control(samples,conn.VertexOf(root));
-        const auto offset = [&](uint corner) { return Control(samples,conn.VertexOf(corner))-center; };
+        const float3 center = Control(entry.Limit,conn.VertexOf(root));
+        const auto offset = [&](uint corner) { return Control(entry.Limit,conn.VertexOf(corner))-center; };
         float3 u=0.f, v=0.f;
         h=start;
         for (uint i=0; i<n; ++i) {
@@ -105,12 +104,11 @@ struct DeriveContext {
 
     float3 GatherSectorNormal(NormalDeriveEntry entry, thread const ConnectivityView &conn, uint root, float3 position) const {
         const uint limit = conn.Incoming(conn.VertexOf(root)).y;
-        const NormalSectorTraversal sectors{conn,
-            BindlessBuffer(uchar, B, Pc.FaceSharpnessSlot), BindlessBuffer(uchar, B, Pc.EdgeSharpnessSlot)};
+        const NormalSectorTraversal sectors{conn, entry.SharpFaces, entry.SharpEdges};
         float3 n = FanContribution(entry, conn, root, position, conn.HalfedgeFace(root));
         sectors.VisitOthers(root,limit,[&](uint h) { n += FanContribution(entry,conn,h,position,conn.HalfedgeFace(h)); });
         n = NormalizeOrZero(n);
-        return entry.Limit.Positions.Slot == InvalidSlot ? n : LimitNormal(entry.Limit,conn,root,limit,n);
+        return entry.Limit.Positions.Slot == InvalidSlot ? n : LimitNormal(entry,conn,root,limit,n);
     }
 
     float3 FaceNormal(NormalDeriveEntry entry, thread const ConnectivityView &conn, uint f) const {
@@ -188,7 +186,7 @@ kernel void VertexNormalDeriveKernel(
             normal = NormalizeOrZero(normal);
             if (entry.Limit.Positions.Slot != InvalidSlot && fan.y) {
                 const uint2 first = conn.FanItem(fan.x);
-                if (first.y != InvalidOffset) normal = ctx.LimitNormal(entry.Limit,conn,first.x,fan.y,normal);
+                if (first.y != InvalidOffset) normal = ctx.LimitNormal(entry,conn,first.x,fan.y,normal);
             }
             ctx.Normal(entry, pc.VertexNormalSlot, pc.VertexPlacesSlot, element.y) = packed_float3(normal);
         }

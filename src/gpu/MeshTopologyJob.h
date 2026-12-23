@@ -66,9 +66,6 @@ struct MeshTopologyJob {
     // Boolean second-source elements follow first-source elements in each compact domain.
     GpuArray<uint32_t, 4> Src2Counts DEFAULT();
     GpuArray<ElementWork, 4> Src2Elements DEFAULT();
-    // SourceLayers stores corner flags in the low 16 bits and vertex flags in the high 16 bits.
-    // CornerAttributes and VertexAttributes describe outputs.
-    uint32_t SourceLayers DEFAULT();
     ElementLayers SrcLayers DEFAULT(), DstLayers DEFAULT();
     SlotOffset Boolean DEFAULT(); // BooleanJob in scratch storage
     SlotOffset Simplify DEFAULT(); // Decimate collapses edges elected by SimplifyJob.
@@ -77,9 +74,7 @@ struct MeshTopologyJob {
     uint32_t SelectionOffset DEFAULT();
     ElementWork PrimitiveWork DEFAULT();
     uint32_t SkinGroups DEFAULT();
-    uint32_t HasVertexPrimitives DEFAULT(); // Bit 0: source, bit 1: destination
-    uint32_t CornerAttributes DEFAULT();
-    uint32_t VertexAttributes DEFAULT();
+    uint32_t CornerAttributes DEFAULT(); // MeshAttributeBit_Normal for custom normals and MeshAttributeBit_Tangent for tangents
     // A face list: a count, then each face's length and vertex indices.
     uint32_t ListOffset DEFAULT(InvalidOffset);
     uint32_t MorphTargetCount DEFAULT();
@@ -153,13 +148,13 @@ struct MeshTopologyJob {
     uint32_t TangentOffset DEFAULT(); // Bezier: per source halfedge its tangent's four floats, then per source halfedge whether it is fixed
     // Store transferred attributes as TopologyAttribute records in domain order.
     // AttributeEnds gives exclusive ends by domain.
+    // Before emission, a UV-delimited dissolve lists only the source's texture coordinates.
     SlotOffset Attributes DEFAULT();
     GpuArray<uint32_t, 4> AttributeEnds DEFAULT();
     // Subdivision uses indices of transferred crease and boundary hole attributes or InvalidOffset.
     uint32_t CreaseEdgeAttribute DEFAULT(InvalidOffset);
     uint32_t CreaseVertexAttribute DEFAULT(InvalidOffset);
-    GpuArray<NamedAttributeRef, 6> CornerIndices DEFAULT();
-    GpuArray<SurfaceInterpolation, 6> Interpolation DEFAULT();
+    uint32_t TangentAttribute DEFAULT(InvalidOffset); // Index of the transferred tangents
     uint32_t HoleAttribute DEFAULT(InvalidOffset);
     // For non-manifold subdivision, sharpen descendants below the base vertex count according to base topology.
     // Use zero for other jobs.

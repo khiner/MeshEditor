@@ -703,7 +703,7 @@ struct Writer {
     std::optional<vec4> DisplayColorOf(state::Entity material) const {
         if (R.all_of<graph::MaterialGraph>(material) || NameStem(R.get<const Material>(material).Name) != "displayColor" || animation::ActiveClip(R, material)) return {};
         const auto &record = GetMaterials(R)[R.get<const Material>(material).Index];
-        const auto generated = DisplayColorRecord(GetMaterials(R)[0], record.BaseColorFactor, record.AlphaMode, record.DoubleSided);
+        const auto generated = DisplayColorRecord(GetMaterials(R)[0], record.BaseColorFactor, record.AlphaMode, record.DoubleSided, record.MeshColor, record.MeshOpacity);
         if (std::memcmp(&generated, &record, sizeof record) != 0) return {};
         return record.BaseColorFactor;
     }
@@ -1021,7 +1021,7 @@ struct Writer {
             const auto &port = *std::ranges::find(ports, name, &mx::Port::Name);
             write(surface, name, type, value, graph::MatchesDefault(port, value(m)));
         };
-        const auto *uv_sets = R.try_get<const MaterialUvSets>(material_entity);
+        const auto uvs = TextureUvNames(R);
         const auto primvar = [&](const std::string &reader_path, std::string_view type, const std::string &property, std::optional<Value> fallback = {}) {
             const auto prim = Shader(reader_path, std::format("UsdPrimvarReader_{}", type));
             Put(prim, "inputs:varname", "string", property);
@@ -1029,10 +1029,11 @@ struct Writer {
             Attr(prim, "outputs:result", type);
             return reader_path + ".outputs:result";
         };
-        std::map<uint32_t, std::string> readers;
-        const auto reader = [&](uint32_t set) {
-            auto [it, first] = readers.try_emplace(set);
-            if (first) it->second = primvar(std::format("{}PrimvarReader{}", prefix, set), "float2", uv_sets && set < uv_sets->Names.size() && !uv_sets->Names[set].empty() ? uv_sets->Names[set] : UvSetName(set));
+        std::map<std::string, std::string, std::less<>> readers;
+        const auto reader = [&](const std::string &uv) {
+            const auto index = readers.size();
+            auto [it, first] = readers.try_emplace(uv);
+            if (first) it->second = primvar(std::format("{}PrimvarReader{}", prefix, index), "float2", uv);
             return it->second;
         };
         uint32_t textures = 0;
@@ -1047,10 +1048,10 @@ struct Writer {
                 std::memcpy(&out, reinterpret_cast<const std::byte *>(&record) + offset, sizeof out);
                 return out;
             };
-            if (identity(t) && std::ranges::all_of(keyed_models, [&](const auto &k) { return identity(at(k.second)); })) return reader(t.TexCoord);
+            if (identity(t) && std::ranges::all_of(keyed_models, [&](const auto &k) { return identity(at(k.second)); })) return reader(uvs[t.TexCoord]);
             const auto transform_path = std::format("{}Transform{}", prefix, transforms++);
             const auto prim = Shader(transform_path, "UsdTransform2d");
-            SetConnections(Attr(prim, "inputs:in", "float2"), std::array{reader(t.TexCoord)});
+            SetConnections(Attr(prim, "inputs:in", "float2"), std::array{reader(uvs[t.TexCoord])});
             Attr(prim, "outputs:result", "float2");
             write(prim, "rotation", "float", [&](const auto &record) { return float(at(record).UvRotation * 180 / std::numbers::pi); });
             write(prim, "scale", "float2", [&](const auto &record) { const auto s = at(record).UvScale; return Float2{s.x, s.y}; });
@@ -1096,7 +1097,7 @@ struct Writer {
             };
             if (const auto read = bake.Textures.find({material_entity, input}); read != bake.Textures.end()) {
                 const auto &tile = read->second;
-                const auto source = texture(tile.File, reader(tile.Set), UnpackSampling(tile.Sampling), scaled(tile.Scale), scaled(tile.Bias));
+                const auto source = texture(tile.File, reader(tile.Uv), UnpackSampling(tile.Sampling), scaled(tile.Scale), scaled(tile.Bias));
                 Put(*PrimAt(S, source), "inputs:fallback", "float4", tile.Fallback);
                 connect(name, type, source, tile.Channel);
                 return true;
@@ -1118,7 +1119,7 @@ struct Writer {
                 const auto s = factor(record);
                 return scalar ? Float4{c.w * s, 1, 1, 1} : Float4{c.x * s, c.y * s, c.z * s, 1};
             };
-            connect(name, type, texture(held.File, reader(held.UvSet), {}, scale, scaled({})), scalar ? "r" : "rgb");
+            connect(name, type, texture(held.File, reader(held.Uv), {}, scale, scaled({})), scalar ? "r" : "rgb");
             return true;
         };
         const auto mapped = [&](std::string_view name, const char *type, const TextureInfo &image, std::string_view channel, auto scale, auto bias) {
@@ -1271,11 +1272,9 @@ struct Writer {
         if (const auto color = DisplayColorOf(material)) {
             DisplayColored.insert(material);
             if (AttributeOf(prim, "primvars:displayColor") || AttributeOf(prim, "primvars:displayOpacity")) {
-                // Use display color for the mesh color set and a surface-free Material when a failed binding left display color as a named attribute.
-                const auto *evaluated = R.try_get<const EvaluatedMesh>(mesh);
-                const auto &meshes = R.Resources.get<const MeshStore>();
-                if (evaluated && meshes.Get(evaluated->StoreId).PointData.Count) return;
-                if (evaluated && !meshes.Get(evaluated->StoreId).CornerColors.Count && !meshes.Get(evaluated->StoreId).VertexColors.Count) {
+                // Bind a surface-free Material when the display material of a failed binding ignores the primvars.
+                const auto &record = GetMaterials(R)[R.get<const Material>(material).Index];
+                if ((!record.MeshColor && AttributeOf(prim, "primvars:displayColor")) || (!record.MeshOpacity && AttributeOf(prim, "primvars:displayOpacity"))) {
                     if (UnreadMaterial.empty()) {
                         UnreadMaterial = UniquePath("", "UnreadMaterial");
                         DefinePrim(S, UnreadMaterial, "Material");
@@ -2928,7 +2927,7 @@ struct Writer {
                 if (const auto &texture = surface->NormalTexture; texture && R.valid(texture->ImageEntity)) {
                     put("contactSurface:normalTexture", "asset", AssetPath{AssetOf(ImageFile(R, texture->ImageEntity)), ""});
                     PutHeldImage(prim, ImageFile(R, texture->ImageEntity), "contactSurface:normalTexture:");
-                    put("contactSurface:normalTexture:texCoord", "int", int32_t(texture->TexCoord));
+                    put("contactSurface:normalTexture:varname", "string", texture->Uv);
                     put("contactSurface:normalTexture:scale", "float", texture->Scale);
                 }
             }
@@ -3912,9 +3911,9 @@ struct Writer {
             SetMetadata(attribute, "interpolation", ScalarValue(Token{"vertex"}));
             WriteArray(attribute, point_vertices, [&](uint32_t v) { return ToFloat3(normals[c.VertexAddress(v).Value()]); });
         }
-        const auto sharpness = arenas.FaceSharpness.Buffer.GetSpan<uint8_t>();
-        const auto flat = [&](uint32_t f) { return sharpness[c.FaceAddress(f).Value()] != 0; };
-        const bool with_normals = polygons && (record.HasAuthoredNormals || record.CustomNormals.Count || !std::ranges::all_of(faces, flat));
+        const auto sharp_faces = meshes.SharpFaces(store_id), sharp_edges = meshes.SharpEdges(store_id);
+        const auto flat = [&](uint32_t f) { return sharp_faces.GetOr(f); };
+        const bool with_normals = polygons && (record.HasAuthoredNormals || meshes.HasCustomNormals(store_id) || !std::ranges::all_of(faces, flat));
         const auto *authored = R.try_get<const AuthoredCornerNormals>(mesh_entity);
         const bool pending = !prim.Sampling && authored && authored->Corners.size() == halfedges.size() && graph::NodesOf(R, mesh_entity).size() == 1u;
         if (with_normals) {
@@ -3935,18 +3934,17 @@ struct Writer {
         // Custom attributes override normal-derived shading on import with flat faces, sharp incoming edges, corner normals and authored status.
         // Pending authored normals reconstruct the same shading.
         if (polygons && !pending && !prim.Sampling) {
-            const auto edge_sharpness = arenas.EdgeSharpness.Buffer.GetSpan<uint8_t>();
-            const auto sharp_corners = matching(halfedges, [&](uint32_t h) { return edge_sharpness[c.EdgeAddress(*c.Edge(he::HH{h})).Value()]; });
+            const auto sharp_corners = matching(halfedges, [&](uint32_t h) { return sharp_edges.GetOr(*c.Edge(he::HH{h})); });
             if (with_normals || !sharp_corners.empty()) {
                 SetArray(Custom(prim, "flatFaces", "int[]"), std::span<const int32_t>{matching(faces, flat)});
                 if (!sharp_corners.empty()) SetArray(Custom(prim, "sharpEdges", "int[]"), std::span<const int32_t>{sharp_corners});
                 if (!record.HasAuthoredNormals) PutCustom(prim, "authoredNormals", "bool", false);
                 // Preserve custom corner normals pending base-normal derivation.
-                const auto held = authored ? std::span<const CustomNormal>{authored->Offsets} : std::span<const CustomNormal>{};
-                if (!held.empty() || record.CustomNormals.Count) {
-                    const auto offsets = arenas.CustomNormals.View(record.CustomNormals);
+                const auto held = authored ? std::span<const vec2>{authored->Offsets} : std::span<const vec2>{};
+                const auto offsets = meshes.CustomNormals(store_id);
+                if (!held.empty() || !offsets.empty()) {
                     WriteArray(Custom(prim, "normalOffsets", "float2[]"), halfedges, [&](uint32_t h) {
-                        const auto offset = held.empty() ? offsets[h].Offset : held[h].Offset;
+                        const auto offset = held.empty() ? offsets[h] : held[h];
                         return Float2{offset.x, offset.y};
                     });
                 }
@@ -3955,7 +3953,7 @@ struct Writer {
         const auto primvar = [&](std::string_view name, std::string_view type, std::string_view interpolation) {
             return PrimvarAttribute(prim, name, type, interpolation);
         };
-        const auto write_corners = [&](std::string_view channel, std::string_view name, std::string_view type, SurfaceInterpolation mode, auto get) {
+        const auto write_corners = [&](std::string_view name, std::string_view type, SurfaceInterpolation mode, auto get) {
             // Reconstruct the authored domain while it can still represent the edited corners.
             if (cage && mode != SurfaceInterpolation::Automatic && mode != SurfaceInterpolation::FaceVarying && !halfedges.empty()) {
                 const bool uniform = mode == SurfaceInterpolation::Uniform, constant = mode == SurfaceInterpolation::Constant;
@@ -3982,7 +3980,7 @@ struct Writer {
             }
             const auto attr = primvar(name, type, "faceVarying");
             if (!cage) return WriteArray(attr, halfedges, get);
-            const auto i = FindCornerIndices(meshes, store_id, channel);
+            const auto i = FindCornerIndices(meshes, store_id, name);
             const auto indices = i != InvalidOffset ? meshes.AttributeView<int32_t>(i) : NamedAttributeView<int32_t>{};
             // A corner edit can split a previously shared value. Preserve coincident but independent values too.
             using Bits = std::array<std::byte, sizeof(get(0))>;
@@ -3996,42 +3994,6 @@ struct Writer {
             });
             WriteArray(attr, representatives, get);
         };
-        // Store bitangent handedness in the fourth tangent component.
-        if (polygons && record.CornerTangents.Count) {
-            const auto view = arenas.CornerTangents.View(record.CornerTangents);
-            WriteArray(primvar("tangents", "float4[]", "faceVarying"), halfedges, [&](uint32_t h) { return std::bit_cast<Float4>(view[h]); });
-        }
-        // Name V-down primvars to match material reads.
-        auto materials = MaterialsOf(mesh_entity, store_id);
-        if (const auto plan = Geometries.find(mesh_entity); plan != Geometries.end()) materials.append_range(plan->second.Materials);
-        for (uint32_t set = 0; set < MeshStore::MaxUvSets; ++set) {
-            if (!record.CornerUvs[set].Count) continue;
-            const auto view = arenas.CornerUvs[set].View(record.CornerUvs[set]);
-            std::string name = UvSetName(set);
-            if (const auto *assigned = R.try_get<const MaterialUvSets>(mesh_entity); assigned && set < assigned->Names.size() && !assigned->Names[set].empty()) name = assigned->Names[set];
-            else
-                for (const auto material : materials) {
-                    const auto *uv_sets = material != state::Null ? R.try_get<const MaterialUvSets>(material) : nullptr;
-                    if (uv_sets && set < uv_sets->Names.size() && !uv_sets->Names[set].empty()) {
-                        name = uv_sets->Names[set];
-                        break;
-                    }
-                }
-            // Compute 1 - v in double for exact float recovery on import.
-            write_corners(UvChannel(set), name, "texCoord2d[]", record.Interpolation[set], [&](uint32_t h) { return Double2{view[h].x, 1.0 - view[h].y}; });
-        }
-        if (record.CornerColors.Count || record.VertexColors.Count) {
-            const bool corner = record.CornerColors.Count != 0;
-            const auto view = corner ? arenas.CornerColors.View(record.CornerColors) : arenas.VertexColors.View(record.VertexColors);
-            const auto &handles = corner ? halfedges : point_vertices;
-            const auto domain = corner ? "faceVarying" : "vertex";
-            const auto write_color = [&](std::string_view name, std::string_view type, uint32_t i, auto get) {
-                if (corner) write_corners(name, name, type, record.Interpolation[i], get);
-                else WriteArray(primvar(name, type, domain), handles, get);
-            };
-            write_color("displayColor", "color3f[]", 4, [&](uint32_t h) { return Float3{view[h].x, view[h].y, view[h].z}; });
-            write_color("displayOpacity", "float[]", 5, [&](uint32_t h) { return view[h].w; });
-        }
         // Store loose edges as custom point pairs on meshes with faces.
         std::vector<uint32_t> loose_edges;
         if (face_count) {
@@ -4080,8 +4042,8 @@ struct Writer {
             WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
                 const auto values = meshes.AttributeView<T>(attribute);
                 const auto get = [&](uint32_t h) { return AttributeValueOf(values[h]); };
-                const auto type = AttributeArrayType(StorageOf<decltype(get(0))>, name);
-                if (entry.Domain == AttributeDomain::Corner) return write_corners(name, name, type, entry.Interpolation, get);
+                const auto type = IsTexcoord(entry) ? "texCoord2f[]" : AttributeArrayType(StorageOf<decltype(get(0))>, name);
+                if (entry.Domain == AttributeDomain::Corner) return write_corners(name, type, entry.Interpolation, get);
                 if (cage && entry.Interpolation == SurfaceInterpolation::Constant && !handles.empty() && std::ranges::all_of(handles, [&](auto h) { return get(h) == get(handles.front()); }))
                     return WriteArray(primvar(name, type, "constant"), std::span{handles}.first(1), get);
                 const auto attr = primvar(name, type, vertex ? (entry.Interpolation == SurfaceInterpolation::Varying ? "varying" : "vertex") : face ? "uniform" :
@@ -4111,20 +4073,20 @@ struct Writer {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &record = meshes.Get(store_id);
         const Mesh mesh{meshes, store_id};
-        const auto primitives = meshes.Arenas().FacePrimitives.View(record.FacePrimitives);
+        const auto primitives = meshes.FacePrimitives(store_id);
         std::vector<std::vector<int32_t>> faces(count);
         if (const PointView shape{meshes.Arenas().PointData.Get(record.PointData)}) {
-            const auto slots = meshes.Arenas().VertexPrimitives.View(record.VertexPrimitives);
+            const auto slots = meshes.VertexPrimitives(store_id);
             const bool curves = shape->Basis != PointBasis::Points;
             for (uint32_t i = 0; i < (curves ? shape->Curves : shape->Controls); ++i) {
-                const auto p = slots.GetOr(curves ? shape.Strands()[i].First : i, 0u);
+                const uint32_t p = slots.GetOr(curves ? shape.Strands()[i].First : i);
                 if (p && p < faces.size()) faces[p].push_back(int32_t(i));
             }
             return faces;
         }
         int32_t f = 0;
         for (const auto face : mesh.faces()) {
-            const auto p = primitives.GetOr(*face, 0u);
+            const uint32_t p = primitives.GetOr(*face);
             if ((p || PreviewSize) && p < faces.size()) faces[p].push_back(f);
             ++f;
         }
@@ -4231,13 +4193,12 @@ bool Writer::WriteSourceMotion(state::Registry &r, PrimSpec destination, state::
             copy.operator()<int32_t>(name, name, "int[]", [](int32_t x) { return x; });
         };
         copy_indices("faceVertexIndices");
-        for (const auto &uv : link.Texcoords) {
-            if (uv.empty()) continue;
-            const auto name = "primvars:" + uv;
-            const auto a = AttributeOf(*prim, name);
-            if (!a || !AttributeOf(destination, name)) continue;
-            if (TypeName(*a) == "texCoord2f[]") copy.operator()<Float2>(name, name, "texCoord2f[]", [](Float2 v) { return v; });
-            else if (TypeName(*a) == "texCoord2d[]") copy.operator()<Double2>(name, name, "texCoord2d[]", [](Double2 v) { return v; });
+        for (const auto &primvar : PrimvarsOf(std::array{*prim})) {
+            const auto name = "primvars:" + primvar.Name;
+            const auto type = TypeName(primvar.Value);
+            if (!AttributeOf(destination, name)) continue;
+            if (type == "texCoord2f[]") copy.operator()<Float2>(name, name, type, [](Float2 v) { return v; });
+            else if (type == "texCoord2d[]") copy.operator()<Double2>(name, name, type, [](Double2 v) { return v; });
             else continue;
             copy_indices(name + ":indices");
         }
@@ -4529,11 +4490,12 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
         if (InScene(r, e, scene) && !w.Skipped(e)) roots.push_back(e);
     }
     w.FindPhysicsFrames();
-    // Include the mesh color set in every material variant.
+    // Include the materials that every variant binds to meshes with colors.
     for (const auto [e, evaluated] : r.view<const EvaluatedMesh>().each()) {
-        const auto &record = r.Resources.get<const MeshStore>().Get(evaluated.StoreId);
-        const PointView shape{r.Resources.get<const MeshStore>().Arenas().PointData.Get(record.PointData)};
-        if (!record.CornerColors.Count && !record.VertexColors.Count && !(shape && (shape->Color.Offset || shape->Opacity.Offset))) continue;
+        const auto &meshes = r.Resources.get<const MeshStore>();
+        const auto shape = meshes.Points(evaluated.StoreId);
+        const bool named = std::ranges::any_of(std::array{ColorName, OpacityName}, [&](auto name) { return meshes.FindAttribute(evaluated.StoreId, name) != InvalidOffset; });
+        if (!named && !(shape && (shape->Color.Offset || shape->Opacity.Offset))) continue;
         w.ColoredMaterials.insert_range(w.MaterialsOf(e, evaluated.StoreId));
         if (const auto *mappings = r.try_get<const MaterialVariantMappings>(e)) {
             for (const auto &primitive : mappings->Mappings) w.ColoredMaterials.insert_range(primitive | std::views::filter([](const auto &m) { return m.has_value(); }) | std::views::transform([](const auto &m) { return *m; }));

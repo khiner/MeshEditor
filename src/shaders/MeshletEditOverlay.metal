@@ -104,8 +104,7 @@ inline uint EditFacePickId(const thread Scene &scene, const thread MeshletWork &
         geometry.Clip1,
         color(geometry.Vertex0),
         color(geometry.Vertex1),
-        geometry.Edge != InvalidOffset && pc.EdgeSharpnessSlot != InvalidSlot &&
-            uint(scene.Bytes(pc.EdgeSharpnessSlot)[scene.EdgeAddress(work.Draw, geometry.Edge)]) != 0u,
+        geometry.Edge != InvalidOffset && pc.RequiredInstanceFlags == uint(MeshletInstanceFlag::EditOverlay) && LayerBit(scene.B, work.Draw.SharpEdges, geometry.Edge),
     };
     for (uint corner = 0u; corner < 4u; ++corner) {
         output.set_vertex(vertex_base + corner, EditEdgeQuadCorner(scene, edge, corner));

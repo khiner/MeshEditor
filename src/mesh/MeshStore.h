@@ -10,7 +10,6 @@
 #include "gpu/ClusterGroup.h"
 #include "gpu/ClusterGroupLinks.h"
 #include "gpu/EditSelectionSummary.h"
-#include "gpu/EditSharpnessOperation.h"
 #include "gpu/LodNode.h"
 #include "gpu/MeshRecord.h"
 #include "gpu/MeshletRecord.h"
@@ -41,10 +40,6 @@ struct ConcatPart {
     SlotOffset Transforms{};
 };
 
-struct SharpnessSummary {
-    bool Any, All;
-};
-
 // Borrows canonical normal arrays, or the normals of one pose when FirstNormalBlock is set.
 struct CornerNormalSources {
     std::span<const vec3> VertexNormals, FaceNormals;
@@ -58,12 +53,6 @@ struct MeshPrimitives {
     std::vector<uint32_t> ElementPrimitiveIndices{}; // Per face, or per vertex for a point or line mesh
     std::vector<uint32_t> MaterialIndices{};
     std::vector<uint32_t> AttributeFlags{}; // bitmask of MeshAttributeBit_*
-};
-
-// Corner-domain layers in polygon loop order followed by wire endpoint order, empty for absent channels.
-struct CornerLayers {
-    std::vector<vec4> Tangents, Colors;
-    std::array<std::vector<vec2>, 4> Uvs;
 };
 
 enum class RenderSet : uint8_t { Meshlets,
@@ -159,7 +148,6 @@ struct MeshArenas {
 
     ElementArena<Vertex> Vertices;
     ElementArena<uint32_t> FaceTriangles; // First triangle address, with loop length minus two triangles
-    BufferArena<uint8_t> FaceSharpness; // Indexed by FaceTriangles, 1 for flat shading
     ElementArena<uint32_t> FaceCorners;
     ElementArena<uvec3> Triangles; // Polygon corner handles per derived triangle
     BufferArena<uint32_t> OutgoingHalfedges; // Mirrors Vertices
@@ -167,7 +155,7 @@ struct MeshArenas {
     VertexFanStore VertexFans;
     BufferArena<uint32_t> OppositeHalfedges, HalfedgeEdges, HalfedgeFaces; // Mirror FaceCorners
     BufferArena<uvec2> FaceRanges; // Mirrors FaceTriangles
-    ElementArena<uint32_t> EdgeHalfedges; // Edge domain shared with EdgeSharpness
+    ElementArena<uint32_t> EdgeHalfedges;
     BufferArena<SelectionBlock> VertexSelection, EdgeSelection, FaceSelection;
     BufferArena<SelectionBlock> VertexHidden, EdgeHidden, FaceHidden; // Persistent edit-mode visibility masks
     // Aggregate selection, positions, sharpness and connectivity per domain block.
@@ -175,12 +163,7 @@ struct MeshArenas {
     SelectionIndex SelectionTrees;
     SelectionQuery Query;
     BufferArena<EditSelectionSummary> SelectionSummary;
-    BufferArena<uint8_t> EdgeSharpness; // One for a sharp edge
-    ElementAttribute<CustomNormal> CustomNormals; // Optional angular offsets of polygon corners
     BufferArena<uint32_t> PointData;
-    ElementAttribute<vec4> CornerTangents, CornerColors, VertexColors;
-    std::array<ElementAttribute<vec2>, 4> CornerUvs;
-    ElementAttribute<uint32_t> FacePrimitives, VertexPrimitives;
     BufferArena<uint32_t> PrimitiveMaterials;
     ElementAttribute<BoneDeformVertex> Skin; // One entry per group of four influences
     ElementAttribute<MorphTargetVertex> Morph; // Target-major within each vertex block
@@ -198,13 +181,13 @@ struct MeshArenas {
 
 // Bindless slots remain fixed for the store lifetime.
 struct MeshSlots {
-    uint32_t Vertices, FaceTriangleStart, FaceSharpness, EdgeSharpness;
+    uint32_t Vertices, FaceTriangleStart;
     uint32_t PrimitiveMaterial;
     uint32_t TetPosition, TetEdgeIndex, SoundVertex;
     uint32_t BaseVertexNormal, BaseFaceNormal;
 };
 
-vec3 ComposeCornerNormal(const MeshStore &, uint32_t id, CornerAttributeView<uint32_t> sectors, ElementAttributeView<NormalSector> normal_sectors, std::span<const uint8_t> sharpness, uint32_t mode, uint32_t ci, TriangleVertexView vertices, TriangleFaceView face_ids, const CornerNormalSources &);
+vec3 ComposeCornerNormal(const MeshStore &, uint32_t id, CornerAttributeView<uint32_t> sectors, ElementAttributeView<NormalSector> normal_sectors, NamedAttributeView<bool> sharp_faces, uint32_t mode, uint32_t ci, TriangleVertexView vertices, TriangleFaceView face_ids, const CornerNormalSources &);
 
 // Mutators capture history pages before writing.
 struct MeshStore {
@@ -212,7 +195,6 @@ struct MeshStore {
     ~MeshStore();
     mtl::BufferContext &BufferContext() const { return Buffers.Vertices.Buffer.Ctx; }
 
-    static constexpr uint32_t MaxUvSets{4};
     enum class ElementDomain { None,
                                Vertex,
                                Halfedge,
@@ -225,10 +207,9 @@ struct MeshStore {
         GeometryChanged = 1u << 0,
         TopologyChanged = 1u << 1,
         SelectionChanged = 1u << 2,
-        ShadingChanged = 1u << 3,
-        AttributesChanged = 1u << 4,
-        DeformChanged = 1u << 5,
-        EntryChanged = 1u << 6,
+        AttributesChanged = 1u << 3,
+        DeformChanged = 1u << 4,
+        EntryChanged = 1u << 5,
     };
     struct Change {
         uint32_t StoreId, Bits;
@@ -243,14 +224,11 @@ struct MeshStore {
     struct Record {
         uint32_t StoreId{InvalidOffset}; // InvalidOffset for fragments outside the store
         ElementSetRef Vertices{};
-        ElementSetRef FaceData{}; // Shared by FaceRanges, FaceTriangles, FaceSharpness and BaseFaceNormals
-        uint32_t CornerAttributes{}, VertexAttributes{};
-        std::array<SurfaceInterpolation, 6> Interpolation{};
+        ElementSetRef FaceData{}; // Shared by FaceRanges, FaceTriangles and BaseFaceNormals
         uint32_t SubdivisionLevel{};
         ElementSetRef EdgeData{};
         ElementSetRef TriangleData{};
         Range PrimitiveMaterials{};
-        bool FacePrimitivesReady{}, VertexPrimitivesReady{};
         ElementSetRef FaceCorners{};
         uint32_t UnpairedCorners{0}; // Unpaired face corners at last build or repair
         Range SelectionSummary{};
@@ -268,8 +246,7 @@ struct MeshStore {
         std::vector<BlendShape> Shapes{};
         uint32_t NextShape{1};
         // Cover domain handle bounds and leave absent layer ranges empty.
-        Range FacePrimitives{}, VertexPrimitives{}, Skin{}, Morph{}, CustomNormals{}, CornerTangents{}, CornerColors{}, VertexColors{};
-        std::array<Range, 4> CornerUvs{};
+        Range Skin{}, Morph{};
         Range CornerSectors{}, NormalSectors{}; // Present when corners can reference sector roots
         uint32_t Classification{uint32_t(CornerClassMode::UniformVertex)};
         bool MorphShadingAuthored{};
@@ -367,7 +344,6 @@ struct MeshStore {
     // Each capture saves the destination pages before a GPU write to Persistent mesh data.
     void CaptureSelectionSummary(uint32_t id);
     // For vertex sharpness edits supply the selected vertices' edges.
-    void CaptureSharpnessWrite(uint32_t id, EditSharpnessOperation, const GeometrySelection &, std::span<const uint32_t> vertex_edges);
     void CaptureConnectivityWrite(uint32_t id);
     void CaptureWeldWrite(uint32_t id);
 
@@ -375,10 +351,9 @@ struct MeshStore {
     void PlanCreate(const MeshData &, const MeshPrimitives & = {}, uint32_t skin_groups = 0, uint32_t morph_target_count = 0, const MeshAttributes & = {});
     struct GeneratedMesh {
         uint32_t Vertices{}, Faces{}, Materials{};
-        bool Colors{};
         PointLayout Points{.Words = 0};
     };
-    void PlanGenerated(uint32_t source, const GeneratedMesh &, bool copies);
+    void PlanGenerated(uint32_t source, const GeneratedMesh &, std::span<const AttributeType> added);
     uint32_t CreateGenerated(uint32_t source, const GeneratedMesh &, std::vector<TopologyAttribute> &);
     Range AllocatePointData(uint32_t id, const PointLayout &);
     void ReleasePointData(std::vector<Range> ranges) { Buffers.PointData.Release(std::move(ranges)); }
@@ -397,8 +372,6 @@ struct MeshStore {
     }
     void CreateDeformSource(uint32_t id, const std::optional<ArmatureDeformData> &, const std::optional<MorphTargetData> &);
     void ShrinkMeshSource(uint32_t id, uint32_t welded_vertices);
-    // Set texture coordinate set 0 from `uvs` by halfedge handle.
-    void SetCornerUvs(uint32_t id, std::span<const vec2> uvs);
     // One group of four jointless influences per vertex, by vertex handle
     std::span<BoneDeformVertex> CreateSkin(uint32_t id);
     // Reserve up to one edge per halfedge in source order and omit `face_offsets` for GPU-written starts.
@@ -430,7 +403,7 @@ struct MeshStore {
     struct LayerChanges {
         bool Shade, Render;
     };
-    LayerChanges SetMeshLayers(uint32_t id, const MeshData &, const MeshAttributes &, const MeshPrimitives &, const CornerLayers &, bool has_authored_normals);
+    LayerChanges SetMeshLayers(uint32_t id, const MeshData &, const MeshAttributes &, const MeshPrimitives &, bool has_authored_normals);
     // Return clone IDs in source order with original handles in new blocks and optional render sets.
     // Submit queued copies before reading cloned ranges.
     std::vector<uint32_t> CloneMeshes(CloneCopies &, std::span<const uint32_t> source_ids, bool render);
@@ -467,6 +440,9 @@ struct MeshStore {
     store::Hash128 CanonicalHash(uint32_t id) const;
     // Return IDs retired since the last call.
     std::vector<uint32_t> TakeReleased() { return std::exchange(Released, {}); }
+    // Return records whose named attributes changed name, type, domain or storage.
+    std::vector<uint32_t> TakeRestructured() { return std::exchange(Restructured, {}); }
+    uint32_t RecordCount() const { return uint32_t(Records.size()); }
     // Include records awaiting corner classification, base normals and selection state.
     std::vector<uint32_t> TakeUnshaded() { return std::exchange(Unshaded, {}); }
     // Clear the scene and all live StoreId references first.
@@ -507,12 +483,12 @@ struct MeshStore {
 
     // Capture Persistent pages exposed through mutable views.
     std::span<uint32_t> EditPrimitiveMaterials(uint32_t id);
-    // Derive corner normals again after sharpness writes.
-    std::span<uint8_t> EditFaceSharpness(uint32_t id);
-    std::span<uint8_t> EditEdgeSharpness(uint32_t id);
+    // Set SharpFaceName or SharpEdgeName on the listed elements, or on all of them.
+    // Derive corner normals again after these writes.
+    void SetSharp(uint32_t id, std::string_view name, std::span<const uint32_t> handles, bool sharp);
+    void SetAllSharp(uint32_t id, std::string_view name, bool sharp);
     // Supply offsets in corner handle order and omit the layer for all-empty offsets.
-    void SetCustomCornerNormals(uint32_t id, std::span<const CustomNormal> offsets);
-    void ReleaseCornerColors(uint32_t id);
+    void SetCustomCornerNormals(uint32_t id, std::span<const vec2> offsets);
     ElementLayers Layers(uint32_t id) const;
     void SetMorphShadingAuthored(uint32_t id, bool);
 
@@ -521,8 +497,30 @@ struct MeshStore {
     // Use `fallback` for existing elements and future elements without a source.
     // Require a unique name fitting AttributeName including its terminator.
     std::expected<uint32_t, AttributeError> AddAttribute(uint32_t id, AttributeDomain, AttributeType, std::string_view name, AttributeValue fallback = {}, SurfaceInterpolation interpolation = {});
+    // Return the named attribute, or add it to a mesh without one.
+    uint32_t EnsureAttribute(uint32_t id, AttributeDomain, AttributeType, std::string_view name, AttributeValue fallback = {});
+    // Return InvalidOffset unless the name holds corner values of the type.
+    uint32_t FindCornerAttribute(uint32_t id, std::string_view name, AttributeType) const;
+    uint32_t FindTexcoords(uint32_t id, std::string_view name) const { return FindCornerAttribute(id, name, AttributeType::Vec2); }
+    uint32_t FindTangents(uint32_t id) const { return FindCornerAttribute(id, TangentName, AttributeType::Vec4); }
     uint32_t FindAttribute(uint32_t id, std::string_view name) const;
+    bool HasCustomNormals(uint32_t id) const { return FindAttribute(id, CustomNormalName) != InvalidOffset; }
+    bool HasSharpEdges(uint32_t id) const { return FindAttribute(id, SharpEdgeName) != InvalidOffset; }
+    // View an attribute by handle, or nothing if the mesh has none of the name.
+    template<AttributeScalar T> NamedAttributeView<T> HeldView(uint32_t id, std::string_view name) const {
+        const auto attribute = FindAttribute(id, name);
+        return attribute == InvalidOffset ? NamedAttributeView<T>{} : AttributeView<T>(attribute);
+    }
+    NamedAttributeView<bool> SharpFaces(uint32_t id) const { return HeldView<bool>(id, SharpFaceName); }
+    NamedAttributeView<bool> SharpEdges(uint32_t id) const { return HeldView<bool>(id, SharpEdgeName); }
+    NamedAttributeView<vec2> CustomNormals(uint32_t id) const { return HeldView<vec2>(id, CustomNormalName); }
+    NamedAttributeView<int32_t> FacePrimitives(uint32_t id) const { return HeldView<int32_t>(id, FacePrimitiveName); }
+    NamedAttributeView<int32_t> VertexPrimitives(uint32_t id) const { return HeldView<int32_t>(id, VertexPrimitiveName); }
+    // List the visible vertex and corner attributes in name order.
+    std::vector<uint32_t> SurfaceAttributesOf(uint32_t id) const;
     void ReleaseAttribute(uint32_t attribute);
+    // Release the named attribute and return whether the mesh had it.
+    bool RemoveAttribute(uint32_t id, std::string_view name);
     // Apply AddAttribute naming constraints.
     std::expected<void, AttributeError> RenameAttribute(uint32_t attribute, std::string_view name);
     std::expected<uint32_t, AttributeError> CopyAttribute(uint32_t attribute, std::string_view name);
@@ -564,6 +562,7 @@ struct MeshStore {
     NamedAttributeRef AttributeRef(uint32_t attribute) const;
     // Capture attribute blocks before GPU writes to the domain.
     void CaptureAttributeWrites(uint32_t id, AttributeDomain, std::span<const uint32_t> blocks) const;
+    void CaptureAttributeWrite(uint32_t attribute, Range handles) const; // Numeric types only
 
     TetBuffers AllocateTets(std::span<const vec3> positions, std::span<const uint32_t> edge_indices);
     void ReleaseTets(TetBuffers);
@@ -625,7 +624,6 @@ struct MeshStore {
     EditSelectionStorage GetEditSelectionStorage(uint32_t id) const;
     const EditSelectionSummary &GetSelectionSummary(uint32_t id) const;
 
-    SharpnessSummary GetEdgeSharpnessSummary(uint32_t id) const;
     // Returns the class-buffer offset or a uniform-class sentinel.
     uint32_t GetCornerClassMode(uint32_t id) const;
     CornerNormalView GetCornerNormalView(uint32_t id) const;
@@ -645,7 +643,7 @@ struct MeshStore {
     void PlanCornerClassification(state::Registry &, mtl::ComputeChain &, CornerClassBatch &);
 
 private:
-    void PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t corners, uint32_t triangles, uint32_t words, uint32_t materials, bool colors);
+    void PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t corners, uint32_t triangles, uint32_t words, uint32_t materials);
     void RecordSelectionUpdate(state::Registry &, mtl::ComputeChain &, std::span<const SelectionUpdate>);
     void UpdateSelectionTrees(uint32_t id, const std::array<std::vector<uint32_t>, 3> &changed);
     MeshArenas Buffers;
@@ -669,6 +667,7 @@ private:
     uint64_t Step{1};
     std::vector<uint32_t> FreeIds{};
     std::vector<uint32_t> Released{};
+    std::vector<uint32_t> Restructured{};
     std::vector<uint32_t> Unshaded{};
     std::vector<NamedAttribute> NamedAttributes{};
     // Index sorted NamedAttributes entries by record and use InvalidOffset for free entries.
@@ -709,6 +708,7 @@ private:
     uint32_t AcquireId(Record &&);
     // Point a record's render primitives at its current material table.
     void RebindPrimitiveMaterials(const Record &);
+    bool SetElementPrimitives(uint32_t id, std::span<const uint32_t> primitives);
     void SyncMirrors();
     // Copy point normals and clear triangle mesh normals before derivation.
     void InitializeVertexNormals(ElementSetRef, std::span<const vec3>);

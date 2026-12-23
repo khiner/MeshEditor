@@ -5,6 +5,7 @@
 #include "graph/Cook.h"
 #include "graph/OpNodes.h"
 #include "render/Image.h"
+#include "render/MaterialLodAttributes.h"
 
 #include <deque>
 #include <set>
@@ -99,7 +100,7 @@ struct MaterialXAuthoring {
     std::map<uint32_t, const usd::KeptPrim *> ShaderMetadata;
 };
 // Export a MaterialX graph using surface, surface_unlit, open_pbr_surface, gltf_pbr or UsdPreviewSurface.
-// Preserve linked inputs, texture transforms, UV sets, addressing and channels and use material values elsewhere.
+// Preserve linked inputs, texture transforms, texture coordinates, addressing and channels and use material values elsewhere.
 // Keep animated transforms at all values for stable graph structure.
 // Inline subgraphs and pass blur inputs through.
 std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &, state::Entity material, const PBRMaterial &record, ImageExport *images = nullptr, MaterialXAuthoring *authoring = nullptr);
@@ -113,7 +114,7 @@ struct BakedInput {
     uint32_t Width, Height, Components;
     std::vector<float> Texels;
     std::string File;
-    uint32_t UvSet{};
+    std::string Uv{};
     bool ApplyBaseFactor{};
 };
 using BakedInputs = std::vector<const BakedInput *>;
@@ -134,7 +135,8 @@ struct MaterialBake {
     std::map<std::pair<state::Entity, PbrInput>, PrimvarReader> Primvars;
     struct TextureRead {
         std::string File;
-        uint32_t Set, Sampling;
+        std::string Uv;
+        uint32_t Sampling;
         std::string Channel;
         std::array<float, 4> Fallback, Scale, Bias;
     };
@@ -151,6 +153,8 @@ float PreviewScale(PbrInput, const PBRMaterial &);
 MaterialBake BakeMaterialInputs(state::Registry &, uint32_t size, ImageExport *preview = nullptr, std::vector<BakedMaterial> bindings = {});
 // Recompile changed graphs before cooking geometry and resolve named attributes after slot assignment.
 void SettleMaterialGraphs(state::Registry &);
-void SyncPatternAttributes(state::Registry &, bool slots_changed);
+void SyncAttributeRows(state::Registry &, bool slots_changed);
+// List the attributes a material reads, including what `debug_channels` show, one bit per DebugChannel.
+MaterialReads MaterialReadsOf(const state::Registry &, uint32_t material, uint32_t debug_channels);
 void ResetPrograms(state::Registry &);
 } // namespace graph

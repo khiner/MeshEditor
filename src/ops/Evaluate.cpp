@@ -14,21 +14,18 @@ OpGeometry GeometryOf(const MeshStore &meshes, uint32_t id, Domain domain) {
     const auto &a = meshes.Arenas();
     const auto layers = meshes.Layers(id);
     const bool vertex = domain == Domain::Vertex, corner = domain == Domain::Corner;
+    const auto tangents = corner ? meshes.FindTangents(id) : InvalidOffset;
     return {
         .Positions = vertex || corner ? meshes.Slots().Vertices : InvalidSlot,
         .Normals = vertex || corner ? a.BaseVertexNormals.Buffer.Slot : domain == Domain::Face ? a.BaseFaceNormals.Buffer.Slot :
                                                                                                  InvalidSlot,
         .FaceNormals = corner ? a.BaseFaceNormals.Buffer.Slot : InvalidSlot,
-        .FaceSharpness = corner ? a.FaceSharpness.Buffer.Slot : InvalidSlot,
         .ClassMode = corner ? meshes.Get(id).Classification : InvalidOffset,
+        .SharpFaces = corner ? layers.SharpFaces : SlotOffset{},
         .CornerSectors = corner ? layers.CornerSectors : SlotOffset{},
         .NormalSectors = corner ? layers.NormalSectors : SlotOffset{},
         .CustomNormals = corner ? layers.CustomNormals : SlotOffset{},
-        .Tangents = corner ? layers.CornerTangent : SlotOffset{},
-        .Colors = vertex ? layers.VertexColor : corner ? layers.CornerColor :
-                                                         SlotOffset{},
-        .Texcoords = corner ? layers.CornerUvs : GpuArray<SlotOffset, 4>{},
-        .ColorAbsent = vertex ? a.VertexColors.Absent : a.CornerColors.Absent,
+        .Tangents = tangents == InvalidOffset ? NamedAttributeRef{} : meshes.AttributeRef(tangents),
         .Connectivity = corner ? meshes.GetConnectivityRef(id) : ConnectivityRef{},
     };
 }
@@ -71,7 +68,6 @@ store::Hash128 ShapeOf(const Graph &graph, Domain domain) {
         shape.append_range(std::as_bytes(std::span{text}));
     };
     put(domain);
-    put(graph.Colors);
     put(graph.ThreadOutput);
     for (const auto &node : graph.Nodes) {
         put(node.Op.index());
@@ -112,8 +108,6 @@ store::Hash128 ShapeOf(const Graph &graph, Domain domain) {
     for (const auto &output : graph.Outputs) put(output);
     return store::HashBytes(shape);
 }
-
-Domain ColorDomain(const MeshStore &meshes, uint32_t id) { return BlocksOf(meshes, id, ElementDomainOf(AttributeDomain::Face)).Count ? Domain::Corner : Domain::Vertex; }
 
 Compiled &CompileShared(Drivers &drivers, const Graph &graph, Domain domain) {
     const auto hash = ShapeOf(graph, domain);
@@ -223,7 +217,7 @@ void RecordTexels(mtl::ComputeChain &chain, Drivers &drivers, const MeshStore &m
     BakeJob job{
         .Triangles = triangles,
         .TrianglesSlot = meshes.Arenas().Triangles.Buffer.Slot,
-        .Uvs = meshes.Layers(id).CornerUvs[grid.UvSet],
+        .Texcoords = meshes.AttributeRef(grid.Texcoords),
         .Counts = {scratch, TakeScratch(chain, slots + 1u).Offset},
         .Texels = {scratch, TakeScratch(chain, texels).Offset},
         .Jumped = {scratch, TakeScratch(chain, grid.Margin ? texels : 0u).Offset},
@@ -252,10 +246,10 @@ void RecordTexels(mtl::ComputeChain &chain, Drivers &drivers, const MeshStore &m
         .Texels = job.Texels,
         .Output = output,
         .TrianglesSlot = job.TrianglesSlot,
+        .Texcoords = job.Texcoords,
         .Width = grid.Width,
         .Height = grid.Height,
         .Margin = grid.Margin,
-        .UvSet = grid.UvSet,
         .Components = components,
         .Stride = TexelStride(components),
         .Tile = grid.Tile,
@@ -263,10 +257,17 @@ void RecordTexels(mtl::ComputeChain &chain, Drivers &drivers, const MeshStore &m
     GatherDriver(chain, Registered(drivers, drivers.Texels, MeshPass::OpTexels), call, attributes, images, texels);
 }
 
+bool ReadsOneLayout(const Program &program) {
+    const auto &attributes = program.Attributes;
+    return std::ranges::all_of(attributes, [&](const Attribute &a) { return a.Type == mx::Type::Vector2 && !a.Source && a.Name == attributes.front().Name; });
+}
+
 void RecordGrid(mtl::ComputeChain &chain, Drivers &drivers, const Compiled &compiled, SlotOffset values, std::span<const OpImageTexture> images, UvGrid grid, SlotOffset output, float frame, float time) {
     const auto components = mx::Words(compiled.Program->Outputs.front());
+    // The grid holds the coordinates every attribute names.
+    const std::vector<OpAttributeRef> coordinates(compiled.Program->Attributes.size(), {GridCoordinates});
     const OpGridPushConstants pc{
-        .Program = {.Index = *compiled.Index, .Needs = compiled.Program->Needs, .Values = values, .Images = UploadTable(chain, images)},
+        .Program = {.Index = *compiled.Index, .Needs = compiled.Program->Needs, .Values = values, .Attributes = UploadTable(chain, std::span{coordinates}), .Images = UploadTable(chain, images)},
         .Output = output,
         .Frame = frame,
         .Time = time,

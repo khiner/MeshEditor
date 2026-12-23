@@ -871,17 +871,18 @@ MeshContent ContentOf(const state::Registry &r, uint32_t store_id) {
     const auto ordinal = [&](uint32_t corner) { return mesh.VertexOrdinal(Mesh::VH{corner_vertices[c.HalfedgeAddress(corner).Value()]}); };
     for (const auto v : mesh.vertices()) m.Positions.push_back(test::Position(mesh, v));
     const auto primitives = arenas.PrimitiveMaterials.Get(record.PrimitiveMaterials);
-    const auto face_primitives = arenas.FacePrimitives.View(record.FacePrimitives);
+    const auto face_primitives = meshes.FacePrimitives(store_id);
+    const auto custom_normals = meshes.CustomNormals(store_id);
     for (const auto f : mesh.faces()) {
         auto &face = m.Faces.emplace_back();
-        m.Flat.push_back(arenas.FaceSharpness.Buffer.GetSpan<uint8_t>()[c.FaceAddress(*f).Value()]);
-        const auto primitive = face_primitives.GetOr(*f, 0u);
+        m.Flat.push_back(meshes.SharpFaces(store_id).GetOr(*f));
+        const uint32_t primitive = face_primitives.GetOr(*f);
         m.Primitives.push_back(primitive < primitives.size() ? primitives[primitive] : InvalidSlot);
         const auto range = c.FaceRange(*f);
         for (auto corner = range.x; corner < range.y; ++corner) {
             face.push_back(ordinal(corner));
-            m.Sharp.push_back(arenas.EdgeSharpness.Buffer.GetSpan<uint8_t>()[c.EdgeAddress(*c.Edge(he::HH{corner})).Value()]);
-            m.Offsets.push_back(record.CustomNormals.Count ? arenas.CustomNormals.View(record.CustomNormals)[corner].Offset : CustomNormal{}.Offset);
+            m.Sharp.push_back(meshes.SharpEdges(store_id).GetOr(*c.Edge(he::HH{corner})));
+            m.Offsets.push_back(custom_normals.GetOr(corner, DerivedNormalOffset));
         }
     }
     meshes.ForEachNamedAttribute(store_id, [&](uint32_t attribute, const NamedAttribute &entry) {

@@ -39,11 +39,11 @@ kernel void RetessellateFaces(JOB_TABLE_ARGS(RetessellateFacesJob), uint simd_la
             first_triangles[face]=first;
             if (n==3u) triangles[first]=packed_uint3(loop.x,loop.x+1u,loop.x+2u);
         }
-        if (job.Tangents.Slot!=InvalidSlot) {
+        if (job.Tangents.ValuesSlot!=InvalidSlot) {
             bool moved=false,changed=false;
             for (uint h=loop.x;h<loop.y;++h) moved|=WorkRank(b,job.ChangedVertices,corners[h])!=InvalidOffset;
             if (moved) {
-                auto tangents=BindlessBufferMutable(packed_float4,b,job.Tangents.Slot);
+                auto tangents=BindlessBufferMutable(packed_float4,b,job.Tangents.ValuesSlot);
                 for (uint h=loop.x;h<loop.y;++h) {
                     const uint at=job.Tangents.Offset+h;
                     if (all(float4(tangents[at])==0.f)) continue;

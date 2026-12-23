@@ -8,13 +8,30 @@ constant uint VisibilityBackground = InvalidOffset;
 constant uint VisibilityTriangleMask = (1u << uint(VisibilityId::TriangleBits)) - 1u;
 constant uint VisibilityIndexMask = (1u << uint(VisibilityId::IndexBits)) - 1u;
 
+struct PerspectiveWeights {
+    float3 Value;
+    float3 Dx;
+    float3 Dy;
+};
+
+// Image coordinates run down from the top row.
+struct ImageCoordinates {
+    float2 Value, Dx, Dy;
+};
+// Hold the coordinates most textures read and the triangle point to decode any others from.
+struct SurfaceUvs {
+    ImageCoordinates Texture;
+    PerspectiveWeights Weights;
+    uint3 Corners;
+    uint Instance;
+};
+
 // Position and UV derivatives are with respect to screen pixels or ray-hit barycentrics.
 struct DecodedSurface {
     MeshVaryings V;
     float3 GeometricNormal;
     float3 PositionDx, PositionDy;
-    float2 UvDx[4];
-    float2 UvDy[4];
+    SurfaceUvs Uvs;
     uint ObjectId;
     uint InstanceSlot;
     uint ElementId;
@@ -39,12 +56,6 @@ template<typename T>
 inline T PerspectiveValue(float3 weights, T a, T b, T c) {
     return weights.x * a + weights.y * b + weights.z * c;
 }
-
-struct PerspectiveWeights {
-    float3 Value;
-    float3 Dx;
-    float3 Dy;
-};
 
 inline PerspectiveWeights TriangleWeights(float2 pixel, float4 c0, float4 c1, float4 c2, float2 viewport_size) {
     const float2 p0 = ndc_to_uv(c0.xy / c0.w) * viewport_size;
@@ -80,13 +91,26 @@ inline PerspectiveWeights TriangleWeights(float2 pixel, float4 c0, float4 c1, fl
     };
 }
 
-inline void DecodeUv(
-    thread float2 &value, thread float2 &dx, thread float2 &dy,
-    PerspectiveWeights weights, float2 a, float2 b, float2 c
-) {
-    value = PerspectiveValue(weights.Value, a, b, c);
-    dx = PerspectiveValue(weights.Dx, a, b, c);
-    dy = PerspectiveValue(weights.Dy, a, b, c);
+// Missing texture coordinates read zero.
+inline ImageCoordinates DecodeImageCoordinates(const thread Scene &scene, DrawData draw, uint column, uint3 corners, PerspectiveWeights weights) {
+    const OpAttributeRef uvs = scene.MeshAttribute(draw, column);
+    if (!Held(uvs)) return {};
+    const float2 a = scene.ImageUv(draw, uvs, corners.x), b = scene.ImageUv(draw, uvs, corners.y), c = scene.ImageUv(draw, uvs, corners.z);
+    return {PerspectiveValue(weights.Value, a, b, c), PerspectiveValue(weights.Dx, a, b, c), PerspectiveValue(weights.Dy, a, b, c)};
+}
+
+// The colors and opacities that a material multiplies by.
+inline ColorRefs MaterialColors(const thread Scene &scene, DrawData draw, device const PBRMaterial &m) {
+    auto colors = scene.ColorsOf(draw);
+    if (!m.MeshColor) colors.Color.Values.ValuesSlot = InvalidSlot;
+    if (!m.MeshOpacity) colors.Opacity.Values.ValuesSlot = InvalidSlot;
+    return colors;
+}
+
+// Interpolate the colors of three corners, or of a point or line draw's vertices.
+inline float4 InterpolateColor(const thread Scene &scene, DrawData draw, ColorRefs colors, uint3 handles, float3 weights) {
+    if (!Held(colors.Color) && !Held(colors.Opacity)) return float4(1.f);
+    return PerspectiveValue(weights, scene.ColorAt(draw, colors, handles.x), scene.ColorAt(draw, colors, handles.y), scene.ColorAt(draw, colors, handles.z));
 }
 
 struct VisibilityCoverageValues {
@@ -97,12 +121,6 @@ struct VisibilityCoverageValues {
     float3 WorldPosition, PositionDx, PositionDy;
     float3 GeometricNormal;
     float Depth;
-};
-
-struct VisibilityTextureCoordinates {
-    float2 Value;
-    float2 Dx;
-    float2 Dy;
 };
 
 inline VisibilityCoverageValues DecodeVisibilityCoverage(
@@ -142,12 +160,9 @@ inline VisibilityCoverageValues DecodeVisibilityCoverage(
     };
     const auto a = load(0), b = load(1), c = load(2);
     const auto weights = TriangleWeights(pixel, a.Clip, b.Clip, c.Clip, float2(view.ViewportSize));
-    const auto color = resolved.Draw.CornerColor;
     return {
         weights,
-        color.Slot != InvalidSlot ?
-            PerspectiveValue(weights.Value, scene.CornerColor(color, a.Handle), scene.CornerColor(color, b.Handle), scene.CornerColor(color, c.Handle)) :
-            float4(1.f),
+        InterpolateColor(scene, resolved.Draw, scene.ColorsOf(resolved.Draw), uint3(a.Handle, b.Handle, c.Handle), weights.Value),
         PerspectiveValue(weights.Value, a.Point, b.Point, c.Point),
         PerspectiveValue(weights.Value, a.Normal, b.Normal, c.Normal),
         PerspectiveValue(weights.Value, a.Position, b.Position, c.Position),
@@ -158,21 +173,13 @@ inline VisibilityCoverageValues DecodeVisibilityCoverage(
     };
 }
 
-inline VisibilityTextureCoordinates DecodeVisibilityTextureCoordinates(
+inline ImageCoordinates DecodeVisibilityTextureCoordinates(
     const thread Scene &scene, const thread ResolvedVisibility &resolved,
-    const thread VisibilityCoverageValues &coverage, uint uv_set
+    const thread VisibilityCoverageValues &coverage, uint column
 ) {
     if (MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle)) return {};
-    const uint set = min(uv_set, 3u);
-    const SlotOffset attribute = resolved.Draw.CornerUvs[set];
-    float2 uv[3]{};
-    if (attribute.Slot != InvalidSlot) {
-        const uint3 corner_ids = MeshletCornerIds(scene.B, resolved.Payloads, resolved.Meshlet, resolved.Draw, resolved.Triangle, resolved.LocalTriangle);
-        for (uint corner = 0u; corner < 3u; ++corner) uv[corner] = scene.CornerUv(attribute, corner_ids[corner]);
-    }
-    VisibilityTextureCoordinates result;
-    DecodeUv(result.Value, result.Dx, result.Dy, coverage.Weights, uv[0], uv[1], uv[2]);
-    return result;
+    const uint3 corners = MeshletCornerIds(scene.B, resolved.Payloads, resolved.Meshlet, resolved.Draw, resolved.Triangle, resolved.LocalTriangle);
+    return DecodeImageCoordinates(scene, resolved.Draw, column, corners, coverage.Weights);
 }
 
 inline ResolvedVisibility ResolveVisibilityPrimitive(
@@ -211,29 +218,28 @@ inline ResolvedVisibility ResolveVisibilityId(
     return result;
 }
 
+// The tangents that textured shading reads, and none without textures.
+inline OpAttributeRef ShadingTangents(const thread Scene &scene, DrawData draw, bool textures) {
+    return textures ? scene.MeshAttribute(draw, TangentColumn) : NoAttribute;
+}
+
+// Set the material index first, since it selects the colors to read.
 inline void InterpolateTriangle(
-    thread DecodedSurface &result, const thread MeshVaryings *corners,
-    PerspectiveWeights weights, DrawData draw, uint uv_sets
+    const thread Scene &scene, thread DecodedSurface &result, const thread MeshVaryings *corners, uint3 corner_ids,
+    PerspectiveWeights weights, DrawData draw, bool textures
 ) {
     result.V.WorldPosition = PerspectiveValue(weights.Value, corners[0].WorldPosition, corners[1].WorldPosition, corners[2].WorldPosition);
     result.V.WorldNormal = PerspectiveValue(weights.Value, corners[0].WorldNormal, corners[1].WorldNormal, corners[2].WorldNormal);
-    result.V.VertexColor = draw.CornerColor.Slot != InvalidSlot ?
-        PerspectiveValue(weights.Value, corners[0].VertexColor, corners[1].VertexColor, corners[2].VertexColor) :
-        float4(1.f);
-    result.V.WorldTangent = uv_sets && draw.CornerTangent.Slot != InvalidSlot ?
-        PerspectiveValue(weights.Value, corners[0].WorldTangent, corners[1].WorldTangent, corners[2].WorldTangent) :
-        float4(0, 0, 0, 1);
-    if (uv_sets > 0u && draw.CornerUvs[0].Slot != InvalidSlot) DecodeUv(result.V.TexCoord0, result.UvDx[0], result.UvDy[0], weights, corners[0].TexCoord0, corners[1].TexCoord0, corners[2].TexCoord0);
-    if (uv_sets > 1u && draw.CornerUvs[1].Slot != InvalidSlot) DecodeUv(result.V.TexCoord1, result.UvDx[1], result.UvDy[1], weights, corners[0].TexCoord1, corners[1].TexCoord1, corners[2].TexCoord1);
-    if (uv_sets > 2u && draw.CornerUvs[2].Slot != InvalidSlot) DecodeUv(result.V.TexCoord2, result.UvDx[2], result.UvDy[2], weights, corners[0].TexCoord2, corners[1].TexCoord2, corners[2].TexCoord2);
-    if (uv_sets > 3u && draw.CornerUvs[3].Slot != InvalidSlot) DecodeUv(result.V.TexCoord3, result.UvDx[3], result.UvDy[3], weights, corners[0].TexCoord3, corners[1].TexCoord3, corners[2].TexCoord3);
+    const auto colors = MaterialColors(scene, draw, scene.Materials(scene.View.MaterialSlot)[result.V.MaterialIndex]);
+    result.V.VertexColor = InterpolateColor(scene, draw, colors, corner_ids, weights.Value);
+    result.V.WorldTangent = PerspectiveValue(weights.Value, corners[0].WorldTangent, corners[1].WorldTangent, corners[2].WorldTangent);
+    if (textures) result.Uvs = {DecodeImageCoordinates(scene, draw, FirstUvColumn + scene.View.TextureUv, corner_ids, weights), weights, corner_ids, draw.FirstInstance};
 }
 
-// `attributes` adds the interpolated colors, UVs, and tangents that lit shading reads.
-// `uv_sets` is the number of texture coordinate sets among them, and the tangent comes with any.
+// `textures` adds the texture coordinates and tangents that lit shading reads.
 inline DecodedSurface DecodeVisibilityResolved(
     const thread Scene &scene, const thread ResolvedVisibility &resolved,
-    float2 pixel, bool attributes = true, uint uv_sets = 4u
+    float2 pixel, bool textures
 ) {
     DecodedSurface result{};
     if (!resolved.Valid) return result;
@@ -276,8 +282,9 @@ inline DecodedSurface DecodeVisibilityResolved(
     const bool flat_face = (packed_first & uint(MeshletGeometryEncoding::FlatTriangleBit)) != 0u;
 
     const MeshletTriangleCorners triangle_corners = ResolveMeshletCorners(scene, draw, resolved.Payloads, meshlet, triangle, resolved.LocalTriangle);
+    const auto tangents = ShadingTangents(scene, draw, textures);
     const auto varyings = [&](uint corner) {
-        return TransformCorner(scene, draw, triangle_corners.CornerIds[corner], triangle_corners.VertexIds[corner], attributes ? uv_sets : 0u, flat_face, coarse, triangle_corners.CoarseNormal);
+        return TransformCorner(scene, draw, triangle_corners.CornerIds[corner], triangle_corners.VertexIds[corner], tangents, flat_face, coarse, triangle_corners.CoarseNormal);
     };
     // Constant corner indices avoid dynamic array indexing in the Metal compiler.
     const MeshVaryings corners[3] = {varyings(0u), varyings(1u), varyings(2u)};
@@ -287,9 +294,6 @@ inline DecodedSurface DecodeVisibilityResolved(
     );
     result.V.Position = float4(pixel, 0.f, 1.f);
     result.V.Color = float4(0.8f, 0.8f, 0.8f, 1.f);
-    InterpolateTriangle(result, corners, weights, draw, attributes ? uv_sets : 0u);
-    result.PositionDx = PerspectiveValue(weights.Dx, corners[0].WorldPosition, corners[1].WorldPosition, corners[2].WorldPosition);
-    result.PositionDy = PerspectiveValue(weights.Dy, corners[0].WorldPosition, corners[1].WorldPosition, corners[2].WorldPosition);
     const Affine world = MeshletWorld(scene, draw);
     const MeshletFaceValues face = coarse ? MeshletCoarseFace(scene, primitive, instance, draw, world) :
                                             MeshletFace(scene, draw, instance, world, triangle, flat_face);
@@ -298,6 +302,9 @@ inline DecodedSurface DecodeVisibilityResolved(
     result.V.MaterialIndex = face.MaterialIndex;
     result.V.WorldScale = face.WorldScale;
     result.ElementId = face.ElementId;
+    InterpolateTriangle(scene, result, corners, uint3(triangle_corners.CornerIds[0], triangle_corners.CornerIds[1], triangle_corners.CornerIds[2]), weights, draw, textures);
+    result.PositionDx = PerspectiveValue(weights.Dx, corners[0].WorldPosition, corners[1].WorldPosition, corners[2].WorldPosition);
+    result.PositionDy = PerspectiveValue(weights.Dy, corners[0].WorldPosition, corners[1].WorldPosition, corners[2].WorldPosition);
     return result;
 }
 
@@ -307,13 +314,12 @@ inline DecodedSurface DecodeVisibilityId(
     constant SceneViewUBO &view,
     constant ViewportThemeUbo &theme,
     constant WorkspaceLights &workspace,
-    VisibilityShadingPushConstants pc,
-    bool attributes = true, uint uv_sets = 4u
+    VisibilityShadingPushConstants pc, bool textures
 ) {
     if (id == VisibilityBackground) return {};
     const Scene scene{bindless, view, theme, workspace};
     const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
-    return DecodeVisibilityResolved(scene, resolved, pixel, attributes, uv_sets);
+    return DecodeVisibilityResolved(scene, resolved, pixel, textures);
 }
 
 inline DecodedSurface DecodeVisibility(
@@ -322,9 +328,9 @@ inline DecodedSurface DecodeVisibility(
     constant SceneViewUBO &view,
     constant ViewportThemeUbo &theme,
     constant WorkspaceLights &workspace,
-    VisibilityShadingPushConstants pc, uint uv_sets = 4u
+    VisibilityShadingPushConstants pc, bool textures
 ) {
     return DecodeVisibilityId(
-        visibility.read(uint2(pixel)).r, pixel, bindless, view, theme, workspace, pc, true, uv_sets
+        visibility.read(uint2(pixel)).r, pixel, bindless, view, theme, workspace, pc, textures
     );
 }

@@ -31,6 +31,7 @@
 #include "mesh/MeshStore.h"
 #include "mesh/Neighborhood.h"
 #include "numeric/FastGltf.h"
+#include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
@@ -94,7 +95,11 @@ fastgltf::boxed_optional<fastgltf::TextureTransform> MakeTextureTransform(const 
 }
 
 fastgltf::TextureInfo ToFgTextureInfo(const ::TextureInfo &ti, const TextureTransformMeta *meta, bool &transform_used) {
-    return {.textureIndex = ti.Slot, .texCoordIndex = meta ? meta->SourceBaseTexCoord : ti.TexCoord, .transform = MakeTextureTransform(ti, meta, transform_used)};
+    // Keep a source's base index and override only while they still give the texture's set.
+    const bool held = meta && meta->SourceTexCoordOverride.value_or(meta->SourceBaseTexCoord) == ti.TexCoord;
+    auto transform = MakeTextureTransform(ti, meta, transform_used);
+    if (transform && !held) transform->texCoordIndex.reset();
+    return {.textureIndex = ti.Slot, .texCoordIndex = held ? meta->SourceBaseTexCoord : ti.TexCoord, .transform = std::move(transform)};
 }
 fastgltf::optional<fastgltf::TextureInfo> ToFgTexInfo(const ::TextureInfo &ti, const TextureTransformMeta *meta, bool &transform_used) {
     if (ti.Slot == InvalidSlot) return {};
@@ -286,6 +291,33 @@ std::vector<uint32_t> ExportedAttributes(const MeshStore &meshes, uint32_t id, b
         if (entry.NameView().starts_with('_') && (entry.Domain == AttributeDomain::Vertex || (corners && entry.Domain == AttributeDomain::Corner))) attributes.push_back(attribute);
     });
     return attributes;
+}
+bool ExportsAsTexcoord(const NamedAttribute &entry) { return IsTexcoord(entry) && !entry.NameView().starts_with('_'); }
+// Number the texture coordinates of the exported meshes as TEXCOORD sets.
+// An indexed name keeps its index and any other name takes the lowest number unused on the meshes that hold it.
+std::map<std::string, uint32_t, std::less<>> TexcoordNumbers(const MeshStore &meshes, std::span<const uint32_t> ids) {
+    std::map<std::string, std::vector<uint32_t>> holders;
+    for (const auto id : ids) {
+        meshes.ForEachNamedAttribute(id, [&](uint32_t, const NamedAttribute &entry) {
+            if (ExportsAsTexcoord(entry)) holders[std::string{entry.NameView()}].push_back(id);
+        });
+    }
+    std::map<std::string, uint32_t, std::less<>> numbers;
+    std::set<std::pair<uint32_t, uint32_t>> used;
+    const auto assign = [&](const std::string &name, std::span<const uint32_t> held, uint32_t number) {
+        numbers.emplace(name, number);
+        for (const auto id : held) used.emplace(id, number);
+    };
+    for (const auto &[name, held] : holders) {
+        if (const auto index = UvSetIndex(name)) assign(name, held, *index);
+    }
+    for (const auto &[name, held] : holders) {
+        if (numbers.contains(name)) continue;
+        uint32_t number = 0;
+        while (std::ranges::any_of(held, [&](uint32_t id) { return used.contains({id, number}); })) ++number;
+        assign(name, held, number);
+    }
+    return numbers;
 }
 std::array<float, 4> AttributeFloats(const MeshStore &meshes, uint32_t attribute, uint32_t handle) {
     return WithAttributeScalar(meshes.GetAttribute(attribute).Type, [&]<AttributeScalar T>() {
@@ -899,13 +931,24 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         });
     };
 
-    const auto EmitColor0Values = [&](std::vector<fastgltf::Attribute> &out, std::span<const vec4> colors, uint8_t component_count) {
-        if (component_count == 3) {
-            const auto rgb = colors | std::views::transform([](const vec4 &c) { return vec3{c.x, c.y, c.z}; }) | std::ranges::to<std::vector>();
-            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(std::span<const vec3>(rgb), fastgltf::BufferTarget::ArrayBuffer)});
-        } else {
-            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(colors, fastgltf::BufferTarget::ArrayBuffer)});
+    // Return a mesh's attribute if glTF can write its values, or InvalidOffset. Meshes without faces write only vertex values.
+    const auto written_attribute = [&](uint32_t id, std::string_view name, AttributeType type, bool faces) {
+        const auto found = meshes.FindAttribute(id, name);
+        if (found == InvalidOffset) return InvalidOffset;
+        const auto &entry = meshes.GetAttribute(found);
+        return entry.Type == type && (entry.Domain == AttributeDomain::Vertex || (faces && entry.Domain != AttributeDomain::Edge)) ? found : InvalidOffset;
+    };
+    // Write a fourth component only for meshes with opacities.
+    const auto EmitColor = [&](std::vector<fastgltf::Attribute> &out, uint32_t color, uint32_t opacity, const auto &items, auto &&handle_of) {
+        std::vector<vec3> colors;
+        std::vector<vec4> values;
+        for (const auto &item : items) {
+            const auto rgb = color == InvalidOffset ? std::array{1.f, 1.f, 1.f, 0.f} : AttributeFloats(meshes, color, handle_of(color, item));
+            if (opacity == InvalidOffset) colors.push_back({rgb[0], rgb[1], rgb[2]});
+            else values.push_back({rgb[0], rgb[1], rgb[2], AttributeFloats(meshes, opacity, handle_of(opacity, item))[0]});
         }
+        constexpr auto target = fastgltf::BufferTarget::ArrayBuffer;
+        out.emplace_back(fastgltf::Attribute{"COLOR_0", opacity == InvalidOffset ? AddDataAccessor(std::span<const vec3>{colors}, target) : AddDataAccessor(std::span<const vec4>{values}, target)});
     };
 
     const auto write_sampler = [&](const SourceSampler &sampler) {
@@ -1064,6 +1107,19 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
     asset.materials.reserve(material_count);
     bool uses_texture_transform = false;
     static const MaterialSourceMeta DefaultMeta{};
+    std::vector<uint32_t> exported_ids;
+    for (const auto &group : mesh_groups)
+        for (const auto entity : group.Triangles) exported_ids.push_back(mesh_of(entity).GetStoreId());
+    const auto uv_numbers = TexcoordNumbers(meshes, exported_ids);
+    const auto uv_number = [&](std::string_view name) {
+        const auto number = uv_numbers.find(name);
+        return uint16_t(number != uv_numbers.end() ? number->second : UvSetIndex(name).value_or(0u));
+    };
+    // Index the names that textures read, followed by those of baked textures.
+    auto uvs = TextureUvNames(r);
+    for (const auto &baked : options.Baked)
+        for (const auto *input : baked.Inputs)
+            if (!std::ranges::contains(uvs, input->Uv)) uvs.push_back(input->Uv);
     using WrittenSlots = std::array<uint32_t, MTS_Count>;
     static constexpr auto NoWrittenSlots = [] { WrittenSlots slots; slots.fill(InvalidSlot); return slots; }();
     const auto material_of = [&](PBRMaterial pbr, const MaterialSourceMeta &meta, const WrittenSlots &written, std::string name) {
@@ -1076,6 +1132,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         for (uint32_t s = 0; s < MTS_Count; ++s) {
             auto &read = MaterialTextureSlots[s].Get(pbr);
             read.Slot = written[s] != InvalidSlot ? written[s] : texture_of(read, meta.TextureSlots[s], MaterialTextureSlots[s].Srgb);
+            read.TexCoord = uv_number(uvs[read.TexCoord]);
         }
         fastgltf::Material out{
             .pbrData = {
@@ -1170,7 +1227,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             }
             written[slot] = texture->second;
             MaterialTextureSlots[slot].Get(pbr) = first->Texture;
-            if (slot < meta.BaseSlotMeta.size()) meta.BaseSlotMeta[slot] = {.SourceBaseTexCoord = first->Texture.TexCoord};
+            if (slot < meta.BaseSlotMeta.size()) meta.BaseSlotMeta[slot] = {};
         }
         return {};
     };
@@ -1264,7 +1321,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 texture_sources.emplace_back();
             }
             written[slot] = texture->second;
-            MaterialTextureSlots[slot].Get(pbr) = {};
+            MaterialTextureSlots[slot].Get(pbr) = {.TexCoord = uint16_t(std::ranges::find(uvs, image.Inputs.front()->Uv) - uvs.begin())};
             if (slot < meta.BaseSlotMeta.size()) meta.BaseSlotMeta[slot] = {};
         }
         asset.materials.emplace_back(material_of(pbr, meta, written, std::format("{}_{}", name, suffix_of(inputs))));
@@ -1495,7 +1552,6 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
     };
     const auto face_records = records_of(triangle_ids, triangle_faces);
     const auto face_valences = FaceValences(meshes, pipelines, face_records);
-    const auto face_primitives = FacePrimitives(meshes, pipelines, face_records);
     const auto triangle_vertices = OrdinalTriangles(meshes, pipelines, triangle_ids);
     const auto loose_positions = OrdinalPositions(meshes, pipelines, loose_ids);
     const auto loose_ends = EdgeEndpoints(meshes, pipelines, records_of(loose_ids, loose_edges));
@@ -1507,13 +1563,8 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         if (record.HasAuthoredNormals) {
             out.emplace_back(fastgltf::Attribute{"NORMAL", AddDataAccessor(normals, fastgltf::BufferTarget::ArrayBuffer)});
         }
-        if (record.VertexAttributes & MeshAttributeBit_Color0) {
-            const auto source = arenas.VertexColors.View(record.VertexColors);
-            std::vector<vec4> colors;
-            colors.reserve(arenas.Vertices.Count(record.Vertices));
-            for (const auto v : mesh.vertices()) colors.push_back(source[*v]);
-            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(std::span<const vec4>{colors}, fastgltf::BufferTarget::ArrayBuffer)});
-        }
+        const auto color = written_attribute(store_id, ColorName, AttributeType::Vec3, false), opacity = written_attribute(store_id, OpacityName, AttributeType::Float, false);
+        if (color != InvalidOffset || opacity != InvalidOffset) EmitColor(out, color, opacity, mesh.vertices(), [](uint32_t, Mesh::VH v) { return *v; });
         for (const auto attribute : ExportedAttributes(meshes, store_id, false)) {
             EmitCustom(out, attribute, mesh.vertices(), [](Mesh::VH v) { return *v; });
         }
@@ -1538,19 +1589,20 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             const auto primitive_materials = arenas.PrimitiveMaterials.Get(record.PrimitiveMaterials);
             const auto corner_normals = meshes.GetCornerNormals(mesh);
             const auto triangle_corners = meshes.GetTriangleCorners(store_id);
-            const CornerAttributeView<vec4> corner_tangents{arenas.CornerTangents.View(record.CornerTangents), triangle_corners};
-            const CornerAttributeView<vec4> corner_colors{arenas.CornerColors.View(record.CornerColors), triangle_corners};
-            const std::array corner_uv_sets{CornerAttributeView<vec2>{arenas.CornerUvs[0].View(record.CornerUvs[0]), triangle_corners}, CornerAttributeView<vec2>{arenas.CornerUvs[1].View(record.CornerUvs[1]), triangle_corners}, CornerAttributeView<vec2>{arenas.CornerUvs[2].View(record.CornerUvs[2]), triangle_corners}, CornerAttributeView<vec2>{arenas.CornerUvs[3].View(record.CornerUvs[3]), triangle_corners}};
+            const auto tangent = written_attribute(store_id, TangentName, AttributeType::Vec4, true);
+            const auto color = written_attribute(store_id, ColorName, AttributeType::Vec3, true), opacity = written_attribute(store_id, OpacityName, AttributeType::Float, true);
+            struct UvSet {
+                uint32_t Number;
+                NamedAttributeView<vec2> Values;
+                vec2 At(uint32_t corner) const { return {Values[corner].x, 1.f - Values[corner].y}; }
+            };
+            std::vector<UvSet> uv_sets;
+            meshes.ForEachNamedAttribute(store_id, [&](uint32_t attribute, const NamedAttribute &entry) {
+                if (ExportsAsTexcoord(entry)) uv_sets.push_back({uv_number(entry.NameView()), meshes.AttributeView<vec2>(attribute)});
+            });
+            std::ranges::sort(uv_sets, {}, &UvSet::Number);
             const auto *layout_ptr = r.try_get<const MeshSourceLayout>(entity);
-            const MeshSourceLayout synthesized_layout = layout_ptr ? MeshSourceLayout{} : [&] {
-                uint32_t flags = MeshAttributeBit_Normal;
-                if (!corner_tangents.empty()) flags |= MeshAttributeBit_Tangent;
-                if (!corner_colors.empty()) flags |= MeshAttributeBit_Color0;
-                for (uint32_t set = 0; set < corner_uv_sets.size(); ++set) {
-                    if (!corner_uv_sets[set].empty()) flags |= MeshAttributeBit_TexCoord0 << set;
-                }
-                return MeshSourceLayout{.AttributeFlags = {flags}, .HasSourceIndices = {1}, .Colors0ComponentCount = 4};
-            }();
+            const MeshSourceLayout synthesized_layout{.AttributeFlags = {MeshAttributeBit_Normal}, .HasSourceIndices = {1}};
             const auto &layout = layout_ptr ? *layout_ptr : synthesized_layout;
             const auto *variant_mappings = r.try_get<const MaterialVariantMappings>(entity);
             const auto prim_count = layout.AttributeFlags.size();
@@ -1561,27 +1613,30 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             const auto custom = ExportedAttributes(meshes, store_id, true);
             // The vertex ordinal already distinguishes all vertex-domain values in the weld key.
             const auto corner_custom = custom | std::views::filter([&](uint32_t attribute) { return meshes.GetAttribute(attribute).Domain == AttributeDomain::Corner; }) | std::ranges::to<std::vector>();
-            const auto custom_handle = [&](uint32_t attribute, const CornerRef &ref) {
-                return meshes.GetAttribute(attribute).Domain == AttributeDomain::Vertex ? vertex_handles[ref.Vertex] : triangle_corners[ref.Corner];
-            };
             const auto read = read_of.at(entity);
             // Preserve stored triangle shading and derive any missing shading from authored normals.
             const auto &connectivity = mesh.GetConnectivity();
+            const auto handle_of = [&](uint32_t attribute, const CornerRef &ref) {
+                const auto domain = meshes.GetAttribute(attribute).Domain;
+                const auto corner = triangle_corners[ref.Corner];
+                return domain == AttributeDomain::Vertex ? vertex_handles[ref.Vertex] : domain == AttributeDomain::Face ? *connectivity.FaceOf(he::HH{corner}) :
+                                                                                                                          corner;
+            };
             const auto *authored = r.try_get<const AuthoredCornerNormals>(entity);
             const bool pending = authored && authored->Corners.size() == mesh.HalfEdgeCount() && graph::NodesOf(r, entity).size() == 1u;
             const bool held = !pending && std::ranges::all_of(face_valences[read], [](uint32_t valence) { return valence == 3u; });
             // Preserve pending custom normals until base normals are available.
-            const auto held_offsets = authored ? std::span<const CustomNormal>{authored->Offsets} : std::span<const CustomNormal>{};
-            const auto offsets = arenas.CustomNormals.View(record.CustomNormals);
-            const bool with_offsets = held && (!held_offsets.empty() || record.CustomNormals.Count);
-            const auto face_sharpness = arenas.FaceSharpness.Buffer.GetSpan<uint8_t>(), edge_sharpness = arenas.EdgeSharpness.Buffer.GetSpan<uint8_t>();
+            const auto held_offsets = authored ? std::span<const vec2>{authored->Offsets} : std::span<const vec2>{};
+            const auto offsets = meshes.CustomNormals(store_id);
+            const bool with_offsets = held && (!held_offsets.empty() || !offsets.empty());
+            const auto sharp_faces = meshes.SharpFaces(store_id), sharp_edges = meshes.SharpEdges(store_id);
             const auto sharpness_of = [&](const CornerRef &ref) {
                 const he::HH h{triangle_corners[ref.Corner]};
-                return vec2{float(face_sharpness[connectivity.FaceAddress(*connectivity.FaceOf(h)).Value()]), float(edge_sharpness[connectivity.EdgeAddress(*connectivity.Edge(h)).Value()])};
+                return vec2{float(sharp_faces.GetOr(*connectivity.FaceOf(h))), float(sharp_edges.GetOr(*connectivity.Edge(h)))};
             };
             const auto offset_of = [&](const CornerRef &ref) {
                 const auto h = triangle_corners[ref.Corner];
-                return held_offsets.empty() ? offsets[h].Offset : held_offsets[h].Offset;
+                return held_offsets.empty() ? offsets[h] : held_offsets[h];
             };
             const bool dense_triangles = (arenas.Triangles.Set(record.TriangleData).Flags & 1u) != 0u;
             const auto triangle_table = arenas.Triangles.Entries(record.TriangleData);
@@ -1605,12 +1660,13 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             };
             std::vector<std::vector<CornerRef>> corners_per_prim(prim_count);
             const auto &faces = triangle_faces[read];
+            const auto face_primitives = meshes.FacePrimitives(store_id);
             const auto &corner_vertices = triangle_vertices[read];
             for (uint32_t f = 0u; f < faces.size(); ++f) {
                 const auto face = meshes.HandleAddress(store_id, MeshStore::ElementDomain::Face, ElementHandle{faces[f]}).Value();
                 const auto first = triangle_ordinal(arenas.FaceTriangles.Get({face, 1u})[0]) * 3u;
                 const auto count = (face_valences[read][f] - 2u) * 3u;
-                if (const uint32_t p = face_primitives[read][f]; p < prim_count) {
+                if (const uint32_t p = face_primitives.GetOr(faces[f]); p < prim_count) {
                     auto &out = corners_per_prim[p];
                     for (uint32_t k = 0; k < count; ++k) out.emplace_back(corner_vertices[first + k], first + k);
                 }
@@ -1629,28 +1685,43 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
 
             uint32_t any_flags = 0;
             for (const auto f : layout.AttributeFlags) any_flags |= f;
-            const bool have_flags = layout.AttributeFlags.size() == prim_count;
 
             for (uint32_t prim_idx = 0; prim_idx < prim_count; ++prim_idx) {
                 auto &prim_corners = corners_per_prim[prim_idx];
                 if (prim_corners.empty()) continue;
-                const auto flags = have_flags ? layout.AttributeFlags[prim_idx] : ~0u;
-
-                const bool emit_normal = (any_flags & MeshAttributeBit_Normal) && (flags & MeshAttributeBit_Normal) && !corner_normals.empty();
-                const bool emit_tangent = (any_flags & MeshAttributeBit_Tangent) && (flags & MeshAttributeBit_Tangent) && !corner_tangents.empty();
-                const bool emit_color = (any_flags & MeshAttributeBit_Color0) && (flags & MeshAttributeBit_Color0) && !corner_colors.empty();
-                std::array<bool, 4> emit_uv{};
-                for (uint32_t set = 0; set < emit_uv.size(); ++set) {
-                    emit_uv[set] = (any_flags & (MeshAttributeBit_TexCoord0 << set)) && (flags & (MeshAttributeBit_TexCoord0 << set)) && !corner_uv_sets[set].empty();
+                const auto flags = layout.AttributeFlags[prim_idx];
+                const bool emit_normal = (flags & MeshAttributeBit_Normal) && !corner_normals.empty();
+                // Omit an attribute that only this primitive's source lacked until an edit gives it values here.
+                const auto emits = [&](uint32_t bit, auto &&edited) { return !(any_flags & ~flags & bit) || std::ranges::any_of(prim_corners, edited); };
+                std::vector<UvSet> emitted_uvs;
+                std::ranges::copy_if(uv_sets, std::back_inserter(emitted_uvs), [&](const UvSet &uv) {
+                    return emits(TexcoordBit(uv.Number), [&](const CornerRef &c) { return uv.At(triangle_corners[c.Corner]) != vec2{0}; });
+                });
+                const auto emits_named = [&](uint32_t attribute, uint32_t bit) {
+                    if (attribute == InvalidOffset) return false;
+                    const auto &entry = meshes.GetAttribute(attribute);
+                    const auto missing = std::bit_cast<std::array<float, 4>>(MissingValue(entry.NameView()));
+                    return emits(bit, [&](const CornerRef &c) {
+                        const auto value = AttributeFloats(meshes, attribute, handle_of(attribute, c));
+                        return !std::ranges::equal(value | std::views::take(AttributeComponents(entry.Type)), missing | std::views::take(AttributeComponents(entry.Type)));
+                    });
+                };
+                const bool emit_tangent = emits_named(tangent, MeshAttributeBit_Tangent);
+                // glTF multiplies every material by COLOR_0, so omit colors that a material ignores.
+                const auto &material = GetMaterials(r)[prim_idx < primitive_materials.size() ? primitive_materials[prim_idx] : 0u];
+                const auto prim_color = material.MeshColor ? color : InvalidOffset, prim_opacity = material.MeshOpacity ? opacity : InvalidOffset;
+                const bool emit_color = emits_named(prim_color, MeshAttributeBit_Color0) || emits_named(prim_opacity, MeshAttributeBit_Color0);
+                auto keyed = corner_custom;
+                for (const auto [attribute, emitted] : {std::pair{tangent, emit_tangent}, {prim_color, emit_color}, {prim_opacity, emit_color}}) {
+                    if (emitted && attribute != InvalidOffset && meshes.GetAttribute(attribute).Domain != AttributeDomain::Vertex) keyed.push_back(attribute);
                 }
 
                 const bool emit_indices = prim_idx < layout.HasSourceIndices.size() ? layout.HasSourceIndices[prim_idx] != 0 : true;
                 std::vector<CornerRef> export_refs;
                 std::vector<uint32_t> indices;
                 if (emit_indices) {
-                    uint32_t stride = sizeof(uint32_t) + (emit_normal ? sizeof(vec3) : 0u) + (emit_tangent ? sizeof(vec4) : 0u) + (emit_color ? sizeof(vec4) : 0u);
-                    for (const auto uv : emit_uv) stride += uv ? sizeof(vec2) : 0u;
-                    stride += uint32_t(corner_custom.size() * sizeof(std::array<float, 4>)) + (held ? sizeof(vec2) : 0u) + (with_offsets ? sizeof(vec2) : 0u);
+                    uint32_t stride = sizeof(uint32_t) + (emit_normal ? sizeof(vec3) : 0u);
+                    stride += uint32_t(emitted_uvs.size() * sizeof(vec2) + keyed.size() * sizeof(std::array<float, 4>)) + (held ? sizeof(vec2) : 0u) + (with_offsets ? sizeof(vec2) : 0u);
                     std::vector<std::byte> keys(prim_corners.size() * size_t(stride));
                     for (size_t i = 0; i < prim_corners.size(); ++i) {
                         auto *dst = keys.data() + i * stride;
@@ -1661,12 +1732,8 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                         const auto &c = prim_corners[i];
                         append(c.Vertex);
                         if (emit_normal) append(corner_normals[c.Corner]);
-                        if (emit_tangent) append(corner_tangents[c.Corner]);
-                        if (emit_color) append(corner_colors[c.Corner]);
-                        for (uint32_t set = 0; set < emit_uv.size(); ++set) {
-                            if (emit_uv[set]) append(corner_uv_sets[set][c.Corner]);
-                        }
-                        for (const auto attribute : corner_custom) append(AttributeFloats(meshes, attribute, triangle_corners[c.Corner]));
+                        for (const auto &uv : emitted_uvs) append(uv.At(triangle_corners[c.Corner]));
+                        for (const auto attribute : keyed) append(AttributeFloats(meshes, attribute, handle_of(attribute, c)));
                         if (held) append(sharpness_of(c));
                         if (with_offsets) append(offset_of(c));
                     }
@@ -1687,12 +1754,6 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 }
                 const uint32_t export_count = export_refs.size();
 
-                const auto gather_corner = [&](const auto &src) {
-                    std::vector<std::remove_cvref_t<decltype(src[0])>> out(export_count);
-                    for (uint32_t i = 0; i < export_count; ++i) out[i] = src[export_refs[i].Corner];
-                    return out;
-                };
-
                 std::vector<vec3> positions(export_count);
                 for (uint32_t i = 0; i < export_count; ++i) {
                     positions[i] = arenas.Vertices.Get({vertex_addresses[export_refs[i].Vertex], 1u})[0].Position;
@@ -1700,31 +1761,17 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 std::vector<fastgltf::Attribute> prim_attrs;
                 prim_attrs.emplace_back(fastgltf::Attribute{"POSITION", AddPositionAccessor(positions)});
 
-                if (emit_normal) {
-                    const auto normals = gather_corner(corner_normals);
-                    prim_attrs.emplace_back(fastgltf::Attribute{"NORMAL", AddDataAccessor(std::span<const vec3>{normals}, fastgltf::BufferTarget::ArrayBuffer)});
-                }
-                if (emit_tangent) {
-                    const auto tangents = gather_corner(corner_tangents);
-                    prim_attrs.emplace_back(fastgltf::Attribute{"TANGENT", AddDataAccessor(std::span<const vec4>(tangents), fastgltf::BufferTarget::ArrayBuffer)});
-                }
-                if (emit_color) {
-                    const auto colors = gather_corner(corner_colors);
-                    EmitColor0Values(prim_attrs, colors, layout.Colors0ComponentCount);
-                }
-                static constexpr std::array UvNames{"TEXCOORD_0", "TEXCOORD_1", "TEXCOORD_2", "TEXCOORD_3"};
-                for (uint32_t set = 0; set < emit_uv.size(); ++set) {
-                    if (!emit_uv[set]) continue;
-                    const auto uvs = gather_corner(corner_uv_sets[set]);
-                    prim_attrs.emplace_back(fastgltf::Attribute{UvNames[set], AddDataAccessor(std::span<const vec2>(uvs), fastgltf::BufferTarget::ArrayBuffer)});
-                }
-                for (const auto attribute : custom) EmitCustom(prim_attrs, attribute, export_refs, [&](const CornerRef &ref) { return custom_handle(attribute, ref); });
-                const auto emit_held = [&](std::string_view name, auto &&value_of) {
-                    const auto values = export_refs | std::views::transform(value_of) | std::ranges::to<std::vector<vec2>>();
-                    prim_attrs.emplace_back(fastgltf::Attribute{std::string{name}, AddDataAccessor(std::span<const vec2>(values), fastgltf::BufferTarget::ArrayBuffer)});
+                const auto emit = [&](std::string_view name, auto &&value_of) {
+                    const auto values = export_refs | std::views::transform(value_of) | std::ranges::to<std::vector>();
+                    prim_attrs.emplace_back(fastgltf::Attribute{std::string{name}, AddDataAccessor(std::span{values}, fastgltf::BufferTarget::ArrayBuffer)});
                 };
-                if (held) emit_held(HeldSharpnessAttribute, sharpness_of);
-                if (with_offsets) emit_held(HeldNormalOffsetAttribute, offset_of);
+                if (emit_normal) emit("NORMAL", [&](const CornerRef &ref) { return corner_normals[ref.Corner]; });
+                if (emit_tangent) emit("TANGENT", [&](const CornerRef &ref) { return std::bit_cast<vec4>(AttributeFloats(meshes, tangent, handle_of(tangent, ref))); });
+                if (emit_color) EmitColor(prim_attrs, prim_color, prim_opacity, export_refs, handle_of);
+                for (const auto &uv : emitted_uvs) emit(std::format("TEXCOORD_{}", uv.Number), [&](const CornerRef &ref) { return uv.At(triangle_corners[ref.Corner]); });
+                for (const auto attribute : custom) EmitCustom(prim_attrs, attribute, export_refs, [&](const CornerRef &ref) { return handle_of(attribute, ref); });
+                if (held) emit(HeldSharpnessAttribute, sharpness_of);
+                if (with_offsets) emit(HeldNormalOffsetAttribute, offset_of);
 
                 // Each group of four influences is one JOINTS and WEIGHTS set.
                 for (uint32_t g = 0; g < skin_groups; ++g) {
@@ -1811,7 +1858,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                     if (shape->Curves) std::println(stderr, "Warning: glTF exports curve controls as points. Use Curve to Mesh to export the surface.");
                     else if (shape->Radius.Offset || shape->Ids) std::println(stderr, "Warning: glTF points omit physical widths and particle IDs.");
                 }
-                const auto primitive_of = arenas.VertexPrimitives.View(meshes.Get(mesh.GetStoreId()).VertexPrimitives);
+                const auto primitive_of = meshes.VertexPrimitives(mesh.GetStoreId());
                 std::map<uint32_t, std::vector<uint32_t>> by_primitive;
                 if (lines) {
                     for (const auto &edge : loose_ends[read]) {
@@ -2243,7 +2290,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                     if (written_texture[t] != InvalidSlot && sa.Textures[t].Images.front() == nt->ImageEntity) texture = written_texture[t];
                 }
                 if (texture == InvalidSlot) texture = texture_of({.Slot = normal_image->Slot}, InvalidSlot, false);
-                out.normalTexture = ToFgScaledTexInfo<fastgltf::NormalTextureInfo>({.Slot = texture, .TexCoord = uint16_t(nt->TexCoord)}, nt->Scale, nullptr, uses_texture_transform);
+                out.normalTexture = ToFgScaledTexInfo<fastgltf::NormalTextureInfo>({.Slot = texture, .TexCoord = uv_number(nt->Uv)}, nt->Scale, nullptr, uses_texture_transform);
             }
             asset.acousticSurfaces.emplace_back(std::move(out));
             return asset.acousticSurfaces.size() - 1;

@@ -126,8 +126,6 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
     }
     const SelectionUpdatePushConstants pc{
         .VerticesSlot = Buffers.Vertices.Buffer.Slot,
-        .EdgeSharpnessSlot = Buffers.EdgeSharpness.Buffer.Slot,
-        .FaceSharpnessSlot = Buffers.FaceSharpness.Buffer.Slot,
         .Blocks = {Buffers.Vertices.Blocks.Buffer.Slot, Buffers.EdgeHalfedges.Blocks.Buffer.Slot, Buffers.FaceTriangles.Blocks.Buffer.Slot, Buffers.FaceCorners.Blocks.Buffer.Slot},
         .Leaves = {Buffers.VertexAggregates.Buffer.Slot, Buffers.EdgeAggregates.Buffer.Slot, Buffers.FaceAggregates.Buffer.Slot},
         .Hidden = {Buffers.VertexHidden.Buffer.Slot, Buffers.EdgeHidden.Buffer.Slot, Buffers.FaceHidden.Buffer.Slot},
@@ -212,8 +210,6 @@ void MeshStore::DeriveSelectionMasks(state::Registry &r, mtl::ComputeChain &chai
         const auto entries = chain.Upload(std::as_bytes(std::span{list}));
         const SelectionUpdatePushConstants pc{
             .VerticesSlot = Buffers.Vertices.Buffer.Slot,
-            .EdgeSharpnessSlot = Buffers.EdgeSharpness.Buffer.Slot,
-            .FaceSharpnessSlot = Buffers.FaceSharpness.Buffer.Slot,
             .Blocks = {Buffers.Vertices.Blocks.Buffer.Slot, Buffers.EdgeHalfedges.Blocks.Buffer.Slot, Buffers.FaceTriangles.Blocks.Buffer.Slot, Buffers.FaceCorners.Blocks.Buffer.Slot},
             .Leaves = {InvalidSlot, InvalidSlot, InvalidSlot},
             .Hidden = {InvalidSlot, InvalidSlot, InvalidSlot},

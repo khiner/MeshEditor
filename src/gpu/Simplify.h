@@ -19,7 +19,8 @@ struct SimplifyJob {
     ConnectivityRef Connectivity;
     MeshTopologyArenas Arenas;
     ElementLayers Layers;
-    uint32_t CornerAttributes;
+    SlotOffset CornerValues; // A CornerValuesRef per named corner attribute
+    uint32_t CornerValueCount;
     SlotOffset Selected; // One bit per vertex handle
     uint32_t Quadrics; // Include faces from previously collapsed vertices in each plane quadric.
     uint32_t Flags; // Per vertex

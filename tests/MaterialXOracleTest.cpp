@@ -139,15 +139,20 @@ MeshSource OracleMesh() {
     std::uniform_real_distribution unit{-1.f, 1.f};
     constexpr auto n = GridSize + 1u;
     MeshData data;
-    MeshAttributes attributes{.Tangents = SourceValues<vec4>{}, .Colors0 = SourceValues<vec4>{}, .TexCoords0 = SourceValues<vec2>{}, .TexCoords1 = SourceValues<vec2>{}, .TexCoords2 = SourceValues<vec2>{}, .TexCoords3 = SourceValues<vec2>{}, .Colors0ComponentCount = 4u};
+    MeshAttributes attributes;
+    std::vector<vec4> tangents, colors;
+    std::array<std::vector<vec2>, 4> uvs;
     for (uint32_t y = 0; y < n; ++y) {
         for (uint32_t x = 0; x < n; ++x) {
             data.Positions.push_back({float(x) - float(GridSize) / 2.f + 0.3f * unit(rng), float(y) - float(GridSize) / 2.f + 0.3f * unit(rng), 2.f * unit(rng)});
-            attributes.Tangents->Values.push_back({unit(rng), unit(rng), unit(rng), 1.f});
-            attributes.Colors0->Values.push_back({unit(rng) + 0.5f, unit(rng) + 0.5f, unit(rng) + 0.5f, unit(rng) + 0.5f});
-            for (auto *uvs : {&attributes.TexCoords0, &attributes.TexCoords1, &attributes.TexCoords2, &attributes.TexCoords3}) (*uvs)->Values.push_back({1.5f * unit(rng) + 0.5f, 1.5f * unit(rng) + 0.5f});
+            tangents.push_back({unit(rng), unit(rng), unit(rng), 1.f});
+            colors.push_back({unit(rng) + 0.5f, unit(rng) + 0.5f, unit(rng) + 0.5f, unit(rng) + 0.5f});
+            for (auto &set : uvs) set.push_back({1.5f * unit(rng) + 0.5f, 1.5f * unit(rng) + 0.5f});
         }
     }
+    test::AddTangents(attributes, tangents);
+    test::AddColors(attributes, colors);
+    for (uint32_t set = 0; set < uvs.size(); ++set) attributes.Custom.push_back(TexcoordAttribute(UvSetName(set), uvs[set], AttributeDomain::Vertex));
     for (uint32_t y = 0; y < GridSize; ++y) {
         for (uint32_t x = 0; x < GridSize; ++x) data.AddFace(std::array{y * n + x, y * n + x + 1u, (y + 1u) * n + x + 1u, (y + 1u) * n + x});
     }
@@ -224,6 +229,8 @@ TestGraph DeclarationGraph(const mx::Library &lib, uint32_t declaration, Inputs 
         } else if (!HasValue(port.Type)) {
             const auto storage = ops::StorageOf(d.Outputs[0].Type);
             if (port.Name == "geomprop" && storage) links.push_back({port.Name, ops::Literal{mx::Type::String, attribute(*storage, reads[*storage]++)}});
+        } else if (d.Node == "texcoord") {
+            links.push_back({port.Name, ops::Literal{port.Type, port.Default}}); // The index selects the attribute in the program source.
         } else if (inputs == Inputs::Literals || port.Uniform) {
             literals.push_back(&port);
         } else if (inputs == Inputs::Attributes || !port.DefaultGeomProp) {
@@ -256,7 +263,7 @@ TestGraph DeclarationGraph(const mx::Library &lib, uint32_t declaration, Inputs 
 
 // Vary image sample inputs through the program's value block and preserve uniform literals for the reference generator.
 TestGraph TextureTestGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel) {
-    TestGraph t{.Graph = ops::TextureGraph(lib, texture, type, channel, false), .Images = 1u};
+    TestGraph t{.Graph = ops::TextureGraph(lib, texture, UvSetName(texture.TexCoord), type, channel, false), .Images = 1u};
     for (uint32_t n = 0; n < t.Graph.Nodes.size(); ++n) {
         const auto &d = lib.Declarations[std::get<uint32_t>(t.Graph.Nodes[n].Op)];
         for (auto &[name, source] : t.Graph.Nodes[n].Inputs) {
@@ -330,13 +337,11 @@ std::optional<std::pair<uint32_t, uint32_t>> GeometryWords(std::string_view fiel
     if (field == "positionObject") return std::pair{0u, 3u};
     if (field == "normalObject") return std::pair{3u, 3u};
     if (field == "tangentObject") return std::pair{6u, 3u};
-    if (field.starts_with("texcoord_") && field.size() == 10 && field[9] >= '0' && field[9] <= '3') return std::pair{9u + 2u * uint32_t(field[9] - '0'), 2u};
-    if (field == "color_0") return std::pair{17u, 4u};
     return {};
 }
 
 // Match driver outputs to GeometryWords order and probe types.
-constexpr std::array GeometryProbeOutputs{mx::Type::Vector3, mx::Type::Vector3, mx::Type::Vector3, mx::Type::Vector4, mx::Type::Vector4, mx::Type::Vector4};
+constexpr std::array GeometryProbeOutputs{mx::Type::Vector3, mx::Type::Vector3, mx::Type::Vector3};
 std::string GeometryProbe() {
     return std::format(
         "#include <metal_stdlib>\nusing namespace metal;\n#ifndef OP_PROGRAM\n#define OP_PROGRAM\n{}#endif\n"
@@ -345,13 +350,6 @@ std::string GeometryProbe() {
         "    for (uint c = 0u; c < 3u; ++c) out[w++] = as_type<uint>(p.Position[c]);\n"
         "    for (uint c = 0u; c < 3u; ++c) out[w++] = as_type<uint>(p.Normal[c]);\n"
         "    for (uint c = 0u; c < 3u; ++c) out[w++] = as_type<uint>(p.Tangent[c]);\n"
-        "    for (int s = 0; s < 4; ++s) {{\n"
-        "        const float2 uv = OpTexcoord(p, s);\n"
-        "        out[w++] = as_type<uint>(uv.x);\n"
-        "        out[w++] = as_type<uint>(uv.y);\n"
-        "    }}\n"
-        "    const float4 color = OpColor(p, 0);\n"
-        "    for (uint c = 0u; c < 4u; ++c) out[w++] = as_type<uint>(color[c]);\n"
         "}}\n",
         msl::Load(Paths::Shaders(), "OpProgram.metal").Text
     );
@@ -486,8 +484,14 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
         const auto target = std::format("vd.{}", field);
         if (field.starts_with("i_geomprop_")) {
             add_input({.Kind = ReferenceInput::Kind::Attribute, .Name = field.substr(11)}, port->getType(), target);
+        } else if (field.starts_with("texcoord_")) {
+            add_input({.Kind = ReferenceInput::Kind::Attribute, .Name = UvSetName(uint32_t(std::stoul(field.substr(9))))}, port->getType(), target);
         } else if (const auto words = GeometryWords(field)) {
             add_input({.Kind = ReferenceInput::Kind::Geometry, .Index = words->first, .Width = words->second}, port->getType(), target);
+        } else if (field == "color_0") {
+            loads += std::format("    {} = {};\n", target, Load(syntax, port->getType(), result.InputWords));
+            for (const auto &[name, count] : {std::pair{ColorName, 3u}, {OpacityName, 1u}}) result.Inputs.push_back({.Kind = ReferenceInput::Kind::Attribute, .Name = std::string{name}, .Count = count});
+            result.InputWords += 4u;
         } else if (field.starts_with("color_")) {
             // Expect zero beyond the mesh's single color set.
             add_input({.Kind = ReferenceInput::Kind::Constant, .Words = std::vector<uint32_t>(port->getType().getSize(), 0u)}, port->getType(), target);
@@ -655,6 +659,11 @@ const boost::ut::suite MaterialXOracle = [] {
         };
 
         std::map<std::string, std::vector<std::vector<uint32_t>>, std::less<>> attributes;
+        for (const auto &[name, count] : {std::pair{UvSetName(0), 2u}, {UvSetName(1), 2u}, {UvSetName(2), 2u}, {UvSetName(3), 2u}, {std::string{ColorName}, 3u}, {std::string{OpacityName}, 1u}}) {
+            const auto id = f.Store().FindAttribute(f.Id, name);
+            auto &values = attributes[name];
+            for (uint32_t corner = 0; corner < f.Count(ops::Domain::Corner); ++corner) values.push_back(test::AttributeWords(f.Store(), id, corner) | std::views::take(count) | std::ranges::to<std::vector>());
+        }
         std::mt19937 attribute_rng{11u};
         const auto attribute = [&](ops::Domain domain, AttributeType storage, uint32_t k) {
             auto name = std::format("a{}_{}_{}", uint32_t(domain), uint32_t(storage), k);
@@ -668,6 +677,11 @@ const boost::ut::suite MaterialXOracle = [] {
             return name;
         };
 
+        // Restrict reads to a domain with the attribute because the harness cannot evaluate the conversion.
+        const auto held = [&](ops::Domain domain, const ops::Attribute &a) {
+            const auto found = f.Store().FindAttribute(f.Id, a.Name);
+            return !a.Source && found != InvalidOffset && f.Store().GetAttribute(found).Domain == ops::AttributeDomainOf(domain);
+        };
         std::vector<Case> cases;
         for (uint32_t d = 0; d < lib.Declarations.size(); ++d) {
             if (!HasValues(lib.Declarations[d])) continue;
@@ -682,8 +696,7 @@ const boost::ut::suite MaterialXOracle = [] {
                 for (const auto [source, domain] : attempts) {
                     auto test = DeclarationGraph(lib, d, source, domain, [&](AttributeType storage, uint32_t k) { return attribute(domain, storage, k); });
                     auto program = ops::Compile(lib, test.Graph, domain);
-                    // Restrict split sources to a domain with the attribute because the harness cannot evaluate the conversion.
-                    if (!program || std::ranges::any_of(program->Attributes, [](const ops::Attribute &a) { return a.Source.has_value(); })) continue;
+                    if (!program || !std::ranges::all_of(program->Attributes, [&](const ops::Attribute &a) { return held(domain, a); })) continue;
                     // Literal edits must reuse the compiled program.
                     const auto again = ops::Compile(lib, test.Graph, domain);
                     expect(again && again->Source == program->Source) << lib.Declarations[d].Name;

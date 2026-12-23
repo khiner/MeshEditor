@@ -62,8 +62,19 @@ template<typename T> inline T OpLargestAttribute(const thread OpPoint &p, uint s
     return OpElementAttribute(p, slot, element == OpElement::Face ? p.Face : element == OpElement::Vertices ? p.Vertices[corner] : p.Elements[corner], fallback);
 }
 
-// Missing texture coordinate and vertex color sets read zero.
-inline float2 OpTexcoord(const thread OpPoint &p, int index) { return index >= 0 && index < 4 ? p.Texcoords[index] : float2(0.0f); }
-inline float4 OpColor(const thread OpPoint &p, int index) { return index == 0 ? p.Color : float4(0.0f); }
-// Return V-down coordinates and x and y derivatives or zero for missing sets.
-inline float2 OpSurfaceTexcoord(const thread OpPoint &p, int index, uint part) { return index >= 0 && index < 4 ? p.SurfaceTexcoords[part * 4u + uint(index)] : float2(0.0f); }
+// The baked layout's own coordinates are exact at the texel center.
+inline float2 OpTexelAttribute(const thread OpPoint &p, uint slot, float2 fallback) {
+    const NamedAttributeRef a = p.Attributes[slot].Values;
+    if (a.ValuesSlot != InvalidSlot && a.ValuesSlot == p.Baked.ValuesSlot && a.Offset == p.Baked.Offset) return p.Texcoord;
+    return OpAttribute(p, slot, fallback);
+}
+// Differentiate an interpolated attribute and use zero for one constant across the triangle.
+inline float2 OpAttributeDerivative(const thread OpPoint &p, uint slot, const thread float *weights) {
+    const OpAttributeRef a = p.Attributes[slot];
+    if (a.Values.ValuesSlot == InvalidSlot || (a.Element != OpElement::Corners && a.Element != OpElement::Vertices)) return float2(0.0f);
+    device const uint *words = reinterpret_cast<device const uint *>(p.Buffers[a.Values.ValuesSlot]);
+    const thread uint *elements = a.Element == OpElement::Vertices ? p.Vertices : p.Elements;
+    float2 value = float2(0.0f);
+    for (uint e = 0u; e < 3u; ++e) value += weights[e] * OpLoad(float2(0.0f), words, a.Values.Offset + elements[e]);
+    return value;
+}

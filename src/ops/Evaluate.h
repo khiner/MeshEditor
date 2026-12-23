@@ -37,8 +37,6 @@ Drivers &GetDrivers(state::Registry &);
 // Hash domain, graph structure, literals and word addresses independently of runtime word values.
 store::Hash128 ShapeOf(const Graph &, Domain);
 Compiled &CompileShared(Drivers &, const Graph &, Domain);
-// Use vertices without faces and corners otherwise.
-Domain ColorDomain(const MeshStore &, uint32_t id);
 // Link all unindexed programs together.
 void LinkCompiled(Drivers &);
 
@@ -58,12 +56,12 @@ PositionProgram PositionInput(const Drivers &, const MeshStore &, uint32_t id, c
 Range RecordPoint(mtl::ComputeChain &, const Drivers &, const Compiled &, SlotOffset values, std::span<const OpImageTexture> images, float frame, float time);
 
 struct TexelGrid {
-    uint32_t UvSet, Width, Height, Margin;
+    uint32_t Texcoords; // The attribute with the layout
+    uint32_t Width, Height, Margin;
     uint32_t Tile{}; // Zero-based UDIM index
     std::span<const uint32_t> Triangles{}; // Empty selects all live triangles
 };
 constexpr uint32_t TexelStride(uint32_t components) { return components <= 2u ? components : 4u; }
-// Require a layout in the specified UV set.
 // Write the first output top row first at TexelStride floats per texel with zeros beyond Margin.
 void RecordTexels(mtl::ComputeChain &, Drivers &, const MeshStore &, uint32_t id, const Compiled &, SlotOffset values, std::span<const OpAttributeRef> attributes, std::span<const OpImageTexture> images, TexelGrid, SlotOffset output, float frame, float time);
 
@@ -72,7 +70,9 @@ struct UvGrid {
     uint32_t Width, Height, Apron, Tile{};
 };
 constexpr uint32_t GridTexels(UvGrid grid) { return (grid.Width + 2u * grid.Apron) * (grid.Height + 2u * grid.Apron); }
-// Write the first output top row first at TexelStride floats per texel.
+// Return whether every attribute the program reads names the same coordinates.
+bool ReadsOneLayout(const Program &);
+// Write the first output top row first at TexelStride floats per texel for a program that reads one layout.
 void RecordGrid(mtl::ComputeChain &, Drivers &, const Compiled &, SlotOffset values, std::span<const OpImageTexture> images, UvGrid, SlotOffset output, float frame, float time);
 // Blur into the square in top-first order with samples clamped to the grid.
 // Use box width `size` in UV units or Gaussian deviation `size` / 6 per axis.

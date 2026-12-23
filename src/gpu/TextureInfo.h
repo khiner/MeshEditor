@@ -82,7 +82,7 @@ template<> inline constexpr field::SpecTable<TextureSampling> Specs<TextureSampl
 };
 template<> inline constexpr field::SpecTable<TextureInfo> Specs<TextureInfo>{
     {&TextureInfo::Slot, {.Label = "Image", .Help = "Image for this property. None uses the factor alone."}},
-    {&TextureInfo::TexCoord, {.Min = 0, .Max = 3, .Label = "UV set", .Help = "Texture coordinate set"}},
+    {&TextureInfo::TexCoord, {.Label = "UV map", .Help = "Texture coordinates the texture reads"}},
     {&TextureInfo::Sampling, {.Help = "Wrap modes, filters and decoding of the image"}},
     {&TextureInfo::UvOffset, {.Speed = 0.01f, .Label = "UV offset", .Help = "Translation of the texture coordinates, applied after rotation and scale"}},
     {&TextureInfo::UvScale, {.Speed = 0.01f, .Label = "UV scale", .Help = "Scale of the texture coordinates"}},

@@ -16,7 +16,6 @@ inline std::string CornerIndexName(std::string_view channel) {
     for (unsigned char c : channel) key = (key ^ c) * 1099511628211ull;
     return std::format("{}#{:x}", CornerIndexPrefix, key);
 }
-inline std::string UvChannel(uint32_t set) { return std::format(".uv{}", set); }
 
 struct SubdivisionRules {
     SubdivisionScheme Scheme{SubdivisionScheme::CatmullClark};

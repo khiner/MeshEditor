@@ -13,21 +13,17 @@ struct Fixture {
     std::vector<vec3> VertexNormals;
     std::vector<vec2> CornerUvs;
     std::vector<uint32_t> HalfedgeFaces;
-    std::vector<uvec3> Triangles;
+    std::vector<uvec3> Triangles; // Corners in cluster order
     std::vector<uint32_t> CornerVertices;
     std::vector<ClusterLodPrimitive> Primitives;
     std::vector<ClusterLodSourceCluster> Clusters;
-    std::vector<uint32_t> ClusterVertices;
     std::vector<MeshletTriangle> ClusterLocalTriangles;
 
     uint32_t TriangleCount() const { return uint32_t(CornerVertices.size() / 3u); }
 };
 
 void Close(Fixture &fixture) {
-    for (uint32_t face = 0; face < fixture.TriangleCount(); ++face) {
-        fixture.Triangles.push_back({face * 3u, face * 3u + 1u, face * 3u + 2u});
-        fixture.HalfedgeFaces.insert(fixture.HalfedgeFaces.end(), 3u, face);
-    }
+    for (uint32_t face = 0; face < fixture.TriangleCount(); ++face) fixture.HalfedgeFaces.insert(fixture.HalfedgeFaces.end(), 3u, face);
     const auto &indices = fixture.CornerVertices;
     const auto bound = meshopt_buildMeshletsBound(indices.size(), ClusterLodMaxVertices, ClusterLodMaxTriangles);
     std::vector<meshopt_Meshlet> built(bound);
@@ -45,20 +41,18 @@ void Close(Fixture &fixture) {
     }
 
     for (const auto &meshlet : built) {
-        const uint32_t first_vertex = uint32_t(fixture.ClusterVertices.size());
-        for (uint32_t v = 0; v < meshlet.vertex_count; ++v) fixture.ClusterVertices.push_back(representative[local_vertices[meshlet.vertex_offset + v]]);
+        const auto corner = [&](uint8_t local) { return representative[local_vertices[meshlet.vertex_offset + local]]; };
         const uint32_t first_local_triangle = uint32_t(fixture.ClusterLocalTriangles.size());
         for (uint32_t t = 0; t < meshlet.triangle_count; ++t) {
             const auto *local = &local_triangles[meshlet.triangle_offset + t * 3u];
             fixture.ClusterLocalTriangles.push_back({local[0], local[1], local[2]});
+            fixture.Triangles.push_back({corner(local[0]), corner(local[1]), corner(local[2])});
         }
         const auto bounds = meshopt_computeMeshletBounds(
             &local_vertices[meshlet.vertex_offset], &local_triangles[meshlet.triangle_offset], meshlet.triangle_count,
             &fixture.Positions.front().x, fixture.Positions.size(), sizeof(vec3)
         );
         fixture.Clusters.push_back(ClusterLodSourceCluster{
-            .FirstVertex = first_vertex,
-            .VertexCount = meshlet.vertex_count,
             .FirstLocalTriangle = first_local_triangle,
             .TriangleCount = meshlet.triangle_count,
             .Center = {bounds.center[0], bounds.center[1], bounds.center[2]},
@@ -136,15 +130,14 @@ TriangleCorners TriangleRefs(const auto &triangles) { return {ElementView<uvec3>
 
 ClusterLodMesh MeshOf(const Fixture &fixture) {
     return {
-        .CornerVertices = fixture.CornerVertices,
+        .CornerVertices = {TriangleRefs(fixture.Triangles), fixture.CornerVertices},
         .Positions = &fixture.Positions.front().x,
         .PositionStride = sizeof(vec3),
         .DenseVertices = {0u, uint32_t(fixture.Positions.size())},
         .Normals = {.CornerVertices = fixture.CornerVertices, .VertexNormals = fixture.VertexNormals},
-        .Weld = {.CornerClassMode = uint32_t(CornerClassMode::UniformVertex), .TriangleFaces = {TriangleRefs(fixture.Triangles), fixture.HalfedgeFaces}, .CornerUvs = {CornerAttributeView<vec2>{{fixture.CornerUvs}, TriangleRefs(fixture.Triangles)}}},
+        .Weld = {.CornerClassMode = uint32_t(CornerClassMode::UniformVertex), .TriangleFaces = {TriangleRefs(fixture.Triangles), fixture.HalfedgeFaces}, .Attributes = {{AttributeType::Vec2, false, {reinterpret_cast<const uint32_t *>(fixture.CornerUvs.data()), fixture.CornerUvs.size() * 2u}}}},
         .Primitives = fixture.Primitives,
         .Clusters = fixture.Clusters,
-        .SourceVertexCorners = fixture.ClusterVertices,
         .SourceLocalTriangles = fixture.ClusterLocalTriangles,
     };
 }
@@ -179,7 +172,7 @@ const boost::ut::suite ClusterLod = [] {
     for (const auto &c : {LodCase{"sphere", Sphere(48u, 96u), false}, LodCase{"seam grid", SeamGrid(48u), true}}) {
         boost::ut::test(std::string{c.Name}) = [&] {
             const auto &fixture = c.Shape;
-            auto mesh = MeshOf(fixture);
+            const auto mesh = MeshOf(fixture);
             const auto build = BuildClusterLod(mesh, true);
             for (uint32_t repeat = 0u; repeat < 3u; ++repeat) expect(LodWords(BuildClusterLod(mesh)) == LodWords(build));
             expect(build.LevelCount > 2u);
@@ -200,21 +193,8 @@ const boost::ut::suite ClusterLod = [] {
                 expect(!left.empty());
                 expect(left == right);
             }
-            std::vector<uvec3> triangles;
             std::vector<uint32_t> levels;
-            for (uint32_t i = 0u; i < fixture.Clusters.size(); ++i) {
-                const auto &cluster = fixture.Clusters[i];
-                levels.push_back((i % 3u) * 2u);
-                for (uint32_t t = 0u; t < cluster.TriangleCount; ++t) {
-                    uvec3 triangle;
-                    for (uint32_t k = 0u; k < 3u; ++k) triangle[k] = fixture.ClusterVertices[cluster.FirstVertex + fixture.ClusterLocalTriangles[cluster.FirstLocalTriangle + t][k]];
-                    triangles.push_back(triangle);
-                }
-            }
-            const auto refs = TriangleRefs(triangles);
-            mesh.CornerVertices = {refs, fixture.CornerVertices};
-            mesh.Weld.TriangleFaces.Corners = refs;
-            mesh.Weld.CornerUvs[0].Corners = refs;
+            for (uint32_t i = 0u; i < fixture.Clusters.size(); ++i) levels.push_back((i % 3u) * 2u);
             const auto scale = meshopt_simplifyScale(&fixture.Positions.front().x, fixture.Positions.size(), sizeof(vec3));
             const auto rebuilt = RebuildClusterLod(mesh, levels, scale);
             for (uint32_t repeat = 0u; repeat < 3u; ++repeat) expect(LodWords(RebuildClusterLod(mesh, levels, scale)) == LodWords(rebuilt));

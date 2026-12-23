@@ -30,7 +30,6 @@ struct SelectionMeshUpdate {
 // A valid Staged offset redirects derived masks to eight words per dirty entry in list order.
 struct SelectionUpdatePushConstants {
     uint32_t VerticesSlot DEFAULT(InvalidSlot);
-    uint32_t EdgeSharpnessSlot DEFAULT(InvalidSlot), FaceSharpnessSlot DEFAULT(InvalidSlot);
     GpuArray<uint32_t, 4> Blocks DEFAULT(); // Vertex, edge, face and halfedge membership
     GpuArray<uint32_t, 3> Leaves DEFAULT();
     GpuArray<uint32_t, 3> Hidden DEFAULT();

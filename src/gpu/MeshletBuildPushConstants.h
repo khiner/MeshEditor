@@ -13,5 +13,4 @@ struct MeshletBuildPushConstants {
     uint32_t MeshletsSlot DEFAULT();
     uint32_t PrimitivesSlot DEFAULT();
     uint32_t PrimitiveRoutesSlot DEFAULT();
-    uint32_t FaceSharpnessSlot DEFAULT();
 };

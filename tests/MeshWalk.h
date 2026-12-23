@@ -94,4 +94,22 @@ inline vec3 AreaVector(const Mesh &mesh, Mesh::FH f) {
     for (size_t i = 0; i < corners.size(); ++i) area += Cross(corners[i], corners[(i + 1) % corners.size()]);
     return .5f * area;
 }
+inline NamedAttributeView<vec2> Texcoords(const MeshStore &meshes, uint32_t id, std::string_view name = "st") { return meshes.AttributeView<vec2>(meshes.FindTexcoords(id, name)); }
+inline vec4 ColorAt(const MeshStore &meshes, uint32_t id, uint32_t handle) {
+    const auto color = meshes.AttributeView<vec3>(meshes.FindAttribute(id, ColorName))[handle];
+    return {color.x, color.y, color.z, meshes.AttributeView<float>(meshes.FindAttribute(id, OpacityName))[handle]};
+}
+inline void AddColors(MeshAttributes &attributes, std::span<const vec4> colors, bool on_corners = true) {
+    const auto rgb = colors | std::views::transform([](const vec4 &c) { return vec3{c.x, c.y, c.z}; }) | std::ranges::to<std::vector>();
+    const auto opacity = colors | std::views::transform(&vec4::w) | std::ranges::to<std::vector>();
+    for (auto a : {CustomAttributeOf(ColorName, AttributeType::Vec3, std::as_bytes(std::span{rgb})), CustomAttributeOf(OpacityName, AttributeType::Float, std::as_bytes(std::span{opacity}))}) {
+        a.OnCorners = on_corners;
+        attributes.Custom.push_back(std::move(a));
+    }
+}
+inline void AddTangents(MeshAttributes &attributes, std::span<const vec4> tangents) {
+    auto a = CustomAttributeOf(TangentName, AttributeType::Vec4, std::as_bytes(tangents));
+    a.OnCorners = true;
+    attributes.Custom.push_back(std::move(a));
+}
 } // namespace test

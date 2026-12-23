@@ -4,7 +4,7 @@
 #include "materialx/Library.h"
 
 namespace ops {
-// Texel weights triangle corners over a mesh UV layout and Uv supplies unit-square coordinates for all UV sets without mesh fields.
+// Texel weights triangle corners over a mesh UV layout and Uv supplies unit-square coordinates for every texture coordinate without mesh fields.
 // Surface weights object-space corners at raster or ray hits without stored fields.
 enum class Domain : uint8_t {
     Point,
@@ -73,7 +73,6 @@ struct SurfaceCode {
 struct Graph {
     std::vector<Node> Nodes;
     std::vector<Link> Outputs;
-    Domain Colors{Domain::Corner};
     std::optional<SurfaceCode> Surface;
     bool ThreadOutput{}; // A geometry pass consumes surface values in the calling thread.
     bool operator==(const Graph &) const = default;
@@ -89,8 +88,8 @@ std::optional<Resolution> Resolve(const mx::Library &, std::string_view node, st
 
 // Include corners for native values stored on exactly one of vertices and faces.
 // Include Uv for texture coordinates and Surface for interpolated values.
-Domains Availability(const mx::Library &, uint32_t declaration, Domain colors = Domain::Corner);
-Domains StoredDomains(const mx::Library &, uint32_t declaration, Domain colors = Domain::Corner);
+Domains Availability(const mx::Library &, uint32_t declaration);
+Domains StoredDomains(const mx::Library &, uint32_t declaration);
 // Read vertex or face values through a corner or a weighted point's corners.
 constexpr bool Through(Domain from, Domain to) { return (to == Domain::Corner || Weighted(to)) && (from == Domain::Vertex || from == Domain::Face); }
 // Use any for Boolean reductions toward bounding vertices or edges and all in other directions.
@@ -127,7 +126,7 @@ struct Attribute {
 // Share ProgramFunction across graphs with the same shape.
 struct Program {
     std::string Source;
-    std::vector<Attribute> Attributes; // By attribute table slot
+    std::vector<Attribute> Attributes; // By attribute table slot, or by column list entry for a surface program
     uint32_t Needs; // Required point fields
     std::vector<mx::Type> Outputs; // Written as consecutive words
 };

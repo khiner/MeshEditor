@@ -1,24 +1,30 @@
 #pragma once
 
+#include "gpu/DebugChannel.h"
+#include "gpu/MaterialPattern.h"
 #include "render/MaterialTextureSchema.h"
 
-// Preserve declared inputs even for disabled extensions and include inputs required by debug_channels, one bit per DebugChannel.
-inline uint32_t MaterialLodAttributes(const PBRMaterial &material, uint32_t debug_channels, bool authored_tangents, bool graph_frame) {
-    const auto shows = [debug_channels](DebugChannel channel) { return ((debug_channels >> uint32_t(channel)) & 1u) != 0u; };
-    uint32_t attributes = MeshAttributeBit_Normal | MeshAttributeBit_Color0;
-    const auto uv_bit = [](uint32_t set) { return uint32_t(MeshAttributeBit_TexCoord0) << std::min(set, 3u); };
-    ForEachTexture(material, [&](const TextureInfo &texture) {
-        if (texture.Slot != InvalidSlot) attributes |= uv_bit(texture.TexCoord);
+// Sorted names of the attributes a material reads.
+using MaterialReads = std::vector<std::string>;
+
+// Graph inputs that orient lobes by the tangent frame.
+inline constexpr uint64_t FrameInputs = PbrInputBit(PbrInput::Normal) | PbrInputBit(PbrInput::ClearcoatNormal) | PbrInputBit(PbrInput::AnisotropyStrength) | PbrInputBit(PbrInput::AnisotropyRotation) |
+    PbrInputBit(PbrInput::CoatAnisotropy) | DistributionInputs;
+
+inline bool Shows(uint32_t debug_channels, DebugChannel channel) { return ((debug_channels >> uint32_t(channel)) & 1u) != 0u; }
+// Return whether shading reads a tangent frame. `graph_frame` marks a graph input that needs one.
+inline bool ReadsTangentFrame(const PBRMaterial &m, uint32_t debug_channels, bool graph_frame) {
+    return graph_frame || m.NormalTexture.Slot != InvalidSlot || m.Clearcoat.NormalTexture.Slot != InvalidSlot || m.Anisotropy.Strength > 0.f || m.OpenPbr.CoatAnisotropy > 0.f ||
+        Shows(debug_channels, DebugChannel::Tangent) || Shows(debug_channels, DebugChannel::Bitangent);
+}
+// Visit the texture coordinates shading decodes, one per texture and debug channel, as TextureUvs indices.
+// Include textures of disabled extensions.
+inline void ForEachTextureUv(const PBRMaterial &m, uint32_t debug_channels, bool graph_frame, auto &&visit) {
+    ForEachTexture(m, [&](const TextureInfo &texture) {
+        if (texture.Slot != InvalidSlot) visit(uint32_t(texture.TexCoord));
     });
-    const bool basis = graph_frame || material.NormalTexture.Slot != InvalidSlot || material.Clearcoat.NormalTexture.Slot != InvalidSlot ||
-        material.Anisotropy.Strength > 0.f || material.OpenPbr.CoatAnisotropy > 0.f || shows(DebugChannel::Tangent) || shows(DebugChannel::Bitangent);
-    if (basis) {
-        // Zero authored tangents derive their frame from the base normal UV set.
-        attributes |= uv_bit(material.NormalTexture.TexCoord);
-        if (authored_tangents) attributes |= MeshAttributeBit_Tangent;
-    }
-    if (shows(DebugChannel::TangentW)) attributes |= MeshAttributeBit_Tangent;
-    if (shows(DebugChannel::UvCoords0)) attributes |= MeshAttributeBit_TexCoord0;
-    if (shows(DebugChannel::UvCoords1)) attributes |= MeshAttributeBit_TexCoord1;
-    return attributes;
+    // Without authored tangents the frame follows the normal texture's coordinates.
+    if (ReadsTangentFrame(m, debug_channels, graph_frame)) visit(uint32_t(m.NormalTexture.TexCoord));
+    if (Shows(debug_channels, DebugChannel::UvCoords0)) visit(0u);
+    if (Shows(debug_channels, DebugChannel::UvCoords1)) visit(1u);
 }

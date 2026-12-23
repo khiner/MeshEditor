@@ -185,7 +185,8 @@ struct GpuBuffers {
     );
 
     struct RenderPose {
-        std::shared_ptr<mtl::Buffer> Transforms, ArmatureDeform, MorphWeights, Materials, Sources, Lights, Links, Patterns;
+        std::shared_ptr<mtl::Buffer> Transforms, ArmatureDeform, MorphWeights, Materials, Sources, Lights, Links, Patterns, AttributeRows;
+        uint32_t AttributeColumns{};
         std::vector<std::shared_ptr<const FramePixels>> Frames;
         uint64_t AttributeRevision{};
         bool operator==(const RenderPose &) const = default;
@@ -199,6 +200,10 @@ struct GpuBuffers {
             view.LightSourceSlot = Sources->Slot;
             view.MaterialSlot = Materials->Slot;
             if (Patterns) view.PatternSlot = Patterns->Slot;
+            if (AttributeRows) {
+                view.AttributeRowSlot = AttributeRows->Slot;
+                view.AttributeColumns = AttributeColumns;
+            }
         }
     };
 

@@ -70,7 +70,7 @@ void ReadAudio(const Stage &stage, const Conversion &C, std::span<const SoundPri
                 } else {
                     sound.SurfaceNormalFile = file->Resolved;
                     surface.NormalTexture = SurfaceNormalTexture{
-                        .TexCoord = uint32_t(std::max(0, Get<int32_t>(prim, "mesheditor:contactSurface:normalTexture:texCoord").value_or(0))),
+                        .Uv = Get<std::string>(prim, "mesheditor:contactSurface:normalTexture:varname").value_or(UvSetName(0)),
                         .Scale = value("normalTexture:scale", 1),
                     };
                 }

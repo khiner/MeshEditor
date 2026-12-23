@@ -13,7 +13,7 @@ inline uint BakeTriangleAddress(device const BindlessSet &b, thread const BakeJo
     return SlotLive(membership, lane) ? block * MeshElementBlockSize + lane : InvalidOffset;
 }
 inline BakeTriangle BakeTriangleAt(device const BindlessSet &b, thread const BakeJob &job, uint address) {
-    return BakeTriangleOf(b, job.Uvs, uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[address]), job.Width, job.Height, job.Tile);
+    return BakeTriangleOf(b, job.Texcoords, uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[address]), job.Width, job.Height, job.Tile);
 }
 // Bound texel centers inclusively and encode an empty range with last < first.
 inline float4 BakeBounds(BakeTriangle t, uint width, uint height) {

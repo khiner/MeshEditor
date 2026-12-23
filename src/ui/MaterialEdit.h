@@ -74,9 +74,29 @@ inline bool TextureChoice(const state::Registry &r, uint32_t &slot, std::vector<
     ChoiceCombo("Texture", current, choices, name, [&](const ::Image *image) { slot = image ? image->Slot : InvalidSlot; });
     return slot != before;
 }
+// List the names textures already read, then the other texture coordinates on meshes.
+inline std::vector<std::string> TextureUvChoices(const state::Registry &r) {
+    auto names = TextureUvNames(r);
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    for (uint32_t id = 0; id < meshes.RecordCount(); ++id) {
+        meshes.ForEachNamedAttribute(id, [&](uint32_t, const NamedAttribute &a) {
+            if (IsTexcoord(a) && !std::ranges::contains(names, a.NameView())) names.emplace_back(a.NameView());
+        });
+    }
+    return names;
+}
 template<auto... Prefix>
 void DrawTextureRead(MaterialEdit<Prefix...> &e) {
-    e.template Draw<&TextureInfo::TexCoord>();
+    std::vector<std::string> uvs;
+    const auto choices = [&]() -> const auto & { return uvs.empty() ? uvs = TextureUvChoices(e.R) : uvs; };
+    ChoiceCombo("UV map", TextureUvNames(e.R)[e.template Read<&TextureInfo::TexCoord>()], choices, std::identity{}, [&](const std::string &name) {
+        action::Emit(action::object::SetTextureUv{e.Material, action::detail::FieldOffset<Prefix..., &TextureInfo::TexCoord>(), name});
+    });
+    if (ImGui::IsItemHovered()) {
+        constexpr auto &spec = field::ChainSpecOf<Prefix..., &TextureInfo::TexCoord>;
+        Hovered.Label = spec.Label;
+        Hovered.Help = spec.Help;
+    }
     e.template Draw<&TextureInfo::Sampling>([](const char *, uint16_t &bits) {
         auto sampling = UnpackSampling(bits);
         bool changed = false;

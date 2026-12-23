@@ -71,17 +71,7 @@ struct LayerInfo {
 void ForEachLayer(auto &b, auto &&f) {
     using R = MeshStore::Record;
     using enum MeshStore::ChangeBits;
-    f(b.FacePrimitives, LayerInfo{Domain::Face, AttributesChanged, "FacePrimitive"}, [](const R &r) { return uint32_t(r.FacePrimitivesReady); }, [](auto &r) { return &r.FacePrimitives; });
-    f(b.VertexPrimitives, LayerInfo{Domain::Vertex, AttributesChanged, "VertexPrimitive"}, [](const R &r) { return uint32_t(r.VertexPrimitivesReady); }, [](auto &r) { return &r.VertexPrimitives; });
     f(b.Skin, LayerInfo{Domain::Vertex, AttributesChanged, "Skin"}, [](const R &r) { return r.StoredSkinGroups(); }, [](auto &r) { return &r.Skin; });
-    f(b.CustomNormals, LayerInfo{Domain::Halfedge, AttributesChanged, "CustomNormal"}, [](const R &r) { return uint32_t((r.CornerAttributes & MeshAttributeBit_Normal) != 0u); }, [](auto &r) { return &r.CustomNormals; });
-    f(b.CornerTangents, LayerInfo{Domain::Halfedge, AttributesChanged, "CornerTangent"}, [](const R &r) { return uint32_t((r.CornerAttributes & MeshAttributeBit_Tangent) != 0u); }, [](auto &r) { return &r.CornerTangents; });
-    f(b.CornerColors, LayerInfo{Domain::Halfedge, AttributesChanged, "CornerColor"}, [](const R &r) { return uint32_t((r.CornerAttributes & MeshAttributeBit_Color0) != 0u); }, [](auto &r) { return &r.CornerColors; });
-    f(b.VertexColors, LayerInfo{Domain::Vertex, AttributesChanged, "VertexColor"}, [](const R &r) { return uint32_t((r.VertexAttributes & MeshAttributeBit_Color0) != 0u); }, [](auto &r) { return &r.VertexColors; });
-    constexpr std::array UvNames{"CornerUv0", "CornerUv1", "CornerUv2", "CornerUv3"};
-    for (uint32_t i = 0; i < 4; ++i) {
-        f(b.CornerUvs[i], LayerInfo{Domain::Halfedge, AttributesChanged, UvNames[i]}, [i](const R &r) { return uint32_t((r.CornerAttributes & (MeshAttributeBit_TexCoord0 << i)) != 0u); }, [i](auto &r) { return &r.CornerUvs[i]; });
-    }
     f(b.Morph, LayerInfo{Domain::Vertex, DeformChanged, "Morph"}, [](const R &r) { return r.StoredTargets(); }, [](auto &r) { return &r.Morph; });
     f(b.CornerSectors, LayerInfo{Domain::Halfedge, 0u, "CornerSector"}, [](const R &r) { return uint32_t(r.CornerSectors.Count != 0u); }, [](auto &r) { return &r.CornerSectors; });
     f(b.NormalSectors, LayerInfo{Domain::Halfedge, 0u, "NormalSector"}, [](const R &r) { return uint32_t(r.NormalSectors.Count != 0u); }, [](auto &r) { return &r.NormalSectors; });
@@ -117,11 +107,9 @@ void ForEachArena(auto &b, auto &&f) {
     f(b.HalfedgeEdges, ArenaInfo{.Bits = TopologyChanged, .Name = "HalfedgeEdge", .Mirror = true, .Elements = Domain::Halfedge, .References = Domain::Edge}, [](auto &e) { return &e.FaceCorners; });
     f(b.HalfedgeFaces, ArenaInfo{.Bits = TopologyChanged, .Name = "HalfedgeFace", .Mirror = true, .Elements = Domain::Halfedge, .References = Domain::Face}, [](auto &e) { return &e.FaceCorners; });
     f(b.FaceRanges, ArenaInfo{.Bits = TopologyChanged, .Name = "FaceRange", .Mirror = true, .Elements = Domain::Face, .References = Domain::Halfedge, .ReferenceSpan = true}, [](auto &e) { return &e.FaceData; });
-    f(b.EdgeSharpness, ArenaInfo{ShadingChanged, "EdgeSharpness", true, Domain::Edge}, [](auto &e) { return &e.EdgeData; });
     f(b.PointData, ArenaInfo{TopologyChanged, "PointData"}, [](auto &e) { return &e.PointData; });
     f(b.TetPositions, ArenaInfo{0, "TetPosition"}, NoAllocation);
     f(b.TetEdgeIndices, ArenaInfo{0, "TetEdgeIndex"}, NoAllocation);
-    f(b.FaceSharpness, ArenaInfo{ShadingChanged, "FaceSharpness", true, Domain::Face}, [](auto &e) { return &e.FaceData; });
     f(b.SoundVertices, ArenaInfo{}, NoAllocation);
     f(b.VertexAggregates, ArenaInfo{0, nullptr, true, Domain::Vertex, true}, NoAllocation);
     f(b.EdgeAggregates, ArenaInfo{0, nullptr, true, Domain::Edge, true}, NoAllocation);
@@ -370,7 +358,6 @@ AttributeArenas::AttributeArenas(mtl::BufferContext &ctx)
 MeshArenas::MeshArenas(mtl::BufferContext &ctx)
     : Vertices{ctx},
       FaceTriangles{ctx},
-      FaceSharpness{ctx},
       FaceCorners{ctx},
       Triangles{ctx},
       OutgoingHalfedges{ctx},
@@ -391,15 +378,7 @@ MeshArenas::MeshArenas(mtl::BufferContext &ctx)
       SelectionTrees{ctx},
       Query{ctx},
       SelectionSummary{ctx},
-      EdgeSharpness{ctx},
-      CustomNormals{ctx},
       PointData{ctx},
-      CornerTangents{ctx},
-      CornerColors{ctx, vec4{1.f}},
-      VertexColors{ctx, vec4{1.f}},
-      CornerUvs{{{ctx}, {ctx}, {ctx}, {ctx}}},
-      FacePrimitives{ctx},
-      VertexPrimitives{ctx},
       PrimitiveMaterials{ctx},
       Skin{ctx},
       Morph{ctx},
@@ -507,8 +486,6 @@ MeshStore::MeshStore(mtl::BufferContext &ctx)
       SlotTable{
           .Vertices = Buffers.Vertices.Buffer.Slot,
           .FaceTriangleStart = Buffers.FaceTriangles.Buffer.Slot,
-          .FaceSharpness = Buffers.FaceSharpness.Buffer.Slot,
-          .EdgeSharpness = Buffers.EdgeSharpness.Buffer.Slot,
           .PrimitiveMaterial = Buffers.PrimitiveMaterials.Buffer.Slot,
           .TetPosition = Buffers.TetPositions.Buffer.Slot,
           .TetEdgeIndex = Buffers.TetEdgeIndices.Buffer.Slot,
@@ -1251,7 +1228,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
     for (const auto domain : ElementDomains) {
         if (domain != Domain::Triangle) restore_domain(domain);
     }
-    const auto primitives_differ = [&](const auto &arena, Range from, Range to) {
+    const auto values_differ = [&](const auto &arena, Range from, Range to) {
         constexpr auto Stride = uint64_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
         if (from.Offset != to.Offset || from.Count != to.Count) return true;
         const auto k = reader.OwnerOf(arena.Buffer);
@@ -1259,10 +1236,23 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         ForEachDifferingExtent(reader.Differing(k), reader.PageBytes(k), from.Offset * Stride, uint64_t(from.Offset + from.Count) * Stride, [&](uint64_t lo, uint64_t hi) { differs = differs || stored_differs(arena.Buffer, lo, hi); });
         return differs;
     };
+    // Compare the attributes by name, domain and type.
+    const auto attributes_match = [&] {
+        const auto stored_attribute = [&](uint32_t attribute) { return reader.StoredAttribute(attribute); };
+        const auto live_attribute = [&](uint32_t attribute) { return NamedAttributes[attribute]; };
+        const auto same = [](const NamedAttribute &a, const NamedAttribute &b) { return a.Name == b.Name && a.Domain == b.Domain && a.Type == b.Type; };
+        return std::ranges::is_permutation(reader.StoredAttributesOf(id), reader.LiveAttributesOf(id), same, stored_attribute, live_attribute);
+    };
+    // Clusters bake the hidden attributes' primitives, sharpness and custom normals.
+    const auto hidden_match = [&] {
+        return std::ranges::all_of(reader.StoredAttributesOf(id), [&](uint32_t attribute) {
+            const auto entry = reader.StoredAttribute(attribute);
+            return entry.Name[0] != '.' || WithAttributeValues(Buffers.Named, entry.Type, [&](const auto &values) { return !values_differ(values, entry.Values, NamedAttributes[FindAttribute(id, entry.NameView())].Values); });
+        });
+    };
     // Retain live triangulation and render data if only positions changed among render inputs.
-    const bool live_render = refreshed && live.RenderTopologies != 0u && !(change.Bits & TopologyChanged) && stored->Classification == live.Classification && stored->CornerAttributes == live.CornerAttributes &&
-        !primitives_differ(Buffers.FacePrimitives.Values, stored->FacePrimitives, live.FacePrimitives) && !primitives_differ(Buffers.VertexPrimitives.Values, stored->VertexPrimitives, live.VertexPrimitives) &&
-        !primitives_differ(Buffers.PrimitiveMaterials, stored->PrimitiveMaterials, live.PrimitiveMaterials);
+    const bool live_render = refreshed && live.RenderTopologies != 0u && !(change.Bits & TopologyChanged) && stored->Classification == live.Classification && attributes_match() &&
+        hidden_match() && !values_differ(Buffers.PrimitiveMaterials, stored->PrimitiveMaterials, live.PrimitiveMaterials);
     change.LiveRender = live_render;
     if (!live_render) {
         restore_domain(Domain::Triangle);
@@ -1411,36 +1401,6 @@ void ZeroFreeBlocks(auto &buffers, MeshStore::ElementDomain domain, std::span<co
 
 void MeshStore::CaptureSelectionSummary(uint32_t id) {
     if (Tracked) CaptureRange(Buffers.SelectionSummary, Records.at(id).SelectionSummary);
-}
-
-void MeshStore::CaptureSharpnessWrite(uint32_t id, EditSharpnessOperation operation, const GeometrySelection &selection, std::span<const uint32_t> vertex_edges) {
-    if (!Tracked) return;
-    const auto &record = Records.at(id);
-    const auto addresses = [&](Domain domain, auto &&handles) {
-        std::vector<uint32_t> result;
-        result.reserve(std::ranges::size(handles));
-        for (const auto handle : handles) result.push_back(HandleAddress(id, domain, ElementHandle{handle}).Value());
-        return result;
-    };
-    switch (operation) {
-        case EditSharpnessOperation::SetSelectedFaces:
-            Buffers.FaceSharpness.Buffer.CaptureWriteElements(addresses(Domain::Face, selection.Faces), sizeof(uint8_t));
-            break;
-        case EditSharpnessOperation::SetSelectedEdges:
-            Buffers.EdgeSharpness.Buffer.CaptureWriteElements(addresses(Domain::Edge, selection.Edges), sizeof(uint8_t));
-            break;
-        case EditSharpnessOperation::SetVertexEdges:
-            Buffers.EdgeSharpness.Buffer.CaptureWriteElements(addresses(Domain::Edge, vertex_edges), sizeof(uint8_t));
-            break;
-        case EditSharpnessOperation::SetAllFaces:
-            CaptureElementSet(Buffers.FaceSharpness, Buffers.FaceTriangles, record.FaceData);
-            break;
-        case EditSharpnessOperation::SmoothAll:
-        case EditSharpnessOperation::SmoothByAngle:
-            CaptureElementSet(Buffers.FaceSharpness, Buffers.FaceTriangles, record.FaceData);
-            CaptureElementSet(Buffers.EdgeSharpness, Buffers.EdgeHalfedges, record.EdgeData);
-            break;
-    }
 }
 
 void MeshStore::CaptureConnectivityWrite(uint32_t id) {
@@ -1619,10 +1579,7 @@ ElementHandleRange MeshStore::InsertElements(uint32_t id, ElementDomain domain, 
     blocks.reserve(gains.size());
     for (const auto &gain : gains) blocks.push_back(gain.Block);
     SyncMirrors();
-    if (first_face) {
-        record.FacePrimitivesReady = true;
-        record.ConnectivityFaceStarts = true;
-    }
+    if (first_face) record.ConnectivityFaceStarts = true;
     std::vector<uint32_t> fresh;
     const auto bound = WithDomain(Buffers, domain, [&](const auto &arena) {
         for (const auto &gain : gains) {
@@ -1739,42 +1696,60 @@ uint32_t MeshStore::GetCornerClassMode(uint32_t id) const {
 }
 
 std::span<uint32_t> MeshStore::EditPrimitiveMaterials(uint32_t id) { return Buffers.PrimitiveMaterials.GetMutable(Records.at(id).PrimitiveMaterials); }
-std::span<uint8_t> MeshStore::EditFaceSharpness(uint32_t id) { return Buffers.FaceSharpness.GetMutable(Buffers.FaceTriangles.Dense(Records.at(id).FaceData)); }
-std::span<uint8_t> MeshStore::EditEdgeSharpness(uint32_t id) { return Buffers.EdgeSharpness.GetMutable(Buffers.EdgeHalfedges.Dense(Records.at(id).EdgeData)); }
 
-void MeshStore::SetCustomCornerNormals(uint32_t id, std::span<const CustomNormal> offsets) {
-    auto &record = WriteRecord(id);
-    const auto corners = Buffers.FaceCorners.Dense(record.FaceCorners);
-    if (offsets.size() != corners.Count) throw std::invalid_argument("Custom normal count differs from polygon corners.");
-    if (std::ranges::any_of(offsets, [](CustomNormal value) { return value.Offset.x >= 0.f; })) {
-        Buffers.CustomNormals.Initialize(record.CustomNormals, corners.Count, offsets);
-        record.CornerAttributes |= MeshAttributeBit_Normal;
-    } else {
-        Buffers.CustomNormals.Release(record.CustomNormals);
-        record.CornerAttributes &= ~MeshAttributeBit_Normal;
+namespace {
+AttributeDomain SharpDomain(std::string_view name) { return name == SharpFaceName ? AttributeDomain::Face : AttributeDomain::Edge; }
+} // namespace
+
+void MeshStore::SetSharp(uint32_t id, std::string_view name, std::span<const uint32_t> handles, bool sharp) {
+    if (handles.empty() || (!sharp && FindAttribute(id, name) == InvalidOffset)) return;
+    const auto first = NamedAttributes[EnsureAttribute(id, SharpDomain(name), AttributeType::Bool, name)].Values.Offset;
+    const auto &bits = Buffers.Named.Bools.Buffer;
+    std::vector<uint32_t> blocks;
+    for (const auto handle : handles) {
+        if (const auto block = first + handle / MeshElementBlockSize; blocks.empty() || blocks.back() != block) blocks.push_back(block);
+    }
+    bits.CaptureWriteElements(blocks, sizeof(SelectionBlock));
+    auto *words = reinterpret_cast<uint32_t *>(bits.Contents().data()) + size_t(first) * MeshElementBlockWords;
+    for (const auto handle : handles) {
+        auto &word = words[handle / 32u];
+        const auto bit = 1u << (handle % 32u);
+        word = sharp ? word | bit : word & ~bit;
     }
 }
 
-void MeshStore::ReleaseCornerColors(uint32_t id) {
-    if (!(Records.at(id).CornerAttributes & MeshAttributeBit_Color0)) return;
-    auto &record = WriteRecord(id);
-    Buffers.CornerColors.Release(record.CornerColors);
-    record.CornerAttributes &= ~MeshAttributeBit_Color0;
+void MeshStore::SetAllSharp(uint32_t id, std::string_view name, bool sharp) {
+    if (!sharp) {
+        RemoveAttribute(id, name);
+        return;
+    }
+    const auto values = NamedAttributes[EnsureAttribute(id, SharpDomain(name), AttributeType::Bool, name)].Values;
+    FillRange(Buffers.Named.Bools, values, {0u, values.Count}, FilledBlock<SelectionBlock>({1u}));
+}
+
+void MeshStore::SetCustomCornerNormals(uint32_t id, std::span<const vec2> offsets) {
+    if (offsets.size() != Buffers.FaceCorners.Count(Records.at(id).FaceCorners)) throw std::invalid_argument("Custom normal count differs from polygon corners.");
+    if (std::ranges::none_of(offsets, [](vec2 offset) { return offset.x >= 0.f; })) RemoveAttribute(id, CustomNormalName);
+    else SetAttribute<vec2>(EnsureAttribute(id, AttributeDomain::Corner, AttributeType::Vec2, CustomNormalName, Words(DerivedNormalOffset)), 0u, offsets);
 }
 
 ElementLayers MeshStore::Layers(uint32_t id) const {
     const auto &r = Records.at(id);
     const auto &b = Buffers;
+    const auto values_of = [&](std::string_view name) {
+        const auto attribute = FindAttribute(id, name);
+        if (attribute == InvalidOffset) return SlotOffset{};
+        const auto ref = AttributeRef(attribute);
+        return SlotOffset{ref.ValuesSlot, ref.Offset};
+    };
     return {
-        .FacePrimitives = b.FacePrimitives.Ref(r.FacePrimitives),
-        .VertexPrimitives = b.VertexPrimitives.Ref(r.VertexPrimitives),
+        .FacePrimitives = values_of(FacePrimitiveName),
+        .VertexPrimitives = values_of(VertexPrimitiveName),
         .Skin = r.CageDeform ? SlotOffset{} : b.Skin.Ref(r.Skin),
         .Morph = r.CageDeform ? SlotOffset{} : b.Morph.Ref(r.Morph),
-        .CornerTangent = b.CornerTangents.Ref(r.CornerTangents),
-        .CornerColor = b.CornerColors.Ref(r.CornerColors),
-        .VertexColor = b.VertexColors.Ref(r.VertexColors),
-        .CornerUvs = {b.CornerUvs[0].Ref(r.CornerUvs[0]), b.CornerUvs[1].Ref(r.CornerUvs[1]), b.CornerUvs[2].Ref(r.CornerUvs[2]), b.CornerUvs[3].Ref(r.CornerUvs[3])},
-        .CustomNormals = b.CustomNormals.Ref(r.CustomNormals),
+        .CustomNormals = values_of(CustomNormalName),
+        .SharpFaces = values_of(SharpFaceName),
+        .SharpEdges = values_of(SharpEdgeName),
         .CornerSectors = b.CornerSectors.Ref(r.CornerSectors),
         .NormalSectors = b.NormalSectors.Ref(r.NormalSectors),
     };
@@ -1784,13 +1759,18 @@ void MeshStore::SetMorphShadingAuthored(uint32_t id, bool authored) { WriteRecor
 
 NamedAttribute &MeshStore::WriteAttribute(uint32_t attribute) {
     if (Tracked) Tracked->Attributes.Write(attribute, 1);
-    return NamedAttributes.at(attribute);
+    auto &entry = NamedAttributes.at(attribute);
+    if (entry.Record != InvalidOffset) Restructured.push_back(entry.Record);
+    return entry;
 }
 
 void MeshStore::IndexAttribute(uint32_t attribute) {
     if (attribute < IndexedAttributes.size()) {
         if (const auto record = IndexedAttributes[attribute]; record == InvalidOffset) FreeAttributes.erase(attribute);
-        else std::erase(RecordAttributes[record], attribute);
+        else {
+            std::erase(RecordAttributes[record], attribute);
+            Restructured.push_back(record);
+        }
     }
     if (attribute >= NamedAttributes.size()) return;
     if (attribute >= IndexedAttributes.size()) IndexedAttributes.resize(attribute + 1u, InvalidOffset);
@@ -1799,6 +1779,7 @@ void MeshStore::IndexAttribute(uint32_t attribute) {
         FreeAttributes.insert(attribute);
         return;
     }
+    Restructured.push_back(record);
     if (record >= RecordAttributes.size()) RecordAttributes.resize(record + 1u);
     auto &own = RecordAttributes[record];
     own.insert(std::ranges::upper_bound(own, attribute), attribute);
@@ -1830,10 +1811,29 @@ std::expected<uint32_t, MeshStore::AttributeError> MeshStore::AddAttribute(uint3
     return AcquireAttribute(std::move(entry));
 }
 
+uint32_t MeshStore::EnsureAttribute(uint32_t id, AttributeDomain domain, AttributeType type, std::string_view name, AttributeValue fallback) {
+    const auto held = FindAttribute(id, name);
+    return held != InvalidOffset ? held : AddAttribute(id, domain, type, name, fallback).value();
+}
+
 uint32_t MeshStore::FindAttribute(uint32_t id, std::string_view name) const {
     if (id >= RecordAttributes.size()) return InvalidOffset;
     const auto found = std::ranges::find(RecordAttributes[id], name, [&](uint32_t attribute) { return NamedAttributes[attribute].NameView(); });
     return found == RecordAttributes[id].end() ? InvalidOffset : *found;
+}
+
+std::vector<uint32_t> MeshStore::SurfaceAttributesOf(uint32_t id) const {
+    std::vector<uint32_t> attributes;
+    ForEachNamedAttribute(id, [&](uint32_t attribute, const NamedAttribute &a) {
+        if (a.Name[0] != '.' && (a.Domain == AttributeDomain::Vertex || a.Domain == AttributeDomain::Corner)) attributes.push_back(attribute);
+    });
+    std::ranges::sort(attributes, {}, [&](uint32_t attribute) { return NamedAttributes[attribute].NameView(); });
+    return attributes;
+}
+
+uint32_t MeshStore::FindCornerAttribute(uint32_t id, std::string_view name, AttributeType type) const {
+    const auto found = FindAttribute(id, name);
+    return found != InvalidOffset && NamedAttributes[found].Domain == AttributeDomain::Corner && NamedAttributes[found].Type == type ? found : InvalidOffset;
 }
 
 void MeshStore::ReleaseAttribute(uint32_t attribute) {
@@ -1842,6 +1842,13 @@ void MeshStore::ReleaseAttribute(uint32_t attribute) {
     if (entry.Values.Count) WithAttributeValues(Buffers.Named, entry.Type, [&](auto &values) { values.Release(entry.Values); });
     WriteAttribute(attribute) = {};
     IndexAttribute(attribute);
+}
+
+bool MeshStore::RemoveAttribute(uint32_t id, std::string_view name) {
+    const auto held = FindAttribute(id, name);
+    if (held == InvalidOffset) return false;
+    ReleaseAttribute(held);
+    return true;
 }
 
 std::expected<void, MeshStore::AttributeError> MeshStore::RenameAttribute(uint32_t attribute, std::string_view name) {
@@ -1876,6 +1883,12 @@ void MeshStore::CaptureAttributeWrites(uint32_t id, AttributeDomain domain, std:
         for (const auto block : blocks) values.push_back(entry.Values.Offset + members[block].Local);
         WithAttributeValues(Buffers.Named, entry.Type, [&](const auto &arena) { arena.Buffer.CaptureWriteElements(values, sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>)); });
     });
+}
+
+void MeshStore::CaptureAttributeWrite(uint32_t attribute, Range handles) const {
+    const auto type = NamedAttributes.at(attribute).Type;
+    const uint64_t bytes = AttributeComponents(type) * sizeof(uint32_t), first = uint64_t(AttributeRef(attribute).Offset) + handles.Offset;
+    WithAttributeValues(Buffers.Named, type, [&](const auto &values) { values.Buffer.CaptureWrite(first * bytes, handles.Count * bytes); });
 }
 
 TetBuffers MeshStore::AllocateTets(std::span<const vec3> positions, std::span<const uint32_t> edge_indices) {
@@ -2000,11 +2013,12 @@ EditSelectionStorage MeshStore::GetEditSelectionStorage(uint32_t id) const {
 }
 const EditSelectionSummary &MeshStore::GetSelectionSummary(uint32_t id) const { return Buffers.SelectionSummary.Get(Records.at(id).SelectionSummary)[0]; }
 
-vec3 ComposeCornerNormal(const MeshStore &meshes, uint32_t id, CornerAttributeView<uint32_t> sectors, ElementAttributeView<NormalSector> normal_sectors, std::span<const uint8_t> sharpness, uint32_t mode, uint32_t ci, TriangleVertexView vertices, TriangleFaceView face_ids, const CornerNormalSources &sources) {
+vec3 ComposeCornerNormal(const MeshStore &meshes, uint32_t id, CornerAttributeView<uint32_t> sectors, ElementAttributeView<NormalSector> normal_sectors, NamedAttributeView<bool> sharp_faces, uint32_t mode, uint32_t ci, TriangleVertexView vertices, TriangleFaceView face_ids, const CornerNormalSources &sources) {
     const bool posed = sources.FirstNormalBlock != InvalidOffset;
     const auto posed_normal = [&](std::span<const uint32_t> places, uint32_t address) { return sources.PosedNormals[PosedIndex(places, sources.FirstNormalBlock, address)]; };
-    const auto face = meshes.HandleAddress(id, MeshStore::ElementDomain::Face, ElementHandle{face_ids[ci / 3u]}).Value();
-    if (mode == UniformFaceMode || (mode == uint32_t(CornerClassMode::Mixed) && sharpness[face])) {
+    const auto face_id = face_ids[ci / 3u];
+    if (mode == UniformFaceMode || (mode == uint32_t(CornerClassMode::Mixed) && sharp_faces.GetOr(face_id))) {
+        const auto face = meshes.HandleAddress(id, MeshStore::ElementDomain::Face, ElementHandle{face_id}).Value();
         return posed ? posed_normal(sources.FacePlaces, face) : sources.FaceNormals[face];
     }
     const auto root = mode == uint32_t(CornerClassMode::Mixed) ? sectors.GetOr(ci, InvalidOffset) : InvalidOffset;
@@ -2024,10 +2038,10 @@ CornerNormalView MeshStore::GetCornerNormalView(uint32_t id) const {
         .VertexNormals = Buffers.BaseVertexNormals.Buffer.GetSpan<vec3>(),
         .FaceNormals = Buffers.BaseFaceNormals.Buffer.GetSpan<vec3>(),
         .Connectivity = GetConnectivity(id),
-        .FaceSharpness = Buffers.FaceSharpness.Buffer.GetSpan<uint8_t>(),
+        .SharpFaces = SharpFaces(id),
         .CornerSectors = Buffers.CornerSectors.View(record.CornerSectors),
         .NormalSectors = Buffers.NormalSectors.View(record.NormalSectors),
-        .CustomNormals = Buffers.CustomNormals.View(record.CustomNormals),
+        .CustomNormals = CustomNormals(id),
     };
 }
 
@@ -2041,14 +2055,6 @@ std::span<const vec3> MeshStore::GetCornerNormals(const Mesh &mesh) const {
     for (uint32_t ci = 0; ci < corners.size(); ++ci) corners[ci] = normals[handles[ci]];
     return corners;
 }
-
-namespace {
-SharpnessSummary LiveSharpness(uint32_t flags) {
-    return {(flags & SelectionLiveSharp) != 0u, (flags & SelectionLiveSharp) != 0u && !(flags & SelectionLiveSmooth)};
-}
-} // namespace
-
-SharpnessSummary MeshStore::GetEdgeSharpnessSummary(uint32_t id) const { return LiveSharpness(GetSelectionRoot(id, Element::Edge).Flags); }
 
 namespace {
 void WriteVertices(std::span<Vertex> dst, std::span<const vec3> positions) {
@@ -2401,14 +2407,6 @@ void MeshStore::CreateDeformSource(uint32_t id, const std::optional<ArmatureDefo
     }
 }
 
-void MeshStore::SetCornerUvs(uint32_t id, std::span<const vec2> uvs) {
-    auto &record = WriteRecord(id);
-    const auto handles = Buffers.FaceCorners.Set(record.FaceCorners).BlockCount * MeshElementBlockSize;
-    Buffers.CornerUvs[0].Initialize(record.CornerUvs[0], handles);
-    record.CornerAttributes |= MeshAttributeBit_TexCoord0;
-    std::ranges::copy(uvs, Buffers.CornerUvs[0].Edit(record.CornerUvs[0], {0u, handles}).begin());
-}
-
 std::span<BoneDeformVertex> MeshStore::CreateSkin(uint32_t id) {
     auto &record = WriteRecord(id);
     const auto handles = Buffers.Vertices.Set(record.Vertices).BlockCount * MeshElementBlockSize;
@@ -2449,38 +2447,28 @@ void MeshStore::PlanCreate(const MeshData &data, const MeshPrimitives &primitive
     const uint32_t faces = data.FaceCount();
     const uint32_t halfedges = data.HalfedgeCount();
     const uint32_t triangles = uint32_t(data.FaceCorners.size()) - 2u * faces;
-    PlanGeometry(vertices, faces, halfedges, triangles, attrs.PointData.size(), primitives.MaterialIndices.size(), bool(attrs.Colors0));
+    PlanGeometry(vertices, faces, halfedges, triangles, attrs.PointData.size(), primitives.MaterialIndices.size());
     const auto corner_blocks = ElementArena<uint32_t>::BlockCount(halfedges), vertex_blocks = ElementArena<uint32_t>::BlockCount(vertices);
-    if (faces) {
-        if (attrs.Tangents) Buffers.CornerTangents.Values.PlanAdditional(corner_blocks);
-        const std::array uvs{&attrs.TexCoords0, &attrs.TexCoords1, &attrs.TexCoords2, &attrs.TexCoords3};
-        for (uint32_t set = 0; set < uvs.size(); ++set) {
-            if (*uvs[set]) Buffers.CornerUvs[set].Values.PlanAdditional(corner_blocks);
-        }
+    for (const auto &custom : attrs.Custom) {
+        const auto blocks = custom.Domain == AttributeDomain::Vertex ? vertex_blocks : custom.Domain == AttributeDomain::Face ? ElementArena<uint32_t>::BlockCount(faces) :
+                                                                                                                                corner_blocks;
+        WithAttributeValues(Buffers.Named, custom.Type, [&](auto &values) { values.PlanAdditional(blocks); });
     }
+    if (primitives.MaterialIndices.size() > 1u) Buffers.Named.Ints.PlanAdditional(faces ? ElementArena<uint32_t>::BlockCount(faces) : vertex_blocks);
     if (skin_groups > 0) Buffers.Skin.Values.PlanAdditional(vertex_blocks * skin_groups);
     if (morph_target_count > 0) Buffers.Morph.Values.PlanAdditional(vertex_blocks * morph_target_count);
 }
 
-void MeshStore::PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t halfedges, uint32_t triangles, uint32_t words, uint32_t materials, bool colors) {
+void MeshStore::PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t halfedges, uint32_t triangles, uint32_t words, uint32_t materials) {
     Buffers.Vertices.PlanAdditional(vertices);
     Buffers.PointData.PlanAdditional(words);
     Buffers.BaseVertexNormals.PlanAdditional(vertices);
     Buffers.FaceTriangles.PlanAdditional(faces);
-    Buffers.FaceSharpness.PlanAdditional(faces);
     Buffers.BaseFaceNormals.PlanAdditional(faces);
     Buffers.Triangles.PlanAdditional(triangles);
     Buffers.FaceCorners.PlanAdditional(halfedges);
     Buffers.EdgeHalfedges.PlanAdditional(halfedges);
     Buffers.PrimitiveMaterials.PlanAdditional(materials);
-    if (faces) {
-        Buffers.FacePrimitives.Values.PlanAdditional(ElementArena<uint32_t>::BlockCount(faces));
-        if (colors) Buffers.CornerColors.Values.PlanAdditional(ElementArena<uint32_t>::BlockCount(halfedges));
-    } else {
-        const auto blocks = ElementArena<uint32_t>::BlockCount(vertices);
-        if (materials) Buffers.VertexPrimitives.Values.PlanAdditional(blocks);
-        if (colors) Buffers.VertexColors.Values.PlanAdditional(blocks);
-    }
 }
 
 static void GeneratedAttributes(const MeshStore &store, uint32_t source, auto &&visit) {
@@ -2489,13 +2477,14 @@ static void GeneratedAttributes(const MeshStore &store, uint32_t source, auto &&
     });
 }
 
-void MeshStore::PlanGenerated(uint32_t source, const GeneratedMesh &m, bool copies) {
-    PlanGeometry(m.Vertices, m.Faces, 4 * m.Faces, 2 * m.Faces, m.Points.Words, m.Materials, m.Colors);
+void MeshStore::PlanGenerated(uint32_t source, const GeneratedMesh &m, std::span<const AttributeType> added) {
+    PlanGeometry(m.Vertices, m.Faces, 4 * m.Faces, 2 * m.Faces, m.Points.Words, m.Materials);
     if (!m.Vertices) return;
     const auto blocks = ElementArena<uint32_t>::BlockCount(m.Vertices);
     const auto plan = [&](AttributeType type) { WithAttributeValues(Buffers.Named, type, [&](auto &values) { values.PlanAdditional(blocks); }); };
     GeneratedAttributes(*this, source, [&](uint32_t, const NamedAttribute &entry) { plan(entry.Type); });
-    if (copies) plan(AttributeType::Bool);
+    std::ranges::for_each(added, plan);
+    if (FindAttribute(source, VertexPrimitiveName) != InvalidOffset) Buffers.Named.Ints.PlanAdditional(ElementArena<uint32_t>::BlockCount(m.Faces ? m.Faces : m.Vertices));
 }
 
 Range MeshStore::AllocatePointData(uint32_t id, const PointLayout &layout) {
@@ -2516,10 +2505,6 @@ uint32_t MeshStore::CreateGenerated(uint32_t source, const GeneratedMesh &m, std
     Buffers.Vertices.Buffer.CaptureWrite(uint64_t(v.Offset) * sizeof(Vertex), uint64_t(v.Count) * sizeof(Vertex));
     Buffers.VertexCorners.CaptureWrite(v);
     Buffers.BaseVertexNormals.CaptureWrite(v);
-    const auto layer = [](auto &arena, Range &range, uint32_t n) {
-        arena.Cover(range, ElementArena<uint32_t>::BlockCount(n));
-        arena.Values.CaptureWrite(range);
-    };
     if (m.Points.Words) AllocatePointData(id, m.Points);
     if (m.Faces) {
         AllocateConnectivity(id, 4 * m.Faces, m.Faces, true);
@@ -2527,27 +2512,14 @@ uint32_t MeshStore::CreateGenerated(uint32_t source, const GeneratedMesh &m, std
         r.TriangleData = Buffers.Triangles.Allocate(r.TriangleCount);
         (void)Buffers.FaceCorners.GetMutable(r.FaceCorners);
         Buffers.FaceRanges.CaptureWrite(Buffers.FaceTriangles.Dense(r.FaceData));
-        if (m.Colors) {
-            r.CornerAttributes |= MeshAttributeBit_Color0;
-            layer(Buffers.CornerColors, r.CornerColors, 4 * m.Faces);
-        }
-    } else {
-        if (m.Colors) {
-            r.VertexAttributes |= MeshAttributeBit_Color0;
-            layer(Buffers.VertexColors, r.VertexColors, m.Vertices);
-        }
-        Buffers.OutgoingHalfedges.CaptureWrite(v);
-    }
+    } else Buffers.OutgoingHalfedges.CaptureWrite(v);
     if (m.Materials) {
         r.PrimitiveMaterials = Buffers.PrimitiveMaterials.Allocate(m.Materials);
         const auto materials = Buffers.PrimitiveMaterials.Get(Get(source).PrimitiveMaterials);
         auto out = Buffers.PrimitiveMaterials.GetMutable(r.PrimitiveMaterials);
         if (materials.empty()) out[0] = 0;
         else std::ranges::copy(materials, out.begin());
-        if (m.Faces) layer(Buffers.FacePrimitives, r.FacePrimitives, m.Faces);
-        else layer(Buffers.VertexPrimitives, r.VertexPrimitives, m.Vertices);
-        r.FacePrimitivesReady = m.Faces != 0;
-        r.VertexPrimitivesReady = !m.Faces;
+        if (FindAttribute(source, VertexPrimitiveName) != InvalidOffset) (void)AddAttribute(id, m.Faces ? AttributeDomain::Face : AttributeDomain::Vertex, AttributeType::Int, m.Faces ? FacePrimitiveName : VertexPrimitiveName);
     }
     // Metal overwrites every live value. Clear only the padding in the last block.
     const auto blocks = ElementArena<uint32_t>::BlockCount(m.Vertices);
@@ -2605,20 +2577,15 @@ void MeshStore::CommitReserves() {
     });
 }
 
-MeshStore::LayerChanges MeshStore::SetMeshLayers(uint32_t id, const MeshData &data, const MeshAttributes &attrs, const MeshPrimitives &primitives, const CornerLayers &layers, bool has_authored_normals) {
+MeshStore::LayerChanges MeshStore::SetMeshLayers(uint32_t id, const MeshData &data, const MeshAttributes &attrs, const MeshPrimitives &primitives, bool has_authored_normals) {
     const profile::CpuScope scope{"CreateMesh"};
     const uint32_t face_count = data.FaceCount();
 
     auto &record = WriteRecord(id);
-    record.Interpolation = attrs.Interpolation;
-    const bool refresh = record.FacePrimitivesReady;
+    const bool refresh = record.PrimitiveMaterials.Count != 0u;
     const bool shade = !refresh || record.HasAuthoredNormals || has_authored_normals || attrs.Shading.has_value();
     bool changed = shade;
     if (shade) Unshaded.push_back(id);
-    if (refresh && record.CustomNormals.Count) {
-        Buffers.CustomNormals.Release(record.CustomNormals);
-        record.CornerAttributes &= ~MeshAttributeBit_Normal;
-    }
     record.HasAuthoredNormals = has_authored_normals || attrs.Normals.has_value();
     if (!attrs.PointData.empty()) record.PointData = Buffers.PointData.Allocate(std::span{attrs.PointData});
     if (!refresh) {
@@ -2627,75 +2594,38 @@ MeshStore::LayerChanges MeshStore::SetMeshLayers(uint32_t id, const MeshData &da
         InitializeVertexNormals(record.Vertices, normals);
     }
 
-    const auto write_primitive_tables = [&](uint32_t primitive_count) {
-        record.FacePrimitivesReady = face_count != 0u;
-        record.VertexPrimitivesReady = face_count == 0u;
-        auto &attributes = face_count ? Buffers.FacePrimitives : Buffers.VertexPrimitives;
-        auto &range = face_count ? record.FacePrimitives : record.VertexPrimitives;
-        const auto &indices = primitives.ElementPrimitiveIndices;
-        if (refresh) {
-            const auto previous = attributes.View(range).Values.first(face_count);
-            if (indices.empty() ? std::ranges::any_of(previous, [](auto i) { return i != 0; }) : !std::ranges::equal(previous, indices)) {
-                changed = true;
-                attributes.Initialize(range, face_count, indices);
-            }
-            return;
-        }
-        attributes.Initialize(range, face_count ? face_count : Buffers.Vertices.Count(record.Vertices), indices);
-
-        record.PrimitiveMaterials = Buffers.PrimitiveMaterials.Allocate(primitive_count);
-        const auto pm_span = Buffers.PrimitiveMaterials.GetMutable(record.PrimitiveMaterials);
-        if (!primitives.MaterialIndices.empty()) std::ranges::copy(primitives.MaterialIndices, pm_span.begin());
-        else std::ranges::fill(pm_span, 0u);
-    };
-
-    if (face_count > 0) {
-        const auto corners = Buffers.FaceCorners.Count(record.FaceCorners);
-        const auto update = [&](auto &arena, Range &range, const auto &values, uint32_t bit) {
-            if (values.empty()) {
-                if (range.Count) {
-                    changed = true;
-                    arena.Release(range);
-                }
-                record.CornerAttributes &= ~bit;
-            } else {
-                record.CornerAttributes |= bit;
-                if (!range.Count || !std::ranges::equal(arena.View(range).Values.first(corners), values)) {
-                    changed = true;
-                    arena.Initialize(range, corners, values);
-                }
-            }
-        };
-        update(Buffers.CornerTangents, record.CornerTangents, layers.Tangents, MeshAttributeBit_Tangent);
-        update(Buffers.CornerColors, record.CornerColors, layers.Colors, MeshAttributeBit_Color0);
-        for (uint32_t set = 0; set < layers.Uvs.size(); ++set)
-            update(Buffers.CornerUvs[set], record.CornerUvs[set], layers.Uvs[set], MeshAttributeBit_TexCoord0 << set);
-    }
     // Keep unoccupied material slots for later animation samples.
-    if (face_count || !primitives.ElementPrimitiveIndices.empty() || !primitives.MaterialIndices.empty())
-        write_primitive_tables(std::max(1u, uint32_t(primitives.MaterialIndices.size())));
-
-    if (face_count == 0 && attrs.Colors0) {
-        record.VertexAttributes |= MeshAttributeBit_Color0;
-        Buffers.VertexColors.Initialize(record.VertexColors, Buffers.Vertices.Count(record.Vertices), attrs.Colors0->Values);
+    if (!refresh && (face_count || !primitives.ElementPrimitiveIndices.empty() || !primitives.MaterialIndices.empty())) {
+        record.PrimitiveMaterials = Buffers.PrimitiveMaterials.Allocate(std::max(1u, uint32_t(primitives.MaterialIndices.size())));
+        const auto materials = Buffers.PrimitiveMaterials.GetMutable(record.PrimitiveMaterials);
+        materials[0] = 0u;
+        std::ranges::copy(primitives.MaterialIndices, materials.begin());
     }
+    changed |= SetElementPrimitives(id, primitives.ElementPrimitiveIndices);
 
     if (shade) {
-        std::ranges::fill(Buffers.FaceSharpness.GetMutable(Buffers.FaceTriangles.Dense(record.FaceData)), uint8_t{0});
-        std::ranges::fill(Buffers.EdgeSharpness.GetMutable(Buffers.EdgeHalfedges.Dense(record.EdgeData)), uint8_t{0});
+        for (const auto name : {CustomNormalName, SharpFaceName, SharpEdgeName}) RemoveAttribute(id, name);
     }
     return {shade, changed};
+}
+
+// Store the elements' primitives only if one is nonzero and return whether one changed.
+bool MeshStore::SetElementPrimitives(uint32_t id, std::span<const uint32_t> primitives) {
+    const bool faces = Buffers.FaceTriangles.Count(Records.at(id).FaceData) != 0u;
+    const auto name = faces ? FacePrimitiveName : VertexPrimitiveName;
+    if (std::ranges::none_of(primitives, std::identity{})) return RemoveAttribute(id, name);
+    const auto held = HeldView<int32_t>(id, name);
+    if (std::ranges::all_of(std::views::iota(size_t{0}, primitives.size()), [&](size_t i) { return uint32_t(held.GetOr(i)) == primitives[i]; })) return false;
+    const auto attribute = EnsureAttribute(id, faces ? AttributeDomain::Face : AttributeDomain::Vertex, AttributeType::Int, name);
+    SetAttribute<int32_t>(attribute, 0u, {reinterpret_cast<const int32_t *>(primitives.data()), primitives.size()});
+    return true;
 }
 
 uint32_t MeshStore::BeginTopologyOutput(uint32_t source, std::span<const uint32_t> materials) {
     const auto &src = Records.at(source);
     Record record{
-        .CornerAttributes = src.CornerAttributes,
-        .VertexAttributes = src.VertexAttributes,
-        .Interpolation = src.Interpolation,
         .SubdivisionLevel = src.SubdivisionLevel,
         .PrimitiveMaterials = Buffers.PrimitiveMaterials.Allocate(uint32_t(materials.size())),
-        .FacePrimitivesReady = true,
         .SelectionSummary = Buffers.SelectionSummary.Allocate(1),
         .ConnectivityFaceStarts = true,
         .SkinGroups = src.SkinGroups,
@@ -3026,16 +2956,6 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         if (!appends) ResetRender(record);
         for (const auto &part : parts | std::views::drop(1)) {
             const auto &src = Records.at(part.StoreId);
-            for (uint32_t i = 0; i < record.Interpolation.size(); ++i) {
-                const auto bit = i < 4 ? MeshAttributeBit_TexCoord0 << i : uint32_t(MeshAttributeBit_Color0);
-                if (!(src.CornerAttributes & bit)) continue;
-                if (!(record.CornerAttributes & bit)) record.Interpolation[i] = src.Interpolation[i];
-                else if (record.Interpolation[i] != src.Interpolation[i]) record.Interpolation[i] = SurfaceInterpolation::Automatic;
-            }
-            record.CornerAttributes |= src.CornerAttributes;
-            record.VertexAttributes |= src.VertexAttributes;
-            record.FacePrimitivesReady |= src.FacePrimitivesReady;
-            record.VertexPrimitivesReady |= src.VertexPrimitivesReady;
             record.ConnectivityFaceStarts |= src.ConnectivityFaceStarts;
             record.HasAuthoredNormals |= src.HasAuthoredNormals;
         }
@@ -3085,8 +3005,20 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         std::vector<NamedAttribute> attributes;
         for (const auto &part : parts) {
             ForEachNamedAttribute(part.StoreId, [&](uint32_t, const NamedAttribute &entry) {
-                if (std::ranges::none_of(attributes, [&](const NamedAttribute &a) { return a.NameView() == entry.NameView(); })) attributes.push_back(entry);
+                const auto merged = std::ranges::find(attributes, entry.Name, &NamedAttribute::Name);
+                if (merged == attributes.end()) attributes.push_back(entry);
+                else if (merged->Interpolation != entry.Interpolation) merged->Interpolation = SurfaceInterpolation::Automatic;
             });
+        }
+        // Parts whose slots follow others' in the table offset the primitives of all their elements.
+        if (table.size() > 1u) {
+            for (const auto &part : parts) {
+                const auto &src = Records[part.StoreId];
+                const bool faces = Buffers.FaceTriangles.Count(src.FaceData) != 0u;
+                if (!faces && !src.PrimitiveMaterials.Count) continue;
+                const auto name = AttributeNameOf(faces ? FacePrimitiveName : VertexPrimitiveName);
+                if (!std::ranges::contains(attributes, name, &NamedAttribute::Name)) attributes.push_back({.Domain = faces ? AttributeDomain::Face : AttributeDomain::Vertex, .Type = AttributeType::Int, .Name = name});
+            }
         }
         if (appends) {
             output.Id = parts.front().StoreId;
@@ -3144,7 +3076,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
                 return changed;
             });
             if (held == InvalidOffset) AcquireAttribute(std::move(entry));
-            else if (covered) WriteAttribute(held).Values = entry.Values;
+            else if (covered || NamedAttributes[held].Interpolation != entry.Interpolation) WriteAttribute(held) = std::move(entry);
         }
         auto &created = WriteRecord(id);
         if (table.size() > created.PrimitiveMaterials.Count) {
@@ -3249,15 +3181,9 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
                         });
                     }
                 }
+                // Remap sector roots as halfedge handles.
                 if constexpr (std::same_as<T, uint32_t>) {
-                    const auto values = uint64_t(to.Offset) * MeshElementBlockSize + placed.First[d];
-                    // Remap sector roots as halfedge handles and offset primitive indices by preceding copies.
-                    if (&target == &Buffers.CornerSectors) copies.Offset(target.Values.Buffer, {.ByteOffset = values * 4u, .Count = bound[d], .Shift = placed.First[d], .Copies = n, .Step = bound[d] * 4u, .ShiftStep = bound[d]});
-                    const bool primitives = &target == &Buffers.FacePrimitives || &target == &Buffers.VertexPrimitives;
-                    if (primitives && placed.Tabled) {
-                        const auto skipped = uint32_t(p == 0u);
-                        copies.Offset(target.Values.Buffer, {.ByteOffset = (values + uint64_t(skipped) * bound[d]) * 4u, .Count = bound[d], .Shift = placed.PrimitiveBase, .Copies = n - skipped, .Step = bound[d] * 4u, .ShiftStep = placed.PrimitiveStep});
-                    }
+                    if (&target == &Buffers.CornerSectors) copies.Offset(target.Values.Buffer, {.ByteOffset = (uint64_t(to.Offset) * MeshElementBlockSize + placed.First[d]) * 4u, .Count = bound[d], .Shift = placed.First[d], .Copies = n, .Step = bound[d] * 4u, .ShiftStep = bound[d]});
                 }
             });
             ForEachNamedAttribute(id, [&](uint32_t, const NamedAttribute &entry) {
@@ -3278,6 +3204,11 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
                         T value;
                         std::memcpy(&value, entry.Default.data(), sizeof(T));
                         std::ranges::fill(values.Buffer.template GetMutableSpan<T>({uint32_t(at), bound[d] * n}), value);
+                    }
+                    // Offset primitives by the slots of preceding parts and copies.
+                    if (placed.Tabled && (entry.NameView() == FacePrimitiveName || entry.NameView() == VertexPrimitiveName)) {
+                        const auto skipped = uint32_t(p == 0u);
+                        copies.Offset(values.Buffer, {.ByteOffset = (at + uint64_t(skipped) * bound[d]) * 4u, .Count = bound[d], .Shift = placed.PrimitiveBase, .Copies = n - skipped, .Step = bound[d] * 4u, .ShiftStep = placed.PrimitiveStep});
                     }
                 });
             });
@@ -3662,9 +3593,8 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
         const auto view = std::as_bytes(std::span{values});
         bytes.insert(bytes.end(), view.begin(), view.end());
     };
-    put(r.CornerAttributes), put(r.VertexAttributes), put(r.FacePrimitivesReady), put(r.VertexPrimitivesReady), put(r.ConnectivityFaceStarts);
+    put(r.ConnectivityFaceStarts);
     put(r.SkinGroups), put(r.CageDeform), put(r.MorphTargetCount), put(r.TriangleCount), put(r.UnpairedCorners), put(r.HasAuthoredNormals), put(r.MorphShadingAuthored);
-    put_all(r.Interpolation);
     put_all(r.DefaultMorphWeights);
     const auto put_layer = [&](const ShapeLayer &layer) {
         put(layer.Id);
@@ -4048,6 +3978,7 @@ void Reset(MeshStore &m, state::Registry &) {
     }
     m.FreeIds.clear();
     m.Released.clear();
+    m.Restructured.clear();
     m.Unshaded.clear();
 }
 

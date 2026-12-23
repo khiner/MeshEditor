@@ -52,8 +52,8 @@ struct SurfaceLobe {
     uint32_t Transmission, Radius, Anisotropy, Factor;
 };
 
-// Programs with named reads store the row width followed by rows of OpAttributeRef.
-// One binding per draw slot selects a row and the point to read for placement attributes.
+// Programs with named reads list the attribute row columns they read.
+// Where placements supply attributes, one binding per draw slot selects its row, or InvalidOffset for its mesh's, and the point to read.
 struct PatternBinding {
     uint32_t Row, Point;
 };
@@ -79,12 +79,13 @@ struct MaterialPattern {
     uint32_t Words DEFAULT();
     uint32_t Alpha DEFAULT(), AlphaNeeds DEFAULT();
     BoundaryProgram Optics DEFAULT();
-    uint32_t BindingOffset DEFAULT(); // Shared PatternBinding array in the attributes buffer, in words
+    uint32_t BindingOffset DEFAULT(InvalidOffset); // Shared PatternBinding array in the columns buffer, in words, or none
 };
 
 // Read a scalar value or one channel of a tiled image from the material program.
+// Attribute indexes the coordinates in the program's list.
 struct PatternAlpha {
-    uint32_t Set, Fallback, Scale, Bias, Channel, Image DEFAULT(InvalidSlot), Sampling;
+    uint32_t Attribute, Fallback, Scale, Bias, Channel, Image DEFAULT(InvalidSlot), Sampling;
 };
 
 // Narrow outputs use direct addressing. For wide outputs each entry indexes a packed block.

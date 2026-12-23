@@ -30,7 +30,7 @@ struct PatternPasses;
 struct EeveeLut;
 struct Material;
 struct MaterialPreview;
-struct MaterialUvSets;
+struct TextureUvs;
 struct MaterialSource;
 struct MeshMaterialAssignment;
 struct MeshMaterialSlotSelection;
@@ -48,7 +48,7 @@ struct EmbeddedImageNames;
 struct ViewportRenderResources;
 struct MaterialPatterns;
 
-using RenderSchema = state::Schema<state::RenderBase, state::RenderCount, GpuBuffers, PosedLayout, MeshDisplacement, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord, MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, GpuSceneState, ObjectGeometry, Hidden, Visibility, SceneLight, LightAssets, LightLinks, ImageLight, Material, MaterialPreview, MaterialUvSets, MaterialSource, MeshMaterialAssignment, MeshMaterialSlotSelection, MaterialVariants, ObjectMaterialVariants, MaterialVariantMappings, Pipelines, RenderChanges, ActiveSamplerAnisotropy, TextureStore, EnvironmentStore, Image, EmbeddedImageNames, ViewportRenderResources, MaterialPatterns, SceneBuffers, PatternPasses, EeveeLut, MaterialRecords, ShadingOwner, Udim>;
+using RenderSchema = state::Schema<state::RenderBase, state::RenderCount, GpuBuffers, PosedLayout, MeshDisplacement, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord, MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, GpuSceneState, ObjectGeometry, Hidden, Visibility, SceneLight, LightAssets, LightLinks, ImageLight, Material, MaterialPreview, TextureUvs, MaterialSource, MeshMaterialAssignment, MeshMaterialSlotSelection, MaterialVariants, ObjectMaterialVariants, MaterialVariantMappings, Pipelines, RenderChanges, ActiveSamplerAnisotropy, TextureStore, EnvironmentStore, Image, EmbeddedImageNames, ViewportRenderResources, MaterialPatterns, SceneBuffers, PatternPasses, EeveeLut, MaterialRecords, ShadingOwner, Udim>;
 template<typename T>
     requires RenderSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = RenderSchema::Of<T>();

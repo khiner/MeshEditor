@@ -28,7 +28,7 @@ TextureSampling ImageSampling(std::string_view u, std::string_view v, std::strin
 std::tuple<TextureFilter, TextureFilter, MipFilter> FiltertypeFilters(std::string_view filtertype);
 inline constexpr std::array<std::string_view, 2> TextureFilterNames{"nearest", "linear"};
 inline constexpr std::array<std::string_view, 3> MipFilterNames{"none", "nearest", "linear"};
-// Sample slot zero with the material texture's transform, UV set and wrapping, returning `type` or `channel` as a float.
+// Sample slot zero at the coordinates named `uv` with the material texture's transform and wrapping, returning `type` or `channel` as a float.
 // Return offset, scale and rotation literal nodes in transform_nodes and retain identity transforms only when `keyed`.
-Graph TextureGraph(const mx::Library &, const TextureInfo &, mx::Type type, std::optional<uint32_t> channel, bool keyed, std::array<uint32_t, 3> *transform_nodes = nullptr, bool implicit_uv = false);
+Graph TextureGraph(const mx::Library &, const TextureInfo &, std::string_view uv, mx::Type type, std::optional<uint32_t> channel, bool keyed, std::array<uint32_t, 3> *transform_nodes = nullptr);
 } // namespace ops

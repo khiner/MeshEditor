@@ -9,17 +9,14 @@ struct OpOutput {
     AttributeType Type DEFAULT();
 };
 
-// Read zero for missing layers except ColorAbsent for colors.
+// Read zero for missing layers.
 // Resolve a corner's vertex and face through connectivity and use the vertex position and shading normal.
 struct OpGeometry {
     uint32_t Positions DEFAULT(InvalidSlot); // Vertex arena, by address
     uint32_t Normals DEFAULT(InvalidSlot); // Vertex or face normals, by address, and vertex normals for corners
-    // Index face normals and sharpness by address and sector roots, normals and custom offsets by handle.
-    uint32_t FaceNormals DEFAULT(InvalidSlot), FaceSharpness DEFAULT(InvalidSlot), ClassMode DEFAULT(InvalidOffset);
-    SlotOffset CornerSectors DEFAULT(), NormalSectors DEFAULT(), CustomNormals DEFAULT();
-    SlotOffset Tangents DEFAULT(), Colors DEFAULT(); // By handle
-    GpuArray<SlotOffset, 4> Texcoords DEFAULT(); // By handle, with V down
-    vec4 ColorAbsent DEFAULT();
+    uint32_t FaceNormals DEFAULT(InvalidSlot), ClassMode DEFAULT(InvalidOffset); // Face normals by address
+    SlotOffset SharpFaces DEFAULT(), CornerSectors DEFAULT(), NormalSectors DEFAULT(), CustomNormals DEFAULT(); // By handle
+    NamedAttributeRef Tangents DEFAULT(); // By handle
     ConnectivityRef Connectivity DEFAULT();
 };
 
@@ -60,11 +57,14 @@ struct OpTexelsJob {
     OpCall Call DEFAULT();
     SlotOffset Texels DEFAULT(), Output DEFAULT();
     uint32_t TrianglesSlot DEFAULT(InvalidSlot); // Triangle arena, by address
-    uint32_t Width DEFAULT(), Height DEFAULT(), Margin DEFAULT(), UvSet DEFAULT(), Components DEFAULT(), Stride DEFAULT(), Tile DEFAULT();
+    NamedAttributeRef Texcoords DEFAULT(); // The attribute with the layout
+    uint32_t Width DEFAULT(), Height DEFAULT(), Margin DEFAULT(), Components DEFAULT(), Stride DEFAULT(), Tile DEFAULT();
 };
 
+// The attribute reference a grid program's coordinates hold, which names no values.
+GPU_CONSTANT NamedAttributeRef GridCoordinates{0u, 0u};
 // Write the first Components words of output zero in top-down rows of Stride floats per texel including the apron.
-// Texel (x, y) has the coordinates ((x + 0.5 - Apron) / Width, 1 - (y + 0.5 - Apron) / Height) in every set.
+// Texel (x, y) has the coordinates ((x + 0.5 - Apron) / Width, 1 - (y + 0.5 - Apron) / Height).
 struct OpGridPushConstants {
     OpProgramRef Program DEFAULT();
     SlotOffset Output DEFAULT();

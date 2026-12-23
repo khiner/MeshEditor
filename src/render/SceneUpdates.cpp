@@ -244,7 +244,7 @@ void RetallyMesh(state::Registry &r, state::Entity mesh_entity) {
                              .Meshlets = meshes.MeshletCount(*mb),
                              .Depth = TreeDepth(mb->LodNodes.Count),
                              .Topologies = mb->RenderTopologies,
-                             .SharpEdges = (flags & uint32_t(MeshletInstanceFlag::EditOverlay)) != 0u && meshes.GetEdgeSharpnessSummary(*id).Any,
+                             .SharpEdges = (flags & uint32_t(MeshletInstanceFlag::EditOverlay)) != 0u && meshes.HasSharpEdges(*id),
                          });
 }
 
@@ -267,51 +267,59 @@ void RepointMeshInstances(state::Registry &r, std::span<const state::Entity> mes
     }
 }
 
-uint32_t MaterialAttributes(const state::Registry &r, uint32_t material, uint32_t debug_channels, bool authored_tangents) {
-    const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
-    const auto *pattern = material < patterns.size() ? &patterns[material] : nullptr;
-    constexpr auto FrameInputs = PbrInputBit(PbrInput::Normal) | PbrInputBit(PbrInput::ClearcoatNormal) | PbrInputBit(PbrInput::AnisotropyStrength) | PbrInputBit(PbrInput::AnisotropyRotation) |
-        PbrInputBit(PbrInput::CoatAnisotropy) | DistributionInputs;
-    const bool frame = pattern && (pattern->Inputs & FrameInputs);
-    const auto &m = GetMaterials(r)[material];
-    const auto displacement = DisplacementRecords(r.Resources.get<const MaterialPatterns>());
-    uint32_t attributes = MaterialLodAttributes(m, debug_channels, authored_tangents, frame);
-    if (pattern) attributes |= PatternLodAttributes(*pattern, authored_tangents);
-    if (material < displacement.size()) attributes |= PatternLodAttributes(displacement[material], authored_tangents);
-    if (m.DisplacementUV != vec2{} || (material < displacement.size() && displacement[material].Words == 3u)) attributes |= MeshAttributeBit_TexCoord0;
+namespace {
+// Select a mesh's attributes for its coarse levels to preserve, as PrimitiveRecord::LodAttributes.
+uint32_t LodAttributesOf(const state::Registry &r, const MeshStore::Record &mesh, uint32_t material) {
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto &scene = r.Resources.get<const GpuSceneState>();
+    // RefreshMaterialReads has not run for a material added in this update.
+    const bool listed = material < scene.MaterialReads.size();
+    const auto added = listed ? MaterialReads{} : graph::MaterialReadsOf(r, material, scene.Displays.DebugChannels);
+    const auto &reads = listed ? scene.MaterialReads[material] : added;
+    uint32_t attributes = 0u;
+    for (uint32_t rank = 0u; const auto attribute : meshes.SurfaceAttributesOf(mesh.StoreId)) {
+        if (std::ranges::binary_search(reads, meshes.GetAttribute(attribute).NameView())) attributes |= LodAttributeBit(rank);
+        ++rank;
+    }
     return attributes;
 }
+} // namespace
 
-bool RefreshMaterialLodAttributes(state::Registry &r) {
+bool RefreshMaterialReads(state::Registry &r) {
     auto &scene = r.Resources.get<GpuSceneState>();
-    const auto debug = scene.Displays.DebugChannels;
     const auto materials = GetMaterials(r);
     scene.HasDisplacementValues = false;
-    std::vector<std::array<uint32_t, 2>> required(materials.size());
-    for (uint32_t i = 0; i < required.size(); ++i) {
+    std::vector<MaterialReads> reads(materials.size());
+    for (uint32_t i = 0; i < reads.size(); ++i) {
         scene.HasDisplacementValues |= HasDisplacementValue(materials[i]) && materials[i].DisplacementScale != 0.f;
-        required[i] = {MaterialAttributes(r, i, debug, false), MaterialAttributes(r, i, debug, true)};
+        reads[i] = graph::MaterialReadsOf(r, i, scene.Displays.DebugChannels);
     }
-    auto &cached = scene.RequiredMaterialAttributes;
-    if (required == cached) return false;
-    cached = std::move(required);
+    if (reads == scene.MaterialReads) return false;
+    scene.MaterialReads = std::move(reads);
     return true;
 }
 
 namespace {
-// Use Textures for any coordinate set, UvSets beyond the first and TextureChannels for layouts differing from glTF.
-PbrFeatureMask TextureFeatures(const state::Registry &r) {
-    constexpr uint32_t LaterSets = MeshAttributeBit_TexCoord1 | MeshAttributeBit_TexCoord2 | MeshAttributeBit_TexCoord3;
+// Shading decodes the coordinates most textures read once per pixel, and UvSets decodes the others where a texture reads them.
+// Use TextureChannels for layouts differing from glTF.
+PbrFeatureMask TextureFeatures(const state::Registry &r, uint32_t &texture_uv) {
     const auto debug = r.Resources.get<const GpuSceneState>().Displays.DebugChannels;
     const auto materials = GetMaterials(r);
-    uint32_t attributes = 0u;
+    const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
+    std::vector<uint32_t> readers;
+    bool frame = Shows(debug, DebugChannel::TangentW), channels = false;
     for (uint32_t i = 0; i < materials.size(); ++i) {
-        attributes |= MaterialAttributes(r, i, debug, true);
-        if ((attributes & LaterSets) && (attributes & MeshAttributeBit_Tangent)) break;
+        const bool graph_frame = i < patterns.size() && (patterns[i].Inputs & FrameInputs);
+        ForEachTextureUv(materials[i], debug, graph_frame, [&](uint32_t uv) {
+            if (uv >= readers.size()) readers.resize(uv + 1u);
+            ++readers[uv];
+        });
+        frame |= ReadsTangentFrame(materials[i], debug, graph_frame);
+        channels |= !PacksLikeGltf(materials[i]);
     }
-    const bool channels = !std::ranges::all_of(materials, PacksLikeGltf);
-    return (attributes & (MeshAttributeBit_TexCoord0 | LaterSets) ? FeatureBit(PbrFeature::Textures) : 0u) | (attributes & LaterSets ? FeatureBit(PbrFeature::UvSets) : 0u) |
-        (attributes & MeshAttributeBit_Tangent ? FeatureBit(PbrFeature::TangentFrame) : 0u) | (channels ? FeatureBit(PbrFeature::TextureChannels) : 0u);
+    texture_uv = readers.empty() ? 0u : uint32_t(std::ranges::max_element(readers) - readers.begin());
+    return (readers.empty() ? 0u : FeatureBit(PbrFeature::Textures)) | (readers.size() - std::ranges::count(readers, 0u) > 1u ? FeatureBit(PbrFeature::UvSets) : 0u) |
+        (frame ? FeatureBit(PbrFeature::TangentFrame) : 0u) | (channels ? FeatureBit(PbrFeature::TextureChannels) : 0u);
 }
 } // namespace
 
@@ -379,16 +387,6 @@ void SyncInstanceMaterials(state::Registry &r) {
     buffers.InstanceMaterialHash = {};
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto records = buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>();
-    const auto &scene = r.Resources.get<const GpuSceneState>();
-    const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
-    const auto &shading = ShadingRegistry(r);
-    const auto entities = std::ranges::any_of(patterns, [](const auto &p) { return p.Program.Attributes.Slot != InvalidSlot; }) ?
-        MaterialsByIndex(shading) :
-        std::vector<state::Entity>{};
-    const auto named = [&](uint32_t material) -> std::span<const ops::Attribute> {
-        const auto *program = material < entities.size() ? shading.try_get<const graph::MaterialProgram>(entities[material]) : nullptr;
-        return program && program->Program ? std::span<const ops::Attribute>{program->Attributes} : std::span<const ops::Attribute>{};
-    };
     std::vector<uint32_t> material_indices;
     std::vector<const MaterialBindings *> bindings, source_bindings;
     const auto gather = [&](std::vector<const MaterialBindings *> &ordered, state::Entity object) {
@@ -444,23 +442,12 @@ void SyncInstanceMaterials(state::Registry &r) {
         const store::Term term{placement.BufferIndex, store::HashBytes(std::as_bytes(std::span{material_indices}))};
         buffers.InstanceMaterialHash.A += term.L0;
         buffers.InstanceMaterialHash.B += term.L1;
-        const bool tangents = (mesh.CornerAttributes & MeshAttributeBit_Tangent) != 0u;
-        const auto required = [&](uint32_t material) {
-            return material < scene.RequiredMaterialAttributes.size() ? scene.RequiredMaterialAttributes[material][tangents] :
-                                                                        MaterialAttributes(r, material, scene.Displays.DebugChannels, tangents);
-        };
         meshes.ForEachPrimitive(mesh, [&](ElementHandle, const PrimitiveRecord &primitive) {
             const auto slot = primitive.PrimitiveIndex;
             if (record.MaterialLodPinned || primitive.Topology != 0u || slot >= defaults.size() || defaults[slot] == material_indices[slot]) return;
             const auto material = material_indices[slot];
             const auto base = defaults[slot];
-            const auto base_attributes = named(base);
-            const bool new_named_attribute = std::ranges::any_of(named(material), [&](const auto &attribute) {
-                return std::ranges::none_of(base_attributes, [&](const auto &input) {
-                    return input.Name == attribute.Name && input.Type == attribute.Type && input.Source == attribute.Source;
-                });
-            });
-            record.MaterialLodPinned = (required(material) & ~(required(base) | primitive.LodAttributes)) != 0u || new_named_attribute;
+            record.MaterialLodPinned = (LodAttributesOf(r, mesh, material) & ~(LodAttributesOf(r, mesh, base) | primitive.LodAttributes)) != 0u;
         });
     }
 }
@@ -491,8 +478,8 @@ static uint64_t AnimatedInputs(const AnimationClip &clip) {
 }
 
 void DeriveMaterialFeatures(state::Registry &r) {
-    r.Resources.get<GpuSceneState>().TextureFeatures = TextureFeatures(r);
     auto &patterns = r.Resources.get<MaterialPatterns>();
+    r.Resources.get<GpuSceneState>().TextureFeatures = TextureFeatures(r, patterns.TextureUv);
     const auto &meshes = r.Resources.get<const MeshStore>();
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto materials = GetMaterials(r);
@@ -527,7 +514,6 @@ void DeriveMaterialFeatures(state::Registry &r) {
 void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, std::span<const state::Entity> mesh_entities) {
     auto &meshes = r.Resources.get<MeshStore>();
     auto &render = meshes.Render();
-    const auto debug = r.Resources.get<const GpuSceneState>().Displays.DebugChannels;
     std::unordered_map<state::Entity, std::unordered_map<uint32_t, uint32_t>> placement_attributes;
     // Include all selectable finishes in the shared hierarchy to preserve the cut across switches.
     for (const auto [_, overrides] : r.view<const ObjectMaterialVariants>().each()) {
@@ -537,8 +523,7 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
             if (!geometry) return;
             const auto *record = TryRecordOf(r, geometry->Entity);
             if (!record) return;
-            const bool tangents = (record->CornerAttributes & MeshAttributeBit_Tangent) != 0u;
-            placement_attributes[geometry->Entity][slot.Slot] |= MaterialAttributes(r, MaterialIndexOf(r, material), debug, tangents);
+            placement_attributes[geometry->Entity][slot.Slot] |= LodAttributesOf(r, *record, MaterialIndexOf(r, material));
         });
     }
     std::vector<ClusterGroupSeeds> seeds;
@@ -548,14 +533,13 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
         if (!owner) continue;
         if (!ClusterLodApplies((owner->RenderTopologies & 1u) != 0u, owner->Level0Count)) continue;
         const auto assignments = meshes.Arenas().PrimitiveMaterials.Get(owner->PrimitiveMaterials);
-        const bool authored_tangents = (owner->CornerAttributes & MeshAttributeBit_Tangent) != 0u;
         const bool coarse = meshes.ClusterGroupCount(*owner) != 0u;
         const auto placement = placement_attributes.find(entity);
         changed.clear();
         meshes.ForEachPrimitive(*owner, [&](ElementHandle id, const PrimitiveRecord &primitive) {
             if (primitive.Topology != 0u) return;
             const uint32_t material = primitive.PrimitiveIndex < assignments.size() ? assignments[primitive.PrimitiveIndex] : 0u;
-            uint32_t required = MaterialAttributes(r, material, debug, authored_tangents);
+            uint32_t required = LodAttributesOf(r, *owner, material);
             if (placement != placement_attributes.end()) {
                 if (const auto it = placement->second.find(primitive.PrimitiveIndex); it != placement->second.end()) required |= it->second;
             }

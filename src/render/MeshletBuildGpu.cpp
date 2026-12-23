@@ -83,7 +83,6 @@ MeshletBuildPushConstants PushConstants(const MeshStore &meshes) {
         .MeshletsSlot = b.Meshlets.Buffer.Slot,
         .PrimitivesSlot = b.Primitives.Buffer.Slot,
         .PrimitiveRoutesSlot = b.PrimitiveRoutes.Buffer.Slot,
-        .FaceSharpnessSlot = meshes.Slots().FaceSharpness,
     };
 }
 } // namespace

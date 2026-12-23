@@ -1,9 +1,16 @@
 #pragma once
-#include "gpu/EditSharpnessOperation.h"
 #include "mesh/GeometrySelection.h"
 #include "mesh/MeshClosure.h"
 #include <functional>
 
+enum class EditSharpnessOperation {
+    SetAllFaces,
+    SmoothAll,
+    SmoothByAngle,
+    SetSelectedFaces,
+    SetSelectedEdges,
+    SetVertexEdges,
+};
 struct SharpnessOperationTarget {
     uint32_t StoreId;
     SelectionSource Selection;

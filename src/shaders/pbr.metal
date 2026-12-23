@@ -74,7 +74,7 @@ inline float4 ShadeDecoded(const thread Scene &scene, const thread DecodedSurfac
 template<bool Filtered>
 inline float4 ShadeVisibility(float2 pixel, texture2d<uint, access::read> visibility, const thread Scene &scene, constant VisibilityShadingPushConstants &pc, const thread RayScene &rays, thread PbrSampledLight &sampled, thread float3 &normal) {
     constant SceneViewUBO &view = scene.View;
-    const DecodedSurface decoded = DecodeVisibility(pixel, visibility, scene.B, view, scene.Theme, scene.Workspace, pc, ShadedUvSets);
+    const DecodedSurface decoded = DecodeVisibility(pixel, visibility, scene.B, view, scene.Theme, scene.Workspace, pc, ReadsTextures);
     if (!decoded.Valid) discard_fragment();
     return ShadeDecoded<Filtered, true>(scene, decoded, PixelPatternWord(view, decoded.Topology, uint2(pixel)), rays, sampled, normal);
 }
@@ -111,7 +111,7 @@ kernel void PbrTransparentShade(uint entry [[thread_position_in_grid]], SCENE_AR
     if (entry >= min(words[0], view.FragmentCapacity)) return;
     device uint *listed = words + FragmentEntryWord(view, entry);
     const float2 pixel = float2(FragmentPixel(view, listed[2])) + 0.5f;
-    const DecodedSurface decoded = DecodeVisibilityId(listed[0], pixel, bindless, view, theme, workspace, pc, true, ShadedUvSets);
+    const DecodedSurface decoded = DecodeVisibilityId(listed[0], pixel, bindless, view, theme, workspace, pc, ReadsTextures);
     float4 color(0.0f);
     if (decoded.Valid && !CameraClipped(Scene{bindless, view, theme, workspace}, decoded.V.WorldPosition)) {
         PbrSampledLight sampled;

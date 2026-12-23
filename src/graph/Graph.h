@@ -85,9 +85,9 @@ struct StoreSelection {
     AttributeName Name{};
 };
 
-// Sample UvSet at texel centers and extend the nearest triangle by Margin texels, with zero beyond.
+// Sample the UvMap layout at texel centers and extend the nearest triangle by Margin texels, with zero beyond.
 struct Bake {
-    uint32_t UvSet{0};
+    std::string UvMap{"st"};
     uint32_t Width{1024}, Height{1024};
     uint32_t Margin{16};
 };
@@ -1128,7 +1128,7 @@ struct CookPlan {
 struct TimeReads {
     std::vector<uint32_t> Frame, Time;
 };
-// Write UV set 0 for all generators when a material reads it or another graph reads the mesh.
+// Write texture coordinates for all generators when a material reads it or another graph reads the mesh.
 // Otherwise write only for generators with required downstream UV readers.
 struct TexcoordWriters {
     bool All;
@@ -1442,7 +1442,7 @@ template<> inline constexpr field::SpecTable<graph::StoreNamedAttribute> Specs<g
 template<> inline constexpr field::SpecTable<graph::Capture> Specs<graph::Capture>{{&graph::Capture::Domain, {.Help = "Element domain the value is evaluated on and held on. A field of another domain converts to it."}}};
 template<> inline constexpr field::SpecTable<graph::StoreSelection> Specs<graph::StoreSelection>{{&graph::StoreSelection::Name, {.Help = "Name of the Boolean attribute to write. An existing attribute with this name is replaced."}}};
 template<> inline constexpr field::SpecTable<graph::Bake> Specs<graph::Bake>{
-    {&graph::Bake::UvSet, {.Min = 0, .Max = 3, .Label = "UV set", .Help = "Texture coordinate set whose layout places the texels on the geometry"}},
+    {&graph::Bake::UvMap, {.Label = "UV map", .Help = "Name of the texture coordinates whose layout places the texels on the geometry"}},
     {&graph::Bake::Width, {.Min = 1, .Max = 16384, .Help = "Texels along U"}},
     {&graph::Bake::Height, {.Min = 1, .Max = 16384, .Help = "Texels along V"}},
     {&graph::Bake::Margin, {.Min = 0, .Max = 4096, .SoftMin = 0, .SoftMax = 64, .Help = "Distance in texels past the layout's edges over which texels extend the field from the nearest point of the nearest triangle, so filtered lookups near seams read no empty texels"}},

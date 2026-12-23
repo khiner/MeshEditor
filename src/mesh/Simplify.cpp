@@ -43,6 +43,15 @@ void Renew(Simplification &s) {
     s.Job.Faces = BlocksOf(meshes, s.Id, Domain::Face);
     s.Job.Connectivity = meshes.GetConnectivityRef(s.Id);
     s.Job.Layers = meshes.Layers(s.Id);
+    // Only the first round locks edges, so later rounds keep its attribute list.
+    if (!s.EdgeCapacity) {
+        std::vector<CornerValuesRef> values;
+        meshes.ForEachNamedAttribute(s.Id, [&](uint32_t attribute, const NamedAttribute &entry) {
+            if (entry.Domain == AttributeDomain::Corner) values.push_back({meshes.AttributeRef(attribute), entry.Type});
+        });
+        s.Job.CornerValueCount = uint32_t(values.size());
+        s.Job.CornerValues = s.Chain.Upload(BytesOf(values));
+    }
     const auto edges = meshes.Arenas().EdgeHalfedges.HandleBound(meshes.Get(s.Id).EdgeData);
     if (edges <= s.EdgeCapacity) return;
     // Each round's new edges take handles above the bound, so reserve ahead of them. Every pass of a round writes an edge's words before reading them.
@@ -161,7 +170,6 @@ bool RecordSimplify(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, c
     auto bits = scratch.GetMutable(selected);
     for (const auto v : selection.Vertices) bits[v / 32u] |= 1u << (v % 32u);
     s->Job.Arenas = TopologyPushConstants(meshes).Source;
-    s->Job.CornerAttributes = record.CornerAttributes;
     s->Job.Selected = {scratch.Buffer.Slot, selected.Offset};
     Renew(*s);
     Upload(*s);

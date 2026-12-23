@@ -22,10 +22,8 @@ void RepointMeshInstances(state::Registry &, std::span<const state::Entity>);
 // Build level-zero meshlets for meshes and procedural bones in one batch in input order.
 // Submit for counts and publication and defer LOD attribute refresh to the next submit.
 void BuildMeshlets(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity> mesh_entities, std::span<const state::Entity> bone_entities);
-// Include authored tangents when present and interpret debug_channels as one bit per visible DebugChannel.
-uint32_t MaterialAttributes(const state::Registry &, uint32_t material, uint32_t debug_channels, bool authored_tangents);
 // Return whether refreshed material requirements differ from primitive LOD attributes.
-bool RefreshMaterialLodAttributes(state::Registry &);
+bool RefreshMaterialReads(state::Registry &);
 // Derive document texture features and active lobes per shown scene from visible instances.
 void SyncInstanceMaterials(state::Registry &);
 void SyncDisplacement(state::Registry &, bool bindings_changed, bool patterns_changed, bool time_changed, bool moved);

@@ -41,19 +41,20 @@ kernel void Displace(
             SurfaceSample sample;
             thread auto &p = sample.Point;
             OpStart(p, bindless, pattern.Program, view.PatternFrame, view.PatternTime);
-            p.SurfaceTexcoords = sample.Texcoords;
             p.Neighbors = sample.Neighbors;
             p.World = BindlessBuffer(Affine, bindless, view.ModelSlot) + entry.FirstInstance;
-            const auto attributes = PatternAttributes(bindless, pattern, entry.FirstInstance, p);
-            TriangleSurfacePoint<true>(scene, draw, {corners, vertices, 0.f}, false, 0.f, 0.f, pattern.Program.Needs, attributes, p, sample.Neighbors, sample.Texcoords);
+            const auto attributes = PatternAttributes(scene, pattern, entry.FirstInstance, draw.AttributeRow, p);
+            TriangleSurfacePoint<true>(scene, draw, {corners, vertices, 0.f}, false, 0.f, 0.f, pattern.Program.Needs, attributes, p, sample.Neighbors);
             uint result[3];
             OpRun(programs, bindless, pattern.Program, p, result);
             d = pattern.Words == 1u ? float3(0.f, 0.f, as_type<float>(result[0])) : as_type<float3>(uint3(result[0], result[1], result[2]));
         }
         d *= scale;
         sum += normal * d.z;
-        if (any(d.xy != 0.f) && draw.CornerUvs[0].Slot != InvalidSlot) {
-            const auto tex = [&](uint c) { return OpCornerTexcoord(bindless, draw.CornerUvs[0], c); };
+        const OpAttributeRef uvs = scene.MeshAttribute(draw, FirstUvColumn);
+        if (any(d.xy != 0.f) && Held(uvs)) {
+            // Displacement follows U and V up.
+            const auto tex = [&](uint c) { return float2(0.f, 1.f) + scene.ImageUv(draw, uvs, c) * float2(1.f, -1.f); };
             const float2 du = tex(corners.y) - tex(h), dv = tex(corners.z) - tex(h);
             const float det = du.x * dv.y - du.y * dv.x;
             if (abs(det) > 1e-12f) {

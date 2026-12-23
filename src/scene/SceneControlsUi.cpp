@@ -225,10 +225,9 @@ std::string AttributeFlagsString(uint32_t flags) {
     if (flags & MeshAttributeBit_Normal) add("NRM");
     if (flags & MeshAttributeBit_Tangent) add("TAN");
     if (flags & MeshAttributeBit_Color0) add("COL0");
-    if (flags & MeshAttributeBit_TexCoord0) add("UV0");
-    if (flags & MeshAttributeBit_TexCoord1) add("UV1");
-    if (flags & MeshAttributeBit_TexCoord2) add("UV2");
-    if (flags & MeshAttributeBit_TexCoord3) add("UV3");
+    for (uint32_t set = 0; gltf::TexcoordBit(set); ++set) {
+        if (flags & gltf::TexcoordBit(set)) add(std::format("UV{}", set));
+    }
     return s;
 }
 

@@ -5,6 +5,8 @@
 #include "mesh/GeometrySelection.h"
 
 #include <algorithm>
+#include <charconv>
+#include <format>
 
 // A name fits Blender's 64-byte attribute name with its terminator.
 using AttributeName = std::array<char, 64>;
@@ -12,6 +14,15 @@ inline AttributeName AttributeNameOf(std::string_view name) {
     AttributeName n{};
     std::ranges::copy(name, n.begin());
     return n;
+}
+inline std::string_view NameView(const AttributeName &name) { return {name.data(), strnlen(name.data(), name.size())}; }
+// Texture coordinates are Vec2 corner attributes with V up.
+// Generators and indexed texture coordinate sets use these names.
+inline std::string UvSetName(uint32_t index) { return index == 0u ? "st" : std::format("st{}", index); }
+inline std::optional<uint32_t> UvSetIndex(std::string_view name) {
+    uint32_t index = 0;
+    if (name.starts_with("st")) std::from_chars(name.data() + 2, name.data() + name.size(), index);
+    return UvSetName(index) == name ? std::optional{index} : std::nullopt;
 }
 // Zero unused component words.
 using AttributeValue = std::array<uint32_t, 4>;
@@ -60,16 +71,35 @@ struct NamedAttribute {
         return out;
     }
     bool PublicVertex() const { return Domain == AttributeDomain::Vertex && Name[0] != '.'; }
-    std::string_view NameView() const { return {Name.data(), strnlen(Name.data(), Name.size())}; }
+    std::string_view NameView() const { return ::NameView(Name); }
 };
+// A Vec3 of linear RGB, a Float and a Vec4 of a direction and its handedness.
+// Shading multiplies color and opacity, which read one where a mesh has none. A zero tangent selects a derived frame.
+inline constexpr std::string_view ColorName{"displayColor"}, OpacityName{"displayOpacity"}, TangentName{"tangents"};
+// A Vec2 per corner of polar and azimuth angles from the derived normal in the corner's frame. A negative polar angle selects the derived normal.
+inline constexpr std::string_view CustomNormalName{".custom_normal"};
+inline constexpr vec2 DerivedNormalOffset{-1.f, 0.f};
+// An Int per face, or per vertex for points and wires, that indexes the mesh's PrimitiveMaterials. Every element of a mesh without one reads zero.
+inline constexpr std::string_view FacePrimitiveName{".face_primitive"}, VertexPrimitiveName{".vertex_primitive"};
+// A Bool per face with flat shading and a Bool per edge that splits its faces' smooth normals. A mesh without one is smooth.
+inline constexpr std::string_view SharpFaceName{".sharp_face"}, SharpEdgeName{".sharp_edge"};
+inline bool IsDisplayName(std::string_view name) { return name == ColorName || name == OpacityName; }
+// The value of elements a source leaves without one.
+inline AttributeValue MissingValue(std::string_view name) {
+    constexpr auto One = std::bit_cast<uint32_t>(1.f);
+    return IsDisplayName(name) ? AttributeValue{One, One, One, One} : AttributeValue{};
+}
+inline bool IsTexcoord(const NamedAttribute &a) { return a.Domain == AttributeDomain::Corner && a.Type == AttributeType::Vec2 && a.Name[0] != '.'; }
 
 template<AttributeScalar T>
 struct NamedAttributeView {
     std::span<const AttributeBlock<T>> Values;
+    bool empty() const { return Values.empty(); }
     T operator[](uint32_t handle) const {
         const auto &block = Values[handle / MeshElementBlockSize];
         const auto slot = handle % MeshElementBlockSize;
         if constexpr (std::same_as<T, bool>) return (block[slot / 32u] >> (slot % 32u)) & 1u;
         else return block[slot];
     }
+    T GetOr(uint32_t handle, T fallback = {}) const { return handle / MeshElementBlockSize < Values.size() ? (*this)[handle] : fallback; }
 };

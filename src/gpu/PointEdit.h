@@ -27,7 +27,8 @@ struct PointEdit {
     uint32_t PrefixWords DEFAULT(), Resolution DEFAULT(), Sides DEFAULT();
     uint32_t Centers DEFAULT(), Frames DEFAULT();
     uint32_t VertexSlot DEFAULT(), First DEFAULT(), Target DEFAULT(), Outgoing DEFAULT();
-    SlotOffset Colors DEFAULT(), Materials DEFAULT(), OutColors DEFAULT(), OutMaterials DEFAULT();
+    SlotOffset Materials DEFAULT(), OutMaterials DEFAULT();
+    NamedAttributeRef OutColor DEFAULT(), OutOpacity DEFAULT(); // A swept curve's color and opacity fields per vertex
     SlotOffset Faces DEFAULT(), Corners DEFAULT();
     uint32_t Selection DEFAULT(InvalidSlot), Hidden DEFAULT(InvalidSlot);
     uint32_t Blocks DEFAULT(), Roots DEFAULT(), Normals DEFAULT();

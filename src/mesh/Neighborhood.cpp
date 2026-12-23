@@ -17,7 +17,6 @@ NeighborhoodPushConstants Constants(const MeshStore &meshes, mtl::ComputeChain &
         .ScratchSlot = chain.Scratch.Buffer.Slot,
         .Elements = chain.Scratch.Allocate(elements).Offset,
         .ElementCount = uint32_t(elements.size()),
-        .FacePrimitives = a.FacePrimitives.Ref(meshes.Get(id).FacePrimitives),
     };
 }
 void RecordCount(mtl::ComputeChain &chain, const MeshPipelines &pipelines, NeighborhoodPushConstants &pc, MeshPass count) {
@@ -60,15 +59,12 @@ struct Listing {
     uint32_t First(uint32_t record) const { return Starts[record]; }
     std::span<const uint32_t> Of(uint32_t record) const { return std::span{Elements}.subspan(Starts[record], Starts[record + 1u] - Starts[record]); }
 };
-uint64_t ListingWords(uint64_t elements, uint32_t words) { return (2u + words) * elements + sizeof(NeighborhoodRecord) / sizeof(uint32_t); }
+uint64_t ListingWords(uint64_t elements, uint32_t words) { return (2u + words) * elements + sizeof(ElementTables) / sizeof(uint32_t); }
 NeighborhoodPushConstants Constants(const MeshStore &meshes, mtl::ComputeChain &chain, std::span<const uint32_t> ids, const Listing &listing) {
-    const auto &a = meshes.Arenas();
-    std::vector<NeighborhoodRecord> records;
-    records.reserve(ids.size());
-    for (const auto id : ids) records.push_back({meshes.GetElementTables(id), a.FacePrimitives.Ref(meshes.Get(id).FacePrimitives)});
+    const auto tables = ids | std::views::transform([&](uint32_t id) { return meshes.GetElementTables(id); }) | std::ranges::to<std::vector>();
     auto pc = Constants(meshes, chain, ids.front(), listing.Elements);
     pc.Records = chain.Scratch.Allocate(listing.Records).Offset;
-    pc.RecordTable = chain.Upload(std::as_bytes(std::span{records})).Offset;
+    pc.RecordTable = chain.Upload(std::as_bytes(std::span{tables})).Offset;
     return pc;
 }
 // Index each lane's elements in the shared list and their first items after the host scan.
@@ -177,12 +173,6 @@ std::vector<vec3> VertexNormals(const MeshStore &meshes, uint32_t id, std::span<
     return vertices | std::views::transform([&](uint32_t vertex) { return normals[mesh.GetConnectivity().VertexAddress(vertex).Value()]; }) | std::ranges::to<std::vector>();
 }
 
-std::vector<uint32_t> FacePrimitives(const MeshStore &meshes, const MeshPipelines &pipelines, uint32_t id, std::span<const uint32_t> faces) {
-    return Direct<uint32_t>(meshes, pipelines, id, faces, MeshPass::NeighborhoodFacePrimitives, &NeighborhoodPushConstants::Items);
-}
-std::vector<std::vector<uint32_t>> FacePrimitives(const MeshStore &meshes, const MeshPipelines &pipelines, std::span<const RecordElements> faces) {
-    return Direct<uint32_t>(meshes, pipelines, faces, MeshPass::NeighborhoodFacePrimitives, &NeighborhoodPushConstants::Items);
-}
 std::vector<std::vector<vec3>> VertexPositions(const MeshStore &meshes, const MeshPipelines &pipelines, std::span<const RecordElements> vertices) {
     return Direct<vec3>(meshes, pipelines, vertices, MeshPass::NeighborhoodPositions, &NeighborhoodPushConstants::Positions);
 }

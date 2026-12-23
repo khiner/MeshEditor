@@ -25,7 +25,6 @@ struct CacheLink {
     std::vector<usd::VariantChoice> Choices;
     double Origin{}, Rate{24};
     std::vector<double> Times;
-    std::array<std::string, MeshStore::MaxUvSets> Texcoords{};
     uint32_t Slot{UINT32_MAX};
     std::string PrototypePath;
     state::Entity Controller{state::Null};

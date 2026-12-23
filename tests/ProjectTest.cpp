@@ -1418,6 +1418,71 @@ void LoadedDocuments(Fixture &f, const std::filesystem::path &package) {
     f.Do(action::io::Load{package});
 }
 
+// Faces outside every bound subset read displayColor from the mesh, or from the instancer when the mesh has none.
+void UnboundFaces(Fixture &f, const std::filesystem::path &dir) {
+    WriteFile(dir / "instanced.usda", R"(#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def PointInstancer "Placed"
+    {
+        point3f[] positions = [(0, 2, 0), (0, 4, 0)]
+        int[] protoIndices = [0, 0]
+        rel prototypes = [</World/Placed/Part>]
+        color3f[] primvars:displayColor = [(0.9, 0.05, 0.05), (0.05, 0.9, 0.05)] (
+            interpolation = "vertex"
+        )
+
+        def Mesh "Part"
+        {
+            uniform token subdivisionScheme = "none"
+            int[] faceVertexCounts = [4, 4]
+            int[] faceVertexIndices = [0, 1, 4, 3, 1, 2, 5, 4]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 1, 0), (1, 1, 0), (2, 1, 0)]
+
+            def GeomSubset "Bound" (
+                prepend apiSchemas = ["MaterialBindingAPI"]
+            )
+            {
+                uniform token elementType = "face"
+                uniform token familyName = "materialBind"
+                int[] indices = [0]
+                rel material:binding = </World/Blue>
+            }
+        }
+    }
+
+    def Material "Blue"
+    {
+        token outputs:surface.connect = </World/Blue/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.05, 0.05, 0.9)
+            token outputs:surface
+        }
+    }
+}
+)");
+    const auto unbound = [&](const std::filesystem::path &file) {
+        const auto existing = SortedEntities(f.R.view<const Material>());
+        f.Do(action::io::Load{file});
+        const auto added = f.R.view<const Material>() | std::views::filter([&](auto e) { return !std::ranges::binary_search(existing, e) && f.R.get<const Material>(e).Name != "Blue"; }) | std::ranges::to<std::vector>();
+        expect(fatal(added.size() == 1u)) << file.string() << added.size();
+        return added.front();
+    };
+    const auto mesh_colored = unbound(UsdFixtures / "unbound_faces.usda");
+    const auto &record = GetMaterials(f.R)[f.R.get<const Material>(mesh_colored).Index];
+    expect(record.MeshColor && record.BaseColorFactor == vec4{1});
+    expect(f.R.all_of<graph::MaterialGraph>(unbound(dir / "instanced.usda")));
+}
+
 void MaterialVariants(Fixture &f, const std::filesystem::path &package) {
     f.Do(action::io::Load{UsdFixtures / "material_variants.usda"});
     CheckMaterialOwnership(f);
@@ -1575,6 +1640,7 @@ def Xform "Group" {
         }
         Scenario(f, other, "animated topology", [&](Fixture &f) { AnimatedTopology(f, package.Path / "topology.usda"); });
         Scenario(f, other, "independent scene variants", [&](Fixture &f) { SceneBranches(f, package.Path / "branches.usdz"); });
+        Scenario(f, other, "unbound faces", [&](Fixture &f) { UnboundFaces(f, package.Path); });
         Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });
         Scenario(f, other, "loaded documents material ownership", [&](Fixture &f) { MaterialVariants(f, package.Path / "finish.usdz"); });
     }

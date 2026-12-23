@@ -6,7 +6,7 @@ inline float4 VisibilitySampleTexture(
     const thread Scene &scene, const thread ResolvedVisibility &resolved,
     const thread VisibilityCoverageValues &coverage, TextureInfo texture
 ) {
-    const VisibilityTextureCoordinates coordinates = DecodeVisibilityTextureCoordinates(scene, resolved, coverage, texture.TexCoord);
+    const ImageCoordinates coordinates = DecodeVisibilityTextureCoordinates(scene, resolved, coverage, FirstUvColumn + texture.TexCoord);
     const float2 scale = float2(texture.UvScale);
     return scene.SampleImageGrad(
         texture, ApplyUvTransform(coordinates.Value, float2(texture.UvOffset), scale, texture.UvRotation),
@@ -39,9 +39,9 @@ inline uint CoveredMeshletSlot(
     const bool transmission_mask = transmission && Transmissive(material);
     const bool point_coverage = topology == uint(MeshPrimitiveTopology::Point);
     if (!view.ClipPlaneCount && !alpha_mask && !transmission_mask && !point_coverage) return resolved.Draw.FirstInstance;
-    // A blended triangle without an opacity texture or corner colors has its material's alpha everywhere.
+    // A blended triangle without an opacity texture or attribute has its material's alpha everywhere.
     if (!view.ClipPlaneCount && material.AlphaMode == MaterialAlphaMode::Blend && alpha_mask && !transmission_mask && topology == uint(MeshPrimitiveTopology::Triangle) &&
-        material.OpacityTexture.Texture.Slot == InvalidSlot && resolved.Draw.CornerColor.Slot == InvalidSlot) {
+        material.OpacityTexture.Texture.Slot == InvalidSlot && (!material.MeshOpacity || !Held(scene.ColorAttribute(resolved.Draw, OpacityColumn)))) {
         if (material.BaseColorFactor.a <= 0.0f) discard_fragment();
         return resolved.Draw.FirstInstance;
     }
@@ -57,11 +57,12 @@ inline uint CoveredMeshletSlot(
     if (alpha_mask) {
         // Use the sampled UDIM alpha for masked coverage.
         const uint tiled = material.AlphaMode == MaterialAlphaMode::Mask ? TiledAlphaWord(scene, material_index) : 0u;
-        float alpha = material.BaseColorFactor.a * coverage.VertexColor.a;
+        const float mesh_alpha = MeshFactor(material, coverage.VertexColor).a;
+        float alpha = material.BaseColorFactor.a * mesh_alpha;
         if (tiled) {
             const TiledAlphaRead read = TiledAlphaOf(scene, material_index, tiled);
-            const VisibilityTextureCoordinates coordinates = DecodeVisibilityTextureCoordinates(scene, resolved, coverage, TiledAlphaSet(read));
-            alpha = coverage.VertexColor.a * TiledAlpha(read, coordinates.Value, [&](texture2d<float> image, float2 uv, uint slot) { return image.sample(scene.B.Samplers[slot], uv, gradient2d(coordinates.Dx, coordinates.Dy)); });
+            const ImageCoordinates coordinates = DecodeVisibilityTextureCoordinates(scene, resolved, coverage, read.Column);
+            alpha = mesh_alpha * TiledAlpha(read, coordinates.Value, [&](texture2d<float> image, float2 uv, uint slot) { return image.sample(scene.B.Samplers[slot], uv, gradient2d(coordinates.Dx, coordinates.Dy)); });
         } else if (material.OpacityTexture.Texture.Slot != InvalidSlot) {
             alpha *= VisibilitySampleTexture(scene, resolved, coverage, material.OpacityTexture.Texture)[uint(material.OpacityTexture.Channel)];
         }

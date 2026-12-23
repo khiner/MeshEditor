@@ -9,10 +9,6 @@ struct MeshVaryings {
     float3 WorldPosition;
     float4 Color;
     uint FaceOverlayFlags;
-    float2 TexCoord0;
-    float2 TexCoord1;
-    float2 TexCoord2;
-    float2 TexCoord3;
     uint MaterialIndex;
     float4 VertexColor;
     float4 WorldTangent;

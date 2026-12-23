@@ -659,7 +659,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
 
     DeriveRenderInstances(r);
     auto sync = SyncModelsBuffers(r);
-    graph::SyncPatternAttributes(r, sync.SlotsChanged);
+    graph::SyncAttributeRows(r, sync.SlotsChanged);
     if (sync.SlotsChanged) {
         request();
         // Until edit primaries update, they can still reference meshes removed by a restore.
@@ -939,7 +939,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         for (const auto e : r.view<const MaterialVariantMappings>()) material_meshes.push_back(e);
     }
     for (const auto mesh_entity : material_meshes) r.Resources.get<graph::GraphChanges>().Nodes.emplace(mesh_entity);
-    const bool every_mesh = (AnyChanged(render_changes.Materials) || displays_changed) && RefreshMaterialLodAttributes(r);
+    const bool every_mesh = (AnyChanged(render_changes.Materials) || displays_changed) && RefreshMaterialReads(r);
     if (every_mesh || !render_changes.ObjectMaterials.empty()) {
         material_meshes.clear();
         for (const auto entity : r.view<const EvaluatedMesh>()) material_meshes.push_back(entity);

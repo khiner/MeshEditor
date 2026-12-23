@@ -49,10 +49,10 @@ state::Entity ImageAt(const state::Registry &, uint32_t slot);
 std::expected<std::span<const std::byte>, std::string> EncodedImageBytes(const state::Registry &, const Image &, std::vector<std::byte> &storage);
 std::optional<DecodedImage> DecodeImageRgba8(const state::Registry &, state::Entity image);
 
-// Scale tangent axes separately in the normal map's coordinate set.
+// Scale tangent axes separately in the texture coordinates the normal map reads.
 struct NormalMapRef {
     state::Entity ImageEntity;
-    uint32_t TexCoord;
+    std::string Uv;
     numeric::vec2 Scale;
 };
 // Use the first primitive's material.

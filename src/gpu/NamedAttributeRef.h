@@ -44,6 +44,12 @@ struct NamedAttributeRef {
     uint32_t Offset DEFAULT();
 };
 
+// One corner attribute whose values must agree for corners to merge.
+struct CornerValuesRef {
+    NamedAttributeRef Values DEFAULT();
+    AttributeType Type DEFAULT();
+};
+
 // Use an absent slot for missing attributes and Default bits for output elements without a source value.
 struct TopologyAttribute {
     AttributeType Type DEFAULT();

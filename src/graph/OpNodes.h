@@ -58,6 +58,8 @@ struct OpDefinition {
     bool Filter{}; // Filter an image or a sampled UV field into a new image, or make an image or text with a model or the system
 };
 const OpDefinition *DefinitionOf(std::string_view node);
+// Make an op with the node's first output type or return why it cannot. Make texcoord a read of the first UV map by name.
+std::expected<Op, const char *> MakeOp(std::string_view node);
 std::optional<uint16_t> ChoiceSocket(const OpDefinition &, std::string_view name);
 std::optional<uint16_t> InputSocket(const OpDefinition &, std::string_view name);
 // Exclude stored-field ops and sample filter images.
@@ -191,10 +193,6 @@ struct OpGraph {
 // Use input values directly for filters in `unheld`.
 OpGraph OpGraphOf(const state::Registry &, const CookPlan &, const OpLayout &, std::span<const std::pair<uint32_t, uint16_t>> outputs, std::span<const uint32_t> unheld);
 void KeepFaults(state::Registry &, const CookPlan &, const OpGraph &, std::span<const ops::NodeFault>);
-// Require one UV index across field reads with zero for implicit coordinates.
-std::optional<uint32_t> GridSet(const state::Registry &, const CookPlan &, const OpLayout &, const OpGraph &);
-// Inspect only a nested filter's own coordinates unless it is in `unheld`.
-bool ReadsOneCoordinateSet(const state::Registry &, const CookPlan &, const OpLayout &, uint32_t node, std::span<const uint32_t> unheld);
 // Rebase graph values for program sharing and return the first word offset.
 uint32_t Rebase(ops::Graph &);
 } // namespace graph

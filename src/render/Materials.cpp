@@ -165,7 +165,19 @@ uint32_t MaterialIndexOf(const state::Registry &r, state::Entity material) {
     return record ? record->Index : 0u;
 }
 
-std::string UvSetName(uint32_t index) { return index == 0u ? "st" : std::format("st{}", index); }
+std::vector<std::string> TextureUvNames(const state::Registry &r) {
+    const auto *uvs = r.try_get<const TextureUvs>(state::Document);
+    return uvs ? uvs->Names : std::vector{UvSetName(0), UvSetName(1)};
+}
+uint32_t InternTextureUv(state::Registry &r, std::string_view name) {
+    auto names = TextureUvNames(r);
+    const auto index = uint32_t(std::ranges::find(names, name) - names.begin());
+    if (index == names.size()) {
+        names.emplace_back(name);
+        r.emplace_or_replace<TextureUvs>(state::Document, std::move(names));
+    }
+    return index;
+}
 
 state::Entity AddMaterial(state::Registry &r, const PBRMaterial &value, std::string name) {
     // Reset sampling on missing images for equal records with identical reads.

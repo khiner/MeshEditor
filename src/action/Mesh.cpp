@@ -11,6 +11,7 @@
 #include "mesh/EditVisibility.h"
 #include "mesh/MeshPipelines.h"
 #include "mesh/Neighborhood.h"
+#include "mesh/PositionOperations.h"
 #include "mesh/SelectedChains.h"
 #include "metal/Dispatch.h"
 #include "object/ObjectOps.h"
@@ -153,12 +154,10 @@ std::optional<graph::ToSphere> NodeOf(const state::Registry &r, state::Entity me
 std::optional<graph::PushPull> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::PushPull &a) {
     return PrimaryFrame(r, mesh_entity).transform([&](const Affine &frame) { return graph::PushPull{a.Distance, EditSelectionCenter(r), frame}; });
 }
-bool HasCornerLayer(const state::Registry &r, state::Entity mesh_entity, bool colors, uint32_t uv_set) {
-    if (!colors && uv_set >= MeshStore::MaxUvSets) return false;
-    return r.Resources.get<const MeshStore>().Get(*DrawnStoreId(r, mesh_entity)).CornerAttributes & (colors ? MeshAttributeBit_Color0 : MeshAttributeBit_TexCoord0 << uv_set);
-}
 std::optional<action::mesh::CycleCornerAttribute> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::CycleCornerAttribute &a) {
-    return HasCornerLayer(r, mesh_entity, a.Attribute == action::mesh::CornerAttribute::Colors, a.UVSet) ? std::optional{a} : std::nullopt;
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto id = *DrawnStoreId(r, mesh_entity);
+    return CycledAttributes(meshes, id, a.Attribute == action::mesh::CornerAttribute::Colors, a.UvMap).empty() ? std::nullopt : std::optional{a};
 }
 std::optional<graph::Shear> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::Shear &a) {
     const auto axis = uint32_t(a.Axis), ortho = uint32_t(a.AxisOrtho);

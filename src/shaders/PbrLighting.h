@@ -378,8 +378,8 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
         const NormalInfo normal_info = cl.Normal;
         float3 dbg = float3(0.0f);
         switch (view.DebugChannel) {
-            case DebugChannel::UvCoords0: dbg = float3(in.TexCoord0, 0.0f); break;
-            case DebugChannel::UvCoords1: dbg = float3(in.TexCoord1, 0.0f); break;
+            case DebugChannel::UvCoords0: dbg = float3(CoordinatesOf(ctx.S, ctx.Uvs, 0u).Value, 0.0f); break;
+            case DebugChannel::UvCoords1: dbg = float3(CoordinatesOf(ctx.S, ctx.Uvs, 1u).Value, 0.0f); break;
             case DebugChannel::NormalTexture: dbg = (normal_info.ntex + 1.0f) * 0.5f; break;
             case DebugChannel::NormalGeometry: dbg = (normal_info.ng + 1.0f) * 0.5f; break;
             case DebugChannel::NormalShading: dbg = (cl.N + 1.0f) * 0.5f; break;

@@ -1,38 +1,52 @@
 #pragma once
 
 #include "gpu/CornerClass.h"
-#include "gpu/MeshAttributeBit.h"
+#include "gpu/NamedAttributeRef.h"
+#include "project/store/Hash.h"
 
-// Texture coordinate sets a corner carries, matching MeshStore::MaxUvSets.
-constexpr uint32_t MaxWeldUvSets{4};
-// Vertex, class, face/sector identity, custom-normal corner identity, four UV sets, tangent, and color.
-constexpr uint32_t MaxWeldKeyWords{20};
+// A key holds up to MaxExactWords of named attribute values and a 128-bit hash of longer ones.
+constexpr uint32_t MaxExactWords{8};
+// Vertex, class, face/sector identity, custom-normal corner identity and named attributes.
+constexpr uint32_t MaxWeldKeyWords{4 + MaxExactWords};
 
-// Use identical weld keys at level zero and coarser levels.
+// The bit of a mesh's vertex or corner attribute by its rank in name order. The last bit covers all beyond it.
+inline uint32_t LodAttributeBit(uint32_t rank) { return 1u << std::min(rank, 31u); }
+
+// A named vertex or corner attribute's values in words by handle, or bits for booleans.
+struct AttributeWords {
+    AttributeType Type;
+    bool OnVertices;
+    std::span<const uint32_t> Values;
+
+    uint32_t Count() const { return AttributeComponents(Type); }
+    uint32_t At(uint32_t handle, uint32_t component) const {
+        return Type == AttributeType::Bool ? (Values[handle / 32u] >> (handle % 32u)) & 1u : Values[handle * Count() + component];
+    }
+};
+
 struct CornerWeldSource {
     uint32_t CornerClassMode{InvalidOffset};
-    CornerAttributeView<uint32_t> CornerSectors;
-    std::span<const uint8_t> FaceSharpness;
-    std::span<const uint32_t> FaceTable; // Resolves face handles to FaceSharpness addresses, and an empty table indexes it by handle.
+    ElementAttributeView<uint32_t> CornerSectors;
+    NamedAttributeView<bool> SharpFaces;
     TriangleFaceView TriangleFaces;
-    CornerAttributeView<CustomNormal> CustomNormals;
-    std::array<CornerAttributeView<vec2>, MaxWeldUvSets> CornerUvs;
-    CornerAttributeView<vec4> CornerTangents;
-    CornerAttributeView<vec4> CornerColors;
+    NamedAttributeView<vec2> CustomNormals;
+    std::vector<AttributeWords> Attributes; // Every named vertex and corner attribute in name order
     bool MorphShadingAuthored{};
 };
 
 // Resolve draw corners to canonical handles once for direct meshlet access.
-// Include the texture coordinate sets and tangents selected by the primitive's MeshAttributeBit mask in the key.
+// Include the corner attributes selected by the primitive's LodAttributes in the key.
 struct CornerWeldKey {
     CornerWeldKey(const CornerWeldSource &source, uint32_t first_corner, uint32_t attributes)
-        : Uvs{Keyed(source, attributes, 0u), Keyed(source, attributes, 1u), Keyed(source, attributes, 2u), Keyed(source, attributes, 3u)},
-          Tangents((attributes & MeshAttributeBit_Tangent) && !source.CornerTangents.empty()),
-          Source(source), FirstCorner(first_corner),
-          Words(3u + (source.CustomNormals.empty() ? 0u : 1u) + 2u * uint32_t(std::ranges::count(Uvs, true)) + (Tangents ? 4u : 0u) + (source.CornerColors.empty() ? 0u : 4u)) {}
+        : Source(source), FirstCorner(first_corner) {
+        for (uint32_t i = 0; i < source.Attributes.size(); ++i) {
+            if (attributes & LodAttributeBit(i)) (source.Attributes[i].OnVertices ? OnVertices : Named).push_back(source.Attributes[i]);
+        }
+        for (const auto &a : Named) NamedWords += a.Count();
+        Words = 3u + (source.CustomNormals.empty() ? 0u : 1u) + (NamedWords > MaxExactWords ? 4u : NamedWords);
+    }
 
-    const std::array<bool, MaxWeldUvSets> Uvs;
-    const bool Tangents;
+    std::vector<AttributeWords> Named, OnVertices; // The selected corner and vertex attributes
 
     uint32_t WordCount() const { return Words; }
 
@@ -40,9 +54,8 @@ struct CornerWeldKey {
     bool FlatFaceTriangle(uint32_t triangle) const {
         if (Source.MorphShadingAuthored) return false;
         for (uint32_t c = 0; c < 3u; ++c) {
-            const uint32_t corner = triangle * 3u + c;
-            if (ClassWord(corner) != uint32_t(CornerClass::Face)) return false;
-            if (HasCustomNormal(corner)) return false;
+            const auto handle = Handle(triangle * 3u + c);
+            if (ClassHandle(handle) != uint32_t(CornerClass::Face) || HasCustomNormal(handle)) return false;
         }
         return true;
     }
@@ -59,17 +72,12 @@ struct CornerWeldKey {
     }
 
     // Distinct polygon frames may decode the same offsets differently.
-    bool HasCustomNormal(uint32_t corner) const {
-        return Source.CustomNormals.Attribute.GetOr(Handle(corner)).Offset.x >= 0.f;
-    }
+    bool HasCustomNormal(uint32_t handle) const { return Source.CustomNormals.GetOr(handle, DerivedNormalOffset).x >= 0.f; }
 
     // Fill the first WordCount() words with the corner's key.
     // `flat_face` marks its triangle flat.
     void Write(uint32_t corner, uint32_t source_vertex, bool flat_face, std::array<uint32_t, MaxWeldKeyWords> &words) const {
-        WriteHandle(Handle(corner), source_vertex, flat_face, words);
-    }
-
-    void WriteHandle(uint32_t handle, uint32_t source_vertex, bool flat_face, std::array<uint32_t, MaxWeldKeyWords> &words) const {
+        const auto handle = Handle(corner);
         words = {};
         words[0] = source_vertex;
         const uint32_t corner_class = ClassHandle(handle);
@@ -78,51 +86,32 @@ struct CornerWeldKey {
         if (!flat_face && corner_class == uint32_t(CornerClass::Face)) {
             words[2] = Source.TriangleFaces.HalfedgeFaces[Address(handle)];
         }
-        if (corner_class == uint32_t(CornerClass::Seam)) words[2] = Source.CornerSectors.Attribute.GetOr(handle, InvalidOffset);
+        if (corner_class == uint32_t(CornerClass::Seam)) words[2] = Source.CornerSectors.GetOr(handle, InvalidOffset);
         words[1] = corner_class;
         uint32_t word = 3;
-        if (!Source.CustomNormals.empty()) words[word++] = Source.CustomNormals.Attribute.GetOr(handle).Offset.x >= 0.f ? handle : InvalidOffset;
-        for (uint32_t set = 0; set < MaxWeldUvSets; ++set) {
-            if (!Uvs[set]) continue;
-            const vec2 uv = Source.CornerUvs[set].Attribute[handle];
-            words[word++] = FloatBits(uv.x);
-            words[word++] = FloatBits(uv.y);
-        }
-        if (Tangents) {
-            const vec4 tangent = Source.CornerTangents.Attribute[handle];
-            words[word++] = FloatBits(tangent.x);
-            words[word++] = FloatBits(tangent.y);
-            words[word++] = FloatBits(tangent.z);
-            words[word++] = FloatBits(tangent.w);
-        }
-        if (!Source.CornerColors.empty()) {
-            const vec4 color = Source.CornerColors.Attribute[handle];
-            words[word++] = FloatBits(color.x);
-            words[word++] = FloatBits(color.y);
-            words[word++] = FloatBits(color.z);
-            words[word++] = FloatBits(color.w);
+        if (!Source.CustomNormals.empty()) words[word++] = HasCustomNormal(handle) ? handle : InvalidOffset;
+        if (NamedWords > MaxExactWords) {
+            std::vector<uint32_t> values;
+            values.reserve(NamedWords);
+            for (const auto &a : Named)
+                for (uint32_t c = 0; c < a.Count(); ++c) values.push_back(a.At(handle, c));
+            const auto hash = std::bit_cast<std::array<uint32_t, 4>>(store::HashBytes(std::as_bytes(std::span{values})));
+            for (const auto w : hash) words[word++] = w;
+        } else {
+            for (const auto &a : Named)
+                for (uint32_t c = 0; c < a.Count(); ++c) words[word++] = a.At(handle, c);
         }
         assert(word == Words);
     }
 
 private:
-    static uint32_t FloatBits(float value) { return std::bit_cast<uint32_t>(value); }
-
-    static bool Keyed(const CornerWeldSource &source, uint32_t attributes, uint32_t set) {
-        return (attributes & (uint32_t(MeshAttributeBit_TexCoord0) << set)) && !source.CornerUvs[set].empty();
-    }
-
-    uint32_t ClassWord(uint32_t corner) const { return ClassHandle(Handle(corner)); }
-
     uint32_t ClassHandle(uint32_t handle) const {
         if (Source.CornerClassMode == uint32_t(CornerClassMode::UniformFace)) return uint32_t(CornerClass::Face);
         if (Source.CornerClassMode == uint32_t(CornerClassMode::UniformVertex)) return uint32_t(CornerClass::Vertex);
-        const auto face = Source.TriangleFaces.HalfedgeFaces[Address(handle)];
-        if (Source.FaceSharpness[Source.FaceTable.empty() ? face : Resolve<MeshElementBlockSize>(Source.FaceTable, ElementHandle{face}).Value()]) return uint32_t(CornerClass::Face);
-        return uint32_t(Source.CornerSectors.Attribute.GetOr(handle, InvalidOffset) == InvalidOffset ? CornerClass::Vertex : CornerClass::Seam);
+        if (Source.SharpFaces.GetOr(Source.TriangleFaces.HalfedgeFaces[Address(handle)])) return uint32_t(CornerClass::Face);
+        return uint32_t(Source.CornerSectors.GetOr(handle, InvalidOffset) == InvalidOffset ? CornerClass::Vertex : CornerClass::Seam);
     }
 
     const CornerWeldSource &Source;
-    uint32_t FirstCorner;
-    uint32_t Words;
+    uint32_t FirstCorner, NamedWords{}, Words{};
 };

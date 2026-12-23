@@ -9,10 +9,11 @@ std::span<const MaterialPattern> PatternRecords(const MaterialPatterns &patterns
     return patterns.Records ? patterns.Records->GetSpan<MaterialPattern>({0u, patterns.Count}) : std::span<const MaterialPattern>{};
 }
 
-uint32_t PatternLodAttributes(const MaterialPattern &pattern, bool authored_tangents) {
-    constexpr uint32_t Texcoords = MeshAttributeBit_TexCoord0 | MeshAttributeBit_TexCoord1 | MeshAttributeBit_TexCoord2 | MeshAttributeBit_TexCoord3;
-    const auto needs = pattern.Program.Needs;
-    return (needs & OpNeedsTexcoords ? Texcoords : 0u) | (authored_tangents && (needs & OpNeedsTangent) ? uint32_t(MeshAttributeBit_Tangent) : 0u);
+std::span<const uint32_t> PatternColumns(const MaterialPatterns &patterns, const MaterialPattern &pattern) {
+    if (pattern.Program.Attributes.Slot == InvalidSlot) return {};
+    const auto words = patterns.Records->GetSpan<uint32_t>();
+    const auto first = pattern.Program.Attributes.Offset;
+    return words.subspan(first, words[first - 1u]);
 }
 
 // Glass rays carry base reflection and transmission. Reconstruct remaining lobes separately.

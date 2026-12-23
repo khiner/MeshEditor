@@ -58,12 +58,11 @@ struct AttributeSource {
 };
 
 // The surface wins, then the closest placement. Nested points are fixed within a drawing node.
-auto MaterialAttributes(const MeshStore &meshes, uint32_t id, ops::Domain domain, std::span<const ops::Attribute> attributes, std::span<const AttributeSource> sources = {}) {
-    return attributes | std::views::transform([&meshes, id, domain, sources](const ops::Attribute &a) {
-               const auto type = ops::StorageOf(a.Type);
+auto AttributeRefs(const MeshStore &meshes, uint32_t id, ops::Domain domain, std::span<const AttributeColumn> columns, std::span<const AttributeSource> sources = {}) {
+    return columns | std::views::transform([&meshes, id, domain, sources](const AttributeColumn &column) {
                const auto find = [&](uint32_t mesh) {
-                   const auto index = meshes.FindAttribute(mesh, a.Name);
-                   return index != InvalidOffset && meshes.GetAttribute(index).Type == type ? index : InvalidOffset;
+                   const auto index = meshes.FindAttribute(mesh, column.Name);
+                   return index != InvalidOffset && meshes.GetAttribute(index).Type == column.Type ? index : InvalidOffset;
                };
                auto ref = ops::AttributeRef(meshes, domain, find(id));
                if (ref.Values.ValuesSlot != InvalidSlot) return ref;
@@ -77,6 +76,15 @@ auto MaterialAttributes(const MeshStore &meshes, uint32_t id, ops::Domain domain
                }
                return ref;
            });
+}
+AttributeColumn ColumnOf(const ops::Attribute &a) { return {a.Name, *ops::StorageOf(a.Type)}; }
+// Resolve the names of attributes that graph inputs choose.
+std::vector<ops::Attribute> CurrentAttributes(const state::Registry &shading, const MaterialCode &program) {
+    auto attributes = program.Attributes;
+    for (const auto &[i, e] : program.AttributeInputs) {
+        if (auto name = TextInputOf(shading, shading.get<const Op>(e), "geomprop")) attributes[i].Name = *name;
+    }
+    return attributes;
 }
 
 constexpr mx::Type SurfaceInputType(uint32_t socket) {
@@ -643,8 +651,22 @@ std::vector<bool> ReadsImageAlpha(const ops::Graph &graph, size_t slots) {
     return alpha;
 }
 
+// Return the name of coordinates read without a default or an animated name.
+std::optional<std::string> DirectCoordinates(const ops::Node *node) {
+    const auto *id = node ? std::get_if<uint32_t>(&node->Op) : nullptr;
+    if (!id) return {};
+    const auto &declaration = mx::Libraries().Declarations[*id];
+    if (declaration.Node != "geompropvalue" || declaration.Outputs[0].Type != mx::Type::Vector2 || SourceOf(*node, "default")) return {};
+    const auto *name = std::get_if<ops::Literal>(SourceOf(*node, "geomprop"));
+    return name && name->Binding == ~0u ? std::optional{std::get<std::string>(name->Value)} : std::nullopt;
+}
+
+struct DirectImage {
+    PatternAlpha Read;
+    std::string Uv{};
+};
 // Share direct tiled reads between opacity and USD preview export.
-std::optional<PatternAlpha> DirectRead(const ops::Graph &graph, std::span<const OpImage> images, ops::Link output, bool preview = false) {
+std::optional<DirectImage> DirectRead(const ops::Graph &graph, std::span<const OpImage> images, ops::Link output, bool preview = false) {
     const auto declaration = [](const ops::Node *node) -> std::string_view {
         const auto *id = node ? std::get_if<uint32_t>(&node->Op) : nullptr;
         return id ? mx::Libraries().Declarations[*id].Name : std::string_view{};
@@ -656,7 +678,7 @@ std::optional<PatternAlpha> DirectRead(const ops::Graph &graph, std::span<const 
     const auto *image = &graph.Nodes[output.Node];
     const auto name = declaration(image);
     if (name == "ND_constant_float") {
-        if (const auto *value = std::get_if<ops::Word>(SourceOf(*image, "value"))) return PatternAlpha{.Fallback = value->Offset};
+        if (const auto *value = std::get_if<ops::Word>(SourceOf(*image, "value"))) return DirectImage{{.Fallback = value->Offset}};
         return {};
     }
     PatternAlpha read{.Scale = InvalidOffset, .Bias = InvalidOffset, .Channel = output.Output};
@@ -674,11 +696,10 @@ std::optional<PatternAlpha> DirectRead(const ops::Graph &graph, std::span<const 
     const auto *slot = std::get_if<ops::Image>(SourceOf(*image, "file"));
     const auto *uv = linked(*image, "texcoord");
     if (!slot || slot->Dynamic || (!preview && !slot->Tiled) || (preview && images[slot->Slot].Read.ImageEntity == state::Null)) return {};
-    if (declaration(uv) != "ND_texcoord_vector2" && (!preview || SourceOf(*image, "texcoord"))) return {};
-    const auto *set = uv ? std::get_if<ops::Word>(SourceOf(*uv, "index")) : nullptr;
+    const auto uv_name = DirectCoordinates(uv);
+    if (uv ? !uv_name : SourceOf(*image, "texcoord") != nullptr) return {};
     const auto *fallback = std::get_if<ops::Word>(SourceOf(*image, "default"));
-    if (!preview && (!set || !fallback)) return {};
-    if ((!set && uv && SourceOf(*uv, "index")) || (!fallback && SourceOf(*image, "default"))) return {};
+    if (!fallback && (!preview || SourceOf(*image, "default"))) return {};
     const auto text = [&](std::string_view port) -> std::string_view {
         const auto *literal = std::get_if<ops::Literal>(SourceOf(*image, port));
         return literal ? std::get<std::string>(literal->Value) : std::string_view{};
@@ -689,11 +710,10 @@ std::optional<PatternAlpha> DirectRead(const ops::Graph &graph, std::span<const 
         const auto mode = text(port);
         return !preview && mode == "constant" ? "clamp" : mode;
     };
-    read.Set = set ? set->Offset : InvalidOffset;
     read.Fallback = fallback ? fallback->Offset : InvalidOffset;
     read.Image = slot->Slot;
     read.Sampling = PackSampling(ops::ImageSampling(address("uaddressmode"), address("vaddressmode"), text("filtertype"), images[slot->Slot].Read.Srgb));
-    return read;
+    return DirectImage{read, uv_name.value_or(UvSetName(0))};
 }
 
 // Clear the faults of plan nodes outside `faulted` and leave the others for Keep, which writes only a changed fault.
@@ -807,8 +827,10 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     };
     constexpr auto opacity = PbrInputBit(PbrInput::Alpha);
     if (kept.Inputs & opacity) {
-        kept.Alpha = DirectRead(graph, source.Images, outputs[std::popcount(kept.Inputs & (opacity - 1))]);
-        if (!kept.Alpha) kept.Coverage = slice(opacity);
+        if (auto direct = DirectRead(graph, source.Images, outputs[std::popcount(kept.Inputs & (opacity - 1))])) {
+            direct->Read.Attribute = uint32_t(std::ranges::find(kept.Attributes, direct->Uv, &ops::Attribute::Name) - kept.Attributes.begin());
+            kept.Alpha = direct->Read;
+        } else kept.Coverage = slice(opacity);
     }
     if (kept.Flags & GraphTransmission) {
         graph.Surface = std::move(m.Optics);
@@ -861,6 +883,7 @@ bool WritePatterns(state::Registry &r) {
     const auto &m = ShadingRegistry(r);
     const auto value_slot = m.Resources.get<const GpuBuffers>().OpValues.Buffer.Slot;
     auto &changes = r.Resources.get<MaterialGraphChanges>();
+    changes.Meshes.emplace(state::Document);
     if (&r == &m) r.Resources.get<TextureStore>().FrameInputsDirty = true;
     patterns.Frames.clear();
     // Preserve program-free records for frames using previous shading features.
@@ -871,7 +894,6 @@ bool WritePatterns(state::Registry &r) {
     const auto count = r.Resources.get<const MaterialRecords>().Count<PBRMaterial>();
     patterns.Count = count;
     patterns.Values.clear();
-    bool named = false;
     if (!patterns.Records) patterns.Records = std::make_unique<mtl::Buffer>(buffers.Ctx, 0);
     auto &records = *patterns.Records;
     std::ranges::fill(records.SetCount<MaterialPattern>(patterns.HasDisplacement ? 2u * count : count), MaterialPattern{});
@@ -889,7 +911,6 @@ bool WritePatterns(state::Registry &r) {
             if (image.Frame.Owner != state::Null) patterns.Frames[image.Frame].push_back(records.UsedSize);
             append(DocumentImage(m, image).Texture);
         }
-        named |= !program.Attributes.empty();
         patterns.AnimatedNames |= !program.AttributeInputs.empty();
         if (index < count) {
             pattern.Optics = surface.Optics;
@@ -905,8 +926,7 @@ bool WritePatterns(state::Registry &r) {
         records.Update(BytesOf(pattern), index * sizeof(MaterialPattern));
         if (block && (index < count || !surface.Inputs)) patterns.Values.push_back(block->Block);
     });
-    patterns.AttributeStart = named ? records.Count<uint32_t>() : InvalidOffset;
-    if (named) changes.Meshes.emplace(state::Document);
+    patterns.AttributeStart = patterns.BindingStart = records.Count<uint32_t>();
     auto hash = store::HashBytes(records.GetSpan<std::byte>());
     // Replacing a tile can change displacement and shading without changing the table address.
     if (const auto tiles = m.Resources.get<const TextureStore>().Tiles.GetSpan<std::byte>(); !tiles.empty()) {
@@ -962,8 +982,8 @@ void UpdateSurfaceModes(state::Registry &r, state::Entity material) {
 
 // Mesh colors multiply the base color and, for non-opaque materials, coverage.
 static uint64_t DisplayInputs(const PBRMaterial &m, uint64_t inputs) {
-    return (inputs & DistributionInputs ? 0 : PbrInputBit(PbrInput::BaseColor)) |
-        (m.AlphaMode == MaterialAlphaMode::Opaque ? 0 : PbrInputBit(PbrInput::Alpha));
+    return (!m.MeshColor || (inputs & DistributionInputs) ? 0 : PbrInputBit(PbrInput::BaseColor)) |
+        (!m.MeshOpacity || m.AlphaMode == MaterialAlphaMode::Opaque ? 0 : PbrInputBit(PbrInput::Alpha));
 }
 
 std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &r, state::Entity material, const PBRMaterial &record, ImageExport *images, MaterialXAuthoring *authoring) {
@@ -994,6 +1014,13 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         return ops::Resolve(lib, op, typed, output);
     };
     const auto append = [&](uint32_t declaration, std::vector<Input> &inputs, uint32_t index = InvalidOffset) {
+        // Select a UV map with a standard name by index, since other MaterialX renderers might not name theirs the same way.
+        if (inputs.size() == 1u && inputs[0].Name == "geomprop" && !inputs[0].Channel && lib.Declarations[declaration].Outputs[0].Type == mx::Type::Vector2) {
+            if (const auto uv = UvSetIndex(std::get<std::string>(std::get<mx::Value>(inputs[0].Source)))) {
+                inputs = {{"index", mx::Value{std::vector<uint32_t>{*uv}}, mx::Type::Integer}};
+                declaration = *mx::FindDeclaration(lib, "texcoord", std::array{mx::TypedInput{"index", mx::Type::Integer}}, mx::Type::Vector2);
+            }
+        }
         const auto &d = lib.Declarations[declaration];
         mx::GraphNode written{.Name = index == InvalidOffset ? std::format("{}_{}", d.Node, nodes.size()) : std::format("{}{}", d.Node, index), .Declaration = declaration};
         written.Inputs.reserve(inputs.size());
@@ -1101,8 +1128,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
             if (ch.Target.Component == animation::StoreOf<PBRMaterial>() && offset - ch.Target.Offset < ch.Target.Count * sizeof(float)) return &ch;
         return nullptr;
     };
-    const auto *sets = r.try_get<const MaterialUvSets>(material);
-    const bool implicit_uv = !sets || sets->Names.empty() || sets->Names[0].empty() || sets->Names[0] == UvSetName(0);
+    const auto uvs = TextureUvNames(r);
     const auto track = [&](uint32_t n, std::string_view port, auto sample) {
         if (authoring) authoring->Samples.emplace(std::pair{n, port}, sample);
     };
@@ -1129,7 +1155,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         const auto targets = animation::TextureTransformTargets(record, texture);
         const bool transform_keyed = std::ranges::any_of(targets, [&](const auto &t) { return animated(t.Offset); });
         std::array<uint32_t, 3> transform_nodes{};
-        const auto graph = ops::TextureGraph(lib, texture, channel ? mx::Type::Color4 : type, {}, transform_keyed, &transform_nodes, implicit_uv);
+        const auto graph = ops::TextureGraph(lib, texture, uvs[texture.TexCoord], channel ? mx::Type::Color4 : type, {}, transform_keyed, &transform_nodes);
         const auto first = uint32_t(nodes.size());
         if (rotation && (texture.UvRotation != 0.f || animated(targets.back().Offset))) *rotation = mx::NodeOutput{first + transform_nodes.back(), 0u};
         for (const auto &graph_node : graph.Nodes) {
@@ -1250,7 +1276,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         const auto output = [&](mx::Source source, const MaterialXAuthoring::Field &factor = {}) {
             if (map_normal) source = normalmap(name, std::move(source));
             if (display & PbrInputBit(p)) {
-                const auto prop = p == PbrInput::Alpha ? "displayOpacity" : "displayColor";
+                const std::string prop{p == PbrInput::Alpha ? OpacityName : ColorName};
                 const auto read = node("geompropvalue", {{"geomprop", mx::Value{prop}, mx::Type::String}, {"default", p == PbrInput::Alpha ? words(1.f) : color(vec3{1}), type}});
                 if (factor) track(uint32_t(nodes.size()), "in1", factor);
                 source = node("multiply", {{"in1", std::move(source), type}, {"in2", read, type}});
@@ -1330,20 +1356,6 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
                 setting("opacityMode", mx::Type::Integer, offsetof(PBRMaterial, Presence), [](const auto &m) { return m.Presence; });
             } else setting("alpha_mode", mx::Type::Integer, offsetof(PBRMaterial, AlphaMode), [](const auto &m) { return uint32_t(m.AlphaMode); }, unlit && opaque);
             setting(preview ? "opacityThreshold" : "alpha_cutoff", mx::Type::Float, offsetof(PBRMaterial, AlphaCutoff), [](const auto &m) { return m.AlphaCutoff; }, unlit && record.AlphaMode != MaterialAlphaMode::Mask && record.AlphaCutoff == PBRMaterial{}.AlphaCutoff);
-        }
-    }
-    // Use explicit primvar names for nonstandard UV set names.
-    if (sets) {
-        const auto by_name = *mx::FindDeclaration(lib, "geompropvalue", std::array{mx::TypedInput{"geomprop", mx::Type::String}}, mx::Type::Vector2);
-        for (auto &written : nodes) {
-            const auto &d = lib.Declarations[written.Declaration];
-            if (d.Node != "texcoord" || (authoring && authoring->Samples.contains({uint32_t(&written - nodes.data()), "index"}))) continue;
-            const auto index = std::ranges::find(written.Inputs, PortOf(d, "index"), &mx::GraphInput::Input);
-            const auto *value = index == written.Inputs.end() ? nullptr : std::get_if<mx::Value>(&index->Source);
-            if (index != written.Inputs.end() && !value) continue;
-            const auto set = value ? std::get<std::vector<uint32_t>>(*value).front() : 0u;
-            if (set >= sets->Names.size() || sets->Names[set].empty() || sets->Names[set] == UvSetName(set)) continue;
-            written = {.Name = std::move(written.Name), .Declaration = by_name, .Inputs = {{PortOf(lib.Declarations[by_name], "geomprop"), mx::Value{sets->Names[set]}}}};
         }
     }
     return document;
@@ -1446,7 +1458,7 @@ struct BakingInput {
     std::vector<OpImageTexture> Images;
     bool Grid;
     uint32_t Extent;
-    uint32_t Set;
+    std::string Uv;
     bool ApplyBaseFactor;
     struct Target {
         BakedInput *Input{};
@@ -1456,7 +1468,7 @@ struct BakingInput {
     BakeTiles GridTiles;
 };
 
-// Index each live triangle once per mesh and UV set. Keep only the addresses needed by mesh-dependent jobs.
+// Index each live triangle once per mesh and UV layout. Keep only the addresses needed by mesh-dependent jobs.
 struct BakeLayout {
     BakeTiles Tiles;
     std::vector<std::pair<BakingInput *, BakedMaterial *>> Jobs;
@@ -1467,23 +1479,17 @@ struct BakeLayouts {
     std::map<uint32_t, std::vector<BakeLayout *>> Slots;
 };
 
-void IndexTiles(const Mesh &mesh, uint32_t set, BakeLayouts &layouts) {
+void IndexTiles(const Mesh &mesh, std::string_view uv_name, BakeLayouts &layouts) {
     const auto &store = mesh.GetStore();
-    const auto &record = store.Get(mesh.GetStoreId());
-    const auto &arenas = store.Arenas();
-    const auto uvs = arenas.CornerUvs[set].View(record.CornerUvs[set]);
-    const auto primitives = arenas.FacePrimitives.View(record.FacePrimitives);
+    const auto uvs = store.AttributeView<vec2>(store.FindTexcoords(mesh.GetStoreId(), uv_name));
+    const auto primitives = store.FacePrimitives(mesh.GetStoreId());
     const auto triangles = mesh.DerivedTriangles();
     for (auto it = triangles.begin(); it != triangles.end(); ++it) {
         const auto corners = *it;
         const auto face = mesh.GetConnectivity().FaceOf(he::HH{corners.x});
         const auto slot = layouts.Slots.find(face ? primitives.GetOr(*face) : 0u);
         if (slot == layouts.Slots.end()) continue;
-        const auto uv = [&](uint32_t h) {
-            const auto q = uvs.GetOr(h);
-            return vec2{q.x, 1.f - q.y};
-        };
-        const vec2 p[]{uv(corners.x), uv(corners.y), uv(corners.z)};
+        const vec2 p[]{uvs[corners.x], uvs[corners.y], uvs[corners.z]};
         const auto a = p[1] - p[0], b = p[2] - p[0];
         const float area = a.x * b.y - a.y * b.x;
         if (!std::isfinite(area) || area == 0.f) continue;
@@ -1527,6 +1533,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
     auto &drivers = ops::GetDrivers(r);
     const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     const float time = animation::FrameSeconds(r, frame);
+    const auto uvs = TextureUvNames(r);
     std::map<state::Entity, std::vector<BakingInput>> bakings;
     const auto compile = [&](state::Entity material, const MaterialProgram *program, bool display, std::vector<BakingInput> &baking) {
         auto links = program ? LinksOf(r, material) : SurfaceLinks{};
@@ -1569,12 +1576,10 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 }
             }
             OpGraph graph;
-            std::optional<uint32_t> set;
             if (builtin) {
                 const auto &texture = alpha ? record.OpacityTexture.Texture : record.BaseColorTexture;
                 if (texture.Slot != InvalidSlot) {
-                    set = texture.TexCoord;
-                    graph.Graph = ops::TextureGraph(mx::Libraries(), texture, alpha ? mx::Type::Float : mx::Type::Color3, alpha ? std::optional{uint32_t(record.OpacityTexture.Channel)} : std::nullopt, false);
+                    graph.Graph = ops::TextureGraph(mx::Libraries(), texture, uvs[texture.TexCoord], alpha ? mx::Type::Float : mx::Type::Color3, alpha ? std::optional{uint32_t(record.OpacityTexture.Channel)} : std::nullopt, false);
                     graph.Images.push_back({.Read = {ImageAt(r, texture.Slot), bool(texture.Sampling & SamplingSrgb)}});
                     if (std::ranges::any_of(animation::TextureTransformTargets(record, texture), [&](const auto &t) { return animation::ActiveChannel(r, material, t); }))
                         bake.Unbaked.push_back(std::format("Preview Surface evaluates the texture transform of '{}' on '{}' at frame {}", detail::SurfaceSockets[source].Name, r.get<const Material>(material).Name, frame));
@@ -1587,7 +1592,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                                        });
                     if (white && !keyed_weight && !keyed) {
                         const auto type = alpha ? mx::Type::Float : mx::Type::Color3;
-                        bake.Primvars.emplace(std::pair{material, input}, MaterialBake::PrimvarReader{alpha ? "displayOpacity" : "displayColor", type, std::vector<uint32_t>(mx::Words(type), std::bit_cast<uint32_t>(1.f))});
+                        bake.Primvars.emplace(std::pair{material, input}, MaterialBake::PrimvarReader{std::string{alpha ? OpacityName : ColorName}, type, std::vector<uint32_t>(mx::Words(type), std::bit_cast<uint32_t>(1.f))});
                         continue;
                     }
                 }
@@ -1609,8 +1614,9 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 }
                 graph.Graph.Outputs = {value};
             }
-            const auto read = preview && !multiply && !graph.Images.empty() ? DirectRead(graph.Graph, graph.Images, graph.Graph.Outputs.front(), true) : std::nullopt;
-            if (read && read->Image != InvalidSlot) {
+            const auto direct = preview && !multiply && !graph.Images.empty() ? DirectRead(graph.Graph, graph.Images, graph.Graph.Outputs.front(), true) : std::nullopt;
+            if (direct && direct->Read.Image != InvalidSlot) {
+                const auto &[read, uv] = *direct;
                 const auto values = block ? buffers.OpValues.Get(block->Block).subspan(graph.Base) : std::span<const uint32_t>{};
                 const auto copy = [&](uint32_t offset, std::array<float, 4> fallback, uint32_t count = 4u) {
                     if (offset != InvalidOffset) std::memcpy(fallback.data(), values.data() + offset, count * sizeof(float));
@@ -1619,9 +1625,9 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 const auto &out = graph.Graph.Nodes[graph.Graph.Outputs.front().Node];
                 const auto &d = mx::Libraries().Declarations[std::get<uint32_t>(out.Op)];
                 const auto width = mx::Words(d.Outputs.front().Type);
-                const auto image = graph.Images[read->Image].Read.ImageEntity;
+                const auto image = graph.Images[read.Image].Read.ImageEntity;
                 const auto tiled = preview->Patterns.find(image);
-                bake.Textures.emplace(std::pair{material, input}, MaterialBake::TextureRead{tiled != preview->Patterns.end() ? tiled->second : ImageFile(r, image), read->Set == InvalidOffset ? 0u : values[read->Set], read->Sampling, width == 3 ? "rgb" : std::string(1, "rgba"[read->Channel]), copy(read->Fallback, {}, d.Node == "image" ? width : 4u), copy(read->Scale, {1, 1, 1, 1}), copy(read->Bias, {})});
+                bake.Textures.emplace(std::pair{material, input}, MaterialBake::TextureRead{tiled != preview->Patterns.end() ? tiled->second : ImageFile(r, image), uv, read.Sampling, width == 3 ? "rgb" : std::string(1, "rgba"[read.Channel]), copy(read.Fallback, {}, d.Node == "image" ? width : 4u), copy(read.Scale, {1, 1, 1, 1}), copy(read.Bias, {})});
                 continue;
             }
             const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Texel);
@@ -1636,19 +1642,31 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 continue;
             }
             if (preview && (needs & OpNeedsTime)) bake.Unbaked.push_back(std::format("Preview Surface evaluates '{}' on '{}' at frame {}", detail::SurfaceSockets[source].Name, r.get<const Material>(material).Name, frame));
-            constexpr uint32_t MeshFields = OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsIndex;
-            if (!builtin) set = GridSet(r, links.Plan, links.Layout, graph);
-            const bool grid = !(needs & MeshFields) && compiled.Program->Attributes.empty() && set && (preview || !*set);
-            const bool uniform = grid && !(needs & ~OpNeedsTime);
+            constexpr uint32_t MeshFields = OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsIndex;
+            // Lay the texels out by the only coordinates the program reads and by the first otherwise.
+            const auto &attributes = compiled.Program->Attributes;
+            const bool one_layout = ops::ReadsOneLayout(*compiled.Program);
+            const auto uv = one_layout && !attributes.empty() ? attributes.front().Name : UvSetName(0);
+            const bool grid = !(needs & MeshFields) && one_layout;
+            const bool uniform = grid && attributes.empty() && !(needs & ~OpNeedsTime);
             const auto storage = preview ? (uniform ? gltf::BakeStorage::Uniform : gltf::BakeStorage::Texture) : gltf::StorageOf(input);
             if (storage == gltf::BakeStorage::None || (storage == gltf::BakeStorage::Uniform && !uniform)) {
                 bake.Unbaked.push_back(std::format("Material '{}' computes its {}, which glTF does not hold{}, so it exports with the stored value", r.get<const Material>(material).Name, detail::SurfaceSockets[uint16_t(input)].Name, storage == gltf::BakeStorage::Uniform ? " as a texture" : ""));
                 continue;
             }
             auto images = graph.Images | std::views::transform([&](const OpImage &image) { return DocumentImage(r, image).Texture; }) | std::ranges::to<std::vector>();
-            baking.push_back({input, compiled, {buffers.OpValues.Buffer.Slot, base + graph.Base}, std::move(images), grid, storage == gltf::BakeStorage::Uniform ? 1u : size, preview ? set.value_or(0u) : 0u, builtin, {}});
+            baking.push_back({input, compiled, {buffers.OpValues.Buffer.Slot, base + graph.Base}, std::move(images), grid, storage == gltf::BakeStorage::Uniform ? 1u : size, uv, builtin, {}});
         }
         if (preview) return;
+        // glTF packs several inputs into one texture, so lay every input of a material out by one attribute.
+        const auto first = std::ranges::find_if(baking, [](const auto &job) { return job.Grid && !job.Compiled.Program->Attributes.empty(); });
+        if (first != baking.end()) {
+            const auto uv = first->Uv;
+            for (auto &job : baking) {
+                job.Grid &= job.Uv == uv || job.Compiled.Program->Attributes.empty();
+                job.Uv = uv;
+            }
+        }
         const auto computed = baking | std::views::transform(&BakingInput::Input) | std::ranges::to<std::vector>();
         if (auto conflict = gltf::BakeConflict(r, material, computed)) {
             bake.Unbaked.push_back(std::format("{}, so the material exports with its values", *conflict));
@@ -1675,7 +1693,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
         if (!out.Input) {
             const auto components = mx::Words(job.Compiled.Program->Outputs.front());
             out.Input = &bake.Inputs.emplace_back(job.Input, job.Grid ? state::Null : binding.Mesh, job.Extent, job.Extent, components);
-            out.Input->UvSet = job.Set;
+            out.Input->Uv = job.Uv;
             out.Input->ApplyBaseFactor = job.ApplyBaseFactor;
             out.Tiles = tiles;
         }
@@ -1686,7 +1704,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
         }
         binding.Inputs.push_back(out.Input);
     };
-    std::map<std::pair<uint32_t, uint32_t>, BakeLayouts> layouts;
+    std::map<std::pair<uint32_t, std::string>, BakeLayouts> layouts;
     for (auto &binding : bindings) {
         auto &[material, mesh, inputs, slots, display] = binding;
         const auto *program = r.try_get<const MaterialProgram>(material);
@@ -1699,15 +1717,15 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
         if (slots.size() > 1) SortUnique(slots);
         for (auto &job : it->second) {
             const bool uniform = job.Extent == 1 && job.Grid;
-            if (!uniform && (id == InvalidStoreId || !meshes.Get(id).TriangleCount || job.Set >= MeshStore::MaxUvSets || !meshes.Get(id).CornerUvs[job.Set].Count)) {
+            if (!uniform && (id == InvalidStoreId || !meshes.Get(id).TriangleCount || meshes.FindTexcoords(id, job.Uv) == InvalidOffset)) {
                 const auto &name = r.get<const Material>(material).Name;
                 const auto field = detail::SurfaceSockets[uint32_t(job.Input)].Name;
                 if (mesh == state::Null) bake.Unbaked.push_back(std::format("Unbound material '{}' uses its stored {} for Preview Surface", name, field));
-                else bake.Unbaked.push_back(std::format("Mesh '{}' has no texture coordinates in set {}, so material '{}' uses its stored {}", GetName(r, mesh), job.Set, name, field));
+                else bake.Unbaked.push_back(std::format("Mesh '{}' has no texture coordinates '{}', so material '{}' uses its stored {}", GetName(r, mesh), job.Uv, name, field));
             } else if (uniform || !preview) {
                 target(job, binding, id);
             } else {
-                auto &group = layouts[{id, job.Set}];
+                auto &group = layouts[{id, job.Uv}];
                 auto [entry, added] = group.Materials.try_emplace(material);
                 auto &layout = entry->second;
                 layout.Addresses |= !job.Grid;
@@ -1741,7 +1759,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 const bool texture = preview && extent > 1;
                 const auto &tiles = target.Tiles ? *target.Tiles : single;
                 const bool tiled = texture && (tiles.size() > 1 || !tiles.contains(0));
-                const auto attributes = job.Grid ? std::vector<OpAttributeRef>{} : MaterialAttributes(meshes, id, ops::Domain::Texel, job.Compiled.Program->Attributes) | std::ranges::to<std::vector>();
+                const auto attributes = job.Grid ? std::vector<OpAttributeRef>{} : AttributeRefs(meshes, id, ops::Domain::Texel, job.Compiled.Program->Attributes | std::views::transform(ColumnOf) | std::ranges::to<std::vector>()) | std::ranges::to<std::vector>();
                 std::string pattern;
                 if (texture) {
                     const auto &m = r.get<const Material>(material);
@@ -1763,7 +1781,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                     const auto range = TakeScratch(batch, words);
                     const SlotOffset output{batch.Scratch.Buffer.Slot, range.Offset};
                     if (job.Grid) ops::RecordGrid(batch, drivers, job.Compiled, job.Values, job.Images, {extent, extent, 0u, tile}, output, float(frame), time);
-                    else ops::RecordTexels(batch, drivers, meshes, id, job.Compiled, job.Values, attributes, job.Images, {job.Set, extent, extent, extent, tile, triangles}, output, float(frame), time);
+                    else ops::RecordTexels(batch, drivers, meshes, id, job.Compiled, job.Values, attributes, job.Images, {meshes.FindTexcoords(id, job.Uv), extent, extent, extent, tile, triangles}, output, float(frame), time);
                     batch.AfterSubmit([=, &batch, &bake] {
                         const auto values = batch.Scratch.Buffer.GetSpan<float>(range);
                         if (texture) {
@@ -1804,7 +1822,8 @@ void RegisterMaterialGraphHandlers(state::Registry &r) {
         .on<OpValueBlock>(On::Create | On::Update | On::Destroy)
         .on<Material>(On::Create | On::Update | On::Destroy)
         .on<Image>(On::Create | On::Update | On::Destroy)
-        .on<Udim>(On::Create | On::Update | On::Destroy);
+        .on<Udim>(On::Create | On::Update | On::Destroy)
+        .on<TextureUvs>(On::Create | On::Update);
     changes.Meshes.bind(r).on<MeshGeometryDirty>(On::Create | On::Update).on<EvaluatedMesh>(On::Create | On::Update).on<MeshHandle>(On::Create | On::Update).on<MeshMaterialAssignment>(On::Create | On::Update);
 }
 
@@ -1913,86 +1932,126 @@ void SettleMaterialGraphs(state::Registry &r) {
 
 // Material reads determine which UVs to generate before cooking. Bind their attribute storage
 // once the cook has published its records and compaction has assigned the final instance slots.
-void SyncPatternAttributes(state::Registry &r, bool slots_changed) {
+void SyncAttributeRows(state::Registry &r, bool slots_changed) {
     auto &changes = r.Resources.get<MaterialGraphChanges>();
-    if (changes.Meshes.empty() && !slots_changed) return;
-    changes.Meshes.clear();
     auto &patterns = r.Resources.get<MaterialPatterns>();
-    const auto slots = patterns.AttributeStart;
-    if (slots == InvalidOffset) return;
-    auto &buffer = *patterns.Records;
-    // Every program shares this slot-to-row mapping. Row zero supplies missing values.
-    const auto &store = r.Resources.get<const MeshStore>();
-    const auto count = r.Resources.get<const GpuBuffers>().Instances.Owners.size();
-    const auto append = [&](size_t start, size_t bytes) {
-        buffer.SetUsedSize(start + bytes);
-        return buffer.GetMutableRange(start, bytes).data();
-    };
-    auto *bindings = reinterpret_cast<PatternBinding *>(append(slots * sizeof(uint32_t), count * sizeof(PatternBinding)));
-    struct Row {
-        uint32_t Mesh;
-        Range Sources{};
-    };
-    std::vector<Row> rows;
-    std::vector<AttributeSource> sources;
-    for (const auto [mesh, models] : r.view<const ModelsBuffer>().each()) {
-        if (!models.InstanceCount) continue;
-        const auto id = DrawnStoreId(r, mesh);
-        if (id) rows.emplace_back(*id);
-        std::fill_n(bindings + models.InstanceRange.Offset, models.InstanceCount, PatternBinding{id ? uint32_t(rows.size()) : 0u, 0u});
-    }
-    const auto bind = [&](const PlacedEntities &placed) {
-        const auto &block = r.BlockAt(placed.First);
-        for (uint32_t k = 0; k < placed.Nodes.size(); ++k) {
-            if (placed.Nodes[k].MeshEntity == state::Null) continue;
-            const auto *draw = r.try_get<const RenderInstance>(r.BlockEntity(block, k, 0));
-            if (!draw) continue;
-            auto *out = bindings + draw->BufferIndex;
-            if (!out->Row) continue;
-            const auto first = uint32_t(sources.size());
-            for (auto i = k; i != InvalidOffset; i = placed.Nodes[i].Placer) {
-                const auto &source = placed.Nodes[i];
-                if (source.At == InvalidOffset) continue;
-                const auto points = r.get<const ObjectGeometry>(source.Source).Entity;
-                if (r.get<const GraphPlacements>(points).SurfacePreview) continue;
-                const auto mesh = GetMesh(r, points);
-                if (mesh.VertexCount()) sources.push_back({mesh.GetStoreId(), source.At == OwnPlacement ? InvalidOffset : *mesh.VertexAt(source.At)});
-            }
-            if (sources.size() == first) continue;
-            rows.push_back({rows[out->Row - 1].Mesh, {first, uint32_t(sources.size()) - first}});
-            const auto row = uint32_t(rows.size());
-            const auto [mesh, point] = sources.back();
-            if (point == InvalidOffset) {
-                for (auto v : Mesh{store, mesh}.vertices()) *out++ = {row, *v};
-            } else std::fill_n(out, block.Count, PatternBinding{row, 0u});
-        }
-    };
-    if (!r.view<const GraphPlacements>().empty())
-        for (const auto &[_, placed] : r.view<const PlacedEntities>().each()) bind(placed);
+    auto &store = r.Resources.get<MeshStore>();
+    const auto &shading = ShadingRegistry(r);
+    auto restructured = store.TakeRestructured();
+    const bool programs = changes.Meshes.contains(state::Document) || !patterns.Rows;
+    const bool meshes_changed = !changes.Meshes.empty();
+    changes.Meshes.clear();
+    if (!programs && !meshes_changed && !slots_changed && restructured.empty() && store.RecordCount() <= patterns.MeshRows) return;
 
-    ForEachPattern(r, [&](state::Entity, const MaterialCode &program, uint32_t index, const MaterialProgram &) {
-        if (program.Attributes.empty()) return;
-        std::span<const ops::Attribute> attributes = program.Attributes;
-        std::vector<ops::Attribute> current;
-        if (!program.AttributeInputs.empty()) {
-            current = program.Attributes;
-            for (const auto &[i, e] : program.AttributeInputs) {
-                const auto &op = ShadingRegistry(r).get<const Op>(e);
-                if (auto name = TextInputOf(ShadingRegistry(r), op, "geomprop")) current[i].Name = *name;
+    if (!patterns.Rows) patterns.Rows = std::make_unique<mtl::Buffer>(r.Resources.get<GpuBuffers>().Ctx, 0);
+    uint32_t written = patterns.MeshRows;
+    if (programs) {
+        std::vector<AttributeColumn> columns(FirstUvColumn);
+        columns[ColorColumn] = {std::string{ColorName}, AttributeType::Vec3};
+        columns[OpacityColumn] = {std::string{OpacityName}, AttributeType::Float};
+        columns[TangentColumn] = {std::string{TangentName}, AttributeType::Vec4};
+        for (auto &name : TextureUvNames(shading)) columns.push_back({std::move(name), AttributeType::Vec2});
+        if (patterns.Records) patterns.Records->SetUsedSize(patterns.AttributeStart * sizeof(uint32_t));
+        ForEachPattern(r, [&](state::Entity, const MaterialCode &program, uint32_t index, const MaterialProgram &) {
+            if (program.Attributes.empty()) return;
+            std::vector<uint32_t> list{uint32_t(program.Attributes.size())};
+            for (const auto &a : CurrentAttributes(shading, program)) {
+                const auto column = ColumnOf(a);
+                const auto found = std::ranges::find(columns, column);
+                list.push_back(uint32_t(found - columns.begin()));
+                if (found == columns.end()) columns.push_back(column);
             }
-            attributes = current;
-        }
-        const auto width = uint32_t(attributes.size());
-        const auto first = buffer.Append(width);
-        auto *out = reinterpret_cast<OpAttributeRef *>(append(buffer.UsedSize, (1u + rows.size()) * width * sizeof(OpAttributeRef)));
-        out = std::fill_n(out, width, OpAttributeRef{});
-        for (const auto &[mesh, range] : rows)
-            out = std::ranges::copy(MaterialAttributes(store, mesh, ops::Domain::Surface, attributes, std::span{sources}.subspan(range.Offset, range.Count)), out).out;
-        auto &pattern = buffer.GetMutableSpan<MaterialPattern>({index, 1})[0];
-        pattern.Program.Attributes = {buffer.Slot, first};
-        pattern.BindingOffset = slots;
-    });
-    r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
+            const auto first = patterns.Records->Count<uint32_t>();
+            patterns.Records->Update(BytesOf(list), first * sizeof(uint32_t));
+            patterns.Records->GetMutableSpan<MaterialPattern>({index, 1})[0].Program.Attributes = {patterns.Records->Slot, first + 1u};
+        });
+        if (patterns.Records) patterns.BindingStart = patterns.Records->Count<uint32_t>();
+        if (columns != patterns.Columns) written = 0u;
+        patterns.Columns = std::move(columns);
+    }
+
+    const auto width = uint32_t(patterns.Columns.size()), count = store.RecordCount();
+    const auto write = [&](uint32_t row, uint32_t mesh, std::span<const AttributeSource> sources) {
+        std::ranges::copy(AttributeRefs(store, mesh, ops::Domain::Surface, patterns.Columns, sources), patterns.Rows->GetMutableSpan<OpAttributeRef>({row * width, width}).begin());
+    };
+    if (patterns.Rows->Count<OpAttributeRef>() < count * width) patterns.Rows->SetCount<OpAttributeRef>(count * width);
+    const bool moved = written == 0u || count > patterns.MeshRows;
+    patterns.MeshRows = std::max(patterns.MeshRows, count);
+    SortUnique(restructured);
+    for (const auto mesh : restructured)
+        if (mesh < written) write(mesh, mesh, {});
+    for (auto mesh = written; mesh < count; ++mesh) write(mesh, mesh, {});
+
+    // Only programs read placement attributes, through one binding per instance slot shared by every program.
+    if (patterns.Records && patterns.BindingStart > patterns.AttributeStart && (programs || moved || meshes_changed || slots_changed)) {
+        auto &buffer = *patterns.Records;
+        buffer.SetUsedSize(patterns.BindingStart * sizeof(uint32_t));
+        std::vector<PatternBinding> bindings;
+        std::vector<AttributeSource> sources;
+        auto rows = patterns.MeshRows;
+        const auto bind = [&](const PlacedEntities &placed) {
+            const auto &block = r.BlockAt(placed.First);
+            for (uint32_t k = 0; k < placed.Nodes.size(); ++k) {
+                if (placed.Nodes[k].MeshEntity == state::Null) continue;
+                const auto *draw = r.try_get<const RenderInstance>(r.BlockEntity(block, k, 0));
+                const auto drawn = draw ? DrawnStoreId(r, draw->Entity) : std::nullopt;
+                if (!drawn) continue;
+                sources.clear();
+                for (auto i = k; i != InvalidOffset; i = placed.Nodes[i].Placer) {
+                    const auto &source = placed.Nodes[i];
+                    if (source.At == InvalidOffset) continue;
+                    const auto points = r.get<const ObjectGeometry>(source.Source).Entity;
+                    if (r.get<const GraphPlacements>(points).SurfacePreview) continue;
+                    const auto mesh = GetMesh(r, points);
+                    if (mesh.VertexCount()) sources.push_back({mesh.GetStoreId(), source.At == OwnPlacement ? InvalidOffset : *mesh.VertexAt(source.At)});
+                }
+                if (sources.empty()) continue;
+                if (bindings.empty()) bindings.assign(r.Resources.get<const GpuBuffers>().Instances.Owners.size(), {InvalidOffset, 0u});
+                patterns.Rows->SetCount<OpAttributeRef>((rows + 1u) * width);
+                write(rows, *drawn, sources);
+                auto *out = bindings.data() + draw->BufferIndex;
+                const auto [mesh, point] = sources.back();
+                if (point == InvalidOffset) {
+                    for (auto v : Mesh{store, mesh}.vertices()) *out++ = {rows, *v};
+                } else std::fill_n(out, block.Count, PatternBinding{rows, 0u});
+                ++rows;
+            }
+        };
+        if (!r.view<const GraphPlacements>().empty())
+            for (const auto &[_, placed] : r.view<const PlacedEntities>().each()) bind(placed);
+        buffer.Update(BytesOf(bindings), buffer.UsedSize);
+        ForEachPattern(r, [&](state::Entity, const MaterialCode &, uint32_t index, const MaterialProgram &) {
+            buffer.GetMutableSpan<MaterialPattern>({index, 1})[0].BindingOffset = bindings.empty() ? InvalidOffset : patterns.BindingStart;
+        });
+        r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
+    } else if (programs) r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
+}
+
+MaterialReads MaterialReadsOf(const state::Registry &r, uint32_t material, uint32_t debug_channels) {
+    const auto &shading = ShadingRegistry(r);
+    const auto &m = GetMaterials(r)[material];
+    const auto entity = MaterialAt(shading, material);
+    const auto *program = entity == state::Null ? nullptr : shading.try_get<const MaterialProgram>(entity);
+    MaterialReads reads;
+    const bool frame = program && (program->Inputs & FrameInputs);
+    const auto uvs = TextureUvNames(shading);
+    ForEachTextureUv(m, debug_channels, frame, [&](uint32_t uv) { reads.push_back(uvs[uv]); });
+    // Horizontal displacement follows the first coordinates.
+    if (m.DisplacementUV != vec2{} || (program && program->Displacement && program->Displacement->Words == 3u)) reads.push_back(UvSetName(0));
+    const auto add = [&](const MaterialCode &code) {
+        for (auto &a : CurrentAttributes(shading, code)) reads.push_back(std::move(a.Name));
+        if (code.Needs & OpNeedsTangent) reads.emplace_back(TangentName);
+        if (code.Needs & OpNeedsColor) reads.insert(reads.end(), {std::string{ColorName}, std::string{OpacityName}});
+    };
+    if (program) {
+        add(*program);
+        if (program->Displacement) add(*program->Displacement);
+    }
+    if (m.MeshColor) reads.emplace_back(ColorName);
+    if (m.MeshOpacity && m.AlphaMode != MaterialAlphaMode::Opaque) reads.emplace_back(OpacityName);
+    if (ReadsTangentFrame(m, debug_channels, frame) || Shows(debug_channels, DebugChannel::TangentW)) reads.emplace_back(TangentName);
+    SortUnique(reads);
+    return reads;
 }
 
 void ResetPrograms(state::Registry &r) {

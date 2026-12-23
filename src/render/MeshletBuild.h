@@ -7,8 +7,6 @@ namespace mtl {
 struct ComputeChain;
 } // namespace mtl
 
-static_assert(MaxWeldUvSets == MeshStore::MaxUvSets);
-
 // Borrows stable arena spans until the batch commits.
 struct MeshletBuildInputs {
     TriangleVertexView Indices;
@@ -16,7 +14,6 @@ struct MeshletBuildInputs {
     std::span<const uint32_t> VertexTable;
     Range DenseVertices{};
     CornerNormalView Normals;
-    // The corner attributes the render-vertex weld keys on, shared with the cluster LOD build.
     CornerWeldSource Weld;
     bool FaceTopology{};
 };

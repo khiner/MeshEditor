@@ -167,7 +167,7 @@ void RepairElementMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::sp
         if (!removed.empty()) changes.push_back({store_id, RepairElementMeshletDeletion(r, chain.Scratch, owner, topology, removed, owner_jobs, bounds)});
         if (added.empty()) continue;
         // A line draws with the primitive of its first endpoint, where its first halfedge starts.
-        const auto primitives = a.VertexPrimitives.View(owner.VertexPrimitives);
+        const auto primitives = meshes.VertexPrimitives(store_id);
         const auto material_of = [&](uint32_t element) {
             const auto vertex = lines ? a.FaceCorners.Get({halfedge(a.OppositeHalfedges.Get({halfedge(a.EdgeHalfedges.Get({meshes.HandleAddress(store_id, domain, ElementHandle{element}).Value(), 1u})[0]), 1u})[0]), 1u})[0] : element;
             return primitives.GetOr(vertex);
@@ -246,7 +246,7 @@ void RepairTopologyRender(state::Registry &r, mtl::ComputeChain &chain, std::spa
         const bool stable_keys = topology->Op == MeshTopologyOp::ExtrudeVertices || topology->Op == MeshTopologyOp::DeleteLoose ||
             (topology->Op == MeshTopologyOp::AddPrimitives && !topology->AddedTriangleCount) ||
             ((topology->Op == MeshTopologyOp::InsetRegion || topology->Op == MeshTopologyOp::InsetIndividual || TopologyClassifiesEdges(topology->Op)) &&
-             !(record.CornerAttributes & MeshAttributeBit_Normal) &&
+             !meshes.HasCustomNormals(topology->StoreId) &&
              topology->OriginalClassMode == record.Classification &&
              record.Classification != uint32_t(CornerClassMode::Mixed));
         clusters[i] = ChangedClusters(r, record, chain.Scratch, topology->ChangedTriangles.Triangles, topology->Output->Replaced[1], topology->Output->Replaced[0], stable_keys);

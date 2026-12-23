@@ -115,7 +115,7 @@ MeshStore::GeneratedMesh Plan(const MeshStore &store, const PointTask &task, Poi
     }
     if (j.Op == PointOp::Sweep) {
         const auto ends = g.Wrap == CurveWrap::Periodic ? 0u : g.Curves;
-        return {j.ResultCount * j.Sides, (j.ResultCount - ends) * (j.Sides == 2 ? 1u : j.Sides), std::max(1u, r.PrimitiveMaterials.Count), bool(g.Color.Offset || g.Opacity.Offset || r.VertexColors.Count)};
+        return {j.ResultCount * j.Sides, (j.ResultCount - ends) * (j.Sides == 2 ? 1u : j.Sides), std::max(1u, r.PrimitiveMaterials.Count)};
     }
     layout = {.Geometry = g};
     if (j.Op == PointOp::Connect) {
@@ -140,7 +140,6 @@ MeshStore::GeneratedMesh Plan(const MeshStore &store, const PointTask &task, Poi
     });
     out.Vertices = j.ResultCount;
     out.Materials = r.PrimitiveMaterials.Count;
-    out.Colors = r.VertexColors.Count != 0;
     return out;
 }
 
@@ -178,6 +177,7 @@ void BuildBatch(state::Registry &r, mtl::ComputeChain &chain, std::span<PointTas
     const auto &a = store.Arenas();
     Classify(chain, pipes, store, tasks, jobs);
     std::vector<MeshStore::GeneratedMesh> outputs(tasks.size());
+    std::vector<AttributeType> added;
     bool reserve = false;
     const auto x = chain.Scratch.Buffer.GetSpan<uint32_t>();
     for (size_t i = 0; i < jobs.size(); ++i) {
@@ -191,7 +191,12 @@ void BuildBatch(state::Registry &r, mtl::ComputeChain &chain, std::span<PointTas
         auto &d = outputs[i];
         d = Plan(store, tasks[i], j, x);
         if (!Field(j) || j.PrefixWords) {
-            store.PlanGenerated(tasks[i].Id, d, !tasks[i].Copies.empty());
+            added.clear();
+            if (!tasks[i].Copies.empty()) added.push_back(AttributeType::Bool);
+            const auto &g = *store.Points(tasks[i].Id);
+            if (d.Faces && g.Color.Offset) added.push_back(AttributeType::Vec3);
+            if (d.Faces && g.Opacity.Offset) added.push_back(AttributeType::Float);
+            store.PlanGenerated(tasks[i].Id, d, added);
             reserve = true;
         }
     }
@@ -225,19 +230,24 @@ void BuildBatch(state::Registry &r, mtl::ComputeChain &chain, std::span<PointTas
         j.Outgoing = a.OutgoingHalfedges.Buffer.Slot;
         j.Roots = a.VertexCorners.Buffer.Slot;
         j.Normals = a.BaseVertexNormals.Buffer.Slot;
-        j.Colors = a.VertexColors.Ref(src.VertexColors);
-        j.Materials = a.VertexPrimitives.Ref(src.VertexPrimitives);
+        j.Materials = store.Layers(task.Id).VertexPrimitives;
         if (d.Faces) {
             polygons.push_back(id);
             j.Centers = TakeScratch(chain, 3ull * j.ResultCount).Offset;
             if (j.Sides > 2) j.Frames = TakeScratch(chain, 3ull * j.ResultCount).Offset;
             j.Faces = {a.FaceRanges.Buffer.Slot, a.FaceTriangles.Dense(to.FaceData).Offset};
             j.Corners = {a.FaceCorners.Buffer.Slot, a.FaceCorners.Dense(to.FaceCorners).Offset};
-            j.OutColors = a.CornerColors.Ref(to.CornerColors);
-            j.OutMaterials = a.FacePrimitives.Ref(to.FacePrimitives);
+            const auto &g = *store.Points(task.Id);
+            const auto field = [&](PointField f, std::string_view name, AttributeType type) {
+                // A curve's named attribute takes the place of its field.
+                if (!f.Offset || store.FindAttribute(id, name) != InvalidOffset) return NamedAttributeRef{};
+                return store.AttributeRef(store.AddAttribute(id, AttributeDomain::Vertex, type, name, MissingValue(name)).value());
+            };
+            j.OutColor = field(g.Color, ColorName, AttributeType::Vec3);
+            j.OutOpacity = field(g.Opacity, OpacityName, AttributeType::Float);
+            j.OutMaterials = store.Layers(id).FacePrimitives;
         } else {
-            j.OutColors = a.VertexColors.Ref(to.VertexColors);
-            j.OutMaterials = a.VertexPrimitives.Ref(to.VertexPrimitives);
+            j.OutMaterials = store.Layers(id).VertexPrimitives;
             const Range blocks{j.Target / MeshElementBlockSize, TileCount(target.Count, MeshElementBlockSize)};
             if (task.Publish && (task.Mask || !task.Copies.empty()) && j.Op != PointOp::Delete) {
                 j.Selection = a.VertexSelection.Buffer.Slot;
@@ -273,11 +283,6 @@ void BuildBatch(state::Registry &r, mtl::ComputeChain &chain, std::span<PointTas
     store.ReleasePointData(std::move(retired));
     if (!polygons.empty()) {
         BuildConnectivityNow(r, polygons);
-        for (auto id : polygons) {
-            auto &record = store.Get(id);
-            std::ranges::fill(a.FaceSharpness.Buffer.GetMutableSpan<uint8_t>(a.FaceTriangles.Dense(record.FaceData)), 0);
-            std::ranges::fill(a.EdgeSharpness.Buffer.GetMutableSpan<uint8_t>(a.EdgeHalfedges.Dense(record.EdgeData)), 0);
-        }
     }
 }
 } // namespace

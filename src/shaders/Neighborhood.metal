@@ -1,10 +1,10 @@
 #include "ConnectivityRead.metal"
 #include "gpu/NeighborhoodPushConstants.h"
 
-inline NeighborhoodRecord RecordOf(device const BindlessSet &b, constant NeighborhoodPushConstants &pc, uint i) {
-    if (pc.Records == InvalidOffset) return {pc.Connectivity.Tables, pc.FacePrimitives};
+inline ElementTables TablesOf(device const BindlessSet &b, constant NeighborhoodPushConstants &pc, uint i) {
+    if (pc.Records == InvalidOffset) return pc.Connectivity.Tables;
     device const uint *scratch = BindlessBuffer(uint, b, pc.ScratchSlot);
-    return reinterpret_cast<device const NeighborhoodRecord *>(scratch + pc.RecordTable)[scratch[pc.Records + i]];
+    return reinterpret_cast<device const ElementTables *>(scratch + pc.RecordTable)[scratch[pc.Records + i]];
 }
 inline ConnectivityRef WithTables(ConnectivityRef at, ElementTables tables) {
     at.Tables = tables;
@@ -14,12 +14,11 @@ inline ConnectivityRef WithTables(ConnectivityRef at, ElementTables tables) {
 struct GatherContext {
     device const BindlessSet &B;
     constant NeighborhoodPushConstants &Pc;
-    NeighborhoodRecord Record;
     ConnectivityView View;
 
     // The context of listed element i, or of the listing's one record for a pass over no single element.
     GatherContext(device const BindlessSet &b, constant NeighborhoodPushConstants &pc, uint i = 0u)
-        : B(b), Pc(pc), Record(RecordOf(b, pc, i)), View{b, WithTables(pc.Connectivity, Record.Tables)} {}
+        : B(b), Pc(pc), View{b, WithTables(pc.Connectivity, TablesOf(b, pc, i))} {}
     device uint *Run(uint offset) const { return BindlessBufferMutable(uint, B, Pc.ScratchSlot) + offset; }
     uint Element(uint i) const { return Run(Pc.Elements)[i]; }
 };
@@ -73,11 +72,6 @@ kernel void NeighborhoodExtent(JOB_TABLE_ARGS(VertexExtentJob)) {
     if (simd_is_first()) atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint *>(BindlessBufferMutable(uint, b, job.Extent.Slot) + job.Extent.Offset), as_type<uint>(largest), memory_order_relaxed);
 }
 
-kernel void NeighborhoodFacePrimitives(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
-    if (i >= pc.ElementCount) return;
-    const GatherContext ctx{b, pc, i};
-    ctx.Run(pc.Items)[i] = BindlessBuffer(uint, b, ctx.Record.FacePrimitives.Slot)[ctx.Record.FacePrimitives.Offset + ctx.Element(i)];
-}
 kernel void NeighborhoodVertexNormals(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     if (i >= pc.ElementCount) return;
     const GatherContext ctx{b, pc, i};

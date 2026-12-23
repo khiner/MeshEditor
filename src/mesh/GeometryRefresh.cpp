@@ -64,19 +64,20 @@ std::vector<ElementWork> EncodeRetessellation(state::Registry &r, mtl::ComputeCh
     for (uint32_t i = 0u; i < inputs.size(); ++i) {
         const auto &input = inputs[i];
         const auto &record = meshes.Get(input.StoreId);
-        const auto tangents = a.CornerTangents.Ref(record.CornerTangents);
+        const auto tangents = meshes.FindTangents(input.StoreId);
+        const bool has_tangents = tangents != InvalidOffset;
         Job job{.Index = i, .Gpu = RecordJob(meshes, input.StoreId)};
         const auto face_table = a.FaceTriangles.Entries(record.FaceData), triangle_table = a.Triangles.Entries(record.TriangleData);
         const auto loops = a.FaceRanges.Buffer.GetSpan<uvec2>();
         const auto firsts = a.FaceTriangles.Buffer.GetSpan<uint32_t>();
         job.Gpu.ChangedVertices = input.ChangedVertices;
-        job.Gpu.Tangents = tangents;
+        if (has_tangents) job.Gpu.Tangents = meshes.AttributeRef(tangents);
         auto &list = job.List;
         const auto add = [&](FaceList &to, uint32_t face, uint32_t address) {
             const auto loop = loops[address];
             const uint32_t n = loop.y - loop.x;
-            if (n <= 3u && tangents.Slot == InvalidSlot) return;
-            if (tangents.Slot != InvalidSlot) AppendRun(to.Tangents, {loop.x, n});
+            if (n <= 3u && !has_tangents) return;
+            if (has_tangents) AppendRun(to.Tangents, {loop.x, n});
             to.Faces.emplace_back(face, uint32_t(to.Corners));
             const uint32_t first = firsts[address];
             if (n > 3u) a.Triangles.ForEachAddressRun(triangle_table, ElementHandle{first}, n - 2u, [&](Range run) { AppendRun(to.Triangles, run); });
@@ -104,7 +105,7 @@ std::vector<ElementWork> EncodeRetessellation(state::Registry &r, mtl::ComputeCh
         }
         if (list.Corners > UINT32_MAX / (2u * PolygonTriangulationWords)) throw std::length_error("Polygon tessellation scratch exceeds its address space.");
         if (list.Faces.empty()) continue;
-        for (const auto corners : list.Tangents) a.CornerTangents.Capture(record.CornerTangents, corners);
+        for (const auto corners : list.Tangents) meshes.CaptureAttributeWrite(tangents, corners);
         a.Triangles.Buffer.CaptureWriteRanges(list.Triangles, sizeof(uvec3));
         job.Gpu.Count = uint32_t(list.Faces.size());
         const auto bound = a.Triangles.HandleBound(record.TriangleData);

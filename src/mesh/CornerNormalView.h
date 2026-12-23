@@ -1,11 +1,11 @@
 #pragma once
 
 #include "gpu/CornerClassMode.h"
-#include "gpu/CustomNormal.h"
 #include "gpu/NormalSector.h"
 #include "mesh/CornerNormalOffset.h"
 #include "mesh/ElementAttributeView.h"
 #include "mesh/Mesh.h"
+#include "mesh/NamedAttribute.h"
 
 // Borrow base shading by arena address and layer data by record handle.
 struct CornerNormalView {
@@ -14,10 +14,10 @@ struct CornerNormalView {
     std::span<const Vertex> Vertices;
     std::span<const vec3> VertexNormals, FaceNormals;
     MeshConnectivity Connectivity;
-    std::span<const uint8_t> FaceSharpness;
+    NamedAttributeView<bool> SharpFaces;
     ElementAttributeView<uint32_t> CornerSectors;
     ElementAttributeView<NormalSector> NormalSectors;
-    ElementAttributeView<CustomNormal> CustomNormals;
+    NamedAttributeView<vec2> CustomNormals;
 
     // Resolve corner handles through connectivity and use packed vertex handles directly for soups.
     vec3 operator[](uint32_t corner) const {
@@ -25,12 +25,12 @@ struct CornerNormalView {
         const bool uniform_face = ClassMode == uint32_t(CornerClassMode::UniformFace);
         if (Connectivity.HalfedgeTable.empty()) return VertexNormals[CornerVertices[corner]];
         const auto address = Connectivity.HalfedgeAddress(corner).Value();
-        const uint32_t face = mixed || uniform_face ? Connectivity.FaceAddress(*Connectivity.FaceOf(Mesh::HH{corner})).Value() : InvalidOffset;
-        const bool flat = uniform_face || (mixed && FaceSharpness[face]);
+        const uint32_t face = mixed || uniform_face ? *Connectivity.FaceOf(Mesh::HH{corner}) : InvalidOffset;
+        const bool flat = uniform_face || (mixed && SharpFaces.GetOr(face));
         const auto root = mixed && !flat ? CornerSectors.GetOr(corner, InvalidOffset) : InvalidOffset;
-        vec3 normal = flat ? FaceNormals[face] : root == InvalidOffset ? VertexNormals[Connectivity.VertexAddress(CornerVertices[address]).Value()] :
-                                                                         NormalSectors[root].Normal;
-        const auto offset = CustomNormals.GetOr(corner).Offset;
+        vec3 normal = flat ? FaceNormals[Connectivity.FaceAddress(face).Value()] : root == InvalidOffset ? VertexNormals[Connectivity.VertexAddress(CornerVertices[address]).Value()] :
+                                                                                                           NormalSectors[root].Normal;
+        const auto offset = CustomNormals.GetOr(corner, DerivedNormalOffset);
         if (offset.x >= 0.f) normal = DecodeNormalOffset(offset, Frame(corner, normal));
         return normal;
     }

@@ -253,12 +253,6 @@ void GivePaintedTextures(state::Registry &r, std::span<const state::Entity> mesh
     r.Resources.get<RenderChanges>().Materials.emplace(material);
     for (const auto mesh : meshes) {
         r.emplace_or_replace<MeshMaterialAssignment>(mesh, 0u, material);
-        // A mesh loaded from a file is saved with its source attributes, so add the UV set the textures sample.
-        if (r.all_of<MeshSourceLayout>(mesh)) {
-            r.patch<MeshSourceLayout>(mesh, [](MeshSourceLayout &layout) {
-                for (auto &flags : layout.AttributeFlags) flags |= MeshAttributeBit_TexCoord0;
-            });
-        }
     }
 }
 
@@ -482,7 +476,7 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto image = r.get<const graph::GraphNodes>(owner).Last;
                 nodes::Apply(r, nodes::SetOpInput{image, "in", std::make_unique<nodes::OpInputValue>(ImageRead{*added, true})});
                 const auto drawn = DrawnStoreId(r, mesh);
-                if (drawn && !(r.Resources.get<const MeshStore>().Get(*drawn).CornerAttributes & MeshAttributeBit_TexCoord0)) nodes::AppendNode(r, mesh, graph::KindOf<graph::Unwrap>);
+                if (drawn && r.Resources.get<const MeshStore>().FindTexcoords(*drawn, UvSetName(0)) == InvalidOffset) nodes::AppendNode(r, mesh, graph::KindOf<graph::Unwrap>);
                 const auto paint = nodes::AppendNode(r, mesh, graph::KindOf<graph::Paint>);
                 if (paint == state::Null) return;
                 nodes::Apply(r, nodes::Link{owner, image, graph::InputCountOf(r, image), paint, 1u});
@@ -509,6 +503,7 @@ void Apply(state::Registry &r, const Action &action) {
                 // Present unsigned texture slot fields as references on the document page.
                 if constexpr (std::same_as<T, uint32_t>) r.Resources.get<graph::GraphChanges>().Pages.emplace(state::Document);
             },
+            [&](const SetTextureUv &a) { Apply(r, UpdateMaterial<uint16_t>{a.Material, a.Offset, uint16_t(InternTextureUv(r, a.Name))}); },
             [&](const AddMaterial &a) {
                 const auto entity = ::AddMaterial(r, PBRMaterial{GetMaterials(r)[0]}, std::format("Material {}", r.view<const Material>().size() + 1u));
                 r.Resources.get<RenderChanges>().Materials.emplace(entity);

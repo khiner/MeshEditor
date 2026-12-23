@@ -9,13 +9,16 @@
 std::optional<NormalDeriveEntry> MakeDeriveEntryInputs(const MeshStore &meshes, uint32_t store_id) {
     const auto &record = meshes.Get(store_id);
     if (meshes.Arenas().FaceTriangles.Count(record.FaceData) == 0) return {};
+    const auto layers = meshes.Layers(store_id);
     return NormalDeriveEntry{
         .VerticesSlot = meshes.Slots().Vertices,
         .VertexBlocksSlot = meshes.Arenas().Vertices.Blocks.Buffer.Slot,
         .Connectivity = meshes.GetConnectivityRef(store_id),
         .FaceBlocksSlot = meshes.Arenas().FaceTriangles.Blocks.Buffer.Slot,
-        .CornerSectors = meshes.Arenas().CornerSectors.Ref(record.CornerSectors),
-        .NormalSectors = meshes.Arenas().NormalSectors.Ref(record.NormalSectors),
+        .CornerSectors = layers.CornerSectors,
+        .NormalSectors = layers.NormalSectors,
+        .SharpFaces = layers.SharpFaces,
+        .SharpEdges = layers.SharpEdges,
     };
 }
 
@@ -104,8 +107,6 @@ void EncodeDeriveBaseEntries(state::Registry &r, mtl::ComputeChain &chain, const
     chain.Gather(&Derives, std::move(derives), words, [&r, &chain](std::vector<BaseDerive> gathered) {
         const auto &meshes = r.Resources.get<const MeshStore>();
         EncodeDeriveNormals(r, chain, gathered | std::views::transform(&BaseDerive::StoreId) | std::ranges::to<std::vector>(), gathered | std::views::transform(&BaseDerive::Entry) | std::ranges::to<std::vector>(), {
-                                                                                                                                                                                                                          .EdgeSharpnessSlot = meshes.Slots().EdgeSharpness,
-                                                                                                                                                                                                                          .FaceSharpnessSlot = meshes.Slots().FaceSharpness,
                                                                                                                                                                                                                           .VertexNormalSlot = meshes.Slots().BaseVertexNormal,
                                                                                                                                                                                                                           .FaceNormalSlot = meshes.Slots().BaseFaceNormal,
                                                                                                                                                                                                                       });

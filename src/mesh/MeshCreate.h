@@ -22,7 +22,7 @@ struct CreatedMesh {
     uint32_t StoreId;
     std::vector<vec3> MorphTangentDeltas{};
     std::vector<vec3> AuthoredCornerNormals{};
-    std::vector<CustomNormal> HeldCornerNormals{};
+    std::vector<vec2> HeldCornerNormals{};
 };
 
 // Create records in source order and preserve explicit sharpness or derive sharpness and custom offsets from authored normals.
@@ -46,7 +46,7 @@ void ShadeNewMeshes(state::Registry &);
 uint32_t CreateShadedMesh(state::Registry &, MeshSource);
 
 // Use explicit offsets when available or encode deviations from derived base normals.
-void ApplyCornerNormals(MeshStore &, const Mesh &, std::span<const vec3> authored, std::span<const CustomNormal> held);
+void ApplyCornerNormals(MeshStore &, const Mesh &, std::span<const vec3> authored, std::span<const vec2> held);
 
 // Require derived base normals and preserve shading for normal deltas or full-weight poses that change corner normals.
 void UpdateMorphShadingAuthored(MeshStore &, const Mesh &, std::span<const CornerNormalSources> poses);

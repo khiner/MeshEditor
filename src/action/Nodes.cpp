@@ -295,12 +295,12 @@ void Apply(state::Registry &r, const Action &action) {
                             return created;
                         },
                         [&](const OpNode &spec) {
-                            const auto *definition = DefinitionOf(spec.Node);
-                            if (!definition || definition->Sockets.size() == definition->Inputs) return fail("Name a MaterialX node with a value output");
-                            const auto &lib = mx::Libraries();
+                            auto op = MakeOp(spec.Node);
+                            if (!op) return fail(op.error());
                             const auto created = r.create();
-                            r.emplace<Op>(created, spec.Node, definition->StoresOutput ? std::optional{lib.Declarations[mx::NodeDeclarations(lib, spec.Node).front()].Outputs.front().Type} : std::nullopt);
-                            AddToGraph(r, a.Graph, {created, KindOf<Op>}, std::vector<SocketLink>(definition->Inputs));
+                            const auto inputs = DefinitionOf(op->Node)->Inputs;
+                            r.emplace<Op>(created, std::move(*op));
+                            AddToGraph(r, a.Graph, {created, KindOf<Op>}, std::vector<SocketLink>(inputs));
                             return created;
                         },
                         [&](const UserSubgraphNode &spec) {

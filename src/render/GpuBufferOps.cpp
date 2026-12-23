@@ -258,6 +258,9 @@ void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, co
         for (auto it : textures.Animated)
             if (patterns.Frames.contains(it->first)) dst.Frames.push_back(it->second);
     dst.AttributeRevision = patterns.AnimatedNames ? graph::MaterialsRevision(r) : 0;
+    dst.AttributeColumns = uint32_t(patterns.Columns.size());
+    if (patterns.AnimatedNames) capture(*patterns.Rows, &Pose::AttributeRows);
+    else dst.AttributeRows.reset();
     if (!patterns.AnimatedNames && patterns.Animated.empty() && dst.Frames.empty()) return dst.Patterns.reset();
     const auto table = patterns.Records->GetSpan<uint32_t>();
     uint32_t count = table.size();

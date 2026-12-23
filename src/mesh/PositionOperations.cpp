@@ -19,36 +19,46 @@ bool ValidPlane(quat orientation, vec3 center, float roll) {
 }
 } // namespace
 
-std::optional<FaceAttributeOperationChange> EncodeFaceAttributeOperation(MeshStore &meshes, MeshPipelines &pipelines, mtl::ComputeChain &chain, const PositionOperationTarget &target, bool colors, uint32_t uv_set, uint32_t operation) {
-    if (uv_set >= MeshStore::MaxUvSets || operation > 2u) return {};
+std::vector<uint32_t> CycledAttributes(const MeshStore &meshes, uint32_t id, bool colors, std::string_view uv_map) {
+    std::vector<uint32_t> attributes{colors ? meshes.FindCornerAttribute(id, ColorName, AttributeType::Vec3) : meshes.FindTexcoords(id, uv_map)};
+    if (colors) attributes.push_back(meshes.FindCornerAttribute(id, OpacityName, AttributeType::Float));
+    std::erase(attributes, InvalidOffset);
+    return attributes;
+}
+
+std::optional<FaceAttributeOperationChange> EncodeFaceAttributeOperation(MeshStore &meshes, MeshPipelines &pipelines, mtl::ComputeChain &chain, const PositionOperationTarget &target, bool colors, std::string_view uv_map, uint32_t operation) {
+    if (operation > 2u) return {};
     const auto id = target.StoreId;
     const SelectedHandles selection{meshes, id, target.Selection, Element::Face};
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
-    if (!(record.CornerAttributes & (colors ? MeshAttributeBit_Color0 : MeshAttributeBit_TexCoord0 << uv_set))) return {};
-    const auto tangents = colors ? Range{} : record.CornerTangents;
+    const auto attributes = CycledAttributes(meshes, id, colors, uv_map);
+    if (attributes.empty()) return {};
+    const auto tangents = colors ? InvalidOffset : meshes.FindTangents(id);
     const auto &faces = selection->Faces;
     uint32_t incidence = 0u;
     for (const auto f : faces) {
         const auto range = a.FaceRanges.Get({a.FaceTriangles.Address(record.FaceData, ElementHandle{f}).Value(), 1u})[0];
         const Range corners{range.x, range.y - range.x};
-        if (colors) a.CornerColors.Capture(record.CornerColors, corners);
-        else a.CornerUvs[uv_set].Capture(record.CornerUvs[uv_set], corners);
-        if (tangents.Count) a.CornerTangents.Capture(tangents, corners);
+        for (const auto attribute : attributes) meshes.CaptureAttributeWrite(attribute, corners);
+        if (tangents != InvalidOffset) meshes.CaptureAttributeWrite(tangents, corners);
         incidence += corners.Count;
     }
     if (faces.empty()) return {};
     const FaceAttributeOperationChange change{{.Work = SeedElementWorkHandles(chain.Scratch, a.FaceTriangles.HandleBound(record.FaceData), faces), .Count = uint32_t(faces.size()), .Incidence = incidence}};
-    const FaceAttributeEditPushConstants pc{
-        .Connectivity = meshes.GetConnectivityRef(id),
-        .Faces = change.Faces.Work,
-        .Attribute = colors ? a.CornerColors.Ref(record.CornerColors) : a.CornerUvs[uv_set].Ref(record.CornerUvs[uv_set]),
-        .Tangents = a.CornerTangents.Ref(tangents),
-        .Count = change.Faces.Count,
-        .Operation = operation,
-    };
-    chain.Threads(pipelines[colors ? MeshPass::EditFaceColors : MeshPass::EditFaceUvs], pc, pc.Count);
-    profile::RecordCounter("AttributeEditFaces", pc.Count);
+    for (const auto attribute : attributes) {
+        const FaceAttributeEditPushConstants pc{
+            .Connectivity = meshes.GetConnectivityRef(id),
+            .Faces = change.Faces.Work,
+            .Attribute = meshes.AttributeRef(attribute),
+            .Tangents = tangents == InvalidOffset ? NamedAttributeRef{} : meshes.AttributeRef(tangents),
+            .Components = AttributeComponents(meshes.GetAttribute(attribute).Type),
+            .Count = change.Faces.Count,
+            .Operation = operation,
+        };
+        chain.Threads(pipelines[MeshPass::EditFaceAttribute], pc, pc.Count);
+    }
+    profile::RecordCounter("AttributeEditFaces", change.Faces.Count);
     profile::RecordCounter("AttributeEditCorners", incidence);
     return change;
 }

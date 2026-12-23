@@ -23,7 +23,6 @@ std::optional<bool> NormalsMatch(vec3 normal, vec3 reference) {
 }
 
 struct PreparedMesh {
-    CornerLayers Layers;
     std::vector<vec3> AuthoredCornerNormals;
     std::vector<vec3> MorphTangentDeltas;
 };
@@ -77,21 +76,12 @@ void PermuteFaces(const MeshData &data, std::span<const uint32_t> faces, Attribu
 
 void OrderFaces(MeshData &data, MeshAttributes &attrs, MeshPrimitives &primitives) {
     const uint32_t face_count = data.FaceCount();
-    const auto for_each_channel = [&](auto &&fn) {
-        if (attrs.Normals) fn(*attrs.Normals);
-        if (attrs.Tangents) fn(*attrs.Tangents);
-        if (attrs.Colors0) fn(*attrs.Colors0);
-        for (auto *uvs : {&attrs.TexCoords0, &attrs.TexCoords1, &attrs.TexCoords2, &attrs.TexCoords3}) {
-            if (*uvs) fn(**uvs);
-        }
-    };
-
     auto &indices = primitives.ElementPrimitiveIndices;
     if (indices.size() == face_count && !std::ranges::is_sorted(indices)) {
         std::vector<uint32_t> perm(face_count);
         std::ranges::iota(perm, 0u);
         std::ranges::stable_sort(perm, [&](uint32_t a, uint32_t b) { return indices[a] < indices[b]; });
-        for_each_channel([&](auto &channel) { PermuteFaces(data, perm, channel.Domain, channel.Values, 1u); });
+        if (attrs.Normals) PermuteFaces(data, perm, attrs.Normals->Domain, attrs.Normals->Values, 1u);
         for (auto &custom : attrs.Custom) PermuteFaces(data, perm, custom.Domain, custom.Words, AttributeComponents(custom.Type));
         if (auto &shading = attrs.Shading) {
             PermuteFaces(data, perm, AttributeDomain::Face, shading->FlatFaces, 1u);
@@ -122,24 +112,15 @@ PreparedMesh PrepareMeshSources(MeshSource &source) {
     auto &data = source.Data;
     auto &attrs = source.Attrs;
     const auto face_count = data.FaceCount();
-    // Tangents, colors and UVs attach to polygon corners before welding rewrites vertex indices.
+    // Corner values attach to polygon corners before welding rewrites vertex indices.
     PreparedMesh prepared;
     if (face_count > 0) {
-        const auto gather_corners = [&]<typename T>(std::optional<SourceValues<T>> &src, std::vector<T> &out, bool wires = true) {
-            if (!src) return;
-            out = GatherCorners(data, src->Domain, std::move(src->Values), 1u, wires);
-            src.reset();
-        };
-        gather_corners(attrs.Tangents, prepared.Layers.Tangents);
-        gather_corners(attrs.Colors0, prepared.Layers.Colors);
-        gather_corners(attrs.TexCoords0, prepared.Layers.Uvs[0]);
-        gather_corners(attrs.TexCoords1, prepared.Layers.Uvs[1]);
-        gather_corners(attrs.TexCoords2, prepared.Layers.Uvs[2]);
-        gather_corners(attrs.TexCoords3, prepared.Layers.Uvs[3]);
-        gather_corners(attrs.Normals, prepared.AuthoredCornerNormals, false);
-        // Only welding changes vertex indices. Otherwise keep vertex and varying fields on vertices.
+        if (attrs.Normals) prepared.AuthoredCornerNormals = GatherCorners(data, attrs.Normals->Domain, std::move(attrs.Normals->Values), 1u, false);
+        attrs.Normals.reset();
+        // Only welding changes vertex indices. Otherwise keep other vertex and varying fields on vertices.
         for (auto &custom : attrs.Custom) {
-            if (!source.Weld || custom.Domain != AttributeDomain::Vertex) continue;
+            const bool on_vertices = custom.Domain == AttributeDomain::Vertex, on_faces = custom.Domain == AttributeDomain::Face;
+            if (!(on_vertices && (source.Weld || custom.OnCorners)) && !(on_faces && custom.OnCorners)) continue;
             custom.Words = GatherCorners(data, custom.Domain, std::move(custom.Words), AttributeComponents(custom.Type), true);
             custom.Domain = AttributeDomain::Corner;
         }
@@ -147,9 +128,11 @@ PreparedMesh PrepareMeshSources(MeshSource &source) {
     return prepared;
 }
 
-// Promote corner attributes to vertex attributes when all values at each vertex agree.
-void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const CustomAttribute> attributes) {
-    if (attributes.empty()) return;
+// Store corner attributes on vertices when all values at each vertex agree, unless marked OnCorners.
+// Return whether a corner value changed.
+bool CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const CustomAttribute> attributes) {
+    if (attributes.empty()) return false;
+    bool changed = false;
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
     const auto vertices = a.Vertices.Dense(record.Vertices), corners = a.FaceCorners.Dense(record.FaceCorners), faces = a.FaceTriangles.Dense(record.FaceData);
@@ -161,7 +144,7 @@ void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
         const auto n = AttributeComponents(custom.Type);
         const auto &words = custom.Words;
         auto domain = custom.Domain;
-        if (domain == AttributeDomain::Corner && custom.Interpolation == SurfaceInterpolation::Automatic) {
+        if (domain == AttributeDomain::Corner && custom.Interpolation == SurfaceInterpolation::Automatic && !custom.OnCorners) {
             const auto indices = a.FaceCorners.Get(corners);
             if (first.empty()) {
                 // Retain the first wire value only for vertices with no incident face.
@@ -180,14 +163,14 @@ void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
         const auto count = domain == AttributeDomain::Vertex ? vertices.Count : domain == AttributeDomain::Face ? faces.Count :
             domain == AttributeDomain::Edge                                                                     ? mesh.EdgeCount() :
                                                                                                                   corners.Count;
-        const std::string_view name{custom.Name.data(), strnlen(custom.Name.data(), custom.Name.size())};
+        const auto name = NameView(custom.Name);
         auto attribute = meshes.FindAttribute(id, name);
         if (attribute != InvalidOffset && (meshes.GetAttribute(attribute).Domain != domain || meshes.GetAttribute(attribute).Type != custom.Type || meshes.GetAttribute(attribute).Interpolation != custom.Interpolation)) {
             meshes.ReleaseAttribute(attribute);
             attribute = InvalidOffset;
         }
         const bool fresh = attribute == InvalidOffset;
-        if (fresh) attribute = meshes.AddAttribute(id, domain, custom.Type, name, {}, custom.Interpolation).value();
+        if (fresh) attribute = meshes.AddAttribute(id, domain, custom.Type, name, MissingValue(name), custom.Interpolation).value();
         WithAttributeScalar(custom.Type, [&]<AttributeScalar T>() {
             const auto values = std::make_unique<T[]>(count);
             // Incoming corners address edges, followed by one value per loose edge.
@@ -207,28 +190,30 @@ void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
                 while (i < count && previous[i] == values[i]) ++i;
                 if (i == count) return;
             }
+            changed |= domain == AttributeDomain::Corner;
             meshes.SetAttribute<T>(attribute, 0u, std::span<const T>{values.get(), count});
         });
     }
+    return changed;
 }
 
 void InitializeSharpness(MeshStore &meshes, const Mesh &mesh, const MeshPrimitives &primitives, bool flat_shaded) {
     if (mesh.FaceCount() == 0) return;
-    const auto sharp_faces = meshes.EditFaceSharpness(mesh.GetStoreId());
-    if (flat_shaded) {
-        std::ranges::fill(sharp_faces, uint8_t{1});
-    } else if (!primitives.AttributeFlags.empty()) {
-        for (uint32_t fi = 0; fi < sharp_faces.size(); ++fi) {
-            const auto pi = fi < primitives.ElementPrimitiveIndices.size() ? primitives.ElementPrimitiveIndices[fi] : 0u;
-            if (pi < primitives.AttributeFlags.size() && !(primitives.AttributeFlags[pi] & MeshAttributeBit_Normal)) sharp_faces[fi] = 1;
-        }
+    const auto id = mesh.GetStoreId();
+    const auto &flags = primitives.AttributeFlags;
+    const auto flat = [&](uint32_t primitive) { return !(flags[primitive] & MeshAttributeBit_Normal); };
+    if (flat_shaded || (primitives.ElementPrimitiveIndices.empty() && !flags.empty() && flat(0u))) return meshes.SetAllSharp(id, SharpFaceName, true);
+    std::vector<uint32_t> flat_faces;
+    for (uint32_t fi = 0; fi < primitives.ElementPrimitiveIndices.size(); ++fi) {
+        if (const auto pi = primitives.ElementPrimitiveIndices[fi]; pi < flags.size() && flat(pi)) flat_faces.push_back(fi);
     }
+    meshes.SetSharp(id, SharpFaceName, flat_faces, true);
 }
 
 // Mark faces flat when all authored normals match the face normal and mark edges sharp at normal discontinuities.
 void SharpenAuthored(MeshStore &meshes, const Mesh &mesh, const MeshData &data, std::span<const vec3> authored, const FaceLoops &loops) {
     const auto id = mesh.GetStoreId();
-    const auto sharp_faces = meshes.EditFaceSharpness(id);
+    std::vector<uint32_t> flat_faces, sharp_edges;
     const auto &[faces, corners, positions] = loops;
     const auto authored_at = [&](uint32_t fi, uint32_t k) { return authored[data.FaceStart(fi) + k]; };
     for (uint32_t fi = 0; fi < faces.size(); ++fi) {
@@ -250,11 +235,10 @@ void SharpenAuthored(MeshStore &meshes, const Mesh &mesh, const MeshData &data, 
                 }
             }
         }
-        if (flat) sharp_faces[fi] = 1;
+        if (flat) flat_faces.push_back(fi);
     }
+    meshes.SetSharp(id, SharpFaceName, flat_faces, true);
 
-    if (mesh.EdgeCount() == 0) return;
-    const auto sharp_edges = meshes.EditEdgeSharpness(id);
     const auto vertex_position = [&](uint32_t fi, uint32_t vh) -> std::optional<uint32_t> {
         const auto face = corners.Of(fi);
         for (uint32_t k = 0; k < face.size(); ++k) {
@@ -276,26 +260,31 @@ void SharpenAuthored(MeshStore &meshes, const Mesh &mesh, const MeshData &data, 
             const auto &corner = face[k];
             if (corner.Opposite == InvalidOffset || corner.OppositeFace == InvalidOffset || corner.Opposite < corner.Halfedge) continue;
             const auto opposite_face = corner.OppositeFace, from = face[(k + face.size() - 1u) % face.size()].Vertex;
-            if (discontinuous(fi, opposite_face, from) || discontinuous(fi, opposite_face, corner.Vertex)) sharp_edges[corner.Edge] = 1;
+            if (discontinuous(fi, opposite_face, from) || discontinuous(fi, opposite_face, corner.Vertex)) sharp_edges.push_back(corner.Edge);
         }
     }
+    meshes.SetSharp(id, SharpEdgeName, sharp_edges, true);
 }
 void ApplyHeldSharpness(MeshStore &meshes, const Mesh &mesh, const HeldShading &held) {
     const auto id = mesh.GetStoreId();
-    std::ranges::copy(held.FlatFaces, meshes.EditFaceSharpness(id).begin());
     const auto &c = mesh.GetConnectivity();
-    const auto sharp_edges = meshes.EditEdgeSharpness(id);
-    for (uint32_t h = 0; h < held.SharpEdges.size(); ++h) {
-        if (held.SharpEdges[h]) sharp_edges[*c.Edge(he::HH{h})] = 1;
+    std::vector<uint32_t> flat_faces, sharp_edges;
+    for (uint32_t f = 0; f < held.FlatFaces.size(); ++f) {
+        if (held.FlatFaces[f]) flat_faces.push_back(f);
     }
+    for (uint32_t h = 0; h < held.SharpEdges.size(); ++h) {
+        if (held.SharpEdges[h]) sharp_edges.push_back(*c.Edge(he::HH{h}));
+    }
+    meshes.SetSharp(id, SharpFaceName, flat_faces, true);
+    meshes.SetSharp(id, SharpEdgeName, sharp_edges, true);
 }
 
 MeshStore::LayerChanges ApplySourceLayers(MeshStore &store, const Mesh &mesh, const MeshSource &source, const PreparedMesh &prepared) {
     const auto id = mesh.GetStoreId();
     const auto &held = source.Attrs.Shading;
     const bool authored = !prepared.AuthoredCornerNormals.empty() || (held && held->AuthoredNormals);
-    const auto changes = store.SetMeshLayers(id, source.Data, source.Attrs, source.Primitives, prepared.Layers, authored);
-    CreateCustomAttributes(store, id, source.Attrs.Custom);
+    auto changes = store.SetMeshLayers(id, source.Data, source.Attrs, source.Primitives, authored);
+    changes.Render |= CreateCustomAttributes(store, id, source.Attrs.Custom);
     if (held) ApplyHeldSharpness(store, mesh, *held);
     else if (changes.Shade) InitializeSharpness(store, mesh, source.Primitives, source.FlatShaded);
     return changes;
@@ -315,12 +304,12 @@ std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, 
         return true;
     };
     if (record.PointData.Count && record.PrimitiveMaterials.Count <= 1 && source.Primitives.MaterialIndices.size() <= 1 && source.Attrs.PointData.size() == record.PointData.Count && data.Positions.size() == mesh.VertexCount() &&
-        source.Attrs.Custom.empty() && !source.Attrs.Colors0 && !record.VertexColors.Count) {
+        source.Attrs.Custom.empty()) {
         const bool changed = !std::ranges::equal(a.PointData.Get(record.PointData), source.Attrs.PointData);
         if (changed) std::ranges::copy(source.Attrs.PointData, a.PointData.Buffer.GetMutableSpan<uint32_t>(record.PointData).begin());
         return SourceRefresh{refresh_positions() || changed, false};
     }
-    if (!data.FaceCount() || source.Weld || !data.Edges.empty() || !record.FacePrimitivesReady ||
+    if (!data.FaceCount() || source.Weld || !data.Edges.empty() ||
         data.FaceCount() != mesh.FaceCount() || data.Positions.size() != mesh.VertexCount() ||
         data.FaceCorners.size() != mesh.HalfEdgeCount() || !(a.FaceCorners.Set(record.FaceCorners).Flags & 1u) ||
         !(a.FaceTriangles.Set(record.FaceData).Flags & 1u) || record.PrimitiveMaterials.Count != std::max<size_t>(1, source.Primitives.MaterialIndices.size())) return {};
@@ -334,8 +323,12 @@ std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, 
     const bool moved = refresh_positions();
     auto prepared = PrepareMeshSources(source);
     std::vector<uint32_t> removed;
+    bool corner_removed = false;
     store.ForEachNamedAttribute(id, [&](uint32_t i, const NamedAttribute &attr) {
-        if (!std::ranges::contains(source.Attrs.Custom, attr.Name, &CustomAttribute::Name)) removed.push_back(i);
+        // SetMeshLayers keeps or releases the hidden attributes.
+        if (attr.Name[0] == '.' || std::ranges::contains(source.Attrs.Custom, attr.Name, &CustomAttribute::Name)) return;
+        removed.push_back(i);
+        corner_removed |= attr.Domain == AttributeDomain::Corner;
     });
     for (auto i : removed) store.ReleaseAttribute(i);
     const auto changes = ApplySourceLayers(store, mesh, source, prepared);
@@ -345,9 +338,9 @@ std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, 
         });
         ShadeNewMeshes(r);
         const auto &held = source.Attrs.Shading;
-        ApplyCornerNormals(store, mesh, prepared.AuthoredCornerNormals, held ? std::span{held->CornerNormals} : std::span<CustomNormal>{});
+        ApplyCornerNormals(store, mesh, prepared.AuthoredCornerNormals, held ? std::span{held->CornerNormals} : std::span<vec2>{});
     }
-    return SourceRefresh{moved, changes.Render};
+    return SourceRefresh{moved, changes.Render || corner_removed};
 }
 
 std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> sources) {
@@ -413,7 +406,7 @@ std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> 
         auto &made = created.emplace_back(ids[i], std::move(prepared[i].MorphTangentDeltas), std::move(prepared[i].AuthoredCornerNormals));
         // Defer both authored and custom corner normals until base normals are available.
         if (const auto &held = sources[i].Attrs.Shading; held && !held->CornerNormals.empty()) {
-            made.HeldCornerNormals.resize(Mesh{meshes, ids[i]}.HalfEdgeCount());
+            made.HeldCornerNormals.resize(Mesh{meshes, ids[i]}.HalfEdgeCount(), DerivedNormalOffset);
             std::ranges::copy(held->CornerNormals, made.HeldCornerNormals.begin());
         }
     }
@@ -457,20 +450,20 @@ uint32_t CreateShadedMesh(state::Registry &r, MeshSource source) {
     return id;
 }
 
-void ApplyCornerNormals(MeshStore &meshes, const Mesh &mesh, std::span<const vec3> authored, std::span<const CustomNormal> held) {
+void ApplyCornerNormals(MeshStore &meshes, const Mesh &mesh, std::span<const vec3> authored, std::span<const vec2> held) {
     const auto id = mesh.GetStoreId();
     if (!held.empty()) return meshes.SetCustomCornerNormals(id, held);
     const auto &record = meshes.Get(id);
     if (authored.empty() || record.TriangleCount == 0) return;
     const auto derived = meshes.GetCornerNormalView(id);
-    std::vector<CustomNormal> offsets(mesh.HalfEdgeCount());
+    std::vector<vec2> offsets(mesh.HalfEdgeCount(), DerivedNormalOffset);
     bool any = false;
     for (const auto face : mesh.faces()) {
         const auto range = derived.Connectivity.FaceRange(*face);
         for (uint32_t h = range.x; h < range.y; ++h) {
             const auto authored_normal = authored[h], normal = derived[h];
             if (NormalsMatch(authored_normal, normal).value_or(true)) continue;
-            offsets[h].Offset = EncodeNormalOffset(authored_normal / Length(authored_normal), derived.Frame(h, normal));
+            offsets[h] = EncodeNormalOffset(authored_normal / Length(authored_normal), derived.Frame(h, normal));
             any = true;
         }
     }
@@ -498,7 +491,7 @@ void UpdateMorphShadingAuthored(MeshStore &meshes, const Mesh &mesh, std::span<c
     const CornerAttributeView<uint32_t> classes{arenas.CornerSectors.View(record.CornerSectors), meshes.GetTriangleCorners(id)};
     const TriangleFaceView face_ids{meshes.GetTriangleCorners(id), arenas.HalfedgeFaces.Buffer.GetSpan<uint32_t>()};
     const auto compose = [&](const CornerNormalSources &normals, uint32_t ci) {
-        return ComposeCornerNormal(meshes, id, classes, arenas.NormalSectors.View(record.NormalSectors), arenas.FaceSharpness.Buffer.GetSpan<uint8_t>(), record.Classification, ci, vertices, face_ids, normals);
+        return ComposeCornerNormal(meshes, id, classes, arenas.NormalSectors.View(record.NormalSectors), meshes.SharpFaces(id), record.Classification, ci, vertices, face_ids, normals);
     };
     const CornerNormalSources rest{.VertexNormals = arenas.BaseVertexNormals.Buffer.GetSpan<vec3>(), .FaceNormals = arenas.BaseFaceNormals.Buffer.GetSpan<vec3>()};
     for (uint32_t ci = 0; ci < vertices.size(); ++ci) {

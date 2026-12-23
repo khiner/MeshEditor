@@ -67,8 +67,8 @@ std::expected<MeshDataWithMaterials, std::string> ReadObj(const std::filesystem:
     // Store positions per vertex and normals and texture coordinates per corner.
     data.Positions.reserve(attrib.vertices.size() / 3u);
     for (size_t i = 0; i + 2u < attrib.vertices.size(); i += 3u) data.Positions.emplace_back(attrib.vertices[i], attrib.vertices[i + 1u], attrib.vertices[i + 2u]);
-    if (!attrib.normals.empty()) attrs.Normals = SourceValues<vec3>{.Domain = AttributeDomain::Corner};
-    if (!attrib.texcoords.empty()) attrs.TexCoords0 = SourceValues<vec2>{.Domain = AttributeDomain::Corner};
+    if (!attrib.normals.empty()) attrs.Normals = SourceNormals{.Domain = AttributeDomain::Corner};
+    std::vector<vec2> uvs;
 
     const auto append_attr = [](auto &dst, const auto &src, int index, auto fallback) {
         constexpr auto N = decltype(fallback)::ComponentCount;
@@ -82,11 +82,7 @@ std::expected<MeshDataWithMaterials, std::string> ReadObj(const std::filesystem:
             throw std::runtime_error{std::format("OBJ '{}' references invalid vertex index {}.", path.string(), index.vertex_index)};
         }
         if (attrs.Normals) append_attr(attrs.Normals->Values, attrib.normals, index.normal_index, vec3{0.f});
-        if (attrs.TexCoords0) {
-            append_attr(attrs.TexCoords0->Values, attrib.texcoords, index.texcoord_index, vec2{0.f});
-            // Flip V from OBJ's bottom origin to the mesh's top origin.
-            attrs.TexCoords0->Values.back().y = 1.f - attrs.TexCoords0->Values.back().y;
-        }
+        if (!attrib.texcoords.empty()) append_attr(uvs, attrib.texcoords, index.texcoord_index, vec2{0.f});
         return uint32_t(index.vertex_index);
     };
 
@@ -129,6 +125,7 @@ std::expected<MeshDataWithMaterials, std::string> ReadObj(const std::filesystem:
         }
     }
 
+    if (!uvs.empty()) attrs.Custom.push_back(TexcoordAttribute(UvSetName(0), uvs));
     if (!face_primitive_indices.empty()) {
         result.Primitives.ElementPrimitiveIndices = std::move(face_primitive_indices);
         result.Primitives.MaterialIndices = std::move(primitive_material_indices);
