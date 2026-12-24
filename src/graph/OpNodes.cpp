@@ -34,7 +34,7 @@ constexpr TypePair ValueTypes[]{
     {DataType::VolumeShader, mx::Type::VolumeShader},
 };
 // PostedOps take a posted result, and ModelOps, like ml::Estimators, compute in the cook.
-constexpr std::string_view PostedOps[]{"text2image", "edit", "image2mask", "image2text", "text2text"}, ModelOps[]{"denoise", "cutout", "upscale"};
+constexpr std::string_view PostedOps[]{"text2image", "edit", "text2material", "image2material", "image2mask", "image2text", "text2text"}, ModelOps[]{"denoise", "cutout", "upscale"};
 constexpr std::array StoredOps{
     StoredOp{"selection", StoredDomainRule::Selection, StoredJob::Selection},
     StoredOp{"curvature", StoredDomainRule::Vertex, StoredJob::Curvature},
@@ -587,6 +587,7 @@ void KeepFaults(state::Registry &r, const CookPlan &plan, const OpGraph &graph, 
     for (const auto &[node, fault] : faults) Keep(r, PathOf(plan, graph.Nodes[node]), NodeError{FaultOf(fault)});
 }
 
+bool HoldsOutputs(const OpLayout &layout, uint32_t node) { return layout.Nodes[node].Declaration && IsHeld(layout.Nodes[node].Outputs.front()); }
 OpImageTexture ImageTextureOf(MTL::Texture *texture) { return {texture->gpuResourceID()._impl}; }
 SocketLink ChoiceSource(const Op &op, state::Entity owner, std::string_view name, uint16_t socket) {
     const auto linked = op.Shared.find(name);

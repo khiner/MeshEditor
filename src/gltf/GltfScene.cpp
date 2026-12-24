@@ -55,6 +55,18 @@ void CollectExtras(std::string_view extras, size_t idx, fastgltf::Category cat, 
     if (!userPtr) return;
     static_cast<ExtrasMap *>(userPtr)->emplace(ExtrasKey(uint32_t(cat), idx), Minify(extras));
 }
+// Exporters write a mesh's morph target names to its extras.
+std::vector<std::string> TargetNames(const std::string &extras) {
+    std::vector<std::string> names;
+    simdjson::dom::parser parser;
+    simdjson::dom::array values;
+    if (parser.parse(extras)["targetNames"].get(values) != simdjson::SUCCESS) return names;
+    for (const auto value : values) {
+        std::string_view name;
+        names.emplace_back(value.get(name) == simdjson::SUCCESS ? name : std::string_view{});
+    }
+    return names;
+}
 std::optional<uint32_t> ToIndex(size_t index, size_t upper_bound) {
     if (index >= upper_bound) return {};
     return index;
@@ -640,7 +652,7 @@ struct SourceMesh {
 };
 
 // Material indices include a trailing implicit default after all source materials.
-std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &asset, uint32_t source_mesh_index) {
+std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &asset, uint32_t source_mesh_index, const ExtrasMap &extras) {
     const auto &source_mesh = asset.meshes[source_mesh_index];
     const auto primitive_count = uint32_t(source_mesh.primitives.size());
     const auto material_count = uint32_t(asset.materials.size()) + 1u;
@@ -698,6 +710,7 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
     if (morph) {
         morph->DefaultWeights.assign(morph->TargetCount, 0.f);
         std::copy_n(source_mesh.weights.begin(), std::min(source_mesh.weights.size(), size_t(morph->TargetCount)), morph->DefaultWeights.begin());
+        if (const auto it = extras.find(ExtrasKey(uint32_t(fastgltf::Category::Meshes), source_mesh_index)); it != extras.end()) morph->Names = TargetNames(it->second);
     }
 
     SourceMesh out;
@@ -2192,7 +2205,7 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
     auto source_materials = ReadMaterials(asset);
 
     std::vector<std::expected<SourceMesh, std::string>> read_meshes(asset.meshes.size());
-    ParallelFor(uint32_t(read_meshes.size()), [&](uint32_t mesh_index) { read_meshes[mesh_index] = ReadSourceMesh(asset, mesh_index); });
+    ParallelFor(uint32_t(read_meshes.size()), [&](uint32_t mesh_index) { read_meshes[mesh_index] = ReadSourceMesh(asset, mesh_index, extras); });
     std::vector<SourceMesh> source_meshes;
     source_meshes.reserve(read_meshes.size());
     for (auto &source_mesh : read_meshes) {
@@ -2305,26 +2318,21 @@ std::optional<fastgltf::Asset> ValidAsset(const std::filesystem::path &file) {
     if (!asset || fastgltf::validate(*asset) != fastgltf::Error::None) return {};
     return std::move(*asset);
 }
-// Joints of the asset's first skin: Nodes by joint, and by node its joint and its closest joint above, or -1 for no joint
-struct Skeleton {
-    std::span<const size_t> Nodes;
-    std::vector<int32_t> JointOf, JointAbove;
-};
-std::optional<Skeleton> SkeletonOf(const fastgltf::Asset &asset) {
-    const std::vector<int32_t> none(asset.nodes.size(), -1);
-    if (asset.skins.empty() || std::ranges::any_of(asset.skins[0].joints, [&](size_t node) { return node >= none.size(); })) return {};
-    Skeleton skeleton{asset.skins[0].joints, none, none};
-    for (size_t j = 0u; j < skeleton.Nodes.size(); ++j) skeleton.JointOf[skeleton.Nodes[j]] = int32_t(j);
+// By node, the closest joint above it of the asset's first skin, or -1 for none
+std::optional<std::vector<int32_t>> JointsAbove(const fastgltf::Asset &asset) {
+    std::vector<int32_t> above(asset.nodes.size(), -1), joint_of = above;
+    if (asset.skins.empty() || std::ranges::any_of(asset.skins[0].joints, [&](size_t node) { return node >= above.size(); })) return {};
+    for (int32_t joint = 0; const auto node : asset.skins[0].joints) joint_of[node] = joint++;
     const auto parents = BuildNodeParentTable(asset);
-    for (size_t n = 0u; n < none.size(); ++n) {
+    for (size_t n = 0u; n < above.size(); ++n) {
         size_t steps = 0u;
         for (auto parent = parents[n]; parent; parent = parents[*parent]) {
             // In a tree, every node reaches its root in fewer steps than there are nodes.
-            if (++steps >= none.size()) return {};
-            if (skeleton.JointAbove[n] < 0) skeleton.JointAbove[n] = skeleton.JointOf[*parent];
+            if (++steps >= above.size()) return {};
+            if (above[n] < 0) above[n] = joint_of[*parent];
         }
     }
-    return skeleton;
+    return above;
 }
 // The accessor's components, or empty if its elements are not of type T
 template<typename T> auto Components(const fastgltf::Asset &asset, size_t accessor) {
@@ -2356,9 +2364,9 @@ std::optional<ml::MaterialImages> ReadMaterialImages(const std::filesystem::path
 
 std::optional<ml::Rig> ReadRig(const std::filesystem::path &file) {
     const auto asset = ValidAsset(file);
-    const auto skeleton = asset ? SkeletonOf(*asset) : std::nullopt;
-    if (!skeleton || asset->meshes.empty() || asset->meshes[0].primitives.empty()) return {};
-    const auto inverse = LoadInverseBindMatrices(*asset, asset->skins[0], uint32_t(skeleton->Nodes.size()));
+    const auto above = asset ? JointsAbove(*asset) : std::nullopt;
+    if (!above || asset->meshes.empty() || asset->meshes[0].primitives.empty()) return {};
+    const auto inverse = LoadInverseBindMatrices(*asset, asset->skins[0], uint32_t(asset->skins[0].joints.size()));
     const auto &primitive = asset->meshes[0].primitives[0];
     const auto position = primitive.findAttribute("POSITION"), joint = primitive.findAttribute("JOINTS_0"), weight = primitive.findAttribute("WEIGHTS_0");
     if (inverse.empty() || position == primitive.attributes.end() || joint == primitive.attributes.end() || weight == primitive.attributes.end()) return {};
@@ -2368,8 +2376,8 @@ std::optional<ml::Rig> ReadRig(const std::filesystem::path &file) {
         .Weights = Components<vec4>(*asset, weight->accessorIndex),
     };
     for (size_t j = 0u; j < inverse.size(); ++j) {
-        const auto node = skeleton->Nodes[j];
-        rig.Names.push_back(std::string{asset->nodes[node].name}), rig.Parents.push_back(skeleton->JointAbove[node]);
+        const auto node = asset->skins[0].joints[j];
+        rig.Names.push_back(std::string{asset->nodes[node].name}), rig.Parents.push_back((*above)[node]);
         const auto rest = Inverse(inverse[j])[3];
         rig.Joints.insert(rig.Joints.end(), {rest.x, rest.y, rest.z});
     }
@@ -2386,37 +2394,5 @@ std::optional<ml::Rig> ReadRig(const std::filesystem::path &file) {
         NormalizeWeights(std::span{&weights, 1u});
     }
     return rig;
-}
-
-std::optional<ml::Motion> ReadMotion(const std::filesystem::path &file) {
-    const auto asset = ValidAsset(file);
-    const auto skeleton = asset ? SkeletonOf(*asset) : std::nullopt;
-    if (!skeleton || asset->animations.empty()) return {};
-    const auto &animation = asset->animations[0];
-    const size_t joints = skeleton->Nodes.size();
-    ml::Motion motion;
-    for (const auto &channel : animation.channels) {
-        const bool rotates = channel.path == fastgltf::AnimationPath::Rotation;
-        if (!channel.nodeIndex || *channel.nodeIndex >= asset->nodes.size() || skeleton->JointOf[*channel.nodeIndex] < 0 || (!rotates && channel.path != fastgltf::AnimationPath::Translation)) continue;
-        const auto &sampler = animation.samplers[channel.samplerIndex];
-        const auto times = Components<float>(*asset, sampler.inputAccessor);
-        const auto values = rotates ? Components<vec4>(*asset, sampler.outputAccessor) : Components<vec3>(*asset, sampler.outputAccessor);
-        if (times.empty() || values.size() != times.size() * (rotates ? 4u : 3u)) continue;
-        // Use the first channel's times and skip channels keyed at other times.
-        if (motion.Times.empty()) {
-            motion.Times = times;
-            motion.Rotations.assign(times.size() * joints * 4u, 0.f);
-            for (size_t q = 3u; q < motion.Rotations.size(); q += 4u) motion.Rotations[q] = 1.f;
-        }
-        if (times != motion.Times) continue;
-        const auto joint = uint32_t(skeleton->JointOf[*channel.nodeIndex]);
-        if (rotates) {
-            std::ranges::copy(values, &motion.Rotations[joint * values.size()]);
-        } else if (skeleton->JointAbove[*channel.nodeIndex] < 0 && motion.Root.empty()) {
-            motion.RootJoint = joint, motion.Root = values;
-        }
-    }
-    if (motion.Times.empty()) return {};
-    return motion;
 }
 } // namespace gltf

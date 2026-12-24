@@ -53,18 +53,22 @@ bool WriteStems(const ClipValue &clip, const fs::path &file) {
     if (channels == 1u) stems = MixChannels(std::move(stems), 2u, 1u);
     return !stems.empty() && WavWriter{file, ml::StemRate, channels * ml::StemCount}.Write(stems);
 }
-bool WriteTranscript(const ClipValue &clip, const fs::path &file) {
+std::vector<float> MonoFrames(const ClipValue &clip, uint32_t rate) {
     uint32_t channels{1u};
-    auto samples = ClipFrames(clip, ml::HearingRate, channels);
-    samples = MixChannels(std::move(samples), channels, 1u);
+    auto frames = ClipFrames(clip, rate, channels);
+    return MixChannels(std::move(frames), channels, 1u);
+}
+bool WriteTranscript(const ClipValue &clip, const fs::path &file) {
+    const auto samples = MonoFrames(clip, ml::HearingRate);
     const auto heard = samples.empty() ? std::nullopt : ml::HeardText(samples);
     return heard && File::WriteAtomic(file, std::as_bytes(std::span{*heard})).has_value();
 }
 } // namespace
 
-// Samples is keyed by clip name, and a Speech request and its computation share ownership of theirs.
+// Samples is keyed by clip name. A Text to Speech request and its computation share theirs.
 struct AudioGraphChanges {
     state::DirtySet Changed;
+    state::Entity Graph{state::Null}; // Of the live program
     std::map<fs::path, std::shared_ptr<ClipSamples>> Samples;
     std::map<state::Entity, NodeFault> Faults;
 };
@@ -74,18 +78,23 @@ namespace {
 void SetFault(state::Registry &r, state::Entity node, NodeFault fault) { r.Resources.get<AudioGraphChanges>().Faults.insert_or_assign(node, fault); }
 ClipValue HeldOf(state::Registry &r, state::Entity node, ModelResults::Request request, std::string_view model) {
     auto name = request.Result;
-    if (auto held = HeldModelResult(r, node, std::move(request), model)) return {std::move(name), std::move(*held)};
+    if (auto held = HeldModelResult(r, std::array{node}, std::move(request), model)) return {std::move(name), std::move(*held)};
     SetFault(r, node, NodeFault::Model);
     return {};
 }
+// Of the frames that play. Empty if the file does not read.
+std::string ClipIdentity(state::Registry &r, const ClipValue &clip) {
+    const auto file = FileIdentity(r, clip.File);
+    if (!file) return {};
+    return store::Hex(*file) + (clip.Stem ? std::format("\nstem {}", *clip.Stem) : "") + (clip.Seconds > 0.f ? std::format("\n{}", clip.Seconds) : "");
+}
 ClipValue FileResult(state::Registry &r, state::Entity node, std::string_view model, const ClipValue &clip, std::string_view extension, bool (*write)(const ClipValue &, const fs::path &)) {
     if (clip.File.empty()) return {};
-    const auto file = FileIdentity(r, clip.File);
-    if (!file) {
+    const auto identity = ClipIdentity(r, clip);
+    if (identity.empty()) {
         SetFault(r, node, NodeFault::Parameter);
         return {};
     }
-    const auto identity = store::Hex(*file) + (clip.Stem ? std::format("\nstem {}", *clip.Stem) : "") + (clip.Seconds > 0.f ? std::format("\n{}", clip.Seconds) : "");
     return HeldOf(r, node, {ModelResultName(model, identity, extension), [clip, write](const fs::path &writing) { return write(clip, writing); }}, model);
 }
 // The computation also appends each finished run to Samples at the device's rate, so an audio input plays the speech before the model ends.
@@ -140,7 +149,7 @@ template<auto M> ClipValue DescribedClip(state::Registry &r, state::Entity node,
     }}, model);
 }
 ClipValue OutputClip(state::Registry &r, state::Entity node, uint16_t socket) {
-    DropModelRequest(r, node);
+    DropModelRequest(r, std::array{node});
     if (const auto *clip = r.try_get<const Clip>(node)) {
         auto value = ClipOf<&Clip::File>(r, node);
         if (clip->Duration && *clip->Duration > 0.f) value.Seconds = value.Seconds > 0.f ? std::min(value.Seconds, *clip->Duration) : *clip->Duration;
@@ -148,12 +157,12 @@ ClipValue OutputClip(state::Registry &r, state::Entity node, uint16_t socket) {
         value.Loop = clip->Loop;
         return value;
     }
-    if (const auto *speech = r.try_get<const Speech>(node)) {
-        const auto text = TextOf<&Speech::Text>(r, node);
+    if (const auto *speech = r.try_get<const TextToSpeech>(node)) {
+        const auto text = TextOf<&TextToSpeech::Text>(r, node);
         return text.empty() ? ClipValue{} : HeldOf(r, node, SpeechRequest(r, text, speech->Voice), "text2speech");
     }
-    if (r.all_of<Music>(node)) return DescribedClip<&Music::Description>(r, node, "text2music", ml::MusicRate, ml::MusicSeconds, ml::TextMusic);
-    if (r.all_of<Sound>(node)) return DescribedClip<&Sound::Description>(r, node, "text2audio", ml::SoundRate, ml::SoundSeconds, ml::TextSound);
+    if (r.all_of<TextToMusic>(node)) return DescribedClip<&TextToMusic::Description>(r, node, "text2music", ml::MusicRate, ml::MusicSeconds, ml::TextMusic);
+    if (r.all_of<TextToSoundEffect>(node)) return DescribedClip<&TextToSoundEffect::Description>(r, node, "text2sfx", ml::SoundRate, ml::SoundSeconds, ml::TextSound);
     if (r.all_of<SeparateStems>(node)) {
         // A stem already has the source's length.
         auto value = ClipOf<&SeparateStems::File>(r, node);
@@ -168,16 +177,16 @@ ClipValue OutputClip(state::Registry &r, state::Entity node, uint16_t socket) {
 
 // Evaluating a node drops its request, and requests its result again while it has its inputs.
 std::string AudioNodeText(state::Registry &r, state::Entity node) {
-    DropModelRequest(r, node);
+    DropModelRequest(r, std::array{node});
     fs::path file;
-    if (r.all_of<Transcript>(node)) {
-        file = FileResult(r, node, "speech2text", ClipOf<&Transcript::File>(r, node), ".txt", WriteTranscript).File;
-    } else if (const auto *answer = r.try_get<const Answer>(node)) {
-        auto prompt = TextOf<&Answer::Prompt>(r, node);
-        const auto context = TextOf<&Answer::Context>(r, node);
+    if (r.all_of<SpeechToText>(node)) {
+        file = FileResult(r, node, "speech2text", ClipOf<&SpeechToText::File>(r, node), ".txt", WriteTranscript).File;
+    } else if (const auto *answer = r.try_get<const TextToText>(node)) {
+        auto prompt = TextOf<&TextToText::Prompt>(r, node);
+        const auto context = TextOf<&TextToText::Context>(r, node);
         // Wait for the text of a linked prompt or context.
         const auto waits = [&](uint16_t input, const std::string &text) { return text.empty() && InputOf(r, node, input).FromNode != state::Null; };
-        const bool lacks = (prompt.empty() && context.empty()) || waits(ParameterSocket<&Answer::Prompt>, prompt) || waits(ParameterSocket<&Answer::Context>, context);
+        const bool lacks = (prompt.empty() && context.empty()) || waits(ParameterSocket<&TextToText::Prompt>, prompt) || waits(ParameterSocket<&TextToText::Context>, context);
         if (lacks) return {};
         if (!context.empty()) prompt += (prompt.empty() ? "" : "\n\n") + context;
         file = HeldOf(r, node, AnswerRequest("text2text", std::move(prompt), int32_t(answer->Seed)), "text2text").File;
@@ -185,6 +194,32 @@ std::string AudioNodeText(state::Registry &r, state::Entity node) {
     return file.empty() ? std::string{} : File::ReadAsString(file).value_or({});
 }
 bool AudioNodeClipExists(state::Registry &r, state::Entity node) { return !OutputClip(r, node, InputCountOf(r, node)).File.empty(); }
+
+namespace {
+std::vector<state::Entity> AudioNodes(const state::Registry &r) {
+    const auto graph = AudioGraphOf(r);
+    return graph == state::Null ? std::vector<state::Entity>{} : NodesOf(r, graph);
+}
+} // namespace
+
+std::vector<ClipOutput> ClipOutputs(const state::Registry &r) {
+    std::vector<ClipOutput> outputs;
+    for (const auto node : AudioNodes(r)) {
+        for (auto socket = InputCountOf(r, node); socket < SocketsOf(r, node).size(); ++socket) {
+            if (SocketOf(r, node, socket).Types & TypeBit(DataType::Clip)) outputs.push_back({node, socket});
+        }
+    }
+    return outputs;
+}
+namespace {
+HeardSound HeardOf(state::Registry &r, ClipValue clip) {
+    if (clip.File.empty()) return {};
+    auto identity = ClipIdentity(r, clip);
+    return {std::move(identity), [clip = std::move(clip)] { return MonoFrames(clip, ml::HearingRate); }};
+}
+} // namespace
+HeardSound HeardSoundOf(state::Registry &r, ClipOutput output) { return std::ranges::contains(ClipOutputs(r), output) ? HeardOf(r, OutputClip(r, output.Node, output.Socket)) : HeardSound{}; }
+HeardSound HeardSoundOf(state::Registry &r, fs::path file) { return HeardOf(r, {.File = std::move(file)}); }
 
 state::Entity AudioGraphOf(const state::Registry &r) {
     const auto graphs = r.view<const AudioGraph>();
@@ -194,7 +229,7 @@ state::Entity AudioGraphOf(const state::Registry &r) {
 void RegisterAudioGraphHandlers(state::Registry &r) {
     using state::On;
     auto &changed = r.Resources.emplace<AudioGraphChanges>().Changed.bind(r);
-    changed.on<AudioGraph>(On::Create | On::Destroy).on<GraphNode>(On::Create | On::Update).on<GraphNodes>(On::Create | On::Update).on<NodeInputs>(On::Update).on<HeldResults>(On::Create | On::Update | On::Destroy);
+    changed.on<GraphNode>(On::Create | On::Update).on<GraphNodes>(On::Create | On::Update).on<NodeInputs>(On::Update).on<HeldResult>(On::Create | On::Update | On::Destroy);
     ForEachKind([&]<typename K> {
         if constexpr (Kind<K>.Group == KindGroup::Audio) changed.on<K>(On::Update);
     });
@@ -202,21 +237,37 @@ void RegisterAudioGraphHandlers(state::Registry &r) {
 
 void InvalidateAudioGraph(state::Registry &r) { r.Resources.get<AudioGraphChanges>().Changed.emplace(AudioGraphOf(r)); }
 
+bool AudioStreamFailed(const state::Registry &r, state::Entity node) {
+    const auto *render = r.Resources.find<const AudioGraphRender>();
+    return render && std::ranges::any_of(render->Live->Steps, [&](const AudioStep &step) { return step.Node == node && step.Worker && step.Worker->Failed(); });
+}
+
 void SettleAudioGraph(state::Registry &r, EventPass pass) {
     auto &changes = r.Resources.get<AudioGraphChanges>();
     auto *render = r.Resources.find<AudioGraphRender>();
-    const auto rate = DeviceSampleRate(r);
-    const bool changed = !changes.Changed.empty();
+    const auto rate = DeviceSampleRate(r), callback = DeviceCallbackFrames(r);
+    const auto graph = AudioGraphOf(r);
+    // The nodes and links of every other graph are also marked, and a removed graph is not.
+    const auto own = [&](state::Entity marked) {
+        const auto *node = r.try_get<const GraphNode>(marked);
+        return marked == graph || (node && node->Graph == graph);
+    };
+    const bool changed = graph != changes.Graph || std::ranges::any_of(changes.Changed, own);
     changes.Changed.clear();
-    if (!render || (!changed && rate == render->Live->SampleRate)) return;
+    if (!render) return;
     const auto &live = *render->Live;
+    for (const auto &step : live.Steps) {
+        if (step.Worker) step.Worker->DropReplaced();
+    }
+    if (!changed && rate == live.SampleRate && callback == live.CallbackFrames) return;
     if (rate != live.SampleRate) changes.Samples.clear();
     changes.Faults.clear();
+    changes.Graph = graph;
 
-    const auto graph = AudioGraphOf(r);
-    const auto nodes = graph == state::Null ? std::vector<state::Entity>{} : NodesOf(r, graph);
+    const auto nodes = AudioNodes(r);
     auto next = std::make_unique<AudioProgram>();
     next->SampleRate = rate;
+    next->CallbackFrames = callback;
     auto &steps = next->Steps;
     // Add each step after its input's step, which ends because links form no cycles.
     const auto step_from = [&](this const auto &self, SocketLink link) -> uint32_t {
@@ -225,17 +276,28 @@ void SettleAudioGraph(state::Registry &r, EventPass pass) {
         const auto found = std::ranges::find_if(steps, [&](const AudioStep &step) { return step.Node == node && step.Socket == link.FromSocket; });
         if (found != steps.end()) return uint32_t(found - steps.begin());
         AudioStep step{.Node = node, .Socket = link.FromSocket};
-        // Reuse the live program's streams, which are slow to make.
+        if (SocketOf(r, node, 0u).Types & TypeBit(DataType::Audio)) step.Input = self(InputOf(r, node, 0u));
+        // Reuse the live program's streams, which are slow to make and hold state.
+        const auto old = std::ranges::find(live.Steps, node, &AudioStep::Node);
+        const bool held = old != live.Steps.end() && rate == live.SampleRate;
         const auto add_effect = [&](uint32_t choice, float mix, auto &&make) {
             step.Kind = AudioStepKind::Effect;
-            step.Input = self(InputOf(r, node, 0u));
-            const auto old = std::ranges::find(live.Steps, node, &AudioStep::Node);
-            if (old != live.Steps.end() && rate == live.SampleRate) step.Streams = old->Streams;
+            if (held) step.Streams = old->Streams;
             else std::ranges::generate(step.Streams, make);
             for (auto &stream : step.Streams) {
                 if (stream) stream->Set(choice, mix);
             }
             if (!step.Streams[0]) SetFault(r, node, NodeFault::Model);
+        };
+        // A change to the graph makes a failed stream again.
+        const auto add_worker = [&](auto &&make, auto settings, uint32_t choice = 0u) {
+            using Stream = std::invoke_result_t<decltype(make)>::element_type;
+            step.Kind = AudioStepKind::Worker;
+            step.Choice = choice;
+            if (held && old->Worker && callback == live.CallbackFrames && old->Choice == choice && !old->Worker->Failed()) step.Worker = old->Worker;
+            else if (auto stream = make()) step.Worker = std::make_shared<WorkerStream>(std::move(stream), rate, callback, held ? WorkerStream::Playing(old->Worker) : nullptr);
+            if (!step.Worker) return SetFault(r, node, NodeFault::Model);
+            static_cast<Stream &>(*step.Worker->Stream).Set(std::move(settings));
         };
         if (const auto *tone = r.try_get<const Tone>(node)) {
             step.Kind = AudioStepKind::Tone;
@@ -248,6 +310,24 @@ void SettleAudioGraph(state::Registry &r, EventPass pass) {
             step.Settings.Level = distort->Level;
         } else if (const auto *isolate = r.try_get<const IsolateVoice>(node)) {
             add_effect(isolate->HighQuality, isolate->Mix, [&] { return ml::MakeVoiceStream(double(rate)); });
+        } else if (const auto *music = r.try_get<const TextToMusicStream>(node)) {
+            auto clip = HeardOf(r, ClipOf<&TextToMusicStream::File>(r, node));
+            add_worker(ml::MakeMusicStream, ml::MusicSteering{
+                .Prompt = TextOf<&TextToMusicStream::Prompt>(r, node),
+                .ClipName = std::move(clip.Identity),
+                .Clip = std::move(clip.Samples),
+                .ClipShare = music->FileShare,
+                .Drums = music->Drums,
+                .PromptGuidance = music->PromptGuidance,
+                .DrumGuidance = music->DrumGuidance,
+                .Temperature = music->Temperature,
+                .TopK = music->TopK,
+                .Seed = music->Seed,
+            });
+            step.Settings.Level = music->Level;
+        } else if (const auto *transfer = r.try_get<const TransferTimbre>(node)) {
+            const auto timbre = uint32_t(transfer->Timbre);
+            add_worker([&] { return ml::MakeTimbreStream(ml::Timbres[timbre]); }, ml::TimbreSettings{.Mix = transfer->Mix, .Variation = transfer->Variation}, timbre);
         } else if (SocketOf(r, node, link.FromSocket).Types & TypeBit(DataType::Clip)) {
             auto clip = OutputClip(r, node, link.FromSocket);
             step.Kind = AudioStepKind::File;
@@ -274,7 +354,6 @@ void SettleAudioGraph(state::Registry &r, EventPass pass) {
         return uint32_t(steps.size() - 1u);
     };
     for (const auto node : nodes) {
-        if (r.any_of<Tone, Noise, Distort, IsolateVoice>(node)) step_from({node, InputCountOf(r, node)});
         if (const auto *output = r.try_get<const AudioOutput>(node)) {
             next->Level = output->Level;
             for (const auto link : InputLinks(r, node, 0u)) {
@@ -282,9 +361,15 @@ void SettleAudioGraph(state::Registry &r, EventPass pass) {
             }
         }
     }
+    next->Played = steps.size();
+    // The other streams keep what is slow to make until they play.
+    for (const auto node : nodes) {
+        if (r.any_of<Tone, Noise, Distort, IsolateVoice, TextToMusicStream, TransferTimbre>(node)) step_from({node, InputCountOf(r, node)});
+    }
 
     const bool continues = rate == live.SampleRate && next->Outputs == live.Outputs && std::ranges::equal(steps, live.Steps, {}, &AudioStep::Source, &AudioStep::Source);
-    if (continues && std::ranges::equal(steps, live.Steps, {}, &AudioStep::Clip, &AudioStep::Clip)) {
+    const auto same = [&](auto held) { return std::ranges::equal(steps, live.Steps, {}, held, held); };
+    if (continues && same(&AudioStep::Clip) && same(&AudioStep::Worker)) {
         // Write only the settings, since installing a program waits for a running callback.
         for (size_t i = 0u; i < steps.size(); ++i) std::atomic_ref{render->Live->Steps[i].Settings}.store(steps[i].Settings, std::memory_order_relaxed);
         std::atomic_ref{render->Live->Level}.store(next->Level, std::memory_order_relaxed);
@@ -297,7 +382,7 @@ void SettleAudioGraph(state::Registry &r, EventPass pass) {
 
     // Also request the result of a node that no other node reads.
     for (const auto node : nodes) {
-        if (r.any_of<Answer, Transcript>(node)) AudioNodeText(r, node);
+        if (r.any_of<TextToText, SpeechToText>(node)) AudioNodeText(r, node);
         else OutputClip(r, node, InputCountOf(r, node));
         if (const auto fault = changes.Faults.find(node); fault != changes.Faults.end()) Keep<NodeError>(r, std::array{node}, {fault->second});
         else Drop<NodeError>(r, std::array{node});

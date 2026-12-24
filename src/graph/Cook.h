@@ -121,10 +121,12 @@ struct ImageTextures {
     uint32_t Width, Height;
     std::shared_ptr<const void> Hold;
 };
+// Demands only the image and text ops that the surface reads.
+CookPlan MaterialImagePlan(const state::Registry &, state::Entity material);
 // Return the occurrence image at the cook frame, if available.
 // Reevaluate stale inputs without publishing.
-std::optional<ImageTextures> OccurrenceImageOf(state::Registry &, state::Entity mesh, std::span<const state::Entity> path);
-std::optional<std::string> OccurrenceTextOf(state::Registry &, state::Entity mesh, std::span<const state::Entity> path);
+std::optional<ImageTextures> OccurrenceImageOf(state::Registry &, state::Entity graph, std::span<const state::Entity> path, uint32_t output = 0u);
+std::optional<std::string> OccurrenceTextOf(state::Registry &, state::Entity graph, std::span<const state::Entity> path);
 
 // An absent In selects all elements.
 struct TopologyInput {

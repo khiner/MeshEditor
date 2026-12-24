@@ -1123,7 +1123,8 @@ TextureSync SyncTextures(state::Registry &r) {
         if (op.Images.empty() && op.Shared.empty() && !r.all_of<AnimationClips>(e)) continue;
         const auto *node = r.try_get<const graph::GraphNode>(e);
         const bool material = node && r.all_of<graph::MaterialGraph>(node->Graph);
-        if (!graph::IndirectImage(r, e, op)) {
+        // A filter reads the current choice of a keyed image from the document textures.
+        if (graph::DefinitionOf(op.Node)->Filter || !graph::IndirectImage(r, e, op)) {
             for (const auto &[_, read] : op.Images) reads[read.ImageEntity].Add(true, read.Srgb, !material);
         } else if (node && !material) {
             const auto &def = *graph::DefinitionOf(op.Node);

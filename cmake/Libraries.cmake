@@ -229,6 +229,7 @@ mesheditor_library(MeshEditorAudio
     src/audio/ModalAudio.cpp
     src/audio/ModalModelFile.cpp
     src/audio/ModalSolve.cpp
+    src/audio/WorkerStream.cpp
 )
 
 mesheditor_library(MeshEditorAssets
@@ -354,13 +355,13 @@ if(MESHEDITOR_ML)
     endforeach()
     find_path(LLAMA_INCLUDE_DIR llama.h REQUIRED)
     find_path(WHISPER_INCLUDE_DIR whisper.h REQUIRED)
-    target_sources(MeshEditorModels PRIVATE src/ml/AudioModels.cpp src/ml/Compiled.cpp src/ml/Denoise.cpp src/ml/Glb.cpp src/ml/ImageMesh.cpp src/ml/Language.cpp src/ml/Mask.cpp src/ml/Models.cpp src/ml/Parts.cpp src/ml/Quads.cpp src/ml/Rig.cpp src/ml/Speech.cpp src/ml/Subject.mm src/ml/Voxels.cpp)
+    target_sources(MeshEditorModels PRIVATE src/ml/AudioModels.cpp src/ml/ClipTokens.cpp src/ml/Compiled.cpp src/ml/Denoise.cpp src/ml/Face.cpp src/ml/Glb.cpp src/ml/ImageMesh.cpp src/ml/Language.cpp src/ml/Mask.cpp src/ml/Models.cpp src/ml/MusicStream.cpp src/ml/Parts.cpp src/ml/Quads.cpp src/ml/Retarget.cpp src/ml/Rig.cpp src/ml/Speech.cpp src/ml/Subject.mm src/ml/Voxels.cpp)
     target_sources(MeshEditorMetal PRIVATE src/metal/Upscale.cpp)
     target_link_libraries(MeshEditorMetal PRIVATE "-framework MetalFX")
     # MLX's compile needs RTTI for the function it receives, which this file creates.
     set_source_files_properties(src/ml/Compiled.cpp PROPERTIES COMPILE_OPTIONS -frtti)
     target_include_directories(MeshEditorModels SYSTEM PRIVATE ${MLX_INCLUDE_DIRS} ${LLAMA_INCLUDE_DIR} ${WHISPER_INCLUDE_DIR})
-    target_link_libraries(MeshEditorModels PRIVATE mlx simdjson::simdjson mesheditor_image_codecs FastFEM::FastFEM "-framework Accelerate" "-framework Vision" "-framework CoreImage" "-framework CoreVideo" "-framework Foundation")
+    target_link_libraries(MeshEditorModels PRIVATE mlx simdjson::simdjson mesheditor_image_codecs FastFEM::FastFEM icucore "-framework Accelerate" "-framework Vision" "-framework CoreImage" "-framework CoreVideo" "-framework Foundation")
 endif()
 
 target_include_directories(MeshEditorMetal SYSTEM PUBLIC lib/metal-cpp)

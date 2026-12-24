@@ -1,6 +1,7 @@
 #include "ml/Compiled.h"
 #include "ml/Models.h"
 #include "mlx/config.h"
+#include "mlx/primitives.h"
 
 #include <simdjson.h>
 
@@ -8,12 +9,16 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <array>
+#include <atomic>
 #include <condition_variable>
 #include <future>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <thread>
+#include <unordered_set>
 
 // Build this file with RTTI, unlike the rest of the app: mlx::core::compile reads the type of the function passed to it, which fails for a function built without RTTI.
 namespace ml {
@@ -65,6 +70,20 @@ std::string Signature(const std::vector<mx::array> &inputs, bool any_shape) {
     }
     return name;
 }
+// MLX evaluates a primitive only on its stream's thread, and gives an imported one the process's first stream.
+std::vector<mx::array> OnThisThread(std::vector<mx::array> outputs) {
+    std::unordered_set<std::uintptr_t> seen;
+    for (auto rest = outputs; !rest.empty();) {
+        const auto array = std::move(rest.back());
+        rest.pop_back();
+        if (!array.has_primitive() || !seen.insert(array.id()).second) continue;
+        auto &stream = const_cast<mx::Stream &>(array.primitive().stream());
+        stream = mx::default_stream(stream.device);
+        rest.append_range(array.inputs());
+    }
+    return outputs;
+}
+
 // A folder holds `weights.safetensors` and one function file per trace, each imported at its first call. A trace of the inputs' shapes is used before one of any shape.
 // Compiling a trace fuses each chain of element-wise operations into one kernel, up to a third faster.
 // Each new input shape compiles again, and a shape's kernels take some seconds to build the first time on a machine.
@@ -76,7 +95,7 @@ Function FolderFunction(const fs::path &folder) {
             if (trace == traces->end()) {
                 const auto file = folder / (name + ".mlxfn");
                 if (!fs::exists(file)) continue;
-                trace = traces->emplace(name, mx::compile(Function{[read = mx::import_function(file.string()), weights](const std::vector<mx::array> &given) { return read(given, *weights); }})).first;
+                trace = traces->emplace(name, mx::compile(Function{[read = mx::import_function(file.string()), weights](const std::vector<mx::array> &given) { return OnThisThread(read(given, *weights)); }})).first;
             }
             return trace->second(inputs);
         }
@@ -89,11 +108,56 @@ struct Imported {
     ::ml::Function Function;
     Clock::time_point Used;
 };
-// Used by the model thread only, and never destroyed.
+// Each model thread's own, and never destroyed.
 // Keyed by canonical path, so names that resolve to one file or folder share its function and weights.
-auto &Functions = *new std::map<fs::path, Imported>;
+thread_local auto &Functions = *new std::map<fs::path, Imported>;
 
-// MLX evaluates an imported function only on the first thread of the process to use its GPU, so one thread runs every call.
+// The model threads share MLX's cache, whose limit is the larger of the running tasks'.
+struct CacheLimit {
+    static inline std::mutex Lock;
+    static inline std::array<size_t, 2> Running{};
+    size_t &Own;
+
+    CacheLimit(ModelThread thread, size_t bytes) : Own{Running[size_t(thread)]} {
+        const std::scoped_lock lock{Lock};
+        Own = bytes;
+        // MLX neither reuses nor trims a cache whose size equals its limit, so the limit is a size that whole pages cannot reach.
+        mx::set_cache_limit(std::ranges::max(Running) + 1u);
+    }
+    ~CacheLimit() {
+        const std::scoped_lock lock{Lock};
+        Own = 0u;
+    }
+};
+
+thread_local ModelThread Thread{ModelThread::Jobs};
+thread_local bool OftenBatches{false}, Exact{false};
+std::atomic<int> Pauses{0};
+std::atomic<Clock::time_point> Paused{}, JobEnds{};
+
+// MLX stops a thread after each operation while more than ten GPU batches of the process wait.
+// A job keeps that many waiting, which slowed a live frame tenfold, so a job stops at its next operation during a pause.
+// MLX calls this for a batch's operation limit after each operation, without holding a lock.
+int MlxSetting(const char *name, int given) {
+    const std::string_view setting{name};
+    if (Exact && setting == "MLX_ENABLE_TF32") return 0;
+    if (setting == "MLX_MAX_OPS_PER_BUFFER" && Thread == ModelThread::Jobs) {
+        for (int pauses = Pauses.load(); pauses > 0; pauses = Pauses.load()) Pauses.wait(pauses);
+    }
+    return setting == "MLX_MAX_MB_PER_BUFFER" && OftenBatches ? 1 : given;
+}
+
+struct JobRun {
+    JobRun() {
+        const auto now = Clock::now();
+        // A stream that plays is read within 50 ms, and then pauses the job until it has the frames to play through a kernel's build.
+        const bool plays = !JobRuns() && now - Paused.load() < std::chrono::milliseconds{200};
+        JobEnds.store(Clock::time_point::max());
+        if (plays) std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+    ~JobRun() { JobEnds.store(Clock::now() + std::chrono::seconds{1}); }
+};
+
 struct Worker {
     std::mutex Mutex;
     std::condition_variable Added;
@@ -104,13 +168,27 @@ struct Worker {
         std::unique_lock lock{Mutex};
         while (true) {
             if (Added.wait_for(lock, std::chrono::minutes{1}, [this] { return !Tasks.empty(); })) {
-                Tasks.front()();
+                auto task = std::move(Tasks.front());
                 Tasks.pop();
+                lock.unlock();
+                task();
+                lock.lock();
             } else if (std::erase_if(Functions, [](const auto &function) { return Clock::now() - function.second.Used > IdleTime; })) mx::clear_cache();
         }
     }
 };
 } // namespace
+
+JobPause::JobPause() {
+    Pauses.fetch_add(1);
+    Paused.store(Clock::now());
+}
+JobPause::~JobPause() {
+    if (Pauses.fetch_sub(1) == 1) Pauses.notify_all();
+}
+ExactProducts::ExactProducts() { Exact = true; }
+ExactProducts::~ExactProducts() { Exact = false; }
+bool JobRuns() { return Clock::now() < JobEnds.load(); }
 
 const Function &FunctionOf(std::string_view name) {
     std::error_code failed;
@@ -126,12 +204,18 @@ void FreeFunction(const Function &function) {
     mx::clear_cache();
 }
 
-void OnModelThread(const std::function<void()> &task, size_t cache, bool often) {
-    static auto &worker = *new Worker;
+void OnModelThread(const std::function<void()> &task, size_t cache, bool often, ModelThread thread) {
+    static auto &workers = [] -> auto & {
+        mx::config::register_config_handler(MlxSetting);
+        return *new std::array<Worker, 2>;
+    }();
+    auto &worker = workers[size_t(thread)];
     std::packaged_task<void()> run{[&] {
-        // MLX neither reuses nor trims its cache while the cache's size equals the limit, so the limit is a size that whole pages cannot add up to.
-        mx::set_cache_limit(cache + 1u);
-        const auto batches = mx::config::scoped_update(often ? mx::config::ConfigDict{{"MLX_MAX_MB_PER_BUFFER", 1}} : mx::config::ConfigDict{});
+        const CacheLimit limit{thread, cache};
+        Thread = thread;
+        OftenBatches = often;
+        std::optional<JobRun> job;
+        if (thread == ModelThread::Jobs) job.emplace();
         task();
     }};
     const auto done = run.get_future();

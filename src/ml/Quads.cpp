@@ -262,6 +262,7 @@ bool WriteMeshQuads(const FacedMesh &mesh, uint32_t seed, const fs::path &file) 
     for (const auto index : Farthest(sampled, QuadPoints * 4u)) points.emplace_back(frame.ToFrame(sampled[index])), normals.emplace_back(frame.Turned(sampled_normals[index]));
 
     const auto [low, high] = Bounds(places);
+    SplitFans(vertices, faces);
     Refine(vertices, faces, FineEdge * Distance(Vec{low}, Vec{high}));
     DropRepeatedEdges(faces);
     const size_t count = faces.size() / 3u;
@@ -292,7 +293,8 @@ bool WriteMeshQuads(const FacedMesh &mesh, uint32_t seed, const fs::path &file) 
     };
     const auto write_field = [&](const char *name, uint32_t first, uint32_t width) { return write(name, fields, QuadFieldCount, first, width); };
     if (!write_field("cdf.npy", 0u, 1u) || !write_field("dcdf.npy", 1u, 1u) || !write_field("offset.npy", 2u, 3u) || !write_field("offsetc.npy", 5u, 3u) || !write("invT.npy", matrix, 4u, 0u, 4u)) return false;
-    // Arguments as in the model's own program. A separate process, so that a crash in it leaves the app running. Without quads it writes no file.
-    return Ran(ModelsFolder() / "mesh2quads.extraction", {"QuadExtraction", "-i", surface.string(), "-f", features.string(), "-o", quads.string(), "--ringsize=8", "--verbose=false", "-a", "150", "--div=0", "-t", "0.1", "-s", "3", "-r", "15"}) && (fs::rename(quads, file, failed), !failed);
+    // Arguments as in the model's own program, without its division's, which the export replaces. A separate process, so a crash leaves the app running.
+    // It skips the file unless it has quads within its reach of the mesh.
+    return Ran(ModelsFolder() / "mesh2quads.extraction", {"QuadExtraction", "-i", surface.string(), "-f", features.string(), "-o", quads.string(), "--ringsize=8", "--verbose=false", "-a", "150", "--div=0", "-t", "0.1"}) && (fs::rename(quads, file, failed), !failed);
 }
 } // namespace ml

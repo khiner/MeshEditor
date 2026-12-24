@@ -8,7 +8,7 @@
 namespace action::io {
 struct LoadDefaultScene {};
 
-// An image file adds an object with an Object From Image node.
+// An image file adds an object with an Image to Object node.
 struct Load {
     std::filesystem::path Path;
 };

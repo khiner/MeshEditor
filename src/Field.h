@@ -140,10 +140,18 @@ constexpr size_t SpacedSize(std::string_view s) {
     for (size_t i = 0; i < s.size(); ++i) n += WordStart(s, i);
     return n;
 }
+// A short joining word between two others, lowercase in a label
+constexpr bool JoinsWords(std::string_view s, size_t i) {
+    if (!WordStart(s, i)) return false;
+    size_t end = i + 1;
+    while (end < s.size() && !WordStart(s, end)) ++end;
+    constexpr std::string_view Joining[]{"To", "Of", "By", "On", "At", "And", "For", "From", "With"};
+    return end < s.size() && std::ranges::contains(Joining, s.substr(i, end - i));
+}
 constexpr void SpaceWords(std::string_view s, char *out) {
     for (size_t i = 0; i < s.size(); ++i) {
         if (WordStart(s, i)) *out++ = ' ';
-        *out++ = s[i];
+        *out++ = JoinsWords(s, i) ? char(s[i] - 'A' + 'a') : s[i];
     }
 }
 template<fixed_string S> consteval auto Spaced() {

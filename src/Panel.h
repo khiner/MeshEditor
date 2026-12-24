@@ -120,7 +120,7 @@ struct NodesPanel : Panel {
     uint32_t NameEditId{}; // Active name field ID or zero
     // Retain textures through the last ImGui frame that drew them in Properties.
     struct ShownImage {
-        std::shared_ptr<const void> Hold;
+        std::vector<std::shared_ptr<const void>> Hold;
         int Frame{};
     };
     ShownImage NodeImage;

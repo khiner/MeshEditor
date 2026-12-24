@@ -16,6 +16,9 @@ constexpr AudioObjectPropertyAddress DefaultOutputAddress{kAudioHardwareProperty
 constexpr AudioObjectPropertyAddress OutputStreamsAddress{kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
 // Only global scope receives nominal rate changes.
 constexpr AudioObjectPropertyAddress SampleRateAddress{kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+constexpr AudioObjectPropertyAddress BufferSizeAddress{kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+// Only a device whose buffers vary in size has it.
+constexpr AudioObjectPropertyAddress LargestBufferSizeAddress{kAudioDevicePropertyUsesVariableBufferFrameSizes, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 constexpr AudioObjectPropertyAddress SampleRatesAddress{kAudioDevicePropertyAvailableNominalSampleRates, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
 
 void Check(OSStatus status, std::string_view operation) {
@@ -149,6 +152,11 @@ OSStatus ReportSampleRate(AudioObjectID device, UInt32, const AudioObjectPropert
     return noErr;
 }
 
+OSStatus ReportBufferSize(AudioObjectID, UInt32, const AudioObjectPropertyAddress *, void *context) noexcept {
+    static_cast<AudioDeviceResource *>(context)->BufferSizeChanged.store(true, std::memory_order_release);
+    return noErr;
+}
+
 void CloseUnit(AudioDeviceResource &res) {
     if (res.OutputUnit) {
         auto *unit = static_cast<AudioUnit>(res.OutputUnit);
@@ -162,7 +170,10 @@ void CloseUnit(AudioDeviceResource &res) {
 
 void CloseDevice(AudioDeviceResource &res) {
     CloseUnit(res);
-    if (res.Device) AudioObjectRemovePropertyListener(res.Device, &SampleRateAddress, &ReportSampleRate, &res);
+    if (res.Device) {
+        AudioObjectRemovePropertyListener(res.Device, &SampleRateAddress, &ReportSampleRate, &res);
+        AudioObjectRemovePropertyListener(res.Device, &BufferSizeAddress, &ReportBufferSize, &res);
+    }
     res.Device = kAudioObjectUnknown;
     ReleaseWorkgroup(res.RenderWorkgroup);
     res.RenderWorkgroup = nullptr;
@@ -216,6 +227,8 @@ bool ReconcileAudioDevice(AudioDeviceResource &res, AudioDeviceInfo &info, const
         const auto sample_rate = uint32_t(std::lround(GetProperty<Float64>(res.Device, SampleRateAddress, "reading the device sample rate")));
         res.ReportedSampleRate.store(sample_rate, std::memory_order_release);
         Check(AudioObjectAddPropertyListener(res.Device, &SampleRateAddress, &ReportSampleRate, &res), "listening for the device sample rate");
+        res.BufferSizeChanged.store(true, std::memory_order_release);
+        Check(AudioObjectAddPropertyListener(res.Device, &BufferSizeAddress, &ReportBufferSize, &res), "listening for the device buffer size");
         res.RenderWorkgroup = DeviceWorkgroup(res.Device);
         OpenUnit(res, info, sample_rate);
         reopened = true;
@@ -231,6 +244,9 @@ bool ReconcileAudioDevice(AudioDeviceResource &res, AudioDeviceInfo &info, const
         CloseUnit(res);
         OpenUnit(res, info, reported);
         reopened = true;
+    }
+    if (res.BufferSizeChanged.exchange(false, std::memory_order_acq_rel)) {
+        info.CallbackFrames = GetProperty<UInt32>(res.Device, AudioObjectHasProperty(res.Device, &LargestBufferSizeAddress) ? LargestBufferSizeAddress : BufferSizeAddress, "reading the device buffer size");
     }
     return reopened;
 }

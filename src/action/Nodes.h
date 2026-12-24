@@ -142,6 +142,8 @@ void Apply(state::Registry &, const RemovePort &);
 void Apply(state::Registry &, const MovePort &);
 bool SubgraphUsed(const state::Registry &, state::Entity subgraph);
 bool IsAudio(const NodeSpec &);
+// Ops, subgraphs of ops and a new empty subgraph
+bool IsOps(const state::Registry &, const NodeSpec &);
 
 // Select the subgraph entity for boundary nodes and preserve the active node if unspecified.
 struct SelectItems {
@@ -314,20 +316,18 @@ void Apply(state::Registry &, const SetOpInput &);
 void Apply(state::Registry &, const SetOpOutputType &);
 void Apply(state::Registry &, const ChangeOp &);
 
-// Path is a project asset, and Inner is a key of HeldResults.
+// Node is an occurrence path, and Path a project asset.
 struct ApplyModelResult {
-    state::Entity Node;
-    uint32_t Inner;
+    std::unique_ptr<std::vector<state::Entity>> Node;
     std::filesystem::path Path;
 };
 struct FailModelResult {
-    state::Entity Node;
-    uint32_t Inner;
+    std::unique_ptr<std::vector<state::Entity>> Node;
     std::string Result;
 };
-// Compute a model node's failed results again.
+// At and inside the node's occurrence
 struct RetryModelResults {
-    state::Entity Node;
+    std::vector<state::Entity> Node;
 };
 using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, AddMaterialVolume, EditCache, ApplyModelResult, FailModelResult, RetryModelResults, AddAudioGraph, SetTextParameter, SetPortText>;
 

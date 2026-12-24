@@ -16,6 +16,7 @@
 #include "mesh/PrimitiveType.h"
 #include "project/store/Hash.h"
 #include "render/Image.h"
+#include "scene/Entity.h"
 
 #include <filesystem>
 
@@ -55,15 +56,15 @@ struct LevelSet {
     float Level{};
 };
 
-struct MeshFromImage {
+struct ImageToMesh {
     uint32_t Seed{};
 };
 
-struct SceneFromImages {
+struct ImagesToScene {
     bool Metres{};
 };
 
-struct QuadLayout {
+struct MeshToQuads {
     uint32_t Seed{};
 };
 
@@ -317,16 +318,16 @@ struct Unwrap {
     float Angle{.78539816f};
 };
 
-struct Paint {
+struct MeshToTexture {
     uint32_t Seed{};
 };
 
 // The model joins face groups one pair at a time, and the last Count - 1 joins are skipped.
-struct Parts {
+struct MeshToParts {
     uint32_t Count{8};
 };
 
-// HeldResults names the rig, whose joints index the armature of the object's ArmatureModifier.
+// HeldResult names the rig, whose joints index the armature of the object's ArmatureModifier.
 struct Skin {
     Affine Frame{};
 };
@@ -386,26 +387,38 @@ enum class SpeechVoice : uint8_t { Heart,
                                    Michael,
                                    Emma,
                                    George };
-struct Speech {
+struct TextToSpeech {
     std::string Text;
     SpeechVoice Voice{};
 };
-struct Music {
+struct TextToMusic {
     std::string Description;
     float Seconds{20.f};
     uint32_t Seed{};
 };
-struct Sound {
+struct TextToSoundEffect {
     std::string Description;
     float Seconds{5.f};
     uint32_t Seed{};
 };
-struct Answer {
+struct TextToMusicStream {
+    std::string Prompt;
+    std::filesystem::path File;
+    float FileShare{.5f};
+    bool Drums{true};
+    float PromptGuidance{3.f};
+    float DrumGuidance{1.f};
+    float Temperature{1.3f};
+    uint32_t TopK{40u};
+    uint32_t Seed{};
+    float Level{1.f};
+};
+struct TextToText {
     std::string Prompt;
     std::string Context;
     uint32_t Seed{};
 };
-struct Transcript {
+struct SpeechToText {
     std::filesystem::path File;
 };
 enum class Pedal : uint8_t { BluesDriver,
@@ -418,6 +431,30 @@ struct Distort {
 struct IsolateVoice {
     bool HighQuality{false};
     float Mix{1.f};
+};
+enum class Timbre : uint8_t { Guitar,
+                              SopranoSaxophone,
+                              Organ,
+                              OrganShortDelay,
+                              BachOrgan,
+                              ResonatorPiano,
+                              Singing,
+                              Audiobooks,
+                              AudiobookSpeaker,
+                              ReadSpeech,
+                              MixedVoices,
+                              Birds,
+                              PlumaBirds,
+                              DawnChorus,
+                              Water,
+                              HumpbackWhales,
+                              MarineMammals,
+                              Magnets,
+                              LargeEnsembles };
+struct TransferTimbre {
+    graph::Timbre Timbre{};
+    float Mix{1.f};
+    float Variation{1.f};
 };
 struct AudioOutput {
     float Level{1.f};
@@ -511,7 +548,7 @@ struct Op {
 // A node's kind is its parameter component's index in this list.
 using NodeKinds = TypeList<
     Source, GeometryCache, Join, Boolean, Minkowski,
-    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet, MeshFromImage, SceneFromImages, QuadLayout,
+    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet, ImageToMesh, ImagesToScene, MeshToQuads,
     VolumeBox, MeshToVolume, PointsToVolume, VolumeToMesh, VolumeToPoints,
     ResampleVolume, SmoothVolume, ClipVolume, ActivateVoxels, DeactivateVoxels, AdvectVolume, OffsetLevelSet, CombineVolumes, DifferentiateVolume, SampleVolume,
     action::mesh::Delete, action::mesh::Merge, Extrude, action::mesh::Duplicate, action::mesh::Split, action::mesh::Dissolve,
@@ -521,10 +558,10 @@ using NodeKinds = TypeList<
     action::mesh::MakePlanarFaces, Flatten, ToSphere, PushPull, Shear, Warp, Bend, VertexSlide, EdgeSlide, action::mesh::SnapSymmetry,
     Bisect, Project,
     action::mesh::ConvexHull, action::mesh::Simplify, action::mesh::RecalculateNormals, action::mesh::ConnectVertices, action::mesh::Fill, action::mesh::BridgeEdgeLoops, action::mesh::GridFill,
-    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Skin, Unwrap, Paint, Parts,
+    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Skin, Unwrap, MeshToTexture, MeshToParts,
     StoreNamedAttribute, Capture, StoreSelection, Bake, SetPosition,
     SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface, DefineShape,
-    Tone, Noise, Clip, Distort, AudioOutput, Speech, Answer, Music, Transcript, Sound, SeparateStems, IsolateVoice>;
+    Tone, Noise, Clip, Distort, AudioOutput, TextToSpeech, TextToText, TextToMusic, SpeechToText, TextToSoundEffect, SeparateStems, IsolateVoice, TextToMusicStream, TransferTimbre>;
 // Kinds whose fields are parameters
 template<typename K>
 concept Parameterized = field::Walkable<K> && !InTypeList<K, TypeList<GeometryCache, Op, SubgraphNode>>;
@@ -589,8 +626,8 @@ inline constexpr Socket HullSockets[]{{Geometry, In}, SelectionSocket, {Geometry
 inline constexpr Socket DuplicateSockets[]{{Geometry, In}, SelectionSocket, {Geometry, Out}, Created("Copies")};
 inline constexpr Socket SolidifySockets[]{{Geometry, In}, SelectionSocket, {Geometry, Out}, Created("Shell"), Created("Rim")};
 inline constexpr Socket LevelSetSockets[]{{Float, In, Varying, false, "Value"}, {Geometry, Out}};
-inline constexpr Socket MeshFromImageSockets[]{{Image, In}, {Geometry, Out}};
-inline constexpr Socket SceneFromImagesSockets[]{Many({Image, In, Single, false, "Images"}), {Geometry, In, Single, true, "Cameras"}, {Geometry, Out}, {Geometry, Out, Single, false, "Cameras"}};
+inline constexpr Socket ImageToMeshSockets[]{{Image, In}, {Geometry, Out}};
+inline constexpr Socket ImagesToSceneSockets[]{Many({Image, In, Single, false, "Images"}), {Geometry, In, Single, true, "Cameras"}, {Geometry, Out}, {Geometry, Out, Single, false, "Cameras"}};
 inline constexpr Socket StoreSockets[]{{Geometry, In}, {NumericTypes, In, Varying, false, "Value"}, {Geometry, Out}};
 inline constexpr Socket CaptureSockets[]{{Geometry, In}, {NumericTypes, In, Varying, false, "Value"}, {Geometry, Out}, {NumericTypes, Out, Varying, false, "Value"}};
 inline constexpr Socket BakeSockets[]{{Geometry, In, Single, true}, {ImageValues, In, Varying, false, "Value"}, {Image, Out}};
@@ -606,7 +643,7 @@ inline constexpr Socket VolumeToPointsSockets[]{{Geometry, In, Single, false, "V
 inline constexpr Socket EditVolumeSockets[]{{Geometry, In, Single, false, "Volume"}, {Geometry, Out, Single, false, "Volume"}};
 inline constexpr Socket CombineVolumesSockets[]{{Geometry, In, Single, false, "Volume 1"}, {Geometry, In, Single, true, "Volume 2"}, {Geometry, Out, Single, false, "Volume"}};
 inline constexpr Socket SampleVolumeSockets[]{{Geometry, In}, {Geometry, In, Single, true, "Volume"}, {Vec3, In, Varying, false, "Position"}, {Geometry, Out}};
-inline constexpr Socket PaintSockets[]{{Geometry, In}, {Image, In}, {Geometry, Out}};
+inline constexpr Socket MeshToTextureSockets[]{{Geometry, In}, {Image, In}, {Geometry, Out}};
 inline constexpr Socket InstanceSockets[]{{Geometry, In, Single, false, "Points"}, {Geometry, In, Single, true, "Instance"}, {Instances, Out}};
 inline constexpr Socket RealizeSockets[]{{Instances, In, Single, true}, {Geometry, Out}};
 // Broadcast a scalar to all color components and copy color components to normals.
@@ -640,7 +677,8 @@ enum class KindGroup : uint8_t { Sources,
                                  Generators,
                                  Instances,
                                  Volumes,
-                                 Audio };
+                                 Audio,
+                                 Materials };
 // Evaluate linked selections on the operator's domain.
 struct KindSpec {
     std::span<const Socket> Sockets{detail::OperatorSockets};
@@ -668,9 +706,9 @@ template<> inline constexpr KindSpec Kind<primitive::Torus>{.Sockets = detail::S
 template<> inline constexpr KindSpec Kind<primitive::Cylinder>{.Sockets = detail::CylinderSockets, .Group = KindGroup::Generators, .Help = "Generates a cylinder, frustum or cone along the Y axis, centered on the origin"};
 template<> inline constexpr KindSpec Kind<primitive::Capsule>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a cylinder capped by hemispheres along the Y axis, centered on the origin"};
 template<> inline constexpr KindSpec Kind<LevelSet>{.Sockets = detail::LevelSetSockets, .Group = KindGroup::Generators, .Help = "Extracts the surface where a field crosses a level inside a box"};
-template<> inline constexpr KindSpec Kind<MeshFromImage>{.Sockets = detail::MeshFromImageSockets, .Group = KindGroup::Generators, .Model = true, .Help = "Makes a mesh of the object an image shows, with a model"};
-template<> inline constexpr KindSpec Kind<SceneFromImages>{.Sockets = detail::SceneFromImagesSockets, .Group = KindGroup::Generators, .Model = true, .Help = "Makes a mesh of the scene in one to eight images, or in one image in metres, and a point at each camera, with a model"};
-template<> inline constexpr KindSpec Kind<QuadLayout>{.Sockets = detail::WholeSockets, .Model = true, .Help = "Lays quads out over the surface, with a model"};
+template<> inline constexpr KindSpec Kind<ImageToMesh>{.Sockets = detail::ImageToMeshSockets, .Group = KindGroup::Generators, .Model = true, .Help = "Makes a mesh of the object an image shows, with a model"};
+template<> inline constexpr KindSpec Kind<ImagesToScene>{.Sockets = detail::ImagesToSceneSockets, .Group = KindGroup::Generators, .Model = true, .Help = "Makes a mesh of the scene in one to eight images, or in one image in metres, and a point at each camera, with a model"};
+template<> inline constexpr KindSpec Kind<MeshToQuads>{.Sockets = detail::WholeSockets, .Model = true, .Help = "Lays quads out over the surface, with a model"};
 template<> inline constexpr KindSpec Kind<VolumeBox>{.Sockets = detail::VolumeSockets, .Group = KindGroup::Volumes, .Help = "Fills a box with fog. A linked field gives each voxel its density."};
 template<> inline constexpr KindSpec Kind<MeshToVolume>{.Sockets = detail::MeshToVolumeSockets, .Group = KindGroup::Volumes, .Help = "Fills a closed mesh with fog, or stores the distance to its surface as a level set"};
 template<> inline constexpr KindSpec Kind<PointsToVolume>{.Sockets = detail::PointsToVolumeSockets, .Group = KindGroup::Volumes, .Help = "Fills the spheres of points with fog, or stores the distance to their surface as a level set"};
@@ -739,8 +777,8 @@ template<> inline constexpr KindSpec Kind<MarkSharp>{.Natural = Element::Edge, .
 template<> inline constexpr KindSpec Kind<DefineShape>{.Sockets = detail::WholeSockets, .Added = false, .Help = "Adds, changes or removes a blend shape or inbetween on the control mesh"};
 template<> inline constexpr KindSpec Kind<Shade>{.Sockets = detail::WholeSockets, .Help = "Shades every face flat, smooth, or smooth with sharp edges where adjacent faces meet at more than Angle"};
 template<> inline constexpr KindSpec Kind<Unwrap>{.Sockets = detail::WholeSockets, .Group = KindGroup::Attributes, .Help = "Lays the faces out flat in a unit square, as texture coordinate set 0"};
-template<> inline constexpr KindSpec Kind<Paint>{.Sockets = detail::PaintSockets, .Group = KindGroup::Attributes, .Model = true, .Help = "Paints the geometry's base color, metallic and roughness as textures from an image of the object, with a model"};
-template<> inline constexpr KindSpec Kind<Parts>{.Sockets = detail::WholeSockets, .Group = KindGroup::Attributes, .Model = true, .Help = "Stores each face's part of the object among Count as the Int attribute `part`, with a model"};
+template<> inline constexpr KindSpec Kind<MeshToTexture>{.Sockets = detail::MeshToTextureSockets, .Group = KindGroup::Attributes, .Model = true, .Help = "Paints the geometry's base color, metallic and roughness as textures from an image of the object, with a model"};
+template<> inline constexpr KindSpec Kind<MeshToParts>{.Sockets = detail::WholeSockets, .Group = KindGroup::Attributes, .Model = true, .Help = "Stores each face's part of the object among Count as the Int attribute `part`, with a model"};
 template<> inline constexpr KindSpec Kind<Skin>{.Sockets = detail::WholeSockets, .Added = false, .Help = "Copies the joints and weights of a rig's nearest vertex to each vertex"};
 template<> inline constexpr KindSpec Kind<TransformElements>{.Help = "Moves, rotates, and scales the selected vertices, all by default, around a pivot, after reflecting them across a mirror plane through it"};
 template<> inline constexpr KindSpec Kind<StoreNamedAttribute>{.Sockets = detail::StoreSockets, .Group = KindGroup::Attributes, .Help = "Writes the Value input to the named attribute of the geometry"};
@@ -767,13 +805,15 @@ template<> inline constexpr KindSpec Kind<Tone>{.Sockets = detail::AudioSourceSo
 template<> inline constexpr KindSpec Kind<Noise>{.Sockets = detail::AudioSourceSockets, .Group = KindGroup::Audio, .Help = "Generates white noise"};
 template<> inline constexpr KindSpec Kind<Clip>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Help = "Trims, loops and scales an audio file or a linked clip"};
 template<> inline constexpr KindSpec Kind<SeparateStems>{.Sockets = detail::SeparateSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Separates a clip into drums, bass, other and vocals, with a model"};
-template<> inline constexpr KindSpec Kind<Speech>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Speaks a text, with a model"};
-template<> inline constexpr KindSpec Kind<Music>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Makes music for a description, with a model"};
-template<> inline constexpr KindSpec Kind<Sound>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Makes a sound effect for a description, with a model"};
-template<> inline constexpr KindSpec Kind<Answer>{.Sockets = detail::StringSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Answers a prompt, followed by a context, with a language model"};
-template<> inline constexpr KindSpec Kind<Transcript>{.Sockets = detail::StringSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Transcribes the words spoken in a clip, with a model"};
+template<> inline constexpr KindSpec Kind<TextToSpeech>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Speaks a text, with a model"};
+template<> inline constexpr KindSpec Kind<TextToMusic>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Makes music for a description, with a model"};
+template<> inline constexpr KindSpec Kind<TextToSoundEffect>{.Sockets = detail::ClipSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Makes a sound effect for a description, with a model"};
+template<> inline constexpr KindSpec Kind<TextToMusicStream>{.Sockets = detail::AudioSourceSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Plays endless music that follows its prompt as it changes, with a model"};
+template<> inline constexpr KindSpec Kind<TextToText>{.Sockets = detail::StringSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Answers a prompt, followed by a context, with a language model"};
+template<> inline constexpr KindSpec Kind<SpeechToText>{.Sockets = detail::StringSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Transcribes the words spoken in a clip, with a model"};
 template<> inline constexpr KindSpec Kind<Distort>{.Sockets = detail::AudioEffectSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Runs its input through a model of an overdrive pedal"};
 template<> inline constexpr KindSpec Kind<IsolateVoice>{.Sockets = detail::AudioEffectSockets, .Group = KindGroup::Audio, .Help = "Isolates the voice in its input, with the system's sound isolation"};
+template<> inline constexpr KindSpec Kind<TransferTimbre>{.Sockets = detail::AudioEffectSockets, .Group = KindGroup::Audio, .Model = true, .Help = "Plays its input in the timbre of an instrument, a voice or a place, with a model"};
 template<> inline constexpr KindSpec Kind<AudioOutput>{.Sockets = detail::AudioOutputSockets, .Group = KindGroup::Audio, .Added = false, .Help = "Plays the sum of its inputs through the output device"};
 inline constexpr auto KindSpecs = []<typename... Ks>(TypeList<Ks...>) { return std::array{Kind<Ks>...}; }(NodeKinds{});
 
@@ -1055,12 +1095,11 @@ struct Subgraph {};
 // A material graph requires exactly one Surface node.
 struct MaterialGraph {};
 struct AudioGraph {};
-// A model node's results: project assets, and the names of failed ones. A name holds the hash of the inputs.
-// Key zero is the node's own result. A subgraph node keys those of a built-in subgraph's nodes by their entities.
-struct HeldResults {
-    std::map<uint32_t, std::filesystem::path> Paths;
-    std::map<uint32_t, std::string> Failed;
-    bool operator==(const HeldResults &) const = default;
+// A project asset, or the name of the last result if it failed. A name holds the hash of the inputs.
+struct HeldResult {
+    std::filesystem::path Path;
+    std::string Failed;
+    bool operator==(const HeldResult &) const = default;
 };
 struct SubgraphRef {
     const state::Registry *Registry{};
@@ -1072,10 +1111,14 @@ SubgraphRef BuiltinSubgraph(BuiltinSubgraphId);
 SubgraphRef SubgraphOf(const state::Registry &, state::Entity node);
 // Use the built-in registry for the remainder of a path after entering a built-in subgraph.
 const state::Registry &RegistryAt(const state::Registry &, std::span<const state::Entity> path);
+// The path before its first built-in subgraph, whose nodes are entities of another registry
+std::span<const state::Entity> DocumentPath(const state::Registry &, std::span<const state::Entity> path);
 state::Entity FirstNode(const state::Registry &, state::Entity graph);
 std::vector<state::Entity> NodesOf(const state::Registry &, state::Entity graph);
 // Include direct matches and nested uses.
 bool Uses(const state::Registry &, state::Entity graph, state::Entity subgraph);
+bool TakesOnlyOps(const state::Registry &, state::Entity graph);
+bool HoldsOnlyOps(SubgraphRef);
 // Return transitive (subgraph, mesh) pairs in subgraph order.
 std::vector<std::pair<state::Entity, state::Entity>> SubgraphUses(const state::Registry &);
 // Return the mesh itself or all meshes that use the subgraph.
@@ -1102,7 +1145,10 @@ NodeCopies CopyNodes(state::Registry &, const state::Registry &from, std::span<c
 std::vector<SocketLink> CopiedInputs(const state::Registry &from, state::Entity node, const NodeCopies &, const LinkMap &link);
 // Append copies in authoring order and include their op literals in the value layout.
 NodeCopies CopyInto(state::Registry &, state::Entity graph, const state::Registry &from, std::span<const state::Entity> originals, const LinkMap &link);
-// Rewrite cached occurrences, record tips and display paths across all meshes from the first document node that matches.
+// In every use of the copies' graph
+void CopyHeldResults(state::Registry &, const NodeCopies &);
+void DropHeldResults(state::Registry &, const std::function<bool(state::Entity)> &matches);
+// Rewrite cached occurrences, model results and their requests, record tips and display paths across all meshes from the first document node that matches.
 void RewritePaths(state::Registry &, const std::function<bool(state::Entity)> &matches, const std::function<void(NodePath &, NodePath::iterator)> &rewrite_at);
 
 struct SocketEdit {
@@ -1447,38 +1493,9 @@ struct PathOrder {
     bool operator()(std::span<const state::Entity> a, std::span<const state::Entity> b) const { return std::ranges::lexicographical_compare(a, b); }
 };
 // Index nested occurrences by the path relative to this subgraph node.
-struct NodeErrors {
-    std::map<NodePath, NodeError, PathOrder> Values;
+template<typename T> struct Inner {
+    std::map<NodePath, T, PathOrder> Values;
 };
-struct NodeResults {
-    std::map<NodePath, NodeResult, PathOrder> Values;
-};
-struct NodeTopologies {
-    std::map<NodePath, NodeTopology, PathOrder> Values;
-};
-struct NodeHandles {
-    std::map<NodePath, NodeHandle, PathOrder> Values;
-};
-struct BooleanPlacements {
-    std::map<NodePath, BooleanPlacement, PathOrder> Values;
-};
-template<typename T> struct InnerOf;
-template<> struct InnerOf<NodeError> {
-    using Type = NodeErrors;
-};
-template<> struct InnerOf<NodeResult> {
-    using Type = NodeResults;
-};
-template<> struct InnerOf<NodeTopology> {
-    using Type = NodeTopologies;
-};
-template<> struct InnerOf<NodeHandle> {
-    using Type = NodeHandles;
-};
-template<> struct InnerOf<BooleanPlacement> {
-    using Type = BooleanPlacements;
-};
-template<typename T> using Inner = typename InnerOf<T>::Type;
 using OccurrenceStates = TypeList<NodeError, NodeResult, NodeTopology, NodeHandle, BooleanPlacement>;
 template<typename T> const T *CookedOf(const auto &r, std::span<const state::Entity> path) {
     if (path.size() == 1u) return r.template try_get<const T>(path.front());
@@ -1504,6 +1521,19 @@ template<typename... T> void Drop(auto &r, std::span<const state::Entity> path) 
         else r.template patch<Inner<D>>(path.front(), [&](auto &kept) { kept.Values.erase(kept.Values.find(path.subspan(1u))); });
     };
     (drop.template operator()<T>(), ...);
+}
+// Copies, so an edit of each may follow.
+template<typename T> std::vector<std::pair<NodePath, T>> OccurrencesOf(const auto &r) {
+    std::vector<std::pair<NodePath, T>> held;
+    for (const auto node : SortedEntities(r.template view<const T>())) held.emplace_back(NodePath{node}, r.template get<const T>(node));
+    for (const auto use : SortedEntities(r.template view<const Inner<T>>())) {
+        for (const auto &[key, value] : r.template get<const Inner<T>>(use).Values) {
+            NodePath path{use};
+            path.append_range(key);
+            held.emplace_back(std::move(path), value);
+        }
+    }
+    return held;
 }
 struct StagedNode {}; // Preview node editable by subsequent steps
 
@@ -1537,15 +1567,15 @@ template<> inline constexpr field::SpecTable<graph::Boolean> Specs<graph::Boolea
 };
 template<> inline constexpr field::SpecTable<graph::Minkowski> Specs<graph::Minkowski>{{&graph::Minkowski::Operation, {.Help = "Sum sweeps Mesh 1 by Mesh 2, and Difference erodes Mesh 1 by it. Two regions sweep in Mesh 1's plane, with Mesh 2's plane through the origin."}}};
 template<> inline constexpr field::SpecTable<graph::Unwrap> Specs<graph::Unwrap>{
-    {&graph::Unwrap::Padding, {.Max = 64, .Help = "Texels between charts in an atlas of 1024 a side, so a filtered texture reads no other chart at a chart's edge"}},
+    {&graph::Unwrap::Padding, {.Max = 64, .Help = "Texels between charts in an atlas of 1024 a side, so a filtered texture does not read another chart at a chart's edge"}},
     {&graph::Unwrap::Angle, {.Min = 0, .Max = 1.5, .Unit = FieldUnit::Radians, .Help = "Widest angle between a face's normal and its chart's. A wider angle makes fewer, more stretched charts."}},
 };
-template<> inline constexpr field::SpecTable<graph::Paint> Specs<graph::Paint>{{&graph::Paint::Seed, {.Help = "Each seed makes other textures"}}};
+template<> inline constexpr field::SpecTable<graph::MeshToTexture> Specs<graph::MeshToTexture>{{&graph::MeshToTexture::Seed, {.Help = "Each seed makes other textures"}}};
 template<> inline constexpr field::SpecTable<graph::Skin> Specs<graph::Skin>{{&graph::Skin::Frame, {.Help = "Transform from mesh-local positions into the space of the rig's vertices"}}};
-template<> inline constexpr field::SpecTable<graph::SceneFromImages> Specs<graph::SceneFromImages>{{&graph::SceneFromImages::Metres, {.Help = "Make the scene in metres from one image. Otherwise its scale is the depth model's own, or the known cameras'."}}};
-template<> inline constexpr field::SpecTable<graph::Parts> Specs<graph::Parts>{{&graph::Parts::Count, {.Min = 1, .SoftMax = 32, .Help = "Number of parts, at most one per face"}}};
-template<> inline constexpr field::SpecTable<graph::QuadLayout> Specs<graph::QuadLayout>{{&graph::QuadLayout::Seed, {.Help = "Each seed makes another layout"}}};
-template<> inline constexpr field::SpecTable<graph::MeshFromImage> Specs<graph::MeshFromImage>{{&graph::MeshFromImage::Seed, {.Help = "Each seed makes another mesh"}}};
+template<> inline constexpr field::SpecTable<graph::ImagesToScene> Specs<graph::ImagesToScene>{{&graph::ImagesToScene::Metres, {.Help = "Make the scene in metres from one image. Otherwise its scale is the depth model's own, or the known cameras'."}}};
+template<> inline constexpr field::SpecTable<graph::MeshToParts> Specs<graph::MeshToParts>{{&graph::MeshToParts::Count, {.Min = 1, .SoftMax = 32, .Help = "Number of parts, at most one per face"}}};
+template<> inline constexpr field::SpecTable<graph::MeshToQuads> Specs<graph::MeshToQuads>{{&graph::MeshToQuads::Seed, {.Help = "Each seed makes another layout"}}};
+template<> inline constexpr field::SpecTable<graph::ImageToMesh> Specs<graph::ImageToMesh>{{&graph::ImageToMesh::Seed, {.Help = "Each seed makes another mesh"}}};
 inline constexpr FieldSpec VoxelSizeSpec{.Min = 0, .Speed = .001f, .Unit = FieldUnit::Meters, .Help = "Width of a voxel in local space. Zero puts 64 voxels along the longest side."};
 template<> inline constexpr field::SpecTable<graph::LevelSet> Specs<graph::LevelSet>{
     {&graph::LevelSet::Min, {.Speed = 0.01f, .Help = "Lower corner of the box, in local space. The surface closes at its sides."}},
@@ -1651,8 +1681,8 @@ template<> inline constexpr field::SpecTable<graph::CurveToMesh> Specs<graph::Cu
     {&graph::CurveToMesh::Sides, {.Min = 3, .Max = 128, .Help = "Sides of the circular profile"}},
 };
 template<> inline constexpr field::SpecTable<graph::PointsToCurves> Specs<graph::PointsToCurves>{{&graph::PointsToCurves::Cyclic, {.Help = "Close the strand by connecting its last point to its first"}}};
-template<> inline constexpr field::SpecTable<graph::SeparateStems> Specs<graph::SeparateStems>{{&graph::SeparateStems::File, {.Help = "Audio file to separate while no clip is linked. The outputs hold nothing until the model ends.", .Files = AudioFileExtensions}}};
-template<> inline constexpr field::SpecTable<graph::Transcript> Specs<graph::Transcript>{{&graph::Transcript::File, {.Help = "Audio file to transcribe while no clip is linked. The node holds no text until the model ends.", .Files = AudioFileExtensions}}};
+template<> inline constexpr field::SpecTable<graph::SeparateStems> Specs<graph::SeparateStems>{{&graph::SeparateStems::File, {.Help = "Audio file to separate while no clip is linked. The outputs are empty until the model ends.", .Files = AudioFileExtensions}}};
+template<> inline constexpr field::SpecTable<graph::SpeechToText> Specs<graph::SpeechToText>{{&graph::SpeechToText::File, {.Help = "Audio file to transcribe while no clip is linked. The node's text is empty until the model ends.", .Files = AudioFileExtensions}}};
 template<> inline constexpr field::SpecTable<graph::Tone> Specs<graph::Tone>{
     {&graph::Tone::Frequency, {.Min = 20, .Max = 20000, .Unit = FieldUnit::Hertz, .Scale = FieldScale::Logarithmic}},
     {&graph::Tone::Level, {.Min = 0, .Max = 1, .Help = "Peak of the tone, where one is the device's full scale"}},
@@ -1665,24 +1695,36 @@ template<> inline constexpr field::SpecTable<graph::Clip> Specs<graph::Clip>{
     {&graph::Clip::Level, {.Min = 0, .Max = 4, .Help = "Gain on the clip's samples"}},
 };
 
-template<> inline constexpr field::SpecTable<graph::Speech> Specs<graph::Speech>{
-    {&graph::Speech::Text, {.Help = "Words to speak. A linked audio input plays each sentence as the model finishes it."}},
-    {&graph::Speech::Voice, {.Help = "Heart and Michael are American, and Emma and George British"}},
+template<> inline constexpr field::SpecTable<graph::TextToSpeech> Specs<graph::TextToSpeech>{
+    {&graph::TextToSpeech::Text, {.Help = "Words to speak. A linked audio input plays each sentence as the model finishes it."}},
+    {&graph::TextToSpeech::Voice, {.Help = "Heart and Michael are American, and Emma and George British"}},
 };
-template<> inline constexpr field::SpecTable<graph::Sound> Specs<graph::Sound>{
-    {&graph::Sound::Description, {.Help = "What makes the sound, and where. The node holds no clip until the model ends."}},
-    {&graph::Sound::Seconds, {.Min = 1, .Max = 20, .Help = "Rounds to 1, 2, 5, 10 or 20 seconds"}},
-    {&graph::Sound::Seed, {.Help = "Each seed makes another sound"}},
+template<> inline constexpr field::SpecTable<graph::TextToSoundEffect> Specs<graph::TextToSoundEffect>{
+    {&graph::TextToSoundEffect::Description, {.Help = "What makes the sound, and where. The node's clip is empty until the model ends."}},
+    {&graph::TextToSoundEffect::Seconds, {.Min = 1, .Max = 20, .Help = "Rounds to 1, 2, 5, 10 or 20 seconds"}},
+    {&graph::TextToSoundEffect::Seed, {.Help = "Each seed makes another sound"}},
 };
-template<> inline constexpr field::SpecTable<graph::Music> Specs<graph::Music>{
-    {&graph::Music::Description, {.Help = "Style, instruments and mood of the music. The node holds no clip until the model ends."}},
-    {&graph::Music::Seconds, {.Min = 10, .Max = 60, .Help = "Rounds to 10, 20, 30 or 60 seconds"}},
-    {&graph::Music::Seed, {.Help = "Each seed makes another piece"}},
+template<> inline constexpr field::SpecTable<graph::TextToMusic> Specs<graph::TextToMusic>{
+    {&graph::TextToMusic::Description, {.Help = "Style, instruments and mood of the music. The node's clip is empty until the model ends."}},
+    {&graph::TextToMusic::Seconds, {.Min = 10, .Max = 60, .Help = "Rounds to 10, 20, 30 or 60 seconds"}},
+    {&graph::TextToMusic::Seed, {.Help = "Each seed makes another piece"}},
 };
-template<> inline constexpr field::SpecTable<graph::Answer> Specs<graph::Answer>{
-    {&graph::Answer::Prompt, {.Help = "Question or instruction for the model. The node holds no text until the model ends."}},
-    {&graph::Answer::Context, {.Help = "Text appended to the prompt"}},
-    {&graph::Answer::Seed, {.Help = "Zero for the most likely answer, and any other seed for a sampled one"}},
+template<> inline constexpr field::SpecTable<graph::TextToMusicStream> Specs<graph::TextToMusicStream>{
+    {&graph::TextToMusicStream::Prompt, {.Help = "Style, instruments and mood of the music, which follows a change within about a quarter of a second. The model chooses while it is empty and there is no file or clip."}},
+    {&graph::TextToMusicStream::File, {.Help = "Audio file whose style the music takes, while no clip is linked", .Files = AudioFileExtensions}},
+    {&graph::TextToMusicStream::FileShare, {.Min = 0, .Max = 1, .Help = "Share of the file's or clip's style when there is also a prompt"}},
+    {&graph::TextToMusicStream::Drums, {.Help = "Whether the music may have drums"}},
+    {&graph::TextToMusicStream::PromptGuidance, {.Min = -1, .Max = 7, .Help = "How closely the music follows the prompt and the clip's style"}},
+    {&graph::TextToMusicStream::DrumGuidance, {.Min = -1, .Max = 7, .Help = "How closely the music follows Drums when it is off"}},
+    {&graph::TextToMusicStream::Temperature, {.Min = 0, .Max = 3, .Help = "Higher values make the music less predictable"}},
+    {&graph::TextToMusicStream::TopK, {.Min = 1, .Max = 1024, .Help = "Number of the most likely sounds the model picks each next one from"}},
+    {&graph::TextToMusicStream::Seed, {.Help = "Each seed makes another performance. A change starts the music again."}},
+    {&graph::TextToMusicStream::Level, {.Min = 0, .Max = 4, .Help = "Gain on the music"}},
+};
+template<> inline constexpr field::SpecTable<graph::TextToText> Specs<graph::TextToText>{
+    {&graph::TextToText::Prompt, {.Help = "Question or instruction for the model. The node's text is empty until the model ends."}},
+    {&graph::TextToText::Context, {.Help = "Text appended to the prompt"}},
+    {&graph::TextToText::Seed, {.Help = "Zero for the most likely answer, and any other seed for a sampled one"}},
 };
 template<> inline constexpr field::SpecTable<graph::IsolateVoice> Specs<graph::IsolateVoice>{
     {&graph::IsolateVoice::HighQuality, {.Help = "Use the larger of the system's two networks, which delays the output by 93 ms rather than 56"}},
@@ -1691,6 +1733,11 @@ template<> inline constexpr field::SpecTable<graph::IsolateVoice> Specs<graph::I
 template<> inline constexpr field::SpecTable<graph::Distort> Specs<graph::Distort>{
     {&graph::Distort::Pedal, {.Help = "Pedal to emulate, each at one fixed setting"}},
     {&graph::Distort::Level, {.Min = 0, .Max = 4, .Help = "Gain on the pedal's output"}},
+};
+template<> inline constexpr field::SpecTable<graph::TransferTimbre> Specs<graph::TransferTimbre>{
+    {&graph::TransferTimbre::Timbre, {.Help = "Timbre to play the input in, each a network trained on recordings of it. Organ Short Delay and Dawn Chorus delay the output less than the others."}},
+    {&graph::TransferTimbre::Mix, {.Min = 0, .Max = 1, .Help = "Share of the timbre in the output. The input's share has the same delay."}},
+    {&graph::TransferTimbre::Variation, {.Min = 0, .Max = 2, .Help = "How much of the sound is left to chance. At 0 the timbre follows the input only."}},
 };
 template<> inline constexpr field::SpecTable<graph::AudioOutput> Specs<graph::AudioOutput>{{&graph::AudioOutput::Level, {.Min = 0, .Max = 1, .Help = "Gain on the sum of the inputs"}}};
 template<> inline constexpr field::SpecTable<graph::SetPosition> Specs<graph::SetPosition>{{&graph::SetPosition::Offset, {.Help = "Offset each selected vertex by the Position input instead of replacing its position"}}};

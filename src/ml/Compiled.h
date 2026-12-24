@@ -17,13 +17,31 @@ using Function = std::function<std::vector<mx::array>(const std::vector<mx::arra
 // Models whose steps free and reallocate gigabytes use more: with 1 GB the image model takes 2.0 s instead of 2.2 s.
 constexpr size_t CacheBytes{256ull << 20u}, MediumCacheBytes{1ull << 30u}, LargeCacheBytes{2ull << 30u};
 
-// Run `task` on the thread that runs every model. The functions below are for that thread only.
+// The Live thread computes streams while the Jobs thread computes a result.
+enum class ModelThread : uint8_t { Jobs,
+                                   Live };
+// The Jobs thread stops at its next operation while any exists. A stream has one until enough of its frames wait to play, and none once it falls behind.
+struct JobPause {
+    JobPause();
+    ~JobPause();
+    JobPause(const JobPause &) = delete;
+};
+// The thread's float32 matrix products are exact while one exists.
+// MLX otherwise rounds them to about three digits on the neural accelerator, which takes as long for products of few rows.
+struct ExactProducts {
+    ExactProducts();
+    ~ExactProducts();
+    ExactProducts(const ExactProducts &) = delete;
+};
+// A task runs on the Jobs thread, or ended within the last second. MLX stops the Live thread while a job's operation builds a GPU kernel.
+bool JobRuns();
+// One task at a time per model thread. The functions below are for the model threads only, and an array for the thread that made it.
 // `often` ends a GPU batch at 1 MB of arrays, which frees step inputs sooner: 0.5 to 2.7 GB less peak memory for up to 5% more time.
-void OnModelThread(const std::function<void()> &task, size_t cache, bool often);
+void OnModelThread(const std::function<void()> &task, size_t cache, bool often, ModelThread thread);
 // Return the task's result, or an empty one if it throws.
-auto Run(auto &&task, size_t cache = CacheBytes, bool often = true) {
+auto Run(auto &&task, size_t cache = CacheBytes, bool often = true, ModelThread thread = ModelThread::Jobs) {
     decltype(task()) result{};
-    OnModelThread([&] { result = task(); }, cache, often);
+    OnModelThread([&] { result = task(); }, cache, often, thread);
     return result;
 }
 

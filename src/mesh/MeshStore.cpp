@@ -2129,8 +2129,10 @@ void MeshStore::CreateDeformSource(uint32_t id, const std::optional<ArmatureDefo
         record.Shapes = morph->Shapes;
         record.NextShape = record.MorphTargetCount + 1;
         if (record.Shapes.empty())
-            for (uint32_t l = 0; l < record.MorphTargetCount; ++l)
-                record.Shapes.push_back({{l + 1, l, std::format("Shape{}", l), 1, has_normal_deltas}, {}});
+            for (uint32_t l = 0; l < record.MorphTargetCount; ++l) {
+                const bool named = l < morph->Names.size() && !morph->Names[l].empty();
+                record.Shapes.push_back({{l + 1, l, named ? morph->Names[l] : DefaultTargetName(l), 1, has_normal_deltas}, {}});
+            }
         record.DefaultMorphWeights = morph->DefaultWeights;
         record.DefaultMorphWeights.resize(record.Shapes.size(), 0.f);
     }

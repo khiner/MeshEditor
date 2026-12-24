@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/Extent2D.h"
+#include "numeric/mat4.h"
 
 #include <dlfcn.h>
 
@@ -81,7 +82,7 @@ struct FacedMesh {
     std::vector<uint32_t> Sizes, Corners; // Corner count per face, and the faces' vertex indices, concatenated
     std::vector<float> Uvs; // Two per corner, read only by WritePaintedMesh
 };
-// Write a binary PLY, which also has a color per face. A face that repeats a directed edge of an earlier face is omitted.
+// Write a binary PLY, which also has a color per face. Fails where the extraction program finds its quads off the mesh. A face that repeats a directed edge of an earlier face is omitted.
 MODEL_FUNCTION(bool WriteMeshQuads(const FacedMesh &mesh, uint32_t seed, const std::filesystem::path &file));
 
 inline constexpr uint32_t MaskImageSide{1008}, MaskSide{288};
@@ -106,15 +107,17 @@ struct Rig {
     std::vector<float> Weights;
     std::optional<uint32_t> ParentOf(uint32_t joint) const { return Parents[joint] >= 0 ? std::optional{uint32_t(Parents[joint])} : std::nullopt; }
 };
+// Keys of bone deltas from rest, MotionRate a second from zero
 struct Motion {
-    std::vector<float> Times; // In seconds
-    std::vector<float> Rotations; // Per joint in the rig's order, then per time: x, y, z, w relative to the parent, identity at rest
-    std::vector<float> Root; // Per time: three floats, or empty if the root stays at rest
-    uint32_t RootJoint{};
+    std::vector<uint32_t> Bones; // Of the armature. The first also moves.
+    std::vector<float> Rotations; // Per bone of Bones, then per key: x, y, z, w
+    std::vector<float> Positions; // Per key: three floats
 };
 inline constexpr float MinMotionSeconds{2.f}, MaxMotionSeconds{10.f}, MotionRate{30.f}; // Keys per second
-// `rig` is a file RigMesh wrote.
-MODEL_FUNCTION(bool WriteMotion(std::string_view prompt, float seconds, uint64_t seed, const std::filesystem::path &file, const std::filesystem::path &rig));
+// `parents` has -1 for a root and each bone after its parent. `rest` has each bone's rest matrix in the armature's space, without its own scale.
+// File layout: the counts of bones and keys, then a Motion's Bones, Rotations and Positions.
+MODEL_FUNCTION(bool WriteMotion(std::string_view prompt, float seconds, uint64_t seed, std::span<const int32_t> parents, std::span<const numeric::mat4> rest, const std::filesystem::path &file));
+std::optional<Motion> ReadMotion(const std::filesystem::path &file);
 
 // Encoded image files. MetallicRoughness has metallic in blue and roughness in green.
 struct MaterialImages {
@@ -133,10 +136,25 @@ MODEL_FUNCTION(std::optional<std::string> Answer(std::string_view node, std::str
 void ReleaseIdleModels();
 // The tokens of `NODE.prompt` with `key` replaced by `value`, then `{prompt}` by the prompt. With `special`, a special token named in the text becomes that token, and plain text otherwise.
 std::vector<int32_t> Tokens(std::string_view node, std::string_view prompt, std::string_view key = {}, std::string_view value = {}, bool special = true);
+// With the first and last tokens, at most `length` in all. The vocabulary is `NODE.vocab`.
+std::vector<int32_t> ClipTokens(std::string_view node, std::string_view prompt, size_t length);
 
 inline constexpr uint32_t TextImageSide{1024};
 // With a picture, edit it as the prompt describes. Both are TextImageSide texels a side, and the image is opaque.
 MODEL_FUNCTION(std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::byte> picture));
+
+// Linear floats, row by row from the top
+struct ModelImage {
+    Extent2D Extent;
+    uint32_t Components;
+    std::vector<float> Texels;
+};
+// File layout: per image, its width, height and components, then its texels as 16-bit floats.
+bool WriteImages(const std::filesystem::path &file, std::span<const ModelImage>);
+std::vector<ModelImage> ReadImages(const std::filesystem::path &file);
+// Base color, normal, height, roughness and metallic, 512 texels a side. The normal has y up, mapped from [-1, 1] to [0, 1].
+// The prompt is the text, or the center square of a picture where given.
+MODEL_FUNCTION(std::vector<ModelImage> MaterialMaps(std::string_view node, std::string_view prompt, std::span<const std::byte> picture, Extent2D extent, int32_t seed, bool tileable));
 
 // The system's mask of a photo's subject: a float per texel, all zero without a subject
 MODEL_FUNCTION(bool SubjectMask(std::span<const std::byte> rgba, Extent2D extent, std::span<float> mask));
@@ -144,6 +162,40 @@ MODEL_FUNCTION(bool SubjectMask(std::span<const std::byte> rgba, Extent2D extent
 inline constexpr uint32_t HearingRate{16000};
 // One channel at HearingRate
 MODEL_FUNCTION(std::optional<std::string> HeardText(std::span<const float> samples));
+
+enum class FaceIdentity : uint8_t { Claire,
+                                    James,
+                                    Mark };
+enum class FaceEmotion : uint8_t { Neutral,
+                                   Amazement,
+                                   Anger,
+                                   Cheekiness,
+                                   Disgust,
+                                   Fear,
+                                   Grief,
+                                   Joy,
+                                   OutOfBreath,
+                                   Pain,
+                                   Sadness };
+struct FaceStyle {
+    FaceIdentity Identity{};
+    FaceEmotion Emotion{};
+    float EmotionStrength{1.f};
+    float Strength{1.f};
+};
+// ARKit's names, then NVIDIA's tongue shapes. The model never moves the eyes' directions, jawLeft, jawRight, mouthLeft, mouthRight and tongueOut.
+inline constexpr std::array<std::string_view, 55> FaceShapes{
+    "eyeBlinkLeft", "eyeSquintLeft", "eyeWideLeft", "eyeBlinkRight", "eyeSquintRight", "eyeWideRight", "jawForward", "jawOpen", "mouthClose", "mouthFunnel",
+    "mouthPucker", "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "mouthFrownRight", "mouthDimpleLeft", "mouthDimpleRight", "mouthStretchLeft", "mouthStretchRight", "mouthRollLower",
+    "mouthRollUpper", "mouthShrugLower", "mouthShrugUpper", "mouthPressLeft", "mouthPressRight", "mouthLowerDownLeft", "mouthLowerDownRight", "mouthUpperUpLeft", "mouthUpperUpRight", "browDownLeft",
+    "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight", "cheekPuff", "cheekSquintLeft", "cheekSquintRight", "noseSneerLeft", "noseSneerRight",
+    "tongueTipUp", "tongueTipDown", "tongueTipLeft", "tongueTipRight", "tongueRollUp", "tongueRollDown", "tongueRollLeft", "tongueRollRight",
+    "tongueUp", "tongueDown", "tongueLeft", "tongueRight", "tongueIn", "tongueStretch", "tongueWide", "tongueNarrow",
+};
+inline constexpr float FaceRate{60.f}; // Keys per second
+// `samples` is one channel at HearingRate. File layout: the weights of FaceShapes for each key.
+MODEL_FUNCTION(bool WriteFace(std::span<const float> samples, const FaceStyle &style, const std::filesystem::path &file));
+std::vector<float> ReadFace(const std::filesystem::path &file);
 
 inline uint32_t NearestLength(std::span<const uint32_t> lengths, float seconds) {
     return *std::ranges::min_element(lengths, {}, [&](uint32_t length) { return std::abs(float(length) - seconds); });
@@ -212,4 +264,72 @@ struct EffectStream {
 MODEL_FUNCTION(std::shared_ptr<EffectStream> MakePedalStream());
 // The system's sound isolation unit, whose output is delayed by its latency
 std::shared_ptr<EffectStream> MakeVoiceStream(double rate);
+
+// A stream computed a hop at a time, off the audio thread (see audio/WorkerStream.h)
+struct HopStream {
+    struct Shape {
+        uint32_t Rate, Hop; // Frames per second and per Run
+        uint32_t Inputs, Outputs; // Channels, at most two. A source has no inputs.
+        uint32_t Ahead; // Frames that last as long as the slowest Run may take
+    };
+    explicit HopStream(Shape format) : Format{format} {}
+    virtual ~HopStream() = default;
+    // Interleaved frames. Return false to end the stream. Always called on the same thread.
+    virtual bool Run(std::span<const float> in, std::span<float> out) = 0;
+    // Whether a source runs again with this many frames waiting, at most a second. Called on Run's thread, before each Run and after each read.
+    virtual bool Continues(uint32_t waiting) { return waiting <= Format.Ahead; }
+
+    const Shape Format;
+};
+struct MusicSteering {
+    std::string Prompt;
+    std::string ClipName; // Identifies the clip's content, empty for none
+    std::function<std::vector<float>()> Clip; // One channel at HearingRate
+    float ClipShare{};
+    bool Drums{true};
+    float PromptGuidance{}, DrumGuidance{};
+    float Temperature{};
+    uint32_t TopK{};
+    uint32_t Seed{}; // A new seed starts the music again.
+};
+struct MusicStream : HopStream {
+    using HopStream::HopStream;
+    virtual void Set(MusicSteering) = 0;
+};
+MODEL_FUNCTION(std::shared_ptr<MusicStream> MakeMusicStream());
+// Indexed by graph::Timbre: the networks of MeshEditorML's models/rave
+struct Timbre {
+    std::string_view Name;
+    uint32_t Rate, Block;
+};
+inline constexpr Timbre Timbres[]{
+    {"guitar_iil", 48'000, 2048},
+    {"sax_soprano_franziskaschroeder", 48'000, 2048},
+    {"organ_archive", 48'000, 2048},
+    {"organ_archive_b512", 48'000, 512},
+    {"organ_bach", 48'000, 2048},
+    {"mrp_strengjavera", 44'100, 2048},
+    {"voice_vocalset", 48'000, 2048},
+    {"voice_hifitts", 48'000, 2048},
+    {"voice_jvs", 44'100, 2048},
+    {"voice_vctk", 44'100, 2048},
+    {"voice-multi", 48'000, 2048},
+    {"birds_motherbird", 48'000, 2048},
+    {"birds_pluma", 48'000, 2048},
+    {"birds_dawnchorus", 48'000, 512},
+    {"water_pondbrain", 48'000, 2048},
+    {"humpbacks_pondbrain", 48'000, 2048},
+    {"marinemammals_pondbrain", 48'000, 2048},
+    {"magnets", 48'000, 2048},
+    {"crozzoli_bigensemblesmusic", 48'000, 2048},
+};
+struct TimbreSettings {
+    float Mix{1.f};
+    float Variation{1.f}; // Scale of the random part of the network's latent values
+};
+struct TimbreStream : HopStream {
+    using HopStream::HopStream;
+    virtual void Set(TimbreSettings) = 0;
+};
+MODEL_FUNCTION(std::shared_ptr<TimbreStream> MakeTimbreStream(const Timbre &timbre));
 } // namespace ml

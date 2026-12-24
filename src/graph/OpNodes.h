@@ -153,6 +153,8 @@ struct ImageValue {
 };
 inline constexpr ImageValue NoImage{{}, 0u, 0u, 0u};
 OpImageTexture ImageTextureOf(MTL::Texture *);
+// A filter op that outputs images or text
+bool HoldsOutputs(const OpLayout &, uint32_t node);
 // Document images supply four components.
 ImageValue DocumentImage(const state::Registry &, const OpImage &);
 std::string_view ChoiceName(const Op &, uint16_t socket);

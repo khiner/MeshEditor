@@ -11,6 +11,7 @@ struct AudioOutputMix;
 
 struct AudioDeviceInfo {
     uint32_t SampleRate{0}; // Negotiated output rate, zero without an open device.
+    uint32_t CallbackFrames{0}; // Most frames of one render callback
     std::vector<std::string> OutDeviceNames;
     std::vector<uint32_t> NativeSampleRates;
 };
@@ -31,6 +32,7 @@ struct AudioDeviceResource {
     uint32_t Device{};
     void *OutputUnit{nullptr};
     std::atomic<uint32_t> ReportedSampleRate{0}; // The device's nominal rate, written by its property listener.
+    std::atomic<bool> BufferSizeChanged{false}; // Set by its property listener
 
     // Only the UI writes TargetGain and only CoreAudio ramps RenderGain over a block to avoid clicks.
     std::atomic<float> TargetGain{1.f};

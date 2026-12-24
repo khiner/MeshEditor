@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <numeric>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,35 @@ struct Sets {
     std::vector<uint32_t> Parent;
     std::vector<uint32_t> Size; // Zero for an element that is not a root
 };
+
+// Copy a vertex for each further fan of triangles around it. Edges join a fan: those that two triangles cross, one each way.
+// After it, more than two triangles share an edge only where a fan winds around its vertex more than once.
+inline void SplitFans(auto &positions, std::vector<uint32_t> &triangles) {
+    constexpr uint32_t None{~0u};
+    std::unordered_map<uint64_t, uint32_t> crossings; // The corner that leaves along each directed edge, or None for several
+    crossings.reserve(triangles.size());
+    const auto next = [](uint32_t corner) { return corner - corner % 3u + (corner + 1u) % 3u; };
+    for (uint32_t corner = 0u; corner < triangles.size(); ++corner) {
+        const auto [crossing, added] = crossings.try_emplace(uint64_t(triangles[corner]) << 32u | triangles[next(corner)], corner);
+        if (!added) crossing->second = None;
+    }
+    Sets fans{triangles.size()};
+    for (const auto [edge, corner] : crossings) {
+        const auto back = crossings.find(edge << 32u | edge >> 32u);
+        if (corner != None && back != crossings.end() && back->second != None) fans.Join(corner, next(back->second));
+    }
+    std::vector<uint32_t> vertex_of(triangles.size(), None);
+    std::vector<bool> taken(positions.size());
+    for (uint32_t corner = 0u; corner < triangles.size(); ++corner) {
+        auto &vertex = vertex_of[fans.Of(corner)];
+        if (const uint32_t source = triangles[corner]; vertex == None) {
+            vertex = taken[source] ? uint32_t(positions.size()) : source;
+            if (taken[source]) positions.push_back(auto{positions[source]});
+            taken[source] = true;
+        }
+        triangles[corner] = vertex;
+    }
+}
 
 inline std::span<const vec3> Points(std::span<const float> floats) { return {reinterpret_cast<const vec3 *>(floats.data()), floats.size() / 3u}; }
 inline std::span<const float> Floats(std::span<const vec3> points) { return {reinterpret_cast<const float *>(points.data()), points.size() * 3u}; }

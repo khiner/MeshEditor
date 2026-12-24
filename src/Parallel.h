@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <dispatch/dispatch.h>
 #include <span>
+#include <vector>
 
 // Run body(i) concurrently for i in [0, count).
 // Restrict access to per-index state and shared atomic operations.
@@ -30,10 +31,18 @@ void ParallelEach(size_t count, auto &&body) {
 // Sort in place. `<` must be a total order for the merges to match a single sort.
 template<class T> void ParallelSort(std::span<T> values) {
     constexpr uint32_t Runs = 64u;
-    const auto at = [&](uint32_t run) { return values.begin() + ptrdiff_t(values.size() * run / Runs); };
-    ParallelFor(Runs, [&](uint32_t run) { std::sort(at(run), at(run + 1u)); });
-    for (uint32_t width = 1u; width < Runs; width *= 2u) {
-        ParallelFor(Runs / (2u * width), [&](uint32_t pair) { std::inplace_merge(at(2u * pair * width), at((2u * pair + 1u) * width), at((2u * pair + 2u) * width)); });
+    const auto at = [&](uint32_t run) { return ptrdiff_t(values.size() * run / Runs); };
+    ParallelFor(Runs, [&](uint32_t run) { std::sort(values.begin() + at(run), values.begin() + at(run + 1u)); });
+    // Merging into a second buffer takes one allocation, where std::inplace_merge takes one per merge.
+    // The six passes end with the result in `values`.
+    std::vector<T> buffer(values.size());
+    std::span<T> from{values}, to{buffer};
+    for (uint32_t width = 1u; width < Runs; width *= 2u, std::swap(from, to)) {
+        ParallelFor(Runs / (2u * width), [&](uint32_t pair) {
+            const auto first = at(2u * pair * width), last = at((2u * pair + 2u) * width);
+            const auto middle = from.begin() + at((2u * pair + 1u) * width);
+            std::merge(from.begin() + first, middle, middle, from.begin() + last, to.begin() + first);
+        });
     }
 }
 

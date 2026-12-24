@@ -1,7 +1,10 @@
 #include "ml/Geometry.h"
 #include "ml/Models.h"
 
+#include "File.h"
+
 #include <limits>
+#include <ranges>
 
 // Also built without the models, for results stored in a document
 namespace ml {
@@ -44,5 +47,48 @@ std::vector<uint32_t> NearestPoints(std::span<const float> points, std::span<con
         nearest[q] = best.second;
     });
     return nearest;
+}
+
+std::optional<Motion> ReadMotion(const std::filesystem::path &file) {
+    const auto bytes = File::Read(file).value_or({});
+    auto left = std::span{bytes};
+    if (left.size() < 2u * sizeof(uint32_t)) return {};
+    const auto counts = File::Take<uint32_t>(left, 2u);
+    const size_t bones = counts[0], keys = counts[1];
+    if (bones == 0u || keys == 0u || keys > left.size() / bones || left.size() != bones * sizeof(uint32_t) + (bones * keys * 4u + keys * 3u) * sizeof(float)) return {};
+    return Motion{File::Take<uint32_t>(left, bones), File::Take<float>(left, bones * keys * 4u), File::Take<float>(left, keys * 3u)};
+}
+
+bool WriteImages(const std::filesystem::path &file, std::span<const ModelImage> images) {
+    std::vector<std::byte> bytes;
+    for (const auto &[extent, components, texels] : images) {
+        const std::array<uint32_t, 3> header{extent.Width, extent.Height, components};
+        const auto halves = texels | std::views::transform([](float value) { return _Float16(value); }) | std::ranges::to<std::vector>();
+        bytes.append_range(std::as_bytes(std::span{header}));
+        bytes.append_range(std::as_bytes(std::span{halves}));
+    }
+    return File::WriteAtomic(file, bytes).has_value();
+}
+std::vector<ModelImage> ReadImages(const std::filesystem::path &file) {
+    const auto bytes = File::Read(file).value_or({});
+    std::vector<ModelImage> images;
+    constexpr uint32_t MostTexels{16384}; // Along a side of a texture
+    for (auto left = std::span{bytes}; !left.empty();) {
+        if (left.size() < 3u * sizeof(uint32_t)) return {};
+        const auto header = File::Take<uint32_t>(left, 3u);
+        const auto width = header[0], height = header[1], components = header[2];
+        const auto most = left.size() / sizeof(_Float16);
+        if (width == 0u || height == 0u || std::max(width, height) > MostTexels || components == 0u || components > 4u || width > most / height || size_t(width) * height > most / components) return {};
+        const auto halves = File::Take<_Float16>(left, size_t(width) * height * components);
+        images.push_back({{width, height}, components, {halves.begin(), halves.end()}});
+    }
+    return images;
+}
+
+std::vector<float> ReadFace(const std::filesystem::path &file) {
+    const auto bytes = File::Read(file).value_or({});
+    if (bytes.size() % (FaceShapes.size() * sizeof(float)) != 0u) return {};
+    auto left = std::span{bytes};
+    return File::Take<float>(left, bytes.size() / sizeof(float));
 }
 } // namespace ml

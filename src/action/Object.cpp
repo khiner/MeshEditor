@@ -86,7 +86,7 @@ bool AppendSkin(state::Registry &r, state::Entity mesh, const std::filesystem::p
     const auto node = action::nodes::AppendNode(r, mesh, graph::KindOf<graph::Skin>);
     if (node == state::Null) return false;
     r.replace<graph::Skin>(node, graph::Skin{frame});
-    r.emplace_or_replace<graph::HeldResults>(node, graph::HeldResults{{{0u, skin}}});
+    r.emplace_or_replace<graph::HeldResult>(node, graph::HeldResult{.Path = skin});
     return true;
 }
 void Bind(state::Registry &r, state::Entity object, state::Entity data, state::Entity armature, uint32_t slot) {
@@ -478,7 +478,7 @@ void Apply(state::Registry &r, const Action &action) {
                 nodes::Apply(r, nodes::SetOpInput{image, "in", std::make_unique<nodes::OpInputValue>(ImageRead{*added, true})});
                 const auto drawn = DrawnStoreId(r, mesh);
                 if (drawn && r.Resources.get<const MeshStore>().FindTexcoords(*drawn, UvSetName(0)) == InvalidOffset) nodes::AppendNode(r, mesh, graph::KindOf<graph::Unwrap>);
-                const auto paint = nodes::AppendNode(r, mesh, graph::KindOf<graph::Paint>);
+                const auto paint = nodes::AppendNode(r, mesh, graph::KindOf<graph::MeshToTexture>);
                 if (paint == state::Null) return;
                 nodes::Apply(r, nodes::Link{owner, image, graph::InputCountOf(r, image), paint, 1u});
             },

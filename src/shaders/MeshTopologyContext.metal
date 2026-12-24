@@ -493,7 +493,7 @@ inline uint TopoWalkRegion(TopoContext ctx, device const MeshTopologyJob &job, u
     return steps == boundary && first != previous ? kept : 0u;
 }
 
-// Whether a dissolve emits a source face's own loop, which happens when its region root's walk failed.
+// A source face emits its own loop when its region has none.
 inline bool TopoDissolveOwnLoop(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
     const uint root = ctx.FaceLabels(job)[f];
     return ctx.WalkLength(job)[root] == 0u;

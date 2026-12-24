@@ -6,18 +6,22 @@
 #include "action/Animation.h"
 #include "action/Audio.h"
 #include "action/Bone.h"
+#include "action/Errors.h"
 #include "action/Object.h"
 #include "action/Scene.h"
 #include "action/View.h"
 #include "animation/MorphWeights.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
+#include "audio/AudioSamples.h"
 #include "audio/AudioUi.h"
 #include "gizmo/GizmoInteraction.h"
 #include "gizmo/TransformGizmo.h"
 #include "gltf/GltfScene.h"
+#include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
 #include "graph/ModelResults.h"
+#include "graph/NodeEditor.h"
 #include "image/ImageDecode.h"
 #include "materialx/Library.h"
 #include "mesh/MeshStore.h"
@@ -1283,8 +1287,8 @@ void DrawObjectMenu(state::Registry &r) {
         if (item("Texture from Image...", graph::CanPaint(r, active))) {
             FileDialog::ShowOpen(ImageFileExtensions, [active](const std::filesystem::path &path) { action::Emit(action::object::PaintFromImage{active, path}); });
         }
-        ui::Describe("Texture from Image...", "Add a Paint node to the active mesh's graph, which gives the mesh a material with base color, metallic and roughness textures painted from an image of the object. A mesh without texture coordinates gets an Unwrap node first. A model computes the textures in a few seconds, and the material is added as its own history step once it ends.");
-        if (BeginMenu("Animate", graph::MotionRigOf(r, active).has_value())) {
+        ui::Describe("Texture from Image...", "Add a Mesh to Texture node to the active mesh's graph, which gives the mesh a material with base color, metallic and roughness textures painted from an image of the object. A mesh without texture coordinates gets an Unwrap node first. A model computes the textures in a few seconds, and the material is added as its own history step once it ends.");
+        if (BeginMenu("Animate", graph::CanAnimate(r, active))) {
             static std::string prompt;
             static float seconds{4.f};
             static int seed{};
@@ -1299,7 +1303,40 @@ void DrawObjectMenu(state::Registry &r) {
             EndDisabled();
             EndMenu();
         }
-        ui::Describe("Animate", "Animate the active object's armature from a description of a human motion, with a model. The animation is added as its own history step once the model ends. The armature needs a human's shape and a mesh bound by Rig or Skin to Armature.");
+        ui::Describe("Animate", "Animate the active object's armature from a description of a human motion, with a model. The animation is added as its own history step once the model ends. The armature's bones need a human's layout: a trunk, two arms and two legs.");
+        const auto faces = graph::FacesIn(r, SelectedIn(r));
+        if (BeginMenu("Animate Face", ml::Installed("speech2face") && !faces.empty())) {
+            static ml::FaceStyle style;
+            static graph::ClipOutput clip;
+            bool changed = false;
+            PushItemWidth(GetFontSize() * 12.f);
+            ui::DrawFields<ml::FaceStyle>(ui::ValueEdit{style, changed});
+            if (const auto clips = graph::ClipOutputs(r); !clips.empty()) {
+                if (!std::ranges::contains(clips, clip)) clip = clips.front();
+                const auto name = [&](const graph::ClipOutput &output) {
+                    const auto node = graph::NodeTitle(r, output.Node);
+                    if (std::ranges::count(clips, output.Node, &graph::ClipOutput::Node) == 1) return node;
+                    const auto titles = graph::SocketTitles(r, output.Node);
+                    return std::format("{}: {}", node, std::ranges::find(titles, output.Socket, &graph::SocketTitle::Id)->Label);
+                };
+                ui::ChoiceCombo("Clip", clip, clips, name, [](const graph::ClipOutput &output) { clip = output; });
+                ui::Describe("Clip", "A clip of the audio graph, such as the output of a Text to Speech node.");
+                const auto sound = graph::HeardSoundOf(r, clip);
+                BeginDisabled(sound.Identity.empty());
+                if (Button("Generate from Clip") && graph::RequestFace(r, faces, sound, style, name(clip))) CloseCurrentPopup();
+                EndDisabled();
+                if (sound.Identity.empty()) TextDisabled("The clip is empty, or its model has not ended.");
+            }
+            if (Button("Generate from File...")) {
+                FileDialog::ShowOpen(AudioFileExtensions, [&r, faces, style = style](const std::filesystem::path &path) {
+                    if (!graph::RequestFace(r, faces, graph::HeardSoundOf(r, path), style, path.stem().string())) action::Fail(r, "The face animation did not start. The file may be empty or unreadable, or the objects may have changed.");
+                });
+                CloseCurrentPopup();
+            }
+            PopItemWidth();
+            EndMenu();
+        }
+        ui::Describe("Animate Face", "Animate the selected objects' faces from a recording of speech, with a model. It keys the morph targets that have the names of ARKit's blend shapes, such as jawOpen, and leaves the others. The animation is added as its own history step once the model ends.");
     }
     Separator();
     if (BeginMenu("Show/Hide", selected)) {

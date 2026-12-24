@@ -693,6 +693,81 @@ void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
         };
     }
 }
+void ReadExported(GraphFixture &f, state::Entity material, GraphFixture &h, const std::filesystem::path &document) {
+    action::io::Apply(f.R, action::io::SaveMaterialX{material, document});
+    MaterialCube(h);
+    expect(LoadReporting(h, document).empty());
+    AssignToMeshes(h, NewestMaterial(h));
+}
+// A surface draws the images its ops hold after edits, undo, grouping, a reopen and export.
+void OpImages(GraphFixture &f, GraphFixture &h) {
+    boost::ut::test("material op images") = [&f, &h] {
+        const Scratch scratch{f, "op-images"};
+        const auto m = MaterialCube(f);
+        const auto color = AddImage(f, Textures / "NormalTangentTest_BaseColor.png"), other = AddImage(f, Textures / "NormalTangentTest_Normal.png");
+        f.Do(AddMaterialGraph{m});
+        const auto plain = f.Image();
+        LinkInput(f, m, Image(f, m, {color, true}, mx::Type::Color3), PbrInput::BaseColor);
+        const auto direct = f.Image();
+        expect(direct != plain);
+        const auto source = f.Append(m, "documentimage");
+        f.Do(OpInputOf(source, "in", ImageRead{color, true}));
+        const auto blur = f.Append(m, "blur", {From("in", source), Literal("size", 0.f)});
+        ShowImage(f, m, blur, f.Out(blur));
+        // Both ops pass the document's image through.
+        expect(f.Image() == direct);
+        f.CheckEnd();
+        SetLiteral(f, blur, "size", .01f);
+        const auto blurred = f.Image();
+        expect(blurred != direct && blurred != plain && !f.Fault(source) && !f.Fault(blur));
+        // A frame without an edit keeps the images.
+        const auto cooked = f.R.Resources.get<const CookCount>().Images, revision = MaterialsRevision(f.R);
+        for (int frame = 0; frame < 3; ++frame) f.P->Frame();
+        expect(f.R.Resources.get<const CookCount>().Images == cooked && MaterialsRevision(f.R) == revision);
+        f.CheckEnd();
+        f.Undo();
+        expect(f.Image() == direct);
+        f.Redo();
+        expect(f.Image() == blurred);
+        f.Do(OpInputOf(source, "in", ImageRead{other, true}));
+        expect(f.Image() != blurred);
+        f.Undo();
+        f.Do(action::nodes::Collapse{m, {source, blur}});
+        expect(f.Image() == blurred);
+        f.CheckEnd();
+        f.Reopen(scratch.Dir.Path / "other");
+        // A reopened project has the default view.
+        MaterialView(f);
+        expect(f.Image() == blurred);
+
+        const Scratch read{h, "op-images-mtlx"};
+        ReadExported(f, m, h, scratch.Dir.Path / "material.mtlx");
+        expect(Difference(h.Image(), blurred) <= 1);
+    };
+    boost::ut::test("material op keyed image") = [&f] {
+        const Scratch scratch{f, "op-keyed-image"};
+        const auto m = MaterialCube(f);
+        const auto color = AddImage(f, Textures / "NormalTangentTest_BaseColor.png"), other = AddImage(f, Textures / "NormalTangentTest_Normal.png");
+        f.Do(AddMaterialGraph{m});
+        const auto blur = f.Append(m, "blur", {Literal("size", .1f)});
+        ShowImage(f, m, blur, f.Out(blur));
+        const auto drawn = [&](state::Entity image) {
+            f.Do(OpInputOf(blur, "in", ImageRead{image, true}));
+            return f.Image();
+        };
+        const auto second = drawn(other), first = drawn(color);
+        expect(first != second);
+        const auto key = [&] { f.Do(action::animation::InsertKey{{blur, InputTarget(f.OpSocket(blur, "in"), mx::Type::Filename)}}); };
+        key();
+        expect(f.Image() == first);
+        f.Do(action::timeline::SetFrame{10});
+        f.Do(OpInputOf(blur, "in", ImageRead{other, true}));
+        key();
+        expect(f.Image() == second);
+        f.Do(action::timeline::SetFrame{1});
+        expect(f.Image() == first);
+    };
+}
 } // namespace
 
 bool FirstStronger(std::span<const std::byte> pixels) {
@@ -976,14 +1051,15 @@ void TestMaterialGraphs() {
     if (!Render) return;
     GraphFixture f, g, h;
     // Reload the same view and compare every sampled frame with the live material.
-    const auto roundtrip = [&](const std::filesystem::path &path, std::initializer_list<double> frames = {1}, uint32_t preview_size = 0) {
+    const auto roundtrip = [&](const std::filesystem::path &path, std::initializer_list<double> frames = {1}, uint32_t preview_size = 0, int tolerance = 0) {
         f.Do(action::io::SaveUsd{.Path = path, .PreviewSize = preview_size});
         g.Begin(path.string() + ".project");
         expect(LoadReporting(g, path).empty());
         MaterialView(g);
         for (const double frame : frames) {
             for (auto *scene : {&f, &g}) scene->Do(action::timeline::SetFrame{frame});
-            expect(f.Image() == g.Image()) << path.filename().string() << frame;
+            const auto saved = f.Image(), loaded = g.Image();
+            expect(saved.size() == loaded.size() && Difference(saved, loaded) <= tolerance) << path.filename().string() << frame << Difference(saved, loaded);
         }
     };
     // An edit of the name in the graph or a subgraph and its undo and redo recompile the program.
@@ -1076,6 +1152,99 @@ void TestMaterialGraphs() {
     MaterialPreviews(f);
     ValuePreviews(f);
     ExportRoundTrips(f, g, h);
+    OpImages(f, h);
+    const auto exported = [&](Fixture &from, const std::filesystem::path &path) {
+        action::io::Apply(from.R, action::io::SaveGltf{path, 256u});
+        const Scratch scratch{g, "exported"};
+        MaterialView(g);
+        g.Do(action::io::LoadGltf{path});
+        return Difference(g.Image(), from.Image());
+    };
+    // An op writes its image as linear OpenEXR.
+    boost::ut::test("material op image exports") = [&] {
+        for (const float size : {.1f, .02f}) {
+            const Scratch scratch{f, "op-image-exports"};
+            const auto m = MaterialCube(f);
+            f.Do(AddMaterialGraph{m});
+            const auto blur = f.Append(m, "blur", {Literal("size", size)});
+            f.Do(OpInputOf(blur, "in", ImageRead{AddImage(f, Textures / "NormalTangentTest_BaseColor.png"), true}));
+            ShowImage(f, m, blur, f.Out(blur));
+            expect(exported(f, scratch.Dir.Path / "baked.gltf") <= 4) << size;
+            // The live image holds 32-bit floats, and a loaded one 16-bit floats.
+            roundtrip(scratch.Dir.Path / "blurred.usda", {1}, 0u, 1);
+            const Scratch read{h, "op-image-exports-read"};
+            ReadExported(f, m, h, scratch.Dir.Path / "blurred.mtlx");
+            expect(exported(h, read.Dir.Path / "stored.gltf") <= 4) << size;
+        }
+    };
+    // A glTF slot fixes the encoding of its texture.
+    boost::ut::test("material texture encodings") = [&] {
+        struct Case {
+            const char *File;
+            uint16_t Texture;
+            uint16_t Sampling;
+        };
+        for (const auto &[file, texture, sampling] : {
+                 Case{"NormalTangentTest_BaseColor.png", Offset(&PBRMaterial::BaseColorTexture), DefaultSampling},
+                 {"NormalTangentTest_BaseColor.png", Offset(&PBRMaterial::EmissiveTexture), DefaultSampling},
+                 {"NormalTangentTest_Normal.png", Offset(&PBRMaterial::NormalTexture), DefaultColorSampling},
+                 {"NormalTangentTest_BaseColor.png", uint16_t(Offset(&PBRMaterial::RoughnessTexture) + offsetof(TextureChannel, Texture)), DefaultColorSampling},
+             }) {
+            const Scratch scratch{f, "encodings"};
+            const auto m = MaterialCube(f);
+            SetField(f, m, Offset(&PBRMaterial::EmissiveFactor), vec3{.5f, .5f, .5f});
+            const auto slot = ImageSlot(f, Textures / file);
+            SetField(f, m, uint16_t(texture + offsetof(TextureInfo, Slot)), slot);
+            const auto encoded = f.Image();
+            SetField(f, m, uint16_t(texture + offsetof(TextureInfo, Sampling)), sampling);
+            expect(f.Image() != encoded) << file << texture;
+            expect(exported(f, scratch.Dir.Path / "encoded.gltf") <= 2) << file << texture;
+        }
+        // Two slots read one image with opposite encodings, both unlike the slot's own.
+        const Scratch scratch{f, "shared-encodings"};
+        const auto m = MaterialCube(f);
+        const auto slot = ImageSlot(f, Textures / "NormalTangentTest_BaseColor.png");
+        SetField(f, m, Offset(&PBRMaterial::EmissiveFactor), vec3{.5f, .5f, .5f});
+        for (const auto &[texture, sampling] : {std::pair{Offset(&PBRMaterial::EmissiveTexture), DefaultSampling}, {Offset(&PBRMaterial::NormalTexture), DefaultColorSampling}}) {
+            SetField(f, m, uint16_t(texture + offsetof(TextureInfo, Slot)), slot);
+            SetField(f, m, uint16_t(texture + offsetof(TextureInfo, Sampling)), sampling);
+        }
+        expect(exported(f, scratch.Dir.Path / "encoded.gltf") <= 4);
+    };
+    boost::ut::test("material graph subgraphs") = [&f] {
+        using namespace action::nodes;
+        const Scratch scratch{f, "subgraphs"};
+        const auto m = MaterialCube(f);
+        const auto mesh = f.R.get<const ObjectGeometry>(FindActiveEntity(f.R)).Entity;
+        const auto plain = f.Image();
+        f.Do(AddMaterialGraph{m});
+        const auto added = [&](state::Entity graph) {
+            f.Do(AddNode{graph, KindNode{KindOf<SubgraphNode>}});
+            return UserSubgraph(f.R.get<const SubgraphNode>(ActiveNodeOf(f.R, graph)).SubgraphId);
+        };
+        const auto shape = added(mesh);
+        f.Do(AddNode{shape, KindNode{KindOf<Join>}});
+        const auto ops = added(m), inner = added(ops);
+        f.CheckEnd();
+        for (const auto graph : {m, ops, inner}) {
+            f.Fails(AddNode{graph, KindNode{KindOf<Join>}});
+            f.Fails(AddNode{graph, UserSubgraphNode{shape}});
+            f.Fails(AddNode{graph, BuiltinSubgraphNode{BuiltinSubgraphId::LoopCut}});
+        }
+        const auto color = Constant(f, inner, {.1f, .8f, .2f});
+        f.Do(ExposeSocket{inner, color, f.Out(color), {}});
+        const auto inner_use = NodesOf(f.R, ops).front();
+        f.Do(ExposeSocket{ops, inner_use, InterfaceOf(f.R, inner_use)->Ports.front().Id, {}});
+        f.Fails(DeleteItems{{inner_use}});
+        f.Do(AddNode{m, UserSubgraphNode{ops}});
+        const auto use = ActiveNodeOf(f.R, m);
+        f.Do(action::nodes::Link{m, use, InterfaceOf(f.R, use)->Ports.front().Id, SurfaceNodeOf(f.R, m), uint16_t(PbrInput::BaseColor)});
+        expect(f.Image() != plain && !f.Fault(use));
+        f.CheckEnd();
+        // The same subgraph works in a geometry graph.
+        f.Do(AddNode{mesh, UserSubgraphNode{ops}});
+        f.CheckEnd();
+    };
     MaterialXDocuments(f, h);
     boost::ut::test("material UDIM and USD preview tiles") = [&] {
         const Scratch scratch{f, "tiles"};

@@ -65,15 +65,24 @@ struct SelectAnimation {
     uint32_t Index;
 };
 
-// Path is a glTF binary file with one animation on the joints of the armature's skin at SkinSlot, and Name defaults to "Motion".
+// Path is a file from ml::WriteMotion.
 struct ApplyMotion {
     state::Entity Armature;
-    uint32_t SkinSlot;
     std::filesystem::path Path;
     std::unique_ptr<std::string> Name;
 };
 
-using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve, EditValueClips, ApplyMotion>;
+// Path is a file from ml::WriteFace.
+struct ApplyFace {
+    std::unique_ptr<std::vector<state::Entity>> Objects;
+    std::filesystem::path Path;
+    std::unique_ptr<std::string> Name;
+};
+// Pairs of an ml::FaceShapes index and the target named for it
+// Ignores case, separators and a node prefix, and takes a side's first letter: `blendShape1.eyeBlink_L`.
+std::vector<std::pair<uint32_t, uint32_t>> FaceTargets(const state::Registry &, state::Entity object);
+
+using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve, EditValueClips, ApplyMotion, ApplyFace>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::animation

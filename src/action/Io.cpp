@@ -75,7 +75,7 @@ void LoadImageFile(state::Registry &r, const std::filesystem::path &path) {
     const auto mesh = r.create(), image = r.create();
     r.emplace<Op>(image, Op{.Node = "documentimage", .Images = {{"in", ImageRead{*added, true}}}});
     RootGraph(r, mesh, image, KindOf<Op>);
-    const auto made = CreateSubgraphNode(r, mesh, BuiltinSubgraphId::ObjectFromImage);
+    const auto made = CreateSubgraphNode(r, mesh, BuiltinSubgraphId::ImageToObject);
     const auto &ports = InterfaceOf(r, made)->Ports;
     action::nodes::Apply(r, action::nodes::Link{mesh, image, InputCountOf(r, image), made, ports.front().Id});
     action::nodes::Apply(r, action::nodes::SetDisplay{mesh, made, ports.back().Id});

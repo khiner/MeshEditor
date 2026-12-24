@@ -17,7 +17,7 @@ void FollowActiveNode(const state::Registry &, NodesPanel &);
 void DrawGraphNavigation(const state::Registry &, NodesPanel &);
 std::string UsesText(uint32_t uses);
 // Retain displayed textures through UI frame completion.
-void HoldShownImage(const state::Registry &, NodesPanel::ShownImage &, std::shared_ptr<const void> hold);
+void HoldShownImage(const state::Registry &, NodesPanel::ShownImage &, std::vector<std::shared_ptr<const void>> hold);
 // Show the material or the output at `path` and report unavailable previews.
 void DrawSequence(const state::Registry &, state::Entity, bool interactive, state::Entity owner, uint16_t socket);
 void DrawUdim(const state::Registry &, state::Entity, bool interactive);

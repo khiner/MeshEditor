@@ -5,6 +5,7 @@
 #include "animation/Keying.h"
 #include "gltf/GltfScene.h"
 #include "graph/MaterialImport.h"
+#include "graph/OccurrenceImages.h"
 #include "graph/OpNodes.h"
 #include "image/ImageEncode.h"
 #include "materialx/Flatten.h"
@@ -34,6 +35,7 @@ struct MaterialGraphChanges {
     std::map<Input, std::vector<uint32_t>> Destinations;
     std::set<Input> Displacement;
     std::vector<Input> Edited;
+    std::set<state::Entity> WithImages;
     // Shading revision of the owner at the last pattern update.
     uint64_t Borrowed{~uint64_t{0}};
     // Borrowed default records use the selected material's value block for base color.
@@ -820,9 +822,16 @@ std::optional<DirectImage> DirectRead(const ops::Graph &graph, std::span<const O
 }
 
 // Clear the faults of plan nodes outside `faulted` and leave the others for Keep, which writes only a changed fault.
-void DropFaultsExcept(state::Registry &r, const CookPlan &plan, std::span<const uint32_t> faulted) {
-    for (uint32_t n = 0; n < plan.Nodes.size(); ++n)
-        if (!std::ranges::contains(faulted, n)) Drop<NodeError>(r, PathOf(plan, n));
+// The cook of a material's images keeps their faults.
+void DropFaultsExcept(state::Registry &r, const SurfaceLinks &links, std::span<const uint32_t> faulted) {
+    for (uint32_t n = 0; n < links.Plan.Nodes.size(); ++n)
+        if (!std::ranges::contains(faulted, n) && !HoldsOutputs(links.Layout, n)) Drop<NodeError>(r, PathOf(links.Plan, n));
+}
+std::vector<MaterialImage> ImagesOf(const CookPlan &plan, std::span<const OpImage> images) {
+    return images | std::views::transform([&](const OpImage &image) {
+               return image.From == NoNode ? MaterialImage{image} : MaterialImage{image, {std::from_range, PathOf(plan, image.From)}, uint32_t(image.Socket) - InputsOf(plan, image.From)};
+           }) |
+        std::ranges::to<std::vector>();
 }
 // Update derived layouts, faults and programs outside Apply.
 // Clear faults and programs when the last Surface input disconnects.
@@ -830,6 +839,9 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     auto links = LinksOf(r, material);
     auto &plan = links.Plan;
     LayoutOpValues(r, material, plan, links.Layout);
+    auto &with_images = r.Resources.get<MaterialGraphChanges>().WithImages;
+    if (std::ranges::any_of(links.Filters, [&](uint32_t n) { return HoldsOutputs(links.Layout, n); })) with_images.insert(material);
+    else with_images.erase(material);
     CompiledMaterial m{.Material = material};
     auto &kept = m.Program;
     for (const auto &slot : links.Layout.Slots) {
@@ -837,7 +849,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         if (source.FromNode != state::Null) kept.Bindings.push_back({source.FromNode, source.FromSocket, slot.Kind != OpSlotKind::Literal, false, slot.Offset});
     }
     if ((links.Outputs.empty() && !links.Volume) || links.Mismatch) {
-        DropFaultsExcept(r, plan, links.Mismatch ? std::span<const uint32_t>{&links.Surface, 1u} : std::span<const uint32_t>{});
+        DropFaultsExcept(r, links, links.Mismatch ? std::span<const uint32_t>{&links.Surface, 1u} : std::span<const uint32_t>{});
         if (links.Mismatch) Keep(r, PathOf(plan, links.Surface), NodeError{NodeFault::Mismatch});
         // Ops that do not reach the surface still hold values.
         if (!kept.Bindings.empty()) return m;
@@ -871,10 +883,10 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         code.Attributes = program.Attributes;
         for (uint32_t i = 0; i < code.Attributes.size(); ++i)
             if (auto slot = code.Attributes[i].Binding; slot != ~0u) code.AttributeInputs.emplace_back(i, plan.Nodes[source.Nodes[slot]].Entity);
+        code.Images = ImagesOf(plan, source.Images);
         const auto alpha = ReadsImageAlpha(source.Graph, source.Images.size());
         for (uint32_t i = 0; i < source.Images.size(); ++i) {
             const auto &read = source.Images[i].Read;
-            code.Images.push_back(source.Images[i]);
             if (alpha[i] && read.ImageEntity != state::Null) kept.AlphaImages.push_back(read.ImageEntity);
         }
         return &compiled;
@@ -912,7 +924,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         }
     }
     if (links.Outputs.empty()) {
-        DropFaultsExcept(r, plan, faulted);
+        DropFaultsExcept(r, links, faulted);
         return m;
     }
     kept.Inputs = links.Inputs;
@@ -920,7 +932,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     auto &graph = source.Graph;
     const bool shades = !graph.Outputs.empty() || graph.Surface;
     if (shades) m.Compiled = compile(source, kept);
-    DropFaultsExcept(r, plan, faulted);
+    DropFaultsExcept(r, links, faulted);
     if (shades && !m.Compiled) {
         kept = {.Displacement = std::move(kept.Displacement), .Volume = std::move(kept.Volume), .AlphaImages = std::move(kept.AlphaImages), .Bindings = std::move(kept.Bindings)};
         return m;
@@ -1024,7 +1036,7 @@ bool WritePatterns(state::Registry &r) {
         pattern.Program.Images = {records.Slot, records.Count<uint32_t>()};
         for (const auto &image : program.Images) {
             if (image.Frame.Owner != state::Null) patterns.Frames[image.Frame].push_back(records.UsedSize);
-            append(DocumentImage(m, image).Texture);
+            append(ImageOf(m, material, image).Texture);
         }
         patterns.AnimatedNames |= !program.AttributeInputs.empty();
         if (index < count) {
@@ -1110,6 +1122,37 @@ static uint64_t DisplayInputs(const PBRMaterial &m, uint64_t inputs) {
         (!m.MeshOpacity || m.AlphaMode == MaterialAlphaMode::Opaque ? 0 : PbrInputBit(PbrInput::Alpha));
 }
 
+static MaterialImage PassedImage(const state::Registry &r, state::Entity material, const CookPlan &plan, MaterialImage image) {
+    while (!image.Path.empty()) {
+        const auto *held = HeldOutput(r, material, image.Path, image.Output);
+        if (!held || held->Views) break;
+        const auto &op = Authored(r, plan.Nodes[image.From]).get<const Op>(plan.Nodes[image.From].Entity);
+        const auto socket = InputSocket(*DefinitionOf(op.Node), "in");
+        if (!socket) break;
+        const auto &link = plan.Inputs[plan.InputFirst[image.From] + *socket];
+        const auto *read = ImageInputOf(r, op, "in");
+        image = ImagesOf(plan, std::array{OpImage{.From = link.FromNode, .Socket = link.FromSocket, .Read = link.FromNode == NoNode && read ? *read : ImageRead{}}}).front();
+    }
+    return image;
+}
+// Without `images`, return the name the file would have.
+static std::expected<std::string, std::string> WriteOpImage(const state::Registry &r, state::Entity material, const CookPlan &plan, const MaterialImage &image, ImageExport *images) {
+    const auto *held = HeldOutput(r, material, image.Path, image.Output);
+    if (!held || !held->Views) return {};
+    const auto &inputs = HeldOutputs(r, material, image.Path)->Inputs;
+    const auto &op = Authored(r, plan.Nodes[image.From]).get<const Op>(plan.Nodes[image.From].Entity);
+    const auto name = std::format("{}_{}{}.exr", op.Node, DefinitionOf(op.Node)->Sockets[image.Socket].Name, inputs ? "_" + store::Hex(*inputs) : std::string{});
+    if (!images) return name;
+    const auto &texture = held->Views->Texture;
+    const auto [width, height] = texture.Extent;
+    const uint32_t stride = ops::TexelStride(held->Components);
+    std::vector<float> texels(size_t(width) * height * stride);
+    texture.Handle->getBytes(texels.data(), width * stride * sizeof(float), MTL::Region::Make2D(0, 0, width, height), 0);
+    // The encoder takes one or four floats per texel.
+    if (stride == 2u) texels = Restrided(std::move(texels), size_t(width) * height, 4u);
+    return EncodeImageExr(texels, width, height).and_then([&](const auto &bytes) { return images->WriteAsset(name, bytes); });
+}
+
 std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &r, state::Entity material, const PBRMaterial &record, ImageExport *images, MaterialXAuthoring *authoring) {
     const auto &lib = mx::Libraries();
     // MaterialX and USD identifiers permit letters, digits and underscores with a nondigit first.
@@ -1120,6 +1163,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     auto linked = links.Outputs;
     if (links.Volume) linked.push_back(*links.Volume);
     const auto graph = linked.empty() ? OpGraph{} : OpGraphOf(r, plan, links.Layout, linked, links.Filters);
+    const auto op_images = ImagesOf(plan, graph.Images);
     mx::MaterialDocument document{.Name = name, .Graph = {.Name = "NG_" + name}};
     auto &nodes = document.Graph.Nodes;
     const auto output_type = [&](const mx::NodeOutput &from) { return lib.Declarations[nodes[from.Node].Declaration].Outputs[from.Output].Type; };
@@ -1188,10 +1232,12 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
                 sources.emplace_back(input.Name, from, output_type(from));
             } else if (const auto *image = std::get_if<ops::Image>(&input.Source)) {
                 reader = graph.Images[image->Slot].Frame;
-                const auto e = graph.Images[image->Slot].Read.ImageEntity;
-                std::expected<std::string, std::string> file = r.all_of<Udim>(e) && images ? images->WriteTiles(r, e) : ImageFile(r, e);
+                const auto source = PassedImage(r, material, plan, op_images[image->Slot]);
+                const auto e = source.Read.ImageEntity;
+                std::expected<std::string, std::string> file = !source.Path.empty() ? WriteOpImage(r, material, plan, source, images) : r.all_of<Udim>(e) && images ? images->WriteTiles(r, e) :
+                                                                                                                                                                      ImageFile(r, e);
                 if (!file) return std::unexpected{file.error()};
-                const auto &read = graph.Images[image->Slot].Read;
+                const auto &read = source.Read;
                 const auto *files = choice(input.Name);
                 if (usdTexture && authoring && !colors) {
                     automatic = encoding ? *encoding == "auto" : read.Auto;
@@ -1789,7 +1835,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 bake.Unbaked.push_back(std::format("Material '{}' computes its {}, which glTF does not hold{}, so it exports with the stored value", r.get<const Material>(material).Name, detail::SurfaceSockets[uint16_t(input)].Name, storage == gltf::BakeStorage::Uniform ? " as a texture" : ""));
                 continue;
             }
-            auto images = graph.Images | std::views::transform([&](const OpImage &image) { return DocumentImage(r, image).Texture; }) | std::ranges::to<std::vector>();
+            auto images = ImagesOf(links.Plan, graph.Images) | std::views::transform([&](const MaterialImage &image) { return ImageOf(r, material, image).Texture; }) | std::ranges::to<std::vector>();
             baking.push_back({input, compiled, {buffers.OpValues.Buffer.Slot, base + graph.Base}, std::move(images), grid, storage == gltf::BakeStorage::Uniform ? 1u : size, uv, builtin, {}});
         }
         if (preview) return;
@@ -2016,6 +2062,15 @@ void NotePatternImages(state::Registry &r, std::span<const state::Entity> images
     auto &changes = r.Resources.get<MaterialGraphChanges>().Changed;
     for (const auto image : images) changes.emplace(image);
 }
+std::vector<state::Entity> MaterialsWithImages(const state::Registry &r) {
+    // A removed material stays in the set.
+    return r.Resources.get<const MaterialGraphChanges>().WithImages | std::views::filter([&](state::Entity e) { return r.valid(e) && r.all_of<MaterialGraph>(e); }) | std::ranges::to<std::vector>();
+}
+ImageValue ImageOf(const state::Registry &r, state::Entity material, const MaterialImage &image) {
+    if (image.Path.empty()) return DocumentImage(r, image);
+    const auto *held = HeldOutput(r, material, image.Path, image.Output);
+    return held ? ValueOf(*held) : NoImage;
+}
 uint64_t MaterialsRevision(const state::Registry &r) { return r.Resources.get<const MaterialGraphChanges>().Revision; }
 
 void SettleMaterialGraphs(state::Registry &r) {
@@ -2238,7 +2293,7 @@ void ShowNodeValue(state::Registry &r, state::Registry &borrower, state::Entity 
         const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Surface);
         ops::LinkCompiled(drivers);
         if (compiled.Program) {
-            value.emplace(material, MaterialProgram{{.Program = *compiled.Index, .Needs = compiled.Program->Needs, .Inputs = PbrInputBit(PbrInput::BaseColor), .Words = 3u, .Base = graph.Base, .Images = graph.Images, .Attributes = compiled.Program->Attributes}});
+            value.emplace(material, MaterialProgram{{.Program = *compiled.Index, .Needs = compiled.Program->Needs, .Inputs = PbrInputBit(PbrInput::BaseColor), .Words = 3u, .Base = graph.Base, .Images = ImagesOf(plan, graph.Images), .Attributes = compiled.Program->Attributes}});
         }
     }
     if (WritePatterns(borrower)) borrower.Resources.get<RenderChanges>().Materials.emplace(state::Document);

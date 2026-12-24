@@ -6,7 +6,7 @@
 
 namespace graph {
 namespace {
-using action::nodes::Action, action::nodes::AddNode, action::nodes::ExposeSocket, action::nodes::Link, action::nodes::SetOpInput;
+using action::nodes::Action, action::nodes::AddNode, action::nodes::ExposeSocket, action::nodes::Link, action::nodes::OpInputValue, action::nodes::OpLiteral, action::nodes::SetOpInput, action::nodes::SetOpOutputType;
 
 state::Entity Inner(state::Registry &r, state::Entity subgraph, uint16_t kind) {
     action::nodes::Apply(r, Action{AddNode{subgraph, action::nodes::KindNode{kind}}});
@@ -16,16 +16,22 @@ uint16_t Expose(state::Registry &r, state::Entity subgraph, state::Entity node, 
     action::nodes::Apply(r, Action{ExposeSocket{subgraph, node, socket, name}});
     return r.get<const SubgraphInterface>(subgraph).Ports.back().Id;
 }
-state::Entity InnerOp(state::Registry &r, state::Entity subgraph, std::string node, std::initializer_list<std::pair<std::string_view, std::string_view>> texts = {}, std::initializer_list<std::pair<std::string_view, int32_t>> integers = {}) {
+OpLiteral Numbers(std::initializer_list<float> values, mx::Type type = mx::Type::Float) {
+    return {type, values | std::views::transform([](float value) { return std::bit_cast<uint32_t>(value); }) | std::ranges::to<std::vector>()};
+}
+state::Entity InnerOp(state::Registry &r, state::Entity subgraph, std::string node, std::initializer_list<std::pair<const char *, OpInputValue>> inputs = {}) {
     action::nodes::Apply(r, Action{AddNode{subgraph, action::nodes::OpNode{std::move(node)}}});
     const auto op = r.get<const GraphNodes>(subgraph).Last;
-    for (const auto [input, text] : texts) action::nodes::Apply(r, Action{SetOpInput{op, std::string{input}, std::make_unique<action::nodes::OpInputValue>(std::string{text})}});
-    for (const auto [input, value] : integers) action::nodes::Apply(r, Action{SetOpInput{op, std::string{input}, std::make_unique<action::nodes::OpInputValue>(action::nodes::OpLiteral{mx::Type::Integer, {std::bit_cast<uint32_t>(value)}})}});
+    for (const auto &[input, value] : inputs) action::nodes::Apply(r, Action{SetOpInput{op, input, std::make_unique<OpInputValue>(value)}});
     return op;
 }
+uint16_t OpInput(const state::Registry &r, state::Entity node, std::string_view name) { return *InputSocket(*DefinitionOf(r.get<const Op>(node).Node), name); }
 uint16_t Out(const state::Registry &r, state::Entity node) { return InputCountOf(r, node); }
 void Wire(state::Registry &r, state::Entity subgraph, state::Entity from, state::Entity to, uint16_t socket) {
     action::nodes::Apply(r, Action{Link{subgraph, from, Out(r, from), to, socket}});
+}
+void WirePort(state::Registry &r, state::Entity subgraph, uint16_t port, state::Entity to, uint16_t socket) {
+    action::nodes::Apply(r, Action{Link{subgraph, subgraph, port, to, socket}});
 }
 
 void SplitBySolid(state::Registry &r, state::Entity subgraph) {
@@ -33,8 +39,8 @@ void SplitBySolid(state::Registry &r, state::Entity subgraph) {
     const auto inside = Inner(r, subgraph, KindOf<Boolean>);
     r.replace<Boolean>(outside, Boolean{.Operation = BooleanOperation::Difference});
     r.replace<Boolean>(inside, Boolean{.Operation = BooleanOperation::Intersection});
-    action::nodes::Apply(r, Action{Link{subgraph, subgraph, Expose(r, subgraph, outside, 0u, "Solid"), inside, 0u}});
-    action::nodes::Apply(r, Action{Link{subgraph, subgraph, Expose(r, subgraph, outside, 1u, "Cutter"), inside, 1u}});
+    WirePort(r, subgraph, Expose(r, subgraph, outside, 0u, "Solid"), inside, 0u);
+    WirePort(r, subgraph, Expose(r, subgraph, outside, 1u, "Cutter"), inside, 1u);
     Expose(r, subgraph, outside, Out(r, outside), "Outside");
     Expose(r, subgraph, inside, Out(r, inside), "Inside");
 }
@@ -90,9 +96,8 @@ struct Capped {
     uint16_t Point, Normal;
 };
 void LinkPlane(state::Registry &r, state::Entity subgraph, const Capped &capped, state::Entity side) {
-    const auto &declared = *DefinitionOf(r.get<const Op>(side).Node);
-    action::nodes::Apply(r, Action{Link{subgraph, subgraph, capped.Point, side, *InputSocket(declared, "point")}});
-    action::nodes::Apply(r, Action{Link{subgraph, subgraph, capped.Normal, side, *InputSocket(declared, "normal")}});
+    WirePort(r, subgraph, capped.Point, side, OpInput(r, side, "point"));
+    WirePort(r, subgraph, capped.Normal, side, OpInput(r, side, "normal"));
 }
 Capped CappedBisect(state::Registry &r, state::Entity subgraph, const Bisect &parameters) {
     const auto bisect = Inner(r, subgraph, KindOf<Bisect>);
@@ -124,7 +129,7 @@ void BisectFill(state::Registry &r, state::Entity subgraph) {
 void CrossSection(state::Registry &r, state::Entity subgraph) {
     const auto capped = CappedBisect(r, subgraph, Bisect{.Normal = {0, 0, 1}, .ClearOuter = true});
     // Side 1 is behind the plane.
-    const auto behind = InnerOp(r, subgraph, "planeside", {}, {{"side", 1}});
+    const auto behind = InnerOp(r, subgraph, "planeside", {{"side", OpLiteral{mx::Type::Integer, {1u}}}});
     const auto clear = Inner(r, subgraph, KindOf<action::mesh::Delete>);
     LinkPlane(r, subgraph, capped, behind);
     Wire(r, subgraph, capped.Fill, clear, 0u);
@@ -148,13 +153,13 @@ void Symmetrize(state::Registry &r, state::Entity subgraph) {
     Wire(r, subgraph, flip, join, 0u);
     Wire(r, subgraph, join, weld, 0u);
     Expose(r, subgraph, bisect, 0u, "Mesh");
-    action::nodes::Apply(r, Action{Link{subgraph, subgraph, Expose(r, subgraph, bisect, ParameterSocket<&Bisect::Point>, "Point"), mirror, ParameterSocket<&TransformElements::Pivot>}});
-    action::nodes::Apply(r, Action{Link{subgraph, subgraph, Expose(r, subgraph, bisect, ParameterSocket<&Bisect::Normal>, "Normal"), mirror, ParameterSocket<&TransformElements::Mirror>}});
+    WirePort(r, subgraph, Expose(r, subgraph, bisect, ParameterSocket<&Bisect::Point>, "Point"), mirror, ParameterSocket<&TransformElements::Pivot>);
+    WirePort(r, subgraph, Expose(r, subgraph, bisect, ParameterSocket<&Bisect::Normal>, "Normal"), mirror, ParameterSocket<&TransformElements::Mirror>);
     Expose(r, subgraph, weld, Out(r, weld), "Mesh");
 }
 // The model's mesh has several times the triangles an object needs and no texture coordinates.
-void ObjectFromImage(state::Registry &r, state::Entity subgraph) {
-    const auto made = Inner(r, subgraph, KindOf<MeshFromImage>);
+void ImageToObject(state::Registry &r, state::Entity subgraph) {
+    const auto made = Inner(r, subgraph, KindOf<ImageToMesh>);
     const auto boundary = InnerOp(r, subgraph, "boundary");
     const auto fill = Inner(r, subgraph, KindOf<action::mesh::Fill>);
     r.replace<action::mesh::Fill>(fill, action::mesh::Fill{.Sides = 16u});
@@ -167,30 +172,62 @@ void ObjectFromImage(state::Registry &r, state::Entity subgraph) {
     r.emplace<InlineSelection>(loose, InlineSelection{.Domain = Element::Vertex, .All = true});
     const auto unwrap = Inner(r, subgraph, KindOf<Unwrap>);
     // The model's per-vertex values are too coarse for textures.
-    const auto paint = Inner(r, subgraph, KindOf<Paint>);
+    const auto paint = Inner(r, subgraph, KindOf<MeshToTexture>);
     auto from = made;
     for (const auto to : {fill, simplify, loose, unwrap, paint}) Wire(r, subgraph, std::exchange(from, to), to, 0u);
     Wire(r, subgraph, boundary, fill, 1u);
     const auto image = Expose(r, subgraph, made, 0u, "Image");
-    const auto seed = Expose(r, subgraph, made, ParameterSocket<&MeshFromImage::Seed>, "Seed");
-    action::nodes::Apply(r, Action{Link{subgraph, subgraph, image, paint, 1u}});
-    action::nodes::Apply(r, Action{Link{subgraph, subgraph, seed, paint, ParameterSocket<&Paint::Seed>}});
+    const auto seed = Expose(r, subgraph, made, ParameterSocket<&ImageToMesh::Seed>, "Seed");
+    WirePort(r, subgraph, image, paint, 1u);
+    WirePort(r, subgraph, seed, paint, ParameterSocket<&MeshToTexture::Seed>);
     Expose(r, subgraph, simplify, ParameterSocket<&action::mesh::Simplify::Triangles>, "Triangles");
     Expose(r, subgraph, paint, Out(r, paint), "Mesh");
 }
 // The texture model's authors cut the subject out first.
-void PaintFromText(state::Registry &r, state::Entity subgraph) {
+void TextToTexture(state::Registry &r, state::Entity subgraph) {
     const auto image = InnerOp(r, subgraph, "text2image");
     const auto subject = InnerOp(r, subgraph, "cutout");
-    const auto paint = Inner(r, subgraph, KindOf<Paint>);
-    const auto &makes = *DefinitionOf("text2image");
-    Wire(r, subgraph, image, subject, *InputSocket(*DefinitionOf("cutout"), "in"));
+    const auto paint = Inner(r, subgraph, KindOf<MeshToTexture>);
+    Wire(r, subgraph, image, subject, OpInput(r, subject, "in"));
     Wire(r, subgraph, subject, paint, 1u);
     Expose(r, subgraph, paint, 0u, "Mesh");
-    Expose(r, subgraph, image, *InputSocket(makes, "prompt"), "Prompt");
-    Expose(r, subgraph, image, *InputSocket(makes, "seed"), "Seed");
+    Expose(r, subgraph, image, OpInput(r, image, "prompt"), "Prompt");
+    Expose(r, subgraph, image, OpInput(r, image, "seed"), "Seed");
     Expose(r, subgraph, paint, Out(r, paint), "Mesh");
 }
+void ToMaterial(state::Registry &r, state::Entity subgraph, const char *op, const char *input, const char *name) {
+    const auto maps = InnerOp(r, subgraph, op);
+    Expose(r, subgraph, maps, OpInput(r, maps, input), name);
+    Expose(r, subgraph, maps, OpInput(r, maps, "seed"), "Seed");
+    Expose(r, subgraph, maps, OpInput(r, maps, "tileable"), "Tileable");
+    std::optional<uint16_t> tiling;
+    const auto sampled = [&](uint16_t output, OpLiteral none) {
+        const auto image = InnerOp(r, subgraph, "tiledimage", {{"default", std::move(none)}});
+        action::nodes::Apply(r, Action{Link{subgraph, maps, uint16_t(Out(r, maps) + output), image, OpInput(r, image, "file")}});
+        if (tiling) WirePort(r, subgraph, *tiling, image, OpInput(r, image, "uvtiling"));
+        else tiling = Expose(r, subgraph, image, OpInput(r, image, "uvtiling"), "Tiling");
+        return image;
+    };
+    const auto color = sampled(0u, Numbers({.5f, .5f, .5f}, mx::Type::Color3)), normal = sampled(1u, Numbers({.5f, .5f, 1.f}, mx::Type::Vector3));
+    const auto height = sampled(2u, Numbers({.5f})), roughness = sampled(3u, Numbers({.5f})), metallic = sampled(4u, Numbers({0.f}));
+    const auto with = [&](const char *op, state::Entity from, float value) {
+        const auto node = InnerOp(r, subgraph, op, {{"in2", Numbers({value})}});
+        Wire(r, subgraph, from, node, OpInput(r, node, "in1"));
+        return node;
+    };
+    // The surface takes a signed tangent-space normal.
+    const auto signed_normal = with("subtract", with("multiply", normal, 2.f), 1.f);
+    const auto slope = InnerOp(r, subgraph, "combine3", {{"in1", Numbers({1.f})}, {"in2", Numbers({1.f})}, {"in3", Numbers({1.f})}}), scaled = InnerOp(r, subgraph, "multiply");
+    action::nodes::Apply(r, Action{SetOpOutputType{slope, mx::Type::Vector3}});
+    Wire(r, subgraph, signed_normal, scaled, OpInput(r, scaled, "in1"));
+    Wire(r, subgraph, slope, scaled, OpInput(r, scaled, "in2"));
+    const auto displacement = with("multiply", with("subtract", height, .5f), .05f);
+    WirePort(r, subgraph, Expose(r, subgraph, slope, OpInput(r, slope, "in1"), "Normal Scale"), slope, OpInput(r, slope, "in2"));
+    Expose(r, subgraph, displacement, OpInput(r, displacement, "in2"), "Displacement Scale");
+    for (const auto &[node, title] : std::initializer_list<std::pair<state::Entity, const char *>>{{color, "Base Color"}, {metallic, "Metallic"}, {roughness, "Roughness"}, {scaled, "Normal"}, {displacement, "Displacement"}}) Expose(r, subgraph, node, Out(r, node), title);
+}
+void TextToMaterial(state::Registry &r, state::Entity subgraph) { ToMaterial(r, subgraph, "text2material", "prompt", "Prompt"); }
+void ImageToMaterial(state::Registry &r, state::Entity subgraph) { ToMaterial(r, subgraph, "image2material", "in", "Image"); }
 } // namespace
 
 const std::array<BuiltinSubgraphSpec, BuiltinSubgraphCount> BuiltinSubgraphs{{
@@ -202,8 +239,10 @@ const std::array<BuiltinSubgraphSpec, BuiltinSubgraphCount> BuiltinSubgraphs{{
     {"Bisect Fill", KindGroup::Operators, "Cuts the mesh along a plane, deletes the vertices on the cleared sides and fills the cut on the plane", BisectFill},
     {"Cross Section", KindGroup::Operators, "Leaves the region where a plane crosses the mesh", CrossSection},
     {"Symmetrize", KindGroup::Operators, "Replaces the side behind a plane with the reflection of the side in front, welded where the halves meet", Symmetrize},
-    {"Object From Image", KindGroup::Generators, "Makes a mesh of the object an image shows, with a model, fills its small holes, simplifies it to Triangles triangles, deletes loose vertices and edges, unwraps it, and paints its textures from the image", ObjectFromImage, true},
-    {"Paint From Text", KindGroup::Attributes, "Makes an image from a prompt, with a model, cuts out its subject, and gives the mesh a material with textures painted from it. The mesh needs texture coordinates, such as an Unwrap node's. Describe the object as seen from the front for the closest textures. Each seed makes another image.", PaintFromText, true},
+    {"Image to Object", KindGroup::Generators, "Makes a mesh of the object an image shows, with a model, fills its small holes, simplifies it to Triangles triangles, deletes loose vertices and edges, unwraps it, and paints its textures from the image", ImageToObject, true},
+    {"Text to Texture", KindGroup::Attributes, "Makes an image from a prompt, with a model, cuts out its subject, and gives the mesh a material with textures painted from it. The mesh needs texture coordinates, such as an Unwrap node's. Describe the object as seen from the front for the closest textures. Each seed makes another image.", TextToTexture, true},
+    {"Text to Material", KindGroup::Materials, "Makes the inputs of a surface from a prompt, such as mossy cobblestones, with a model. Link each output to the Surface input of its name. Displacement moves the mesh's own vertices, so it needs a finely divided mesh. Each seed makes another material.", TextToMaterial, true},
+    {"Image to Material", KindGroup::Materials, "Makes the inputs of a surface that resembles an image, with a model. It makes a new material, and does not separate the image itself into maps. Link each output to the Surface input of its name. Each seed makes another material.", ImageToMaterial, true},
 }};
 
 namespace {

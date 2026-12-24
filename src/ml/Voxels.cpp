@@ -4,6 +4,7 @@
 #include "FlatKeyMap.h"
 #include "mesh/EdgeKey.h"
 
+#include <atomic>
 #include <bit>
 #include <limits>
 #include <ranges>
@@ -15,6 +16,7 @@ using Voxel = std::array<int32_t, 3>;
 std::span<const Voxel> Voxels(std::span<const int32_t> coords) { return {reinterpret_cast<const Voxel *>(coords.data()), coords.size() / 3u}; }
 // Bit 0 of `corner` steps along z, bit 1 along y, and bit 2 along x.
 Voxel Corner(const Voxel &at, uint32_t corner) { return {at[0] + int32_t(corner & 1u), at[1] + int32_t(corner >> 1u & 1u), at[2] + int32_t(corner >> 2u)}; }
+size_t CellOf(const Voxel &at, size_t side) { return (size_t(at[0]) * side + size_t(at[1])) * side + size_t(at[2]); }
 Voxel VoxelAt(auto at) { return {int32_t(std::floor(at[0])), int32_t(std::floor(at[1])), int32_t(std::floor(at[2]))}; }
 Voxel Child(const Voxel &at, uint32_t child) { return Corner({at[0] * 2, at[1] * 2, at[2] * 2}, child); }
 // Runs of consecutive elements with the same value of a member
@@ -70,7 +72,7 @@ struct Occupancy {
     static constexpr int32_t Side{256};
     explicit Occupancy(std::span<const Voxel> voxels) : Bits(size_t(Side) * Side * Side) {
         constexpr int32_t Across{int32_t(ObjectGrid) / Side};
-        for (const auto [z, y, x] : voxels) Bits[Cell({z / Across, y / Across, x / Across})] = true;
+        for (const auto [z, y, x] : voxels) Bits[CellOf({z / Across, y / Across, x / Across}, Side)] = true;
     }
     // Rays that escape along `out` less those along -out: five on each side, one straight and four tilted, from two cells past `at`
     int32_t Openness(vec3 at, vec3 out) const {
@@ -82,13 +84,12 @@ struct Occupancy {
     }
 
 private:
-    static size_t Cell(const Voxel &at) { return (size_t(at[0]) * Side + size_t(at[1])) * Side + size_t(at[2]); }
     // In cells
     bool Escapes(vec3 at, vec3 along) const {
         for (int32_t step = 0; step < 4 * Side; ++step) {
             const auto cell = VoxelAt(at);
             if (std::ranges::min(cell) < 0 || std::ranges::max(cell) >= Side) return true;
-            if (Bits[Cell(cell)]) return false;
+            if (Bits[CellOf(cell, Side)]) return false;
             at += along * .5f;
         }
         return true;
@@ -117,25 +118,36 @@ void KeepClear(std::vector<Quad> &quads, std::span<const uint8_t> flags) {
 // Drop the quads that double the surface: the smaller side of each pocket, a region of at most MaxPocket lattice points that quads enclose with the surface running past it on either side.
 // An undivided region is a thin part of the object or a hollow in it, and keeps its quads.
 void DropDoubling(std::span<const Quad> quads, std::vector<uint8_t> &dropped, std::span<const Voxel> voxels, const QuadGrid &grid) {
-    std::vector<Voxel> places(voxels.size() * 8u);
-    ParallelEach(places.size(), [&](size_t at) { places[at] = Corner(voxels[at / 8u], at % 8u); });
-    ParallelSort(std::span{places});
-    places.erase(std::ranges::unique(places).begin(), places.end());
-    // The edge from a point along an axis belongs to the voxel one step back along the other two axes. It joins its ends, or a quad crosses it.
-    std::vector<std::array<uint32_t, 2>> ends(quads.size());
-    std::vector<uint32_t> joined(places.size() * 3u, None);
-    ParallelEach(joined.size(), [&](size_t edge) {
-        const auto axis = uint32_t(edge % 3u);
-        auto at = places[edge / 3u];
-        ++at[axis];
-        const auto found = std::ranges::lower_bound(places, at);
-        if (found == places.end() || *found != at) return;
-        const auto other = uint32_t(found - places.begin());
-        const auto quad = grid.At({at[0] - 1, at[1] - 1, at[2] - 1}, axis);
-        if (quad == None) joined[edge] = other;
-        else ends[quad] = {uint32_t(edge / 3u), other};
+    // A bit per lattice point in coordinate order, set at the voxels' corners. Each axis has a point past the last corner, so a step from a corner stays on its line.
+    // A corner's number is the count of corners before it. Other points have None.
+    constexpr size_t Across{ObjectGrid + 2u}, Steps[]{Across * Across, Across, 1u};
+    std::vector<uint64_t> corners(Across * Across * Across / 64u + 1u);
+    ParallelEach(voxels.size() * 8u, [&](size_t at) {
+        const auto bit = CellOf(Corner(voxels[at / 8u], at % 8u), Across);
+        std::atomic_ref{corners[bit / 64u]}.fetch_or(uint64_t{1} << bit % 64u, std::memory_order_relaxed);
     });
-    Sets regions{places.size()};
+    std::vector<uint32_t> before(corners.size() + 1u);
+    for (size_t word = 0u; word < corners.size(); ++word) before[word + 1u] = before[word] + uint32_t(std::popcount(corners[word]));
+    const auto point_at = [&](size_t bit) {
+        const uint64_t word = corners[bit / 64u], mask = uint64_t{1} << bit % 64u;
+        return word & mask ? before[bit / 64u] + uint32_t(std::popcount(word & (mask - 1u))) : None;
+    };
+    // The edge from a point along an axis joins its ends, unless a quad crosses it. A quad's edge ends at its voxel's far corner.
+    std::vector<std::array<uint32_t, 2>> ends(quads.size());
+    std::vector<uint32_t> joined(size_t(before.back()) * 3u);
+    ParallelEach(corners.size(), [&](size_t word) {
+        for (auto left = corners[word]; left != 0u; left &= left - 1u) {
+            const size_t bit = word * 64u + size_t(std::countr_zero(left)), edge = size_t(point_at(bit)) * 3u;
+            for (uint32_t axis = 0u; axis < 3u; ++axis) joined[edge + axis] = point_at(bit + Steps[axis]);
+        }
+    });
+    ParallelEach(quads.size(), [&](size_t quad) {
+        if (dropped[quad]) return;
+        const size_t axis = quad / voxels.size(), far = CellOf(Corner(voxels[quad % voxels.size()], 7u), Across);
+        ends[quad] = {point_at(far - Steps[axis]), point_at(far)};
+        joined[size_t(ends[quad][0]) * 3u + axis] = None;
+    });
+    Sets regions{before.back()};
     const auto join = [&](uint32_t a, uint32_t b) {
         a = regions.Of(a), b = regions.Of(b);
         if (regions.Size[a] < regions.Size[b]) std::swap(a, b);
@@ -447,12 +459,12 @@ ColoredMesh DualGridMesh(std::span<const float> features, std::span<const int32_
     OrientPatches(quads, vertices, occupied);
     const auto split = SplitSheets(quads, vertices);
     ColoredMesh mesh;
-    mesh.Positions.reserve(split.size() * 3u), mesh.Indices.reserve(quads.size() * 6u);
-    for (const auto voxel : split) {
+    mesh.Positions.resize(split.size() * 3u), mesh.Indices.reserve(quads.size() * 6u);
+    ParallelEach(split.size(), [&](size_t vertex) {
         // The model's third axis is up, +Y here, and its second points away from the viewer.
-        const auto &at = vertices[voxel];
-        mesh.Positions.insert(mesh.Positions.end(), {at[0], at[2], -at[1]});
-    }
+        const auto &at = vertices[split[vertex]];
+        std::ranges::copy(std::array{at[0], at[2], -at[1]}, &mesh.Positions[vertex * 3u]);
+    });
     for (const auto &quad : quads) {
         const auto weight = [&](uint32_t corner) { return weights[split[quad[corner]]]; };
         const auto order = weight(0u) * weight(2u) > weight(1u) * weight(3u) ? std::array{0u, 1u, 2u, 0u, 2u, 3u} : std::array{0u, 1u, 3u, 3u, 1u, 2u};

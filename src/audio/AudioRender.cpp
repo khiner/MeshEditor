@@ -17,6 +17,10 @@ uint32_t DeviceSampleRate(const state::Registry &r) {
     }();
     return fallback;
 }
+uint32_t DeviceCallbackFrames(const state::Registry &r) {
+    const auto *info = r.Resources.find<const AudioDeviceInfo>();
+    return info && info->CallbackFrames ? info->CallbackFrames : AudioBlock;
+}
 
 const std::vector<float> &GetSampleFrames(const state::Registry &r, const fs::path &path) {
     static const std::vector<float> EmptyFrames{};
@@ -149,7 +153,7 @@ void ProcessAudio(state::Registry &r, float *output, uint32_t frame_count, bool 
     // Interleave in place from the last sample, so none is overwritten before it is read.
     for (uint32_t i = frame_count * OutputChannels; i-- > 0;) output[i] = output[i / OutputChannels];
     // Scale the audio graph's normalized samples to pressure at the monitor calibration.
-    if (auto *graph = r.Resources.find<AudioGraphRender>()) RenderAudioGraph(*graph, output, frame_count, FullScalePressure);
+    if (auto *graph = r.Resources.find<AudioGraphRender>()) RenderAudioGraph(*graph, output, frame_count, FullScalePressure, !monitor);
 
     if (auto *capture = r.Resources.find<MasterCapture>(); capture && !capture->Ring.empty()) {
         const auto capacity = uint64_t(capture->Ring.size());

@@ -67,7 +67,7 @@ template<> inline constexpr field::SpecTable<fastfem::SurfaceSolveConfig> Specs<
     {&fastfem::SurfaceSolveConfig::SurfaceSimplificationRatio, {.Min = 0.25, .Max = 1, .Label = "Surface detail", .Help = "Fraction of surface triangles kept before tetrahedralization. One keeps the original mesh."}},
 };
 template<> inline constexpr field::SpecTable<fastfem::TetrahedralizationConfig> Specs<fastfem::TetrahedralizationConfig>{
-    {&fastfem::TetrahedralizationConfig::Refinement, {.Help = "None only tetrahedralizes and repairs, Quality also improves element shapes, and Quality And Resolution also refines to the target resolution"}},
+    {&fastfem::TetrahedralizationConfig::Refinement, {.Help = "None only tetrahedralizes and repairs, Quality also improves element shapes, and Quality and Resolution also refines to the target resolution"}},
     {&fastfem::TetrahedralizationConfig::Holes, {.Unit = FieldUnit::Meters, .Label = "Hole seed", .Help = "Point inside a cavity the tetrahedralization leaves empty"}},
 };
 template<> inline constexpr field::SpecTable<fastfem::SolverConfig> Specs<fastfem::SolverConfig>{

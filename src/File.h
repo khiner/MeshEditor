@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstring>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -39,4 +40,11 @@ std::expected<Mapping, std::string> Map(const std::filesystem::path &);
 // Write beside the destination, then replace it only after writing and closing succeed.
 std::expected<void, std::string> WriteAtomic(const std::filesystem::path &, const std::function<bool(std::ostream &)> &write);
 std::expected<void, std::string> WriteAtomic(const std::filesystem::path &, std::span<const std::byte>);
+// `bytes` must hold `count` values.
+template<typename T> std::vector<T> Take(std::span<const std::byte> &bytes, size_t count) {
+    std::vector<T> values(count);
+    std::memcpy(values.data(), bytes.data(), count * sizeof(T));
+    bytes = bytes.subspan(count * sizeof(T));
+    return values;
+}
 } // namespace File

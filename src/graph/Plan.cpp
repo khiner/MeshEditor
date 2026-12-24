@@ -124,7 +124,7 @@ CookPlan Plan(const state::Registry &r, state::Entity graph, bool bypass, const 
     return plan;
 }
 std::optional<uint16_t> BypassInput(uint16_t kind) {
-    // A later input of the result's type, such as Scene From Images cameras, is not the result's source.
+    // A later input of the result's type, such as Images to Scene cameras, is not the result's source.
     const auto output = ResultSocket(kind);
     const auto sockets = KindSockets(kind);
     return output && InputCount[kind] && sockets.front().Types == sockets[*output].Types ? std::optional<uint16_t>{0u} : std::nullopt;

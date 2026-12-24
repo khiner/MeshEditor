@@ -441,7 +441,7 @@ void DrawActivePlacement(const state::Registry &r, NodesPanel &nodes) {
 
 void DrawPropertiesPanel(state::Registry &r, NodesPanel &nodes, Panel &panel, bool interactive) {
     // Release unused image references after the last frame completes.
-    if (auto &shown = nodes.NodeImage; shown.Hold && shown.Frame + 1 < GetFrameCount()) HoldShownImage(r, shown, {});
+    if (auto &shown = nodes.NodeImage; !shown.Hold.empty() && shown.Frame + 1 < GetFrameCount()) HoldShownImage(r, shown, {});
     if (!panel.Visible) return;
     if (Begin(panel.Name, &panel.Visible)) {
         const auto geometry = DrawNodeParameters(r, nodes, interactive);

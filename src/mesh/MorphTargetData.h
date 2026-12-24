@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <ranges>
+#include <string>
 #include <vector>
 
 struct ShapeLayer {
@@ -75,6 +77,8 @@ struct MorphLayerSource {
     std::vector<MorphTargetVertex> Values;
 };
 
+inline std::string DefaultTargetName(uint32_t target) { return std::format("Shape{}", target); }
+
 struct MorphTargetData {
     uint32_t TargetCount{0};
     // Store all vertex deltas of one target before the next.
@@ -83,6 +87,7 @@ struct MorphTargetData {
     std::vector<vec3> TangentDeltas;
 
     std::vector<float> DefaultWeights;
+    std::vector<std::string> Names; // By target, without Shapes. An empty or missing name gets a default.
     std::vector<BlendShape> Shapes;
     std::vector<MorphLayerSource> Sparse;
 };

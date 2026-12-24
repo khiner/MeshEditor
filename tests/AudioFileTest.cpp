@@ -40,7 +40,7 @@ const boost::ut::suite AudioFile = [] {
         for (uint32_t i = 0u; i < ramp.size(); ++i) ramp[i] = 1e-5f * float(i + 1u);
         AudioGraphRender render;
         const auto samples = std::make_shared<ClipSamples>(SampleRate);
-        render.Install(std::make_unique<AudioProgram>(AudioProgram{.Steps = {{.Kind = AudioStepKind::File, .Clip = samples}}, .Outputs = {0u}, .Playback = std::make_shared<AudioPlayback>(1u)}));
+        render.Install(std::make_unique<AudioProgram>(AudioProgram{.Steps = {{.Kind = AudioStepKind::File, .Clip = samples}}, .Played = 1u, .Outputs = {0u}, .Playback = std::make_shared<AudioPlayback>(1u)}));
         const auto plays = [&](std::span<const float> expected) {
             std::vector<float> mix(expected.size() * OutputChannels);
             RenderAudioGraph(render, mix.data(), uint32_t(expected.size()), 1.f);

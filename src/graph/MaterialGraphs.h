@@ -21,6 +21,12 @@ struct KeptPrim;
 } // namespace usd
 
 namespace graph {
+// Read a document image, or an output of the image op at Path.
+struct MaterialImage : OpImage {
+    NodePath Path;
+    uint32_t Output{};
+};
+ImageValue ImageOf(const state::Registry &, state::Entity material, const MaterialImage &);
 // Inputs is zero on faults and without a surface link. Uniform surfaces omit the per-hit numeric program.
 // Base indexes the material's value block and Attributes follows attribute table order.
 struct MaterialCode {
@@ -28,7 +34,7 @@ struct MaterialCode {
     uint32_t Needs{};
     uint64_t Inputs{};
     uint32_t Words{}, Base{};
-    std::vector<OpImage> Images;
+    std::vector<MaterialImage> Images;
     std::vector<ops::Attribute> Attributes;
     std::vector<std::pair<uint32_t, state::Entity>> AttributeInputs;
 };
@@ -77,6 +83,8 @@ void NoteSharedInput(state::Registry &, state::Entity, uint16_t);
 void UpdateFrameImages(state::Registry &);
 void NoteAttributeName(state::Registry &);
 void NotePatternImages(state::Registry &, std::span<const state::Entity> images);
+// Material graphs with an image or text op
+std::vector<state::Entity> MaterialsWithImages(const state::Registry &);
 // Track graph, material record and texture changes visible in previews.
 uint64_t MaterialsRevision(const state::Registry &);
 // Return whether the first output at `path` converts to a preview color.
@@ -120,7 +128,7 @@ struct MaterialXAuthoring {
 // Export a MaterialX graph using surface, surface_unlit, open_pbr_surface, gltf_pbr or UsdPreviewSurface.
 // Preserve linked inputs, texture transforms, texture coordinates, addressing and channels and use material values elsewhere.
 // Keep animated transforms at all values for stable graph structure.
-// Inline subgraphs and pass blur inputs through.
+// Inline subgraphs, write the images of filter ops and pass the input of a blurred field through.
 std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &, state::Entity material, const PBRMaterial &record, ImageExport *images = nullptr, MaterialXAuthoring *authoring = nullptr);
 // Include definitions for MeshEditor nodes used in the document.
 std::expected<std::string, std::string> WriteMaterialX(const state::Registry &, state::Entity material, ImageExport * = nullptr);

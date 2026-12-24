@@ -2,6 +2,7 @@
 
 #include "audio/AudioSamples.h"
 #include "audio/SeqPublished.h"
+#include "audio/WorkerStream.h"
 #include "ml/Models.h"
 #include "state/Entity.h"
 
@@ -53,7 +54,8 @@ inline constexpr uint32_t NoAudioStep{UINT32_MAX};
 enum class AudioStepKind : uint8_t { Tone,
                                      Noise,
                                      File,
-                                     Effect };
+                                     Effect,
+                                     Worker };
 
 // Access a live program's settings and level through std::atomic_ref: only the main thread writes them, and the audio thread reads them once per block.
 struct alignas(16) AudioSettings {
@@ -72,6 +74,8 @@ struct AudioStep {
     std::filesystem::path ClipName; // Names the clip's content
     std::shared_ptr<const ClipSamples> Clip;
     std::array<std::shared_ptr<ml::EffectStream>, OutputChannels> Streams; // Effect only
+    std::shared_ptr<WorkerStream> Worker;
+    uint32_t Choice{}; // Of the worker's stream, for a node with several
     // A program with the same sources continues the playback of the previous one.
     auto Source() const { return std::tie(Node, Socket, Kind, Input, ClipName); }
 
@@ -93,16 +97,20 @@ struct AudioPlayback {
     uint32_t Taken{AudioBlock};
 };
 
-// Steps are ordered after their inputs, and Outputs lists the steps summed into the mix.
+// Steps follow their inputs. Only the first Played steps run and reach the mix.
 struct AudioProgram {
-    uint32_t SampleRate{};
+    uint32_t SampleRate{}, CallbackFrames{};
     std::vector<AudioStep> Steps;
+    size_t Played{};
     std::vector<uint32_t> Outputs;
     float Level{1.f};
     std::shared_ptr<AudioPlayback> Playback;
 };
 
-struct AudioGraphRender : SeqPublished<AudioProgram> {};
+struct AudioGraphRender : SeqPublished<AudioProgram> {
+    ~AudioGraphRender();
+};
 void Reset(AudioGraphRender &, state::Registry &);
 // Add to `out`, which has OutputChannels samples per frame, on the audio thread without blocking.
-void RenderAudioGraph(AudioGraphRender &, float *out, uint32_t frame_count, float gain);
+// `wait` blocks on worker streams, for an offline render.
+void RenderAudioGraph(AudioGraphRender &, float *out, uint32_t frame_count, float gain, bool wait = false);

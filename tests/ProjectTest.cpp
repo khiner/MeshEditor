@@ -12,6 +12,7 @@
 #include "image/ImageEncode.h"
 #include "materialx/Library.h"
 #include "mesh/Neighborhood.h"
+#include "ml/Models.h"
 #include "project/Assets.h"
 #include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
@@ -767,6 +768,87 @@ void SequencePatterns(const std::filesystem::path &dir) {
         for (const auto &file : {std::format("a.{}.vdb", i), std::format("b{:03}_v2.png", i), std::format("c{:03}.png", i), std::format("d.{}.1002.png", i)}) WriteFile(dir / file, "");
     for (const auto &[file, pattern] : {std::pair{"a.1.vdb", "a.{frame}.vdb"}, std::pair{"a.10.vdb", "a.{frame}.vdb"}, std::pair{"b010_v2.png", "b010_v{frame}.png"}, std::pair{"c012.png", "c{03frame}.png"}, std::pair{"d.12.1002.png", "d.{frame}.<UDIM>.png"}})
         expect(graph::SequencePattern(dir / file, std::string_view{pattern}.contains("UDIM")).value().filename() == pattern) << file;
+}
+
+// A file made here stands in for the model's.
+void FaceAnimation(Fixture &f, const std::filesystem::path &dir) {
+    const auto object = f.AddCube(), other = f.AddCube(), plain = f.AddCube(), dotted = f.AddCube();
+    const auto mesh = f.R.get<const ObjectGeometry>(object).Entity;
+    const auto edit = [&](state::Entity e, uint32_t id, std::string name, bool remove = false) {
+        f.Do(action::animation::EditShape{f.R.get<const ObjectGeometry>(e).Entity, id, 0, std::make_unique<std::string>(name), 1, remove});
+    };
+    for (const auto *name : {"chin", "Jaw_Open", "eyeLookUpLeft", "EYE BLINK LEFT"}) edit(object, 0, name);
+    edit(other, 0, "face|blendShape1.mouthSmile_R");
+    edit(plain, 0, "jawOpenWide");
+    edit(dotted, 0, "Head.eyeBlink.L");
+    const auto shape_of = [](std::string_view name) { return uint32_t(std::ranges::find(ml::FaceShapes, name) - ml::FaceShapes.begin()); };
+    using Targets = std::vector<std::pair<uint32_t, uint32_t>>;
+    expect(action::animation::FaceTargets(f.R, object) == Targets{{shape_of("jawOpen"), 1}, {shape_of("eyeBlinkLeft"), 3}});
+    expect(action::animation::FaceTargets(f.R, other) == Targets{{shape_of("mouthSmileRight"), 0}});
+    expect(action::animation::FaceTargets(f.R, plain).empty());
+    expect(action::animation::FaceTargets(f.R, dotted) == Targets{{shape_of("eyeBlinkLeft"), 0}});
+    f.Do(action::animation::SetWeight{object, 1, .25f});
+
+    constexpr size_t Keys{4};
+    std::vector<float> weights(Keys * ml::FaceShapes.size());
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = float(i) / 1024;
+    const auto file = dir / "speech.face";
+    expect(File::WriteAtomic(file, std::as_bytes(std::span{weights})).has_value());
+    const auto apply = [&] { f.Do(action::animation::ApplyFace{std::make_unique<std::vector<state::Entity>>(std::vector{object, other, plain}), file, std::make_unique<std::string>("Hello")}); };
+    const auto keys = [&](state::Entity e, uint32_t target, std::string_view shape) {
+        const auto *clip = animation::ActiveClip(f.R, e);
+        const auto *channel = clip ? clip->Find(WeightTarget(target)) : nullptr;
+        if (!expect(channel && channel->Times.size() == Keys)) return;
+        for (size_t key = 0; key < Keys; ++key) {
+            expect(channel->Values()[key] == weights[key * ml::FaceShapes.size() + shape_of(shape)]);
+            expect(channel->Times[key] == double(key) / ml::FaceRate);
+        }
+    };
+    apply();
+    keys(object, 1, "jawOpen");
+    keys(object, 3, "eyeBlinkLeft");
+    keys(other, 0, "mouthSmileRight");
+    expect(animation::ActiveClip(f.R, object)->Channels.size() == 2u && !animation::ActiveClip(f.R, plain));
+    expect(f.R.get<const Animations>(state::Document).Names.back() == "Hello");
+    // The weight set before the first animation stays the rest of the second.
+    apply();
+    expect(animation::ActiveClip(f.R, object)->Find(WeightTarget(1))->Rest == std::vector{.25f});
+    // A weight set under another animation is the rest of the animation applied next.
+    f.Do(action::animation::AddAnimation{"Other"});
+    f.Do(action::animation::SetWeight{object, 1, .5f});
+    apply();
+    expect(animation::ActiveClip(f.R, object)->Find(WeightTarget(1))->Rest == std::vector{.5f});
+    for (int i = 0; i < 3; ++i) f.Undo();
+
+    // Between a request and its result, one target loses its name, another gains one, and an object is deleted.
+    const auto id = [&](uint32_t target) { return RecordOf(f.R, mesh).Shapes[target].Primary.Id; };
+    edit(object, id(1), "mouth");
+    edit(object, id(0), "jawOpen");
+    f.Do(action::nodes::DeleteItems{{other}});
+    apply();
+    keys(object, 0, "jawOpen");
+    keys(object, 3, "eyeBlinkLeft");
+    expect(!animation::ActiveClip(f.R, object)->Find(WeightTarget(1)));
+
+    // glTF keeps the names, and holds the keys in its own channel for weights.
+    std::vector<float> packed(Keys * 4);
+    for (size_t key = 0; key < Keys; ++key) {
+        packed[4 * key] = weights[key * ml::FaceShapes.size() + shape_of("jawOpen")];
+        packed[4 * key + 1] = .25f;
+        packed[4 * key + 3] = weights[key * ml::FaceShapes.size() + shape_of("eyeBlinkLeft")];
+    }
+    expect(gltf::SaveGltf(dir / "face.glb", f.R).has_value());
+    f.Do(action::io::LoadGltf{dir / "face.glb"});
+    bool found = false;
+    for (const auto [e, geometry] : f.R.view<const ObjectGeometry>().each()) {
+        const auto &shapes = RecordOf(f.R, geometry.Entity).Shapes;
+        if (geometry.Entity == mesh || shapes.size() != 4) continue;
+        found = true;
+        expect(shapes[0].Primary.Name == "jawOpen" && shapes[1].Primary.Name == "mouth" && shapes[2].Primary.Name == "eyeLookUpLeft" && shapes[3].Primary.Name == "EYE BLINK LEFT");
+        const auto &clips = f.R.get<const AnimationClips>(e).Clips;
+        expect(!clips.empty() && clips.back().Channels.size() == 1u && clips.back().Channels[0].Values() == packed);
+    }
+    expect(found);
 }
 
 void ImageSequence(Fixture &f, const std::filesystem::path &dir) {
@@ -1970,6 +2052,7 @@ def Xform "Group" {
         std::filesystem::create_directories(package.Path);
         Scenario(f, other, "skinning methods", [&](Fixture &f) { SkinningMethods(f, package.Path); });
         Scenario(f, other, "shape editing", [&](Fixture &f) { ShapeEditing(f, package.Path); });
+        Scenario(f, other, "face animation", [&](Fixture &f) { FaceAnimation(f, package.Path); });
         Scenario(f, other, "image sequence", [&](Fixture &f) { ImageSequence(f, package.Path); });
         Scenario(f, other, "animated primitive", [&](Fixture &f) { AnimatedPrimitive(f, package.Path); });
         Scenario(f, other, "camera shot", [&](Fixture &f) { CameraShot(f, package.Path); });

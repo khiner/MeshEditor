@@ -46,11 +46,12 @@ constexpr float MinZoom{.25f}, MaxZoom{3.f};
 constexpr float TrackpadPoints{10.f}; // Trackpad points per scroll unit
 constexpr float ZoomStep{1.1f}, TrackpadStepPoints{100.f}; // One wheel notch or 100 trackpad points per step.
 
-constexpr const char *GroupNames[]{"Sources", "Operators", "Combine", "Attributes", "Math", "Generators", "Instances", "Volumes", "Audio"};
-static_assert(std::size(GroupNames) == size_t(KindGroup::Audio) + 1);
+constexpr const char *GroupNames[]{"Sources", "Operators", "Combine", "Attributes", "Math", "Generators", "Instances", "Volumes", "Audio", "Materials"};
+static_assert(std::size(GroupNames) == size_t(KindGroup::Materials) + 1);
 using C = NodeThemeColors;
 constexpr vec4 C::*GroupColors[]{&C::SourcesTitle, &C::OperatorsTitle, &C::CombineTitle, &C::AttributesTitle, &C::MathTitle, &C::GeneratorsTitle, &C::InstancesTitle, &C::VolumesTitle, &C::AudioTitle};
-static_assert(std::size(GroupColors) == std::size(GroupNames));
+// Only built-in subgraphs are in Materials, and a subgraph's node has the color of its own kind.
+static_assert(std::size(GroupColors) == size_t(KindGroup::Materials) && !std::ranges::contains(KindSpecs, KindGroup::Materials, &KindSpec::Group));
 constexpr auto KindTitles{[]<typename... Ks>(TypeList<Ks...>) { return std::array{field::TypeLabel<Ks>.c_str()...}; }(NodeKinds{})};
 static_assert(!std::ranges::contains(KindSpecs, nullptr, &KindSpec::Help), "Every node kind needs a Help sentence.");
 
@@ -865,12 +866,15 @@ NodePage &PageOf(const state::Registry &r, NodesPanel &panel) {
     }
     return page;
 }
+NodePath PathOf(const NodePage &page, state::Entity node) {
+    auto path = page.Path;
+    path.push_back(node);
+    return path;
+}
 // Return no fault for pages without occurrences, which a mesh's graph, a material graph and the audio graph have.
 const NodeFault *FaultOf(const state::Registry &r, const NodePage &page, state::Entity node) {
     if (page.Mesh == state::Null && !r.any_of<MaterialGraph, AudioGraph>(page.Root)) return nullptr;
-    auto path = page.Path;
-    path.push_back(node);
-    return FaultAt(r, path);
+    return FaultAt(r, PathOf(page, node));
 }
 
 uint64_t Mix(uint64_t hash, uint64_t value) { return hash ^ (value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u)); }
@@ -1741,15 +1745,15 @@ const std::vector<AddEntry> &FixedEntries() {
     }();
     return entries;
 }
-// Exclude recursive subgraph choices and restrict material or null graphs to ops.
+// Exclude recursive subgraph choices and restrict null graphs to ops.
 std::vector<const AddEntry *> AddableEntries(const state::Registry &r, state::Entity graph, std::vector<AddEntry> &own) {
-    const bool ops = graph == state::Null || r.all_of<MaterialGraph>(graph), audio = graph != state::Null && r.all_of<AudioGraph>(graph);
+    const bool ops = graph == state::Null, only_ops = !ops && TakesOnlyOps(r, graph), audio = !ops && r.all_of<AudioGraph>(graph);
     std::vector<const AddEntry *> entries;
     for (const auto &entry : FixedEntries())
-        if (action::nodes::IsAudio(entry.Node) == audio && (!ops || IsOp(entry))) entries.push_back(&entry);
+        if (action::nodes::IsAudio(entry.Node) == audio && (!ops || IsOp(entry)) && (!only_ops || action::nodes::IsOps(r, entry.Node))) entries.push_back(&entry);
     if (ops || audio) return entries;
     for (const auto subgraph : SortedEntities(r.view<const Subgraph, const GraphNodes>())) {
-        if (!Uses(r, subgraph, graph)) own.push_back({action::nodes::UserSubgraphNode{subgraph}, r.get<const Name>(subgraph).Value, "Subgraphs", "Subgraphs >"});
+        if (!Uses(r, subgraph, graph) && (!only_ops || HoldsOnlyOps({&r, subgraph}))) own.push_back({action::nodes::UserSubgraphNode{subgraph}, r.get<const Name>(subgraph).Value, "Subgraphs", "Subgraphs >"});
     }
     for (const auto &entry : own) entries.push_back(&entry);
     return entries;
@@ -1898,14 +1902,14 @@ void DrawAddMenu(const state::Registry &r, NodesPanel &panel, const NodeView &vi
     const auto entries = AddableEntries(r, graph, own);
     if (panel.Linking && panel.DragNode < count) {
         const auto search = SearchField(panel);
-        const bool ops = r.all_of<MaterialGraph>(graph), audio = r.all_of<AudioGraph>(graph);
+        const bool only_ops = TakesOnlyOps(r, graph), audio = r.all_of<AudioGraph>(graph);
         const auto held = NodeSockets(view, panel.DragNode)[panel.DragSocket];
         std::vector<LinkingEntry> own_sockets;
         for (const auto &entry : own) AppendSockets(r, entry, own_sockets);
         std::vector<const LinkingEntry *> sockets;
         for (const auto *offered : {&FixedSockets(), &std::as_const(own_sockets)}) {
             for (const auto &socket : *offered) {
-                if ((!ops || std::holds_alternative<action::nodes::OpNode>(socket.Node)) && action::nodes::IsAudio(socket.Node) == audio && Joins(held, socket.Shown) && Matches(socket.Label, search.Text)) sockets.push_back(&socket);
+                if ((!only_ops || action::nodes::IsOps(r, socket.Node)) && action::nodes::IsAudio(socket.Node) == audio && Joins(held, socket.Shown) && Matches(socket.Label, search.Text)) sockets.push_back(&socket);
             }
         }
         float width = GetFontSize() * 14.f;
@@ -1961,7 +1965,7 @@ void RecordHover(const state::Registry &r, const NodesPanel &panel, const NodePa
     if (hit.Type == HitType::Node) {
         const auto *error = view.Authored ? FaultOf(r, page, entity) : nullptr;
         static std::string status;
-        const bool computing = !error && view.Authored == &r && ComputingModelResults(r, entity);
+        const bool computing = !error && view.Authored && ComputingModelResults(r, PathOf(page, entity));
         if (error) status = FaultText(*view.Authored, entity, *error);
         else if (computing) status = ComputingText;
         const auto *use = view.Authored ? view.Authored->try_get<const SubgraphNode>(entity) : nullptr;
@@ -2142,7 +2146,7 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         const bool erring = fault != nullptr;
         const bool is_selected = std::ranges::binary_search(selected, n), active = is_selected && active_node != NoNode && entity == nodes[active_node].Item;
         const auto fault_color = fault && *fault == NodeFault::NotFound ? colors.Warning : colors.Error;
-        const bool computing = !erring && view.Authored == &r && ComputingModelResults(r, entity);
+        const bool computing = !erring && view.Authored && ComputingModelResults(r, PathOf(page, entity));
         const auto border = active ? colors.Active : is_selected ? colors.Selected :
             erring                                               ? fault_color :
             computing                                            ? colors.Warning :
@@ -2847,7 +2851,7 @@ void DrawSubgraphNode(state::Registry &r, NodesPanel &panel, const NodePage &pag
 void DrawFault(const state::Registry &r, const state::Registry &a, const NodePage &page, state::Entity node, bool interactive) {
     const auto *error = FaultOf(r, page, node);
     if (!error) {
-        if (&a == &r && ComputingModelResults(r, node)) TextDisabled("%s", ComputingText);
+        if (ComputingModelResults(r, PathOf(page, node))) TextDisabled("%s", ComputingText);
         return;
     }
     const auto &colors = r.get<const NodeTheme>(state::Document).Colors;
@@ -2855,30 +2859,43 @@ void DrawFault(const state::Registry &r, const state::Registry &a, const NodePag
     PushStyleColor(ImGuiCol_Text, {color.x, color.y, color.z, color.w});
     TextWrapped("%s", FaultText(a, node, *error).c_str());
     PopStyleColor();
-    auto path = page.Path;
-    path.push_back(node);
-    const auto holder = HolderOf(r, path);
-    const auto *held = r.try_get<const HeldResults>(holder.Node);
-    if (*error == NodeFault::Model && held && (holder.Inner ? held->Failed.contains(holder.Inner) : !held->Failed.empty())) {
-        if (Button("Retry") && interactive) action::Emit(action::nodes::RetryModelResults{holder.Node});
+    auto path = PathOf(page, node);
+    if (*error == NodeFault::Model && std::ranges::any_of(OccurrencesOf<HeldResult>(r), [&](const auto &held) { return !held.second.Failed.empty() && std::ranges::starts_with(held.first, path); })) {
+        if (Button("Retry") && interactive) action::Emit(action::nodes::RetryModelResults{std::move(path)});
         ui::Describe("Retry", "Run the node's model again for the result that failed.");
     }
 }
 // Reserve scrollbar width even when hidden to prevent alternating frames from toggling it.
 float ScrolledContentWidth() { return GetContentRegionAvail().x - (GetCurrentWindowRead()->ScrollbarY ? 0.f : GetStyle().ScrollbarSize); }
 
-void DrawNodeImage(state::Registry &r, NodesPanel &panel, const NodePage &page, state::Entity node, const char *status) {
-    SeparatorText("Image");
-    auto path = page.Path;
-    path.push_back(node);
-    const auto image = page.Mesh == state::Null ? std::nullopt : OccurrenceImageOf(r, page.Mesh, path);
-    if (!image) {
+state::Entity ImageGraphOf(const state::Registry &r, const NodePage &page) {
+    return page.Mesh != state::Null ? page.Mesh : r.all_of<MaterialGraph>(page.Root) ? page.Root :
+                                                                                       state::Null;
+}
+void DrawNodeImages(state::Registry &r, NodesPanel &panel, const NodePage &page, state::Entity node, const char *status) {
+    const auto path = PathOf(page, node);
+    const auto graph = ImageGraphOf(r, page);
+    const auto titles = SocketTitles(r, node);
+    const auto inputs = InputCountOf(r, node);
+    std::vector<std::shared_ptr<const void>> hold;
+    std::vector<ImageTextures> images;
+    for (uint32_t output = 0u; graph != state::Null && inputs + output < titles.size(); ++output) {
+        auto image = OccurrenceImageOf(r, graph, path, output);
+        if (!image) break;
+        hold.push_back(image->Hold);
+        images.push_back(std::move(*image));
+    }
+    if (images.empty()) {
+        SeparatorText("Image");
         TextWrapped("%s", status);
         return;
     }
-    HoldShownImage(r, panel.NodeImage, image->Hold);
+    HoldShownImage(r, panel.NodeImage, std::move(hold));
     const float width = ScrolledContentWidth();
-    ImGui::Image(ImTextureRef{mtl::ImGuiTextureId(image->Shown)}, {width, width * float(image->Height) / float(image->Width)});
+    for (uint32_t output = 0u; output < images.size(); ++output) {
+        SeparatorText(images.size() == 1u ? "Image" : titles[inputs + output].Label.c_str());
+        ImGui::Image(ImTextureRef{mtl::ImGuiTextureId(images[output].Shown)}, {width, width * float(images[output].Height) / float(images[output].Width)});
+    }
 }
 void DrawCache(state::Registry &r, NodesPanel &panel, state::Entity active, state::Entity mesh, bool interactive) {
     using Change = action::nodes::CacheChange;
@@ -3105,31 +3122,32 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
         } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
     });
     if (kind == KindOf<Op>) DrawOp(a, panel, view, node, interactive && editable);
-    if (editable && (kind == KindOf<Answer> || kind == KindOf<Transcript>)) DrawNodeText(AudioNodeText(r, active), kind == KindOf<Answer> ? "The answer appears once the node has a prompt or a context, and its model ends." : "The words appear once the node has a file or a clip, and its model ends.");
-    if (editable && (kind == KindOf<Speech> || kind == KindOf<Music> || kind == KindOf<Sound> || kind == KindOf<SeparateStems>)) {
+    if (editable && (kind == KindOf<TextToText> || kind == KindOf<SpeechToText>)) DrawNodeText(AudioNodeText(r, active), kind == KindOf<TextToText> ? "The answer appears once the node has a prompt or a context, and its model ends." : "The words appear once the node has a file or a clip, and its model ends.");
+    if (editable && (kind == KindOf<TextToSpeech> || kind == KindOf<TextToMusic> || kind == KindOf<TextToSoundEffect> || kind == KindOf<SeparateStems>)) {
         SeparatorText(kind == KindOf<SeparateStems> ? "Stems" : "Clip");
         const bool exists = AudioNodeClipExists(r, active);
         TextWrapped("%s", kind == KindOf<SeparateStems> ? (exists ? "The drums, bass, other and vocals are separated. Each output gives one stem as a clip." : "The stems appear once the node has a file or a clip, and its model ends.") : exists ? "The model has made the clip. An audio input linked to the output plays it." :
-                        kind == KindOf<Speech>                                                                                                                                                                                                      ? "An audio input linked to the output plays the speech as the model speaks it. The clip is whole once the model ends." :
+                        kind == KindOf<TextToSpeech>                                                                                                                                                                                                ? "An audio input linked to the output plays the speech as the model speaks it. The clip is whole once the model ends." :
                                                                                                                                                                                                                                                       "The clip appears once the node has a description, and its model ends.");
     }
-    if (editable && kind == KindOf<Bake>) DrawNodeImage(r, panel, page, active, "The image appears once the geometry and value bake.");
-    const auto *op = editable && kind == KindOf<Op> && page.Mesh != state::Null ? &r.get<const Op>(active) : nullptr;
-    if (const auto *filter = op ? DefinitionOf(op->Node) : nullptr; filter && filter->Filter) {
+    if (editable && kind == KindOf<Bake>) DrawNodeImages(r, panel, page, active, "The image appears once the geometry and value bake.");
+    const auto image_graph = ImageGraphOf(r, page);
+    const auto *op = editable && kind == KindOf<Op> && image_graph != state::Null ? &r.get<const Op>(active) : nullptr;
+    const auto *filter = op ? DefinitionOf(op->Node) : nullptr;
+    const auto path = kind == KindOf<Op> ? PathOf(page, active) : page.Path;
+    // A material's op previews its first output unless that is an image or text.
+    const bool previews = editable && r.all_of<MaterialGraph>(page.Root) && (kind == KindOf<Surface> || (kind == KindOf<Op> && (!filter || !filter->Filter || HasPreviewValue(r, page.Root, path))));
+    if (filter && filter->Filter && !previews) {
         if (filter->Sockets[filter->Inputs].Types == TypeBit(DataType::String)) {
-            auto path = page.Path;
-            path.push_back(active);
-            DrawNodeText(OccurrenceTextOf(r, page.Mesh, path).value_or(""), "The text appears once the node has a prompt, and its model ends.");
-        } else DrawNodeImage(r, panel, page, active, op->Node == "blur" ? "The image appears once the node blurs an image, or a field that varies, by a size above zero." : TakesModelResult(op->Node) ? "The image appears once the node has a prompt and its model has made the image." :
-                                                                                                                                                                                                         "The image appears once the node reads an image.");
+            DrawNodeText(OccurrenceTextOf(r, image_graph, path).value_or(""), "The text appears once the node has a prompt, and its model ends.");
+        } else DrawNodeImages(r, panel, page, active, op->Node == "blur" ? "The image appears once the node blurs an image, or a field that varies, by a size above zero." : TakesModelResult(op->Node) ? "The image appears once the node has its inputs and its model has made the image." :
+                                                                                                                                                                                                          "The image appears once the node reads an image.");
     }
-    if (editable && r.all_of<MaterialGraph>(page.Root) && (kind == KindOf<Surface> || kind == KindOf<Op>)) {
+    if (previews) {
         // Distributions and matrices have no color to show, so their nodes preview the material.
         const auto *definition = kind == KindOf<Op> ? DefinitionOf(r.get<const Op>(active).Node) : nullptr;
-        const bool previews_value = kind == KindOf<Op> && (!definition || (definition->Sockets[definition->Inputs].Types & NumericTypes));
-        auto path = previews_value || kind == KindOf<Surface> ? page.Path : std::vector<state::Entity>{};
-        if (previews_value) path.push_back(active);
-        DrawMaterialPreview(r, page.Root, path);
+        const bool whole = definition && !(definition->Sockets[definition->Inputs].Types & NumericTypes);
+        DrawMaterialPreview(r, page.Root, whole ? NodePath{} : path);
         if (kind == KindOf<Surface>) DrawSurfaceInputs(r, panel, page.Root);
     }
     DrawInlineSelection(r, page, node, interactive);
@@ -3323,7 +3341,7 @@ void DrawMaterialPreview(state::Registry &r, state::Entity material, std::span<c
     if (path.empty()) ui::DrawFields<MaterialPreview>(ui::Edit{r, material});
     else ui::DrawFields<MaterialPreview, &MaterialPreview::World>(ui::Edit{r, material});
 }
-void HoldShownImage(const state::Registry &r, NodesPanel::ShownImage &shown, std::shared_ptr<const void> hold) {
+void HoldShownImage(const state::Registry &r, NodesPanel::ShownImage &shown, std::vector<std::shared_ptr<const void>> hold) {
     shown.Frame = GetFrameCount();
     if (shown.Hold == hold) return;
     // Retain textures until the previous UI frame finishes.

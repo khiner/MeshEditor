@@ -2,8 +2,10 @@
 #include "Variant.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
+#include "graph/AudioGraphs.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
+#include "graph/ModelResults.h"
 #include "graph/NodeView.h"
 #include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
@@ -40,8 +42,10 @@ const state::Registry &RegistryAt(const state::Registry &r, std::span<const stat
 
 const NodeFault *FaultAt(const state::Registry &r, std::span<const state::Entity> path) {
     if (const auto *error = CookedOf<NodeError>(r, path)) return &error->Fault;
+    static constexpr NodeFault StreamFault{NodeFault::Model};
+    if (path.size() == 1u && AudioStreamFailed(r, path.front())) return &StreamFault;
     const auto *use = RegistryAt(r, path.first(path.size() - 1u)).try_get<const SubgraphNode>(path.back());
-    const auto *held = use && UserSubgraph(use->SubgraphId) == state::Null ? r.try_get<const NodeErrors>(path.front()) : nullptr;
+    const auto *held = use && UserSubgraph(use->SubgraphId) == state::Null ? r.try_get<const Inner<NodeError>>(path.front()) : nullptr;
     if (!held) return nullptr;
     const auto inside = path.subspan(1u);
     const auto found = held->Values.upper_bound(inside);
@@ -68,6 +72,13 @@ bool Uses(const state::Registry &r, state::Entity graph, state::Entity subgraph)
         if (const auto used = use ? UserSubgraph(use->SubgraphId) : state::Null; used != state::Null && Uses(r, used, subgraph)) return true;
     }
     return false;
+}
+bool TakesOnlyOps(const state::Registry &r, state::Entity graph) {
+    return std::ranges::any_of(r.view<const MaterialGraph>(), [&](state::Entity material) { return Uses(r, material, graph); });
+}
+bool HoldsOnlyOps(SubgraphRef subgraph) {
+    const auto &r = *subgraph.Registry;
+    return std::ranges::all_of(NodesOf(r, subgraph.Entity), [&](state::Entity node) { return r.all_of<SubgraphNode>(node) ? HoldsOnlyOps(SubgraphOf(r, node)) : r.all_of<Op>(node); });
 }
 std::vector<std::pair<state::Entity, state::Entity>> SubgraphUses(const state::Registry &r) {
     std::vector<std::pair<state::Entity, state::Entity>> uses;
@@ -488,7 +499,7 @@ NodeCopies CopyNodes(state::Registry &r, const state::Registry &from, std::span<
             r.emplace<T>(copy, std::move(copied));
         };
         VisitKind(from.get<const GraphNode>(node).Kind, copy_component);
-        [&]<typename... T>(TypeList<T...>) { (copy_component.template operator()<T>(), ...); }(TypeList<SourceState, CacheLink, AnimationClips, InlineSelection, NodeBypassed, PublishSelection, HeldResults>{});
+        [&]<typename... T>(TypeList<T...>) { (copy_component.template operator()<T>(), ...); }(TypeList<SourceState, CacheLink, AnimationClips, InlineSelection, NodeBypassed, PublishSelection, HeldResult, Inner<HeldResult>>{});
         if (const auto *op = from.try_get<const Op>(node); op && !op->Shared.empty())
             DetachChoices(r, copy, [&](state::Entity owner) { return std::ranges::any_of(op->Shared, [&](auto &item) { return item.second.FromNode == owner; }); });
     }
@@ -506,37 +517,34 @@ NodeCopies CopyInto(state::Registry &r, state::Entity graph, const state::Regist
     CopyLiterals(r, from, copies);
     return copies;
 }
-// Copy the results a built-in subgraph's node holds onto the copies of the nodes inside it.
-void CopyHeldResults(state::Registry &r, state::Entity use, const NodeCopies &copies) {
-    const auto *held = r.try_get<const HeldResults>(use);
-    if (!held) return;
-    const auto copy = [&](const auto &results, auto field) {
-        for (const auto &[inner, result] : results)
-            if (const auto node = copies(state::Entity{inner}); node != state::Null) (r.get_or_emplace<HeldResults>(node).*field).emplace(0u, result);
-    };
-    const auto from = *held;
-    copy(from.Paths, &HeldResults::Paths);
-    copy(from.Failed, &HeldResults::Failed);
+std::span<const state::Entity> DocumentPath(const state::Registry &r, std::span<const state::Entity> path) {
+    const auto builtin = std::ranges::find_if(path, [&](state::Entity node) {
+        const auto *use = r.valid(node) ? r.try_get<const SubgraphNode>(node) : nullptr;
+        return use && std::holds_alternative<BuiltinSubgraphId>(use->SubgraphId);
+    });
+    return {path.begin(), builtin == path.end() ? builtin : builtin + 1};
+}
+void CopyHeldResults(state::Registry &r, const NodeCopies &copies) {
+    for (auto &[path, result] : OccurrencesOf<HeldResult>(r)) {
+        const auto nodes = DocumentPath(r, path);
+        const auto at = std::ranges::find_if(nodes, [&](state::Entity node) { return copies(node) != state::Null; });
+        if (at == nodes.end()) continue;
+        path[at - nodes.begin()] = copies(*at);
+        Keep(r, path, std::move(result));
+    }
+}
+void DropHeldResults(state::Registry &r, const std::function<bool(state::Entity)> &matches) {
+    for (auto &[path, _] : OccurrencesOf<HeldResult>(r))
+        if (std::ranges::any_of(DocumentPath(r, path), matches)) Drop<HeldResult>(r, path);
 }
 void RewritePaths(state::Registry &r, const std::function<bool(state::Entity)> &matches, const std::function<void(NodePath &, NodePath::iterator)> &rewrite_at) {
-    // Nodes inside a built-in subgraph belong to another registry, whose entities can equal document entities.
     const auto rewrite = [&](NodePath &path) {
-        for (auto at = path.begin(); at != path.end(); ++at) {
-            if (matches(*at)) return rewrite_at(path, at);
-            if (const auto *use = r.valid(*at) ? r.try_get<const SubgraphNode>(*at) : nullptr; use && std::holds_alternative<BuiltinSubgraphId>(use->SubgraphId)) return;
-        }
+        const auto nodes = DocumentPath(r, path);
+        if (const auto at = std::ranges::find_if(nodes, matches); at != nodes.end()) rewrite_at(path, path.begin() + (at - nodes.begin()));
     };
     const auto move = [&]<typename T> {
-        std::vector<std::pair<NodePath, T>> held, moved;
-        for (const auto node : SortedEntities(r.view<const T>())) held.emplace_back(NodePath{node}, r.get<const T>(node));
-        for (const auto use : SortedEntities(r.view<const Inner<T>>())) {
-            for (const auto &[key, value] : r.get<const Inner<T>>(use).Values) {
-                NodePath path{use};
-                path.append_range(key);
-                held.emplace_back(std::move(path), value);
-            }
-        }
-        for (const auto &[path, value] : held) {
+        std::vector<std::pair<NodePath, T>> moved;
+        for (const auto &[path, value] : OccurrencesOf<T>(r)) {
             auto to = path;
             auto rewritten = value;
             rewrite(to);
@@ -550,6 +558,14 @@ void RewritePaths(state::Registry &r, const std::function<bool(state::Entity)> &
         for (auto &[path, value] : moved) Keep(r, path, std::move(value));
     };
     [&]<typename... T>(TypeList<T...>) { (move.template operator()<T>(), ...); }(OccurrenceStates{});
+    move.template operator()<HeldResult>();
+    auto &results = r.Resources.get<ModelResults>();
+    for (auto &request : results.Requests) rewrite(request.Holder);
+    for (auto &job : results.Jobs) rewrite(job.Holder);
+    for (auto path : std::exchange(results.Lost, {})) {
+        rewrite(path);
+        results.Lost.insert(std::move(path));
+    }
     for (const auto mesh : SortedEntities(r.view<const EvaluatedMesh>())) {
         auto tip = r.get<const EvaluatedMesh>(mesh).Tip;
         rewrite(tip);
@@ -656,7 +672,7 @@ void Apply(state::Registry &r, const ExposeSocket &a) {
 void Apply(state::Registry &r, const Collapse &a) {
     const auto graph = a.Graph;
     if (!IsNodeGraph(r, graph)) return CollapseItems(r, a);
-    if (r.all_of<AudioGraph>(graph)) return Fail(r, "The audio graph holds no subgraphs");
+    if (r.all_of<AudioGraph>(graph)) return Fail(r, "The audio graph cannot hold subgraphs");
     if (a.Nodes.empty()) return Fail(r, "Collapse one or more nodes");
     auto selected = a.Nodes;
     std::ranges::sort(selected);
@@ -779,7 +795,6 @@ std::vector<state::Entity> ExpandNode(state::Registry &r, state::Entity use) {
     ClearGraphPosition(r, graph, use);
     LayoutGraphValues(r, graph);
     CopyLiterals(r, from, copies);
-    CopyHeldResults(r, use, copies);
     for (const auto [original, copy] : copies.Items) {
         ForEachInput(from, original, [&](uint16_t slot, SocketLink link) {
             if (link.FromNode != subgraph.Entity || port_read(link.FromSocket).FromNode != state::Null) return;
@@ -824,8 +839,6 @@ void Apply(state::Registry &r, const MakeUnique &a) {
     if (subgraph.Entity == state::Null) return Fail(r, "The node's subgraph does not exist");
     const auto copy = CreateSubgraph(r, GetName(*subgraph.Registry, subgraph.Entity));
     const auto copies = CopyInto(r, copy, *subgraph.Registry, NodesOf(*subgraph.Registry, subgraph.Entity), [&](SocketLink l) { return l.FromNode == subgraph.Entity ? SocketLink{copy, l.FromSocket} : SocketLink{}; });
-    CopyHeldResults(r, a.Use, copies);
-    r.remove<HeldResults>(a.Use);
     auto interface = subgraph.Registry->get<const SubgraphInterface>(subgraph.Entity);
     for (auto &port : interface.Ports) {
         if (port.Direction != SocketDirection::Out) continue;

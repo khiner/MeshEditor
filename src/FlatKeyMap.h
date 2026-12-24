@@ -7,9 +7,8 @@
 #include <numeric>
 
 // Reset fixes the key width.
-// Mark consumed entries Taken to exclude them from later probes.
 struct FlatKeyMap {
-    static constexpr uint32_t Taken{std::numeric_limits<uint32_t>::max()}, Free{Taken};
+    static constexpr uint32_t Free{std::numeric_limits<uint32_t>::max()};
 
     void Reset(uint32_t key_words, uint32_t expected_keys) {
         KeyWords = key_words;
@@ -56,7 +55,7 @@ struct FlatKeyMap {
 
     uint32_t *Find(const uint32_t *key) {
         for (auto i = Hash(key) & Mask; Table[i] != Free; i = (i + 1u) & Mask) {
-            if (const uint32_t slot = Table[i]; Values[slot] != Taken && Equal(slot, key)) return &Values[slot];
+            if (const uint32_t slot = Table[i]; Equal(slot, key)) return &Values[slot];
         }
         return nullptr;
     }

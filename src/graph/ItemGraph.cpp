@@ -215,6 +215,7 @@ void ReleaseImages(state::Registry &r, const std::unordered_set<state::Entity> &
 }
 } // namespace
 void Apply(state::Registry &r, const DeleteItems &a) {
+    if (std::ranges::any_of(a.Items, [&](state::Entity e) { return r.valid(e) && r.all_of<GraphNode>(e); })) return Fail(r, "A graph's nodes are not items");
     auto items = a.Items;
     // Keep instanced scene subgraphs and their contents in the document when deleting the parent.
     for (size_t i = 0; i < items.size(); ++i) {

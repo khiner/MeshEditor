@@ -72,6 +72,10 @@ struct GraphFixture : Fixture {
         Panels->Nodes = NodesPanel{{"Nodes"}};
         EveryStep = false;
     }
+    void Reopen(const std::filesystem::path &other) {
+        const auto dir = P->History.Dir;
+        boost::ut::expect(P->Save() && P->New(other) && P->Open(dir));
+    }
     void Fails(auto a) {
         project::Do(*P, action::MakeAction(std::move(a)));
         boost::ut::expect(!R.Resources.get<action::Errors>().Messages.empty());
@@ -196,6 +200,12 @@ inline void LinkInput(GraphFixture &f, state::Entity material, state::Entity fro
 }
 inline action::nodes::SetOpInput OpInputOf(state::Entity node, std::string_view input, action::nodes::OpInputValue value) {
     return {node, std::string{input}, std::make_unique<action::nodes::OpInputValue>(std::move(value))};
+}
+inline void ShowImage(GraphFixture &f, state::Entity material, state::Entity from, uint16_t output, PbrInput input = PbrInput::BaseColor) {
+    const auto image = f.Append(material, "image");
+    f.Do(OpInputOf(image, "default", action::nodes::OpLiteral{mx::Type::Color3, std::vector<uint32_t>(3u)}));
+    f.Do(action::nodes::Link{material, from, output, image, f.OpSocket(image, "file")});
+    LinkInput(f, material, image, input);
 }
 template<auto... Ms> NodeUpdate Set(action::detail::last_field<Ms...> value) {
     return [value](GraphFixture &f, state::Entity node) { f.Do(action::UpdateOf<Ms...>(node, value)); };

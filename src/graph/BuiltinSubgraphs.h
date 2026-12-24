@@ -26,9 +26,11 @@ enum class BuiltinSubgraphId : uint16_t { SplitBySolid,
                                           BisectFill,
                                           CrossSection,
                                           Symmetrize,
-                                          ObjectFromImage,
-                                          PaintFromText };
-inline constexpr size_t BuiltinSubgraphCount = size_t(BuiltinSubgraphId::PaintFromText) + 1u;
+                                          ImageToObject,
+                                          TextToTexture,
+                                          TextToMaterial,
+                                          ImageToMaterial };
+inline constexpr size_t BuiltinSubgraphCount = size_t(BuiltinSubgraphId::ImageToMaterial) + 1u;
 extern const std::array<BuiltinSubgraphSpec, BuiltinSubgraphCount> BuiltinSubgraphs;
 // Use a document entity for user subgraphs and a built-in index otherwise.
 using SubgraphId = std::variant<state::Entity, BuiltinSubgraphId>;

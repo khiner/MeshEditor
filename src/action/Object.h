@@ -89,7 +89,7 @@ struct ApplySkin {
     std::filesystem::path Path;
     std::unique_ptr<Affine> Bind;
 };
-// Append a Paint node that reads the image, after an Unwrap node when the mesh lacks texture coordinates.
+// Adds an Unwrap node first when the mesh lacks texture coordinates.
 struct PaintFromImage {
     state::Entity Object;
     std::filesystem::path Path;

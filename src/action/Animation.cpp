@@ -18,9 +18,7 @@
 #include "animation/Keying.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
-#include "gltf/GltfScene.h"
 #include "ml/Models.h"
-#include "numeric/MatrixMath.h"
 #include "project/Assets.h"
 #include "timeline/Timeline.h"
 #include "viewport/InteractionComponents.h"
@@ -123,7 +121,72 @@ std::vector<KeyTarget> Targets(const state::Registry &r, const KeyScope &keys) {
     return targets;
 }
 
+std::vector<double> EvenTimes(size_t keys, float rate) {
+    std::vector<double> times(keys);
+    for (size_t key = 0u; key < keys; ++key) times[key] = double(key) / rate;
+    return times;
+}
+// The value a field returns to: the one that the active animation returns it to, or else its value now
+std::vector<float> RestOf(const state::Registry &r, state::Entity owner, const ChannelTarget &target) {
+    for (const auto &channel : ChannelsOf(::animation::ActiveClip(r, owner))) {
+        if (channel.Target.Component != target.Component || channel.Target.Offset > target.Offset) continue;
+        const auto first = (target.Offset - channel.Target.Offset) / sizeof(float);
+        if (first + target.Count <= channel.Rest.size()) return {channel.Rest.begin() + first, channel.Rest.begin() + first + target.Count};
+    }
+    std::vector<float> rest(target.Count);
+    ::animation::ReadField(r, owner, target, rest);
+    return rest;
+}
+// Add an animation of these channels, and select it.
+void AddKeyed(state::Registry &r, std::string name, std::vector<std::pair<state::Entity, AnimationChannel>> channels) {
+    const auto index = uint32_t(r.get_or_emplace<Animations>(state::Document).Names.size());
+    ::animation::InstallImportedChannels(r, index, channels);
+    // The install edits existing clips without publishing an update.
+    for (const auto &[owner, _] : channels) r.patch<AnimationClips>(owner);
+    r.patch<Animations>(state::Document, [&](auto &animations) { animations.Names.push_back(std::move(name)); });
+    Apply(r, Action{SelectAnimation{index}});
+}
+
+std::string LettersOf(std::string_view name) {
+    std::string letters;
+    for (const auto c : name) {
+        if (std::isalnum(static_cast<unsigned char>(c))) letters += char(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return letters;
+}
 } // namespace
+
+std::vector<std::pair<uint32_t, uint32_t>> FaceTargets(const state::Registry &r, state::Entity object) {
+    static const auto shapes = [] {
+        std::map<std::string, uint32_t> found;
+        for (uint32_t shape = 0u; shape < ml::FaceShapes.size(); ++shape) {
+            const auto name = LettersOf(ml::FaceShapes[shape]);
+            found.emplace(name, shape);
+            for (const std::string_view side : {"left", "right"}) {
+                if (name.ends_with(side)) found.emplace(name.substr(0u, name.size() - side.size() + 1u), shape);
+            }
+        }
+        return found;
+    }();
+    const auto shape_of = [&](std::string_view name) {
+        auto found = shapes.find(LettersOf(name));
+        for (size_t at; found == shapes.end() && (at = name.find_first_of(".:|")) != std::string_view::npos;) {
+            name.remove_prefix(at + 1u);
+            found = shapes.find(LettersOf(name));
+        }
+        return found;
+    };
+    const auto *weights = r.valid(object) ? r.try_get<const MorphWeightRange>(object) : nullptr;
+    const auto *geometry = weights ? r.try_get<const ObjectGeometry>(object) : nullptr;
+    const auto *record = geometry ? TryRecordOf(r, geometry->Entity) : nullptr;
+    std::vector<std::pair<uint32_t, uint32_t>> targets;
+    for (uint32_t target = 0u; record && target < std::min<size_t>(record->Shapes.size(), weights->Weights.Count); ++target) {
+        const bool renamed = target < weights->Channels.size() && !weights->Channels[target].empty();
+        const auto shape = shape_of(renamed ? weights->Channels[target] : record->Shapes[target].Primary.Name);
+        if (shape != shapes.end()) targets.emplace_back(shape->second, target);
+    }
+    return targets;
+}
 
 void Apply(state::Registry &r, const Action &action) {
     std::visit(
@@ -200,40 +263,34 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto *object = r.valid(a.Armature) ? r.try_get<const ArmatureObject>(a.Armature) : nullptr;
                 const auto *armature = object ? r.try_get<const Armature>(object->Entity) : nullptr;
                 if (!armature || object->BoneEntities.size() != armature->Bones.size()) return Fail(r, "A motion applies to an armature");
-                const auto motion = gltf::ReadMotion(project::ResolveAsset(r, a.Path));
+                const auto motion = ml::ReadMotion(project::ResolveAsset(r, a.Path));
                 if (!motion) return Fail(r, "The motion does not read");
-                const size_t keys = motion->Times.size(), joints = motion->Rotations.size() / (keys * 4u);
-                if (a.SkinSlot >= armature->JointOrderToBoneIndex.size() || armature->JointOrderToBoneIndex[a.SkinSlot].size() != joints) return Fail(r, "The motion's joints are not the skin's");
-                const auto index = uint32_t(r.get_or_emplace<Animations>(state::Document).Names.size());
+                if (std::ranges::any_of(motion->Bones, [&](uint32_t bone) { return bone >= armature->Bones.size(); })) return Fail(r, "The motion's bones are not the armature's");
+                const size_t keys = motion->Positions.size() / 3u;
+                const auto times = EvenTimes(keys, ml::MotionRate);
                 std::vector<std::pair<state::Entity, AnimationChannel>> channels;
-                const auto add = [&](state::Entity bone, ChannelTarget target, std::vector<float> values) {
-                    std::vector<float> rest(target.Count);
-                    ::animation::ReadField(r, bone, target, rest);
-                    channels.emplace_back(bone, AnimationChannel{.Target = target, .Times = {motion->Times.begin(), motion->Times.end()}, .Keys = std::move(values), .Rest = std::move(rest)});
+                const auto add = [&](state::Entity bone, ChannelTarget target, std::span<const float> values) {
+                    channels.emplace_back(bone, AnimationChannel{.Target = target, .Times = times, .Keys = std::vector(values.begin(), values.end()), .Rest = RestOf(r, bone, target)});
                 };
-                for (size_t joint = 0u; joint < joints; ++joint) {
-                    const auto b = armature->JointOrderToBoneIndex[a.SkinSlot][joint];
-                    if (b == InvalidBoneIndex) continue;
-                    const auto &bone = armature->Bones[b];
-                    // Joints rotate in the rig's axes and bones in their rest axes, so conjugate each key by the bone's rest world rotation.
-                    const quat rest_world = Normalize(ToQuat(ToMat3(bone.RestWorld)));
-                    std::vector<float> rotations(keys * 4u);
-                    for (size_t key = 0u; key < keys; ++key) {
-                        const float *q = &motion->Rotations[(joint * keys + key) * 4u];
-                        StoreQuat(&rotations[key * 4u], Normalize(Conjugate(rest_world) * quat{q[3], q[0], q[1], q[2]} * rest_world));
+                for (size_t b = 0u; b < motion->Bones.size(); ++b) add(object->BoneEntities[motion->Bones[b]], ::animation::Target<&BoneDelta::Value, &Transform::R>(), std::span{motion->Rotations}.subspan(b * keys * 4u, keys * 4u));
+                add(object->BoneEntities[motion->Bones[0]], ::animation::Target<&BoneDelta::Value, &Transform::P>(), motion->Positions);
+                AddKeyed(r, a.Name && !a.Name->empty() ? *a.Name : "Motion", std::move(channels));
+            },
+            [&](const ApplyFace &a) {
+                const auto weights = ml::ReadFace(project::ResolveAsset(r, a.Path));
+                if (weights.empty()) return Fail(r, "The face animation does not read");
+                const size_t keys = weights.size() / ml::FaceShapes.size();
+                const auto times = EvenTimes(keys, ml::FaceRate);
+                std::vector<std::pair<state::Entity, AnimationChannel>> channels;
+                for (const auto object : a.Objects ? std::span<const state::Entity>{*a.Objects} : std::span<const state::Entity>{}) {
+                    for (const auto [shape, target] : FaceTargets(r, object)) {
+                        std::vector<float> values(keys);
+                        for (size_t key = 0u; key < keys; ++key) values[key] = weights[key * ml::FaceShapes.size() + shape];
+                        channels.emplace_back(object, AnimationChannel{.Target = WeightTarget(target), .Times = times, .Keys = std::move(values), .Rest = RestOf(r, object, WeightTarget(target))});
                     }
-                    add(object->BoneEntities[b], ::animation::Target<&BoneDelta::Value, &Transform::R>(), std::move(rotations));
-                    if (joint != motion->RootJoint || motion->Root.size() != keys * 3u || bone.ParentIndex != InvalidBoneIndex) continue;
-                    // Convert the root's position in the rig's axes to a delta from the bone's rest in the rest's axes.
-                    add(object->BoneEntities[b], ::animation::Target<&BoneDelta::Value, &Transform::P>(), motion->Root);
-                    ConvertBoneChannel(channels.back().second, bone.RestLocal, true);
                 }
-                if (channels.empty()) return Fail(r, "The motion has no joint of the armature");
-                ::animation::InstallImportedChannels(r, index, channels);
-                // The install edits existing clips without publishing an update.
-                for (const auto &[bone, _] : channels) r.patch<AnimationClips>(bone);
-                r.patch<Animations>(state::Document, [&](auto &animations) { animations.Names.emplace_back(a.Name && !a.Name->empty() ? *a.Name : "Motion"); });
-                Apply(r, Action{SelectAnimation{index}});
+                if (channels.empty()) return Fail(r, "A face animation applies to morph targets with the names of ARKit's blend shapes");
+                AddKeyed(r, a.Name && !a.Name->empty() ? *a.Name : "Face", std::move(channels));
             },
         },
         action

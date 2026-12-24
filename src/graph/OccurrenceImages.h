@@ -1,7 +1,8 @@
 #pragma once
 
-#include "graph/Graph.h"
+#include "graph/OpNodes.h"
 #include "metal/Mipmaps.h"
+#include "project/store/Hash.h"
 
 namespace graph {
 // Store mipmapped texels from the top row, with a zero-filled channel view and an opaque display view.
@@ -10,17 +11,32 @@ struct ImageViews {
     mtl::MipChain Levels;
 };
 // Programs use Sampled and drawing views share texture ownership.
-// A text filter sets Text and leaves Views empty.
+// A text output sets Text, and an op that passes its input image through sets Passed, without Views.
 struct OccurrenceImage {
     std::shared_ptr<ImageViews> Views;
     uint32_t Components{};
     std::optional<std::string> Text;
+    ImageValue Passed{NoImage};
 };
-// Cache Bake and filter images by mesh and occurrence at the cook frame until the next epoch.
-// Missing views indicate a completed evaluation without an image.
+// One image per output socket. No outputs indicate a completed evaluation without an image.
+struct OccurrenceOutputs {
+    std::vector<OccurrenceImage> Images;
+    std::optional<store::Hash128> Inputs; // A model op's outputs stay current while its inputs hash the same.
+};
+// Cache Bake and filter images by graph and occurrence at the cook frame.
+// A mesh's last until the next epoch, and a material's until their inputs change: its shading reads them after a restore.
 struct OccurrenceImages {
-    std::map<std::pair<state::Entity, NodePath>, OccurrenceImage> Images;
+    std::map<std::pair<state::Entity, NodePath>, OccurrenceOutputs> Images;
     uint64_t Epoch{};
+    // MaterialsRevision and frame at the last cook of the materials' images
+    uint64_t Revision{~uint64_t{0}};
+    double Frame{};
 };
 OccurrenceImages &CurrentImages(state::Registry &);
+ImageValue ValueOf(const OccurrenceImage &);
+// Null before the node's cook
+const OccurrenceOutputs *HeldOutputs(const state::Registry &, state::Entity graph, const NodePath &);
+const OccurrenceImage *HeldOutput(const state::Registry &, state::Entity graph, const NodePath &, uint32_t output);
+// Cut `count` texels to `stride` floats each, or pad them with zeros.
+std::vector<float> Restrided(std::vector<float> texels, size_t count, size_t stride);
 } // namespace graph

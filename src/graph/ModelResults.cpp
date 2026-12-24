@@ -11,6 +11,7 @@
 #include "graph/AudioGraphs.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
+#include "graph/MaterialGraphs.h"
 #include "graph/OpNodes.h"
 #include "mesh/Mesh.h"
 #include "mesh/MeshStore.h"
@@ -44,36 +45,34 @@ ModelResults::Request AnswerRequest(std::string node, std::string prompt, int32_
 }
 
 namespace {
-// Playback and motion blur cook frames on the state of the last step, whose requests stay.
-bool OffRecordedFrame(const state::Registry &r) {
+// Playback, motion blur and restores cook on the state of the last step, whose requests stay.
+bool KeepsRequests(const state::Registry &r) {
     const auto &playback = r.get<const TimelinePlayback>(state::Document);
-    return playback.Playing || r.get<const PlaybackFrame>(state::Document).Value != double(playback.CurrentFrame);
+    return r.DocumentReadOnly || playback.Playing || r.get<const PlaybackFrame>(state::Document).Value != double(playback.CurrentFrame);
 }
 } // namespace
 
-std::optional<fs::path> HeldModelResult(state::Registry &r, ResultHolder holder, ModelResults::Request request, std::string_view model) {
-    DropModelRequest(r, holder);
+std::optional<fs::path> HeldModelResult(state::Registry &r, std::span<const state::Entity> path, ModelResults::Request request, std::string_view model) {
+    DropModelRequest(r, path);
     const auto name = request.Result.filename();
-    if (auto held = HeldResultFile(r, holder); held.filename() == name) return held;
-    const auto *results = r.valid(holder.Node) ? r.try_get<const HeldResults>(holder.Node) : nullptr;
-    if (!ml::Installed(model) || (results && std::ranges::contains(results->Failed, std::pair<const uint32_t, std::string>{holder.Inner, name}))) return {};
+    if (auto held = HeldResultFile(r, path); held.filename() == name) return held;
+    const auto *last = CookedOf<HeldResult>(r, path);
+    if (!ml::Installed(model) || (last && last->Failed == name)) return {};
+    request.Holder = NodePath{std::from_range, path};
     auto &pending = r.Resources.get<ModelResults>();
-    if (OffRecordedFrame(r)) {
+    if (KeepsRequests(r)) {
+        if (std::ranges::any_of(pending.Requests, [&](const auto &made) { return made.Holder == request.Holder && made.Result == request.Result; })) return fs::path{};
         pending.Missed = true;
-        pending.Lost.insert(holder.Node);
-    } else {
-        request.Holder = holder;
-        pending.Requests.push_back(std::move(request));
-    }
+        pending.Lost.insert(request.Holder);
+    } else pending.Requests.push_back(std::move(request));
     return fs::path{};
 }
-void DropModelRequest(state::Registry &r, ResultHolder holder) {
-    if (!OffRecordedFrame(r)) std::erase_if(r.Resources.get<ModelResults>().Requests, [&](const auto &request) { return !request.Post && request.Holder == holder; });
+void DropModelRequest(state::Registry &r, std::span<const state::Entity> path) {
+    if (!KeepsRequests(r)) std::erase_if(r.Resources.get<ModelResults>().Requests, [&](const auto &request) { return !request.Post && std::ranges::equal(request.Holder, path); });
 }
-fs::path HeldResultFile(const state::Registry &r, ResultHolder holder) {
-    const auto *held = r.valid(holder.Node) ? r.try_get<const HeldResults>(holder.Node) : nullptr;
-    const auto found = held ? held->Paths.find(holder.Inner) : decltype(held->Paths.end()){};
-    return held && found != held->Paths.end() ? project::ResolveAsset(r, found->second) : fs::path{};
+fs::path HeldResultFile(const state::Registry &r, std::span<const state::Entity> path) {
+    const auto *held = CookedOf<HeldResult>(r, path);
+    return held && !held->Path.empty() ? project::ResolveAsset(r, held->Path) : fs::path{};
 }
 
 std::vector<float> PositionsOf(const Mesh &mesh) {
@@ -116,14 +115,21 @@ void RequestCommand(state::Registry &r, ModelResults::Request request) {
     std::erase(results.Failed, request.Result);
     results.Requests.push_back(std::move(request));
 }
+std::span<const ArmatureBone> BonesOf(const state::Registry &r, state::Entity armature) {
+    const auto *object = r.valid(armature) && !state::IsDerived(armature) ? r.try_get<const ArmatureObject>(armature) : nullptr;
+    const auto *held = object ? r.try_get<const Armature>(object->Entity) : nullptr;
+    return held ? std::span{held->Bones} : std::span<const ArmatureBone>{};
+}
+// -1 for a root
+int32_t ParentOf(const ArmatureBone &bone) { return bone.ParentIndex == InvalidBoneIndex ? -1 : int32_t(bone.ParentIndex); }
+state::Entity ArmatureOf(const state::Registry &r, state::Entity object) {
+    const auto *modifier = r.valid(object) ? r.try_get<const ArmatureModifier>(object) : nullptr;
+    return modifier ? modifier->ArmatureObjectEntity : object;
+}
 } // namespace
 
 bool CanRig(const state::Registry &r, state::Entity object) { return FacedMeshObject(r, object) && !r.all_of<ArmatureModifier>(object) && ml::Installed("mesh2rig"); }
-bool CanSkin(const state::Registry &r, state::Entity object, state::Entity armature) {
-    const auto *held = r.valid(armature) && !state::IsDerived(armature) ? r.try_get<const ArmatureObject>(armature) : nullptr;
-    const auto *bones = held ? r.try_get<const Armature>(held->Entity) : nullptr;
-    return bones && !bones->Bones.empty() && CanRig(r, object);
-}
+bool CanSkin(const state::Registry &r, state::Entity object, state::Entity armature) { return !BonesOf(r, armature).empty() && CanRig(r, object); }
 bool CanPaint(const state::Registry &r, state::Entity object) { return FacedMeshObject(r, object) && ml::Installed("image2mesh"); }
 
 bool RequestRig(state::Registry &r, state::Entity object, state::Entity armature) {
@@ -137,119 +143,121 @@ bool RequestRig(state::Registry &r, state::Entity object, state::Entity armature
         const auto owned = r.view<const BodyPoseCache>() | std::ranges::to<std::vector>();
         bind = Inverse(ComposeTransform(r, armature, state::Null, owned)) * ComposeTransform(r, object, state::Null, owned);
         TransformPositions(bind, mesh.Positions);
-        for (const auto &bone : r.get<const Armature>(r.get<const ArmatureObject>(armature).Entity).Bones) {
-            parents.push_back(bone.ParentIndex == InvalidBoneIndex ? -1 : int32_t(bone.ParentIndex));
+        for (const auto &bone : BonesOf(r, armature)) {
+            parents.push_back(ParentOf(bone));
             joints.insert(joints.end(), {bone.RestWorld[3].x, bone.RestWorld[3].y, bone.RestWorld[3].z});
         }
     }
     RequestCommand(r, {
                           ModelResultName("mesh2rig", IdentityOf(mesh, parents, joints), ".glb"),
                           [mesh = std::move(mesh), parents, joints](const fs::path &file) { return ml::RigMesh(mesh, parents, joints, file); },
-                          object,
+                          {object},
                           [object, armature, skins](const state::Registry &r) { return skins ? TakesSkin(r, object, armature) : TakesRig(r, object); },
                           [object, armature, bind, skins](fs::path asset) {
                               if (skins) action::Post(action::object::ApplySkin{object, armature, std::move(asset), std::make_unique<Affine>(bind)});
                               else action::Post(action::object::ApplyRig{object, std::move(asset)});
                           },
-                          skins ? "The rigging model made no weights for the armature." : "The rigging model made no rig for the mesh.",
+                          skins ? "The rigging model could not bind the mesh to the armature." : "The rigging model could not rig the mesh.",
                       });
     return true;
 }
 
-std::optional<MotionRig> MotionRigOf(const state::Registry &r, state::Entity object) {
-    if (!r.valid(object) || state::IsDerived(object) || !ml::Installed("text2motion") || !ml::Installed("mesh2rig")) return {};
-    const auto *modifier = r.try_get<const ArmatureModifier>(object);
-    const auto armature = modifier ? modifier->ArmatureObjectEntity : object;
-    std::optional<MotionRig> rig;
-    for (const auto [e, bound] : r.view<const ArmatureModifier>(state::Documents).each()) {
-        const auto *geometry = r.try_get<const ObjectGeometry>(e);
-        if (bound.ArmatureObjectEntity != armature || (rig && rig->SkinSlot <= bound.SkinSlot) || !geometry || !r.all_of<GraphNodes>(geometry->Entity)) continue;
-        for (const auto node : NodesOf(r, geometry->Entity)) {
-            if (auto file = r.all_of<Skin>(node) ? HeldResultFile(r, node) : fs::path{}; !file.empty()) rig = MotionRig{armature, bound.SkinSlot, std::move(file)};
-        }
+std::pair<std::vector<int32_t>, std::vector<mat4>> SkeletonOf(const state::Registry &r, state::Entity armature) {
+    std::pair<std::vector<int32_t>, std::vector<mat4>> skeleton;
+    const auto bones = BonesOf(r, armature);
+    for (const auto &bone : bones) {
+        const auto parent = ParentOf(bone);
+        skeleton.first.push_back(parent);
+        skeleton.second.push_back((parent < 0 ? I4 : bones[parent].RestWorld) * ToMatrix(Transform{.P = bone.RestLocal.P, .R = bone.RestLocal.R}));
     }
-    return rig;
+    return skeleton;
 }
 
+bool CanAnimate(const state::Registry &r, state::Entity object) { return ml::Installed("text2motion") && !SkeletonOf(r, ArmatureOf(r, object)).first.empty(); }
+
 bool RequestMotion(state::Registry &r, state::Entity object, std::string prompt, float seconds, uint32_t seed) {
-    const auto rig = MotionRigOf(r, object);
-    if (!rig || prompt.empty()) return false;
+    const auto armature = ArmatureOf(r, object);
+    const auto skeleton = SkeletonOf(r, armature);
+    if (!CanAnimate(r, object) || prompt.empty()) return false;
     seconds = std::clamp(seconds, ml::MinMotionSeconds, ml::MaxMotionSeconds);
     RequestCommand(r, {
-                          ModelResultName("text2motion", std::format("{}\n{}\n{}\n{}", rig->File.filename().string(), seconds, seed, prompt), ".glb"),
-                          [file = rig->File, prompt, seconds, seed](const fs::path &motion) { return ml::WriteMotion(prompt, seconds, seed, motion, file); },
-                          rig->Armature,
-                          [rig = *rig](const state::Registry &r) { return MotionRigOf(r, rig.Armature) == rig; },
-                          [armature = rig->Armature, skin = rig->SkinSlot, prompt](fs::path asset) { action::Post(action::animation::ApplyMotion{armature, skin, std::move(asset), std::make_unique<std::string>(prompt)}); },
-                          "The motion model made no motion for the armature. Its rig may not be a human's.",
+                          ModelResultName("text2motion", IdentityOf(skeleton.first, skeleton.second, std::format("\n{}\n{}\n{}", seconds, seed, prompt)), ".motion"),
+                          [skeleton, prompt, seconds, seed](const fs::path &file) { return ml::WriteMotion(prompt, seconds, seed, skeleton.first, skeleton.second, file); },
+                          {armature},
+                          [armature, skeleton](const state::Registry &r) { return SkeletonOf(r, armature) == skeleton; },
+                          [armature, prompt](fs::path asset) { action::Post(action::animation::ApplyMotion{armature, std::move(asset), std::make_unique<std::string>(prompt)}); },
+                          "The motion model could not animate the armature. Its bones may not have a human's layout.",
+                      });
+    return true;
+}
+
+std::vector<state::Entity> FacesIn(const state::Registry &r, std::span<const state::Entity> objects) {
+    return objects | std::views::filter([&](state::Entity e) { return !state::IsDerived(e) && !action::animation::FaceTargets(r, e).empty(); }) | std::ranges::to<std::vector>();
+}
+
+bool RequestFace(state::Registry &r, std::span<const state::Entity> objects, HeardSound sound, const ml::FaceStyle &style, std::string name) {
+    const auto faces = FacesIn(r, objects);
+    if (!ml::Installed("speech2face") || faces.empty() || sound.Identity.empty()) return false;
+    const bool neutral = style.Emotion == ml::FaceEmotion::Neutral;
+    RequestCommand(r, {
+                          ModelResultName("speech2face", std::format("{}\n{}\n{}\n{}\n{}", sound.Identity, uint32_t(style.Identity), uint32_t(style.Emotion), neutral ? 0.f : style.EmotionStrength, style.Strength), ".face"),
+                          [samples = std::move(sound.Samples), style](const fs::path &file) { return ml::WriteFace(samples(), style, file); },
+                          {faces.front()},
+                          [faces](const state::Registry &r) { return !FacesIn(r, faces).empty(); },
+                          [faces, name](fs::path asset) { action::Post(action::animation::ApplyFace{std::make_unique<std::vector<state::Entity>>(faces), std::move(asset), std::make_unique<std::string>(name)}); },
+                          "The face model could not animate the face. The sound may be empty or unreadable.",
                       });
     return true;
 }
 
 bool TakesModelResult(const state::Registry &r, state::Entity node) {
-    // The model of Distort runs on the audio thread.
+    // A model with an audio output runs as the audio plays.
     if (const auto *op = r.try_get<const Op>(node)) return TakesModelResult(op->Node);
     const auto kind = r.get<const GraphNode>(node).Kind;
-    return KindSpecs[kind].Model && kind != KindOf<Distort>;
+    return KindSpecs[kind].Model && !std::ranges::any_of(KindSockets(kind).subspan(InputCount[kind]), [](Socket s) { return s.Types == TypeBit(DataType::Audio); });
 }
-bool TakesModelResult(const state::Registry &r, ResultHolder holder) {
-    if (!r.valid(holder.Node) || !r.all_of<GraphNode>(holder.Node)) return false;
-    if (holder.Inner == 0u) return TakesModelResult(r, holder.Node);
-    const auto *use = r.try_get<const SubgraphNode>(holder.Node);
-    return use && UserSubgraph(use->SubgraphId) == state::Null;
+bool TakesModelResult(const state::Registry &r, std::span<const state::Entity> path) {
+    SubgraphRef in{&r};
+    for (size_t i = 0u; i < path.size(); ++i) {
+        const auto *node = in.Registry->valid(path[i]) ? in.Registry->try_get<const GraphNode>(path[i]) : nullptr;
+        // A path starts in the graph of a mesh, a material or the audio, and goes on in the subgraph of the node before.
+        if (!node || (i == 0u ? r.all_of<Subgraph>(node->Graph) : node->Graph != in.Entity)) return false;
+        if (i + 1u == path.size()) return TakesModelResult(*in.Registry, path[i]);
+        if (node->Kind != KindOf<SubgraphNode>) return false;
+        in = SubgraphOf(*in.Registry, path[i]);
+        if (in.Entity == state::Null) return false;
+    }
+    return false;
 }
 bool TakesRig(const state::Registry &r, state::Entity object) { return action::object::GraphMeshOf(r, object) != state::Null && !r.all_of<ArmatureModifier>(object); }
-bool TakesSkin(const state::Registry &r, state::Entity object, state::Entity armature) { return TakesRig(r, object) && r.valid(armature) && r.all_of<ArmatureObject>(armature); }
-bool TakesMotion(const state::Registry &r, state::Entity armature, uint32_t skin) {
-    const auto *object = r.valid(armature) ? r.try_get<const ArmatureObject>(armature) : nullptr;
-    return object && skin < r.get<const Armature>(object->Entity).Skins.size();
-}
-
-ResultHolder HolderOf(const CookPlan &plan, uint32_t node) {
-    const auto &record = plan.Nodes[node];
-    if (!record.InBuiltinSubgraph) return record.Entity;
-    for (auto parent = record.Parent; parent != NoNode; parent = plan.Nodes[parent].Parent) {
-        if (!plan.Nodes[parent].InBuiltinSubgraph) return {plan.Nodes[parent].Entity, uint32_t(state::Integral(record.Entity))};
-    }
-    return {};
-}
-
-ResultHolder HolderOf(const state::Registry &r, std::span<const state::Entity> path) {
-    const auto *at = &r;
-    for (const auto use : path.first(path.size() - 1u)) {
-        at = SubgraphOf(*at, use).Registry;
-        if (at != &r) return {use, uint32_t(state::Integral(path.back()))};
-    }
-    return path.back();
-}
+bool TakesSkin(const state::Registry &r, state::Entity object, state::Entity armature) { return TakesRig(r, object) && TakesMotion(r, armature); }
+bool TakesMotion(const state::Registry &r, state::Entity armature) { return r.valid(armature) && r.all_of<ArmatureObject>(armature); }
 
 bool InvalidateMissingResults(state::Registry &r, bool opened) {
     auto &results = r.Resources.get<ModelResults>();
     results.Committed = true;
     if (r.get<const TimelinePlayback>(state::Document).Playing || !std::exchange(results.Missed, false)) return false;
-    const auto misses = [&](const state::Registry &at, state::Entity node, ResultHolder holder) {
-        if (!TakesModelResult(at, node)) return false;
-        const auto *held = r.try_get<const HeldResults>(holder.Node);
-        return opened || !held || results.Lost.contains(holder.Node) || (!held->Paths.contains(holder.Inner) && !held->Failed.contains(holder.Inner));
-    };
+    const auto misses = [&](const state::Registry &at, const NodePath &path) { return TakesModelResult(at, path.back()) && (opened || !CookedOf<HeldResult>(r, path) || results.Lost.contains(path)); };
     bool any = false;
-    for (const auto [_, plan] : r.view<const CookPlan>().each()) {
+    const auto invalidate = [&](const CookPlan &plan) {
         for (uint32_t n = 0u; n < plan.Nodes.size(); ++n) {
-            const auto holder = HolderOf(plan, n);
-            if (!plan.Demanded[n] || !misses(Authored(r, plan.Nodes[n]), plan.Nodes[n].Entity, holder)) continue;
-            InvalidateNode(r, holder.Node);
+            const NodePath path{std::from_range, PathOf(plan, n)};
+            if (!plan.Demanded[n] || !misses(Authored(r, plan.Nodes[n]), path)) continue;
+            InvalidateNode(r, DocumentPath(r, path).back());
             any = true;
         }
-    }
+    };
+    for (const auto [_, plan] : r.view<const CookPlan>().each()) invalidate(plan);
+    for (const auto material : MaterialsWithImages(r)) invalidate(MaterialImagePlan(r, material));
     const auto audio = AudioGraphOf(r);
-    if (audio == state::Null || !std::ranges::any_of(NodesOf(r, audio), [&](state::Entity node) { return misses(r, node, node); })) return any;
+    if (audio == state::Null || !std::ranges::any_of(NodesOf(r, audio), [&](state::Entity node) { return misses(r, {node}); })) return any;
     InvalidateAudioGraph(r);
     return true;
 }
 
-bool ComputingModelResults(const state::Registry &r, state::Entity node) {
+bool ComputingModelResults(const state::Registry &r, std::span<const state::Entity> path) {
     const auto &results = r.Resources.get<const ModelResults>();
-    const auto counts = [&](const auto &entry) { return node == state::Null || entry.Holder.Node == node; };
+    const auto counts = [&](const auto &entry) { return std::ranges::starts_with(entry.Holder, path); };
     return std::ranges::any_of(results.Jobs, counts) || std::ranges::any_of(results.Requests, [&](const auto &request) { return (results.Committed || request.Post) && counts(request); });
 }
 
@@ -271,7 +279,7 @@ void PollModelResults(state::Registry &r, EventPass pass) {
         std::error_code failed;
         if (std::ranges::contains(results.Failed, result)) {
             if (posts && post) action::Fail(r, failure);
-            else if (posts) action::Post(action::nodes::FailModelResult{holder.Node, holder.Inner, result.filename().string()});
+            else if (posts) action::Post(action::nodes::FailModelResult{std::make_unique<NodePath>(holder), result.filename().string()});
             return posts;
         }
         if (!fs::exists(result, failed)) {
@@ -295,7 +303,7 @@ void PollModelResults(state::Registry &r, EventPass pass) {
         auto stored = r.Resources.get<project::Assets>().Store(result.filename().string(), *bytes);
         if (!stored) action::Fail(r, std::format("A model's result does not store: {}", stored.error()));
         else if (post) post(std::move(*stored));
-        else action::Post(action::nodes::ApplyModelResult{holder.Node, holder.Inner, std::move(*stored)});
+        else action::Post(action::nodes::ApplyModelResult{std::make_unique<NodePath>(holder), std::move(*stored)});
         return true;
     });
 }

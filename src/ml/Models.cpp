@@ -1,6 +1,10 @@
+#include "Parallel.h"
+#include "image/ImageEncode.h"
 #include "ml/Compiled.h"
 #include "ml/Scene.h"
 #include "numeric/VectorMath.h"
+
+#include <ranges>
 
 namespace ml {
 namespace {
@@ -152,12 +156,84 @@ std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt,
         // Match the Python pipeline's noise for the seed.
         inputs.push_back(mx::astype(mx::random::normal({1, NoiseChannels, NoiseSide, NoiseSide}, mx::float32, mx::random::key(uint64_t(seed))), mx::bfloat16));
         if (!picture.empty()) inputs.push_back(mx::expand_dims(mx::transpose(ByteImage(picture, TextImageSide), {2, 0, 1}), 0) * mx::array{2.f} - mx::array{1.f});
-        const auto drawn = mx::reshape(FunctionOf(std::string{node} + ".mlx")(inputs)[0], {Side, Side, 3});
-        const auto bytes = Evaluated(mx::contiguous(mx::pad(mx::astype(mx::round(mx::clip(drawn, mx::array{0.f}, mx::array{1.f}) * mx::array{255.f}), mx::uint8), {{0, 0}, {0, 0}, {0, 1}}, mx::array(uint8_t{255}))));
+        std::vector<float> drawn(size_t(Side) * Side * 3u);
+        Copied(mx::astype(FunctionOf(std::string{node} + ".mlx")(inputs)[0], mx::float32), drawn);
         mx::clear_cache();
-        const auto *first = reinterpret_cast<const std::byte *>(bytes.data<uint8_t>());
-        return std::vector(first, first + bytes.size());
+        std::vector<std::byte> bytes(drawn.size() / 3u * 4u, std::byte{255});
+        for (size_t i = 0u; i < drawn.size(); ++i) bytes[i / 3u * 4u + i % 3u] = std::byte{ChannelByte(drawn[i], false)};
+        return bytes;
     }, MediumCacheBytes);
+}
+
+namespace {
+// Pillow's bicubic resize of each line of `from` texels to the middle `count` of `to`, whose filter widens for a smaller result.
+// The result has three channels and is transposed, so a second call resizes the other axis.
+std::vector<uint8_t> Resized(std::span<const uint8_t> texels, int from, int to, int count, int channels) {
+    const float scale = float(from) / float(to), reach = std::max(scale, 1.f);
+    std::vector<int> first(count), taps(count);
+    std::vector<float> weights;
+    for (int at = 0; at < count; ++at) {
+        const float center = (float((to - count) / 2 + at) + .5f) * scale;
+        first[at] = std::max(int(center - 2.f * reach - .5f), 0);
+        taps[at] = std::min(int(center + 2.f * reach + .5f), from) - first[at];
+        const auto own = weights.size();
+        for (int tap = first[at]; tap < first[at] + taps[at]; ++tap) {
+            const float x = std::abs(float(tap) + .5f - center) / reach;
+            weights.push_back(x < 1.f ? (1.5f * x - 2.5f) * x * x + 1.f : x < 2.f ? ((2.5f - .5f * x) * x - 4.f) * x + 2.f :
+                                                                                    0.f);
+        }
+        const float sum = std::ranges::fold_left(std::span{weights}.subspan(own), 0.f, std::plus{});
+        for (auto &weight : std::span{weights}.subspan(own)) weight /= sum;
+    }
+    const size_t lines = texels.size() / (size_t(from) * channels);
+    std::vector<uint8_t> resized(size_t(count) * lines * 3u);
+    constexpr size_t Block{64u};
+    ParallelRanges(lines, uint32_t((lines + Block - 1u) / Block), [&](size_t begin, size_t end) {
+        for (size_t line = begin; line < end; ++line) {
+            const auto *weight = weights.data();
+            for (int at = 0; at < count; ++at) {
+                const auto *source = &texels[(line * from + first[at]) * channels];
+                std::array<float, 3> values{};
+                for (int tap = 0; tap < taps[at]; ++tap, ++weight, source += channels) {
+                    for (size_t c = 0u; c < 3u; ++c) values[c] += *weight * float(source[c]);
+                }
+                for (size_t c = 0u; c < 3u; ++c) resized[(at * lines + line) * 3u + c] = uint8_t(std::clamp(values[c], 0.f, 255.f) + .5f);
+            }
+        }
+    });
+    return resized;
+}
+} // namespace
+
+std::vector<ModelImage> MaterialMaps(std::string_view node, std::string_view prompt, std::span<const std::byte> picture, Extent2D extent, int32_t seed, bool tileable) {
+    // From MeshEditorML's models/stable-materials/export.py
+    constexpr int TextTokens{77}, PictureSide{224}, Steps{4}, NoiseSide{64}, NoiseChannels{18}, Side{512};
+    constexpr std::array<uint32_t, 5> Components{3, 3, 1, 1, 1};
+    const auto tokens = picture.empty() ? ClipTokens(node, prompt, TextTokens) : std::vector<int32_t>{};
+    if (picture.empty() && tokens.empty()) return {};
+    return Run([&] {
+        std::vector<mx::array> inputs;
+        if (picture.empty()) inputs.push_back(TokenRows(tokens, {1, TextTokens}, tokens.back())[0]);
+        else {
+            // The original resizes the shorter side, rows first and to 8 bits each time, then crops the middle.
+            const int width = int(extent.Width), height = int(extent.Height), side = std::min(width, height);
+            const auto columns = Resized({reinterpret_cast<const uint8_t *>(picture.data()), picture.size()}, width, int(int64_t(PictureSide) * width / side), PictureSide, 4);
+            const auto resized = Resized(columns, height, int(int64_t(PictureSide) * height / side), PictureSide, 3);
+            inputs.push_back(mx::array(resized.begin(), {1, PictureSide, PictureSide, 3}, mx::float32) / mx::array{255.f});
+        }
+        inputs.push_back(mx::random::normal({Steps, NoiseSide, NoiseSide, NoiseChannels}, mx::float32, mx::random::key(uint64_t(seed))));
+        const float tile = tileable ? 1.f : 0.f;
+        inputs.push_back(mx::array{&tile, {1}});
+        const auto maps = Evaluated(FunctionOf(std::string{node} + ".mlx")(inputs));
+        mx::clear_cache();
+        std::vector<ModelImage> images;
+        for (size_t i = 0u; i < Components.size(); ++i) {
+            images.push_back({{uint32_t(Side), uint32_t(Side)}, Components[i], std::vector<float>(size_t(Side) * Side * Components[i])});
+            Copied(maps.at(i), images.back().Texels);
+        }
+        std::ranges::transform(images[0].Texels, images[0].Texels.begin(), SrgbToLinear);
+        return images;
+    });
 }
 
 std::vector<float> TextMusic(std::string_view description, uint32_t seconds, int32_t seed) {
@@ -177,7 +253,7 @@ std::vector<float> TextSound(std::string_view description, uint32_t seconds, int
     // From MeshEditorML's models/stable-audio-3-small-sfx/native.py
     constexpr int SoundTokens{256}, SoundSteps{8}, SoundChannels{256}, SoundFrame{4096};
     // The model's tokenizer reads special token names as plain text.
-    const auto tokens = Tokens("text2audio", description, {}, {}, false);
+    const auto tokens = Tokens("text2sfx", description, {}, {}, false);
     if (tokens.empty()) return {};
     return Run([&] {
         // Match the model's own program: each later step's noise comes from the key of seed + 1, split once per step.
@@ -191,7 +267,7 @@ std::vector<float> TextSound(std::string_view description, uint32_t seconds, int
         }
         auto inputs = TokenRows(tokens, {1, SoundTokens}, int32_t{0});
         inputs.push_back(mx::concatenate(noises, 0));
-        return Values(FunctionOf("text2audio.mlx")(inputs)[0]);
+        return Values(FunctionOf("text2sfx.mlx")(inputs)[0]);
     }, CacheBytes, false);
 }
 

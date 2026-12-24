@@ -248,6 +248,19 @@ bool IsAudio(const NodeSpec &node) {
     return kind && kind->Kind < KindCount && KindSpecs[kind->Kind].Group == KindGroup::Audio;
 }
 
+bool IsOps(const state::Registry &r, const NodeSpec &node) {
+    return std::visit(
+        overloaded{
+            [](const KindNode &spec) { return spec.Kind == KindOf<SubgraphNode>; },
+            [](const OpNode &) { return true; },
+            // AddNode reports a missing subgraph.
+            [&](const UserSubgraphNode &spec) { return !IsNodeGraph(r, spec.SubgraphEntity) || HoldsOnlyOps({&r, spec.SubgraphEntity}); },
+            [](const BuiltinSubgraphNode &spec) { return size_t(spec.SubgraphId) >= BuiltinSubgraphCount || HoldsOnlyOps(BuiltinSubgraph(spec.SubgraphId)); },
+        },
+        node
+    );
+}
+
 void Apply(state::Registry &r, const Action &action) {
     const auto graph_of = [&](state::Entity graph) {
         if (!IsNodeGraph(r, graph)) Fail(r, "The graph is not a geometry graph, a subgraph, a material's graph or the audio graph");
@@ -265,6 +278,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const AddNode &a) {
                 if (!graph_of(a.Graph)) return;
                 if (IsAudio(a.Node) != r.all_of<AudioGraph>(a.Graph)) return Fail(r, "The audio graph holds audio nodes, and no other graph does");
+                if (TakesOnlyOps(r, a.Graph) && !IsOps(r, a.Node)) return Fail(r, "A material's graph and the subgraphs it uses hold only ops and subgraphs of ops");
                 const auto fail = [&](std::string message) {
                     Fail(r, std::move(message));
                     return state::Null;
@@ -273,7 +287,6 @@ void Apply(state::Registry &r, const Action &action) {
                     overloaded{
                         [&](const KindNode &spec) {
                             if (spec.Kind >= KindCount) return fail("Unknown node kind");
-                            if (r.all_of<MaterialGraph>(a.Graph)) return fail("Add op nodes to a material's graph");
                             bool added = false, operable = !spec.Operation;
                             VisitKind(spec.Kind, [&]<typename K> {
                                 added = Kind<K>.Added || std::same_as<K, DefineShape>;
@@ -306,7 +319,6 @@ void Apply(state::Registry &r, const Action &action) {
                             return CreateSubgraphNode(r, a.Graph, spec.SubgraphEntity);
                         },
                         [&](const BuiltinSubgraphNode &spec) {
-                            if (!r.any_of<GeometryGraph, Subgraph>(a.Graph)) return fail("Add a built-in subgraph to a geometry graph or a subgraph");
                             if (size_t(spec.SubgraphId) >= BuiltinSubgraphCount) return fail("The built-in subgraph does not exist");
                             return CreateSubgraphNode(r, a.Graph, spec.SubgraphId);
                         },
@@ -596,6 +608,7 @@ void Apply(state::Registry &r, const Action &action) {
                     if (std::ranges::contains(a.Nodes, node)) originals.push_back(node);
                 const auto active = ActiveNodeOf(r, a.Graph);
                 const auto copies = CopyInto(r, a.Graph, r, originals, Unlinked);
+                CopyHeldResults(r, copies);
                 std::vector<state::Entity> selected;
                 for (const auto node : originals) selected.push_back(copies(node));
                 const auto copied_active = copies(active);
@@ -714,6 +727,7 @@ void Apply(state::Registry &r, const Action &action) {
                 auto selected = SelectedNodes(r, a.Graph);
                 std::erase_if(selected, is_removed);
                 Select(r, a.Graph, selected, active);
+                DropHeldResults(r, is_removed);
                 r.destroy(removed_sorted);
             },
             [&](const InsertNode &a) {
@@ -807,30 +821,30 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!set) Fail(r, "The node has no parameter of the value's type at the field");
             },
             [&](const ApplyModelResult &a) {
-                const auto *node = r.valid(a.Node) ? r.try_get<const GraphNode>(a.Node) : nullptr;
-                if (a.Inner != 0u && (!node || node->Kind != KindOf<SubgraphNode>)) return Fail(r, "The node uses no subgraph whose node stores a model result");
-                if (a.Inner == 0u && (!node || !TakesModelResult(r, a.Node))) return Fail(r, "The node does not store a model result");
-                auto held = r.get_or_emplace<HeldResults>(a.Node);
-                held.Failed.erase(a.Inner);
-                const auto before = std::exchange(held.Paths[a.Inner], a.Path);
-                r.replace<HeldResults>(a.Node, std::move(held));
-                // Paint outputs the same mesh with or without a result.
-                if (a.Path.filename().string().contains(".mesh2texture.")) object::GivePaintedTextures(r, MeshesUsing(r, r.get<const GraphNode>(a.Node).Graph), a.Path, before);
-                else InvalidateNode(r, a.Node);
+                if (!a.Node || !TakesModelResult(r, *a.Node)) return Fail(r, "The node does not store a model result");
+                const auto *held = CookedOf<HeldResult>(r, *a.Node);
+                const auto before = held ? held->Path : std::filesystem::path{};
+                Keep(r, *a.Node, HeldResult{.Path = a.Path});
+                // Mesh to Texture outputs the same mesh with or without a result.
+                if (a.Path.filename().string().contains(".mesh2texture.")) object::GivePaintedTextures(r, std::array{GraphOf(r, a.Node->front())}, a.Path, before);
+                else InvalidateNode(r, DocumentPath(r, *a.Node).back());
             },
             [&](const FailModelResult &a) {
-                if (!r.valid(a.Node) || !r.all_of<GraphNode>(a.Node)) return Fail(r, "The node is not a graph node");
-                r.get_or_emplace<HeldResults>(a.Node);
-                r.patch<HeldResults>(a.Node, [&](HeldResults &held) { held.Failed.insert_or_assign(a.Inner, a.Result); });
-                InvalidateNode(r, a.Node);
+                if (!a.Node || !TakesModelResult(r, *a.Node)) return Fail(r, "The node does not store a model result");
+                const auto *held = CookedOf<HeldResult>(r, *a.Node);
+                Keep(r, *a.Node, HeldResult{held ? held->Path : std::filesystem::path{}, a.Result});
+                InvalidateNode(r, DocumentPath(r, *a.Node).back());
             },
             [&](const RetryModelResults &a) {
-                const auto *held = r.valid(a.Node) ? r.try_get<const HeldResults>(a.Node) : nullptr;
-                if (!held || held->Failed.empty()) return Fail(r, "The node holds no failed result");
-                std::erase_if(r.Resources.get<ModelResults>().Failed, [&](const auto &failed) { return std::ranges::contains(held->Failed | std::views::values, failed.filename().string()); });
-                if (held->Paths.empty()) r.remove<HeldResults>(a.Node);
-                else r.emplace_or_replace<HeldResults>(a.Node, HeldResults{.Paths = held->Paths});
-                InvalidateNode(r, a.Node);
+                auto failed = OccurrencesOf<HeldResult>(r);
+                std::erase_if(failed, [&](const auto &held) { return held.second.Failed.empty() || !std::ranges::starts_with(held.first, a.Node); });
+                if (failed.empty()) return Fail(r, "The node does not hold a failed result");
+                for (auto &[path, held] : failed) {
+                    std::erase_if(r.Resources.get<ModelResults>().Failed, [&](const auto &file) { return file.filename() == held.Failed; });
+                    if (held.Path.empty()) Drop<HeldResult>(r, path);
+                    else Keep(r, path, HeldResult{.Path = std::move(held.Path)});
+                    InvalidateNode(r, DocumentPath(r, path).back());
+                }
             },
             [&](const auto &a) { Apply(r, a); },
         },
@@ -862,12 +876,12 @@ state::Entity CopyGraph(state::Registry &r, state::Entity from, uint32_t drawn) 
         const auto copy = copies(node);
         if (const auto *result = r.try_get<const NodeResult>(node)) r.emplace<NodeResult>(copy, NodeResult{copied(result->Input), result->State, result->StoreId, result->Outputs, result->Room});
         if (const auto *placement = r.try_get<const BooleanPlacement>(node)) r.emplace<BooleanPlacement>(copy, BooleanPlacement{*placement});
-        if (const auto *results = r.try_get<const NodeResults>(node)) {
-            NodeResults kept;
+        if (const auto *results = r.try_get<const Inner<NodeResult>>(node)) {
+            Inner<NodeResult> kept;
             for (const auto &[path, result] : results->Values) kept.Values.emplace(path, NodeResult{copied(result.Input), result.State, result.StoreId, result.Outputs, result.Room});
-            r.emplace<NodeResults>(copy, std::move(kept));
+            r.emplace<Inner<NodeResult>>(copy, std::move(kept));
         }
-        if (const auto *placements = r.try_get<const BooleanPlacements>(node)) r.emplace<BooleanPlacements>(copy, BooleanPlacements{*placements});
+        if (const auto *placements = r.try_get<const Inner<BooleanPlacement>>(node)) r.emplace<Inner<BooleanPlacement>>(copy, Inner<BooleanPlacement>{*placements});
     }
     auto display = copied(DisplayedPath(graph));
     r.replace<GeometryGraph>(to, display.empty() ? state::Null : display.back(), graph.DisplayPort, display.empty() ? NodePath{} : NodePath{display.begin(), display.end() - 1});

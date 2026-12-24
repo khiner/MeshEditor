@@ -115,29 +115,31 @@ std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint3
     return frames;
 }
 
-std::function<std::vector<float>(std::span<const float>)> MakeResampler(uint32_t from, uint32_t to) {
-    const auto source = FloatAudioFormat(from), target = FloatAudioFormat(to);
+std::function<std::vector<float>(std::span<const float>)> MakeResampler(uint32_t from, uint32_t to, uint32_t channels) {
+    if (from == to) return [](std::span<const float> frames) { return std::vector<float>(std::from_range, frames); };
+    const auto source = FloatAudioFormat(from, channels), target = FloatAudioFormat(to, channels);
     AudioConverterRef made{};
     AudioConverterNew(&source, &target, &made);
-    return [converter = std::shared_ptr<OpaqueAudioConverter>{made, AudioConverterDispose}, ratio = double(to) / from](std::span<const float> frames) {
+    return [converter = std::shared_ptr<OpaqueAudioConverter>{made, AudioConverterDispose}, ratio = double(to) / from, channels](std::span<const float> frames) {
         struct Input {
             std::span<const float> Frames;
+            uint32_t Channels;
             OSStatus Empty; // An error with no frames keeps the converter open for more.
-        } input{frames, frames.empty() ? noErr : -1};
+        } input{frames, channels, frames.empty() ? noErr : -1};
         const auto read = [](AudioConverterRef, UInt32 *count, AudioBufferList *data, AudioStreamPacketDescription **, void *context) -> OSStatus {
-            auto &[frames, empty] = *static_cast<Input *>(context);
-            const auto given = frames.first(std::min<size_t>(*count, frames.size()));
+            auto &[frames, channels, empty] = *static_cast<Input *>(context);
+            const auto given = frames.first(std::min<size_t>(size_t{*count} * channels, frames.size()));
             frames = frames.subspan(given.size());
-            *count = given.size();
-            data->mBuffers[0] = {1, UInt32(given.size_bytes()), const_cast<float *>(given.data())};
+            *count = given.size() / channels;
+            data->mBuffers[0] = {channels, UInt32(given.size_bytes()), const_cast<float *>(given.data())};
             return given.empty() ? empty : noErr;
         };
         // Leave room for earlier input the converter held back.
-        std::vector<float> out(size_t(double(frames.size() + 8192u) * ratio));
-        UInt32 count = out.size();
-        AudioBufferList buffers{.mNumberBuffers = 1, .mBuffers = {{1, UInt32(out.size() * sizeof(float)), out.data()}}};
+        UInt32 count = double(frames.size() / channels + 8192u) * ratio;
+        std::vector<float> out(size_t{count} * channels);
+        AudioBufferList buffers{.mNumberBuffers = 1, .mBuffers = {{channels, UInt32(out.size() * sizeof(float)), out.data()}}};
         AudioConverterFillComplexBuffer(converter.get(), read, &input, &count, &buffers, nullptr);
-        out.resize(count);
+        out.resize(size_t{count} * channels);
         return out;
     };
 }
