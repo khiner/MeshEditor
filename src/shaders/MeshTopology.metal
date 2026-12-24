@@ -58,9 +58,7 @@ inline uint3 TopoFaceOutputs(TopoContext ctx, device const MeshTopologyJob &job,
         }
         case MeshTopologyOp::ConnectVertices:
         case MeshTopologyOp::RotateEdges: {
-            const bool own_loop = job.Op == MeshTopologyOp::ConnectVertices || TopoDissolveOwnLoop(ctx, job, f);
-            if (!own_loop && ctx.FaceLabels(job)[f] != f) return uint3(0u);
-            const uint2 output = TopoConnectOutputs(TopoMeasureConnect(ctx, job, f, own_loop));
+            const uint2 output = TopoConnectOutputs(TopoMeasureConnect(ctx, job, f));
             return uint3(0u, output.x, output.y);
         }
         case MeshTopologyOp::BevelEdges:
@@ -73,11 +71,7 @@ inline uint3 TopoFaceOutputs(TopoContext ctx, device const MeshTopologyJob &job,
         case MeshTopologyOp::DissolveEdges:
         case MeshTopologyOp::DissolveFaces:
         case MeshTopologyOp::DissolveLimited: {
-            if (TopoDissolveOwnLoop(ctx, job, f)) {
-                const uint length = TopoMappedLoopLength(ctx, job, f);
-                return length >= 3u ? uint3(0u, 1u, length) : uint3(0u);
-            }
-            const uint length = ctx.FaceLabels(job)[f] == f ? ctx.WalkLength(job)[f] : 0u;
+            const uint length = ctx.WalkLength(job)[f];
             return length >= 3u ? uint3(0u, 1u, length) : uint3(0u);
         }
         default: {
@@ -120,7 +114,8 @@ kernel void TopologySelection(TOPOLOGY_ARGS) {
 kernel void TopologyZero(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(v);
     if (v >= job.SrcVertexCount) return;
-    uint flags = job.Op == MeshTopologyOp::DissolveVertices && !(job.Flags & TopologyFlagListSelects) && ctx.SrcSelectedVertex(job, v) ? TopoDissolvable : 0u;
+    const bool limited = job.Op == MeshTopologyOp::DissolveLimited && (job.Param0 > 0.f || (job.Flags & TopologyFlagAllBoundaries));
+    uint flags = (limited || (job.Op == MeshTopologyOp::DissolveVertices && !(job.Flags & TopologyFlagListSelects))) && ctx.SrcSelectedVertex(job, v) ? TopoDissolvable : 0u;
     if (job.Op==MeshTopologyOp::DeleteEdges && job.SelectionElement==Element::Vertex && ctx.SrcSelectedVertex(job,v)) flags |= TopoTagged;
     if (job.Op==MeshTopologyOp::DeleteLoose) flags |= TopoTagged;
     if ((TopologyCopiesSelection(job.Op) || job.Op==MeshTopologyOp::ExtrudeRegion) && ctx.SrcSelectedVertex(job,v)) flags |= TopoInRegion;
@@ -135,6 +130,7 @@ kernel void TopologyZero(TOPOLOGY_ARGS) {
             else {
                 flags|=TopoSurfaceVertex;
                 total+=uint(src.EdgeFirst(item.x))+uint(src.EdgeFirst(src.Next(item.x,item.y)));
+                if (limited && (job.Flags&TopologyFlagFaceSelection) && !ctx.SrcSelectedFace(job,ctx.SrcFaceDomain(job).Index(item.y))) flags&=~TopoDissolvable;
             }
         }
         ctx.FlagVertices(job)[v]=flags;
@@ -144,18 +140,34 @@ kernel void TopologyZero(TOPOLOGY_ARGS) {
     if (v == 0u) ctx.State(job)[0] = 0u;
 }
 
+// The edge's first halfedge counts it at both ends.
+inline void TopoSetDissolved(TopoContext ctx, device const MeshTopologyJob &job, uint h, bool dissolved) {
+    if (dissolved) ctx.FlagHalfedges(job)[h] |= TopoDissolved;
+    else ctx.FlagHalfedges(job)[h] &= ~TopoDissolved;
+    if (!ctx.SrcEdgeFirst(job, h)) return;
+    device atomic_uint *removed = AtomicWord(ctx.VertexEdgeDissolved(job));
+    const uint change = dissolved ? 1u : ~0u;
+    atomic_fetch_add_explicit(&removed[ctx.SrcCorners(job)[h]], change, memory_order_relaxed);
+    atomic_fetch_add_explicit(&removed[ctx.SrcFrom(job, h)], change, memory_order_relaxed);
+}
+
 inline void TopoMarkDissolvedEdge(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     const auto corners = ctx.SrcCorners(job);
     const uint to = corners[h], from = ctx.SrcFrom(job, h);
     const uint opposite = ctx.SrcOpposite(job, h);
     const bool wire=ctx.Src(job).HalfedgeFace(h)==InvalidOffset;
-    const bool wire_removed=wire && job.Op==MeshTopologyOp::DissolveVertices &&
-        ((ctx.SrcSelectedVertex(job,to) && (ctx.FlagVertices(job)[to]&TopoSurfaceVertex)) ||
-         (ctx.SrcSelectedVertex(job,from) && (ctx.FlagVertices(job)[from]&TopoSurfaceVertex)));
-    bool dissolved = !wire && opposite != InvalidOffset;
-    if (dissolved) {
+    bool dissolved = false;
+    if (wire) {
+        const auto leaves = [&](uint v) { return ctx.SrcSelectedVertex(job, v) && (ctx.FlagVertices(job)[v] & TopoSurfaceVertex); };
+        dissolved = job.Op == MeshTopologyOp::DissolveVertices && (leaves(to) || leaves(from));
+    } else if (opposite != InvalidOffset) {
         switch (job.Op) {
-            case MeshTopologyOp::DissolveVertices: dissolved = ctx.SrcSelectedVertex(job, to) || ctx.SrcSelectedVertex(job, from); break;
+            case MeshTopologyOp::DissolveVertices: {
+                // A selected vertex with two edges leaves them as one edge between its faces.
+                const auto joins = [&](uint v) { return ctx.SrcSelectedVertex(job, v) && ctx.VertexEdgeTotal(job)[v] != 2u; };
+                dissolved = joins(to) || joins(from);
+                break;
+            }
             case MeshTopologyOp::DissolveEdges:
             case MeshTopologyOp::RotateEdges: dissolved = ctx.SrcSelectedEdge(job, ctx.SrcEdge(job, h)); break;
             case MeshTopologyOp::DissolveLimited: {
@@ -168,15 +180,12 @@ inline void TopoMarkDissolvedEdge(TopoContext ctx, device const MeshTopologyJob 
             }
             default: dissolved = ctx.SrcSelectedFace(job, ctx.SrcFaceOf(job, h)) && ctx.SrcSelectedFace(job, ctx.SrcFaceOf(job, opposite)); break;
         }
+        // A third face on the edge would keep it.
+        dissolved = dissolved && TopoEdgeTwoFaced(ctx, job, h);
     }
-    if (dissolved) ctx.FlagHalfedges(job)[h] |= TopoDissolved;
-    if (wire_removed) ctx.FlagHalfedges(job)[h] |= TopoWireRemoved;
-    if (!ctx.SrcEdgeFirst(job, h)) return;
-    if (!dissolved && !wire_removed) return;
-    device atomic_uint *removed = AtomicWord(ctx.VertexEdgeDissolved(job));
-    atomic_fetch_add_explicit(&removed[to], 1u, memory_order_relaxed);
-    atomic_fetch_add_explicit(&removed[from], 1u, memory_order_relaxed);
-    if (!dissolved || job.Op != MeshTopologyOp::DissolveEdges || (job.Flags & TopologyFlagKeepVertices)) return;
+    if (!dissolved) return;
+    TopoSetDissolved(ctx, job, h, true);
+    if (!ctx.SrcEdgeFirst(job, h) || job.Op != MeshTopologyOp::DissolveEdges || (job.Flags & TopologyFlagKeepVertices)) return;
     device atomic_uint *flags = AtomicWord(ctx.FlagVertices(job));
     atomic_fetch_or_explicit(&flags[to], TopoDissolvable, memory_order_relaxed);
     atomic_fetch_or_explicit(&flags[from], TopoDissolvable, memory_order_relaxed);
@@ -214,9 +223,6 @@ kernel void TopologyMarkHalfedges(TOPOLOGY_ARGS) {
         case MeshTopologyOp::DeleteEdges:
             if (ctx.SrcEdgeFirst(job, h) && ctx.SrcSelectedEdge(job, ctx.SrcEdge(job, h))) mark_ends(TopoTagged);
             break;
-        case MeshTopologyOp::RotateEdges:
-            if (ctx.SrcOpposite(job, h) != InvalidOffset && ctx.SrcSelectedEdge(job, ctx.SrcEdge(job, h))) ctx.Scratch()[job.SelectionOffset + corners[ctx.SrcNext(job, h)]] = 1u;
-            break;
         case MeshTopologyOp::ExtrudeRegion: {
             if (job.Op==MeshTopologyOp::ExtrudeRegion) {
                 if (ctx.SrcSelectedEdge(job,ctx.SrcEdge(job,h))) mark_ends(TopoInRegion|TopoRegionEdge);
@@ -245,7 +251,7 @@ kernel void TopologyMarkHalfedges(TOPOLOGY_ARGS) {
             break;
     }
     ctx.FlagHalfedges(job)[h] = halfedge_flags;
-    if (TopologyIsDissolve(job.Op) && TopoLineJoins(job) && job.SrcFaceCount) ctx.DissolvePrevious(job)[h]=InvalidOffset;
+    if (TopologyDissolvesLines(job.Op) && job.SrcFaceCount) ctx.DissolvePrevious(job)[h]=InvalidOffset;
     if (job.Op == MeshTopologyOp::Wireframe && hi < job.SrcEdgeCount) {
         TopoWireEdges(ctx, job)[2u * hi] = 0u;
         TopoWireEdges(ctx, job)[2u * hi + 1u] = InvalidOffset;
@@ -264,7 +270,7 @@ kernel void TopologyMarkFaces(TOPOLOGY_ARGS) {
     if (f >= job.SrcFaceCount) return;
     if (pc.PassParameter!=0u) {
         if (pc.PassParameter==4u) {
-            if (TopologyIsDissolve(job.Op) && TopoLineJoins(job)) TopoDissolveBoundary(ctx,job,f);
+            if (TopologyDissolvesLines(job.Op)) TopoDissolveBoundary(ctx,job,f);
             else if (TopologyIsMerge(job.Op)) TopoWeldSurfaceEdges(ctx,job,f);
         } else if (TopologyIsMerge(job.Op)) {
             if (pc.PassParameter==1u) { TopoPlanWeld(ctx,job,f); TopoWeldKeys(ctx,job,f); }
@@ -356,6 +362,7 @@ kernel void TopologyLink(TOPOLOGY_ARGS) {
     const auto corners = ctx.SrcCorners(job);
     const uint a = dissolve ? ctx.SrcFaceOf(job, h) : ctx.SrcFrom(job, h);
     const uint b = dissolve ? ctx.SrcFaceOf(job, ctx.SrcOpposite(job, h)) : corners[h];
+    if (a == InvalidOffset) return;
     if (!dissolve && (!ctx.SrcSelectedVertex(job, a) || !ctx.SrcSelectedVertex(job, b))) return;
     // Join endpoints of short edges to merge each connected set of coincident vertices.
     if (degenerate && distance(ctx.SrcPosition(job, a), ctx.SrcPosition(job, b)) >= job.Param0) return;
@@ -366,13 +373,9 @@ kernel void TopologyLink(TOPOLOGY_ARGS) {
     if (changed) ctx.State(job)[1] = 1u;
 }
 
-// Pass 0 jumps dissolve face labels, pass 1 merge vertex targets, and pass 2 limited-dissolve labels.
+// Pass 0 jumps dissolve face labels and pass 1 merge vertex targets.
 kernel void TopologyJump(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(i);
-    if (pc.PassParameter==2u) {
-        if (job.Op==MeshTopologyOp::DissolveLimited && i<job.SrcVertexCount) TopoLimitedJump(ctx,job,i);
-        return;
-    }
     const bool faces = pc.PassParameter == 0u;
     const bool merge = job.Op == MeshTopologyOp::MergeByDistance || job.Op == MeshTopologyOp::MergeCollapse || job.Op == MeshTopologyOp::DissolveDegenerate;
     if (faces ? !TopologyIsDissolve(job.Op) || i >= job.SrcFaceCount : !merge || i >= job.SrcVertexCount) return;
@@ -383,7 +386,7 @@ kernel void TopologyJump(TOPOLOGY_ARGS) {
     ctx.State(job)[1] = 1u;
 }
 
-// Clear job change flags each round and zero indirect dispatch arguments when no labels change.
+// Clear job change flags each round. When no labels change, mark the jobs converged and zero indirect dispatch arguments.
 // The pass parameter packs the job count above the domain count.
 kernel void TopologyConverge(
     uint lane [[thread_index_in_threadgroup]],
@@ -400,50 +403,77 @@ kernel void TopologyConverge(
         state[1] = 0u;
     }
     if (changed) return;
-    for (uint j=0u;j<jobs;++j) if (ctx.Jobs()[j].Op==MeshTopologyOp::DissolveLimited)
-        ctx.State(ctx.Jobs()[j])[0]|=TopoLabelsConverged;
+    for (uint j = 0u; j < jobs; ++j) ctx.State(ctx.Jobs()[j])[0] |= TopoLabelsConverged;
     device uint *arguments = ctx.Scratch();
     for (uint w = 0u; w < 3u * domains; ++w) arguments[w] = 0u;
 }
 
+// Whether the edge of `h` lies inside the face that replaces the region `root`: it is dissolved, or the region has both of its two faces.
+inline bool TopoRegionAbsorbs(TopoContext ctx, device const MeshTopologyJob &job, uint root, uint h) {
+    return TopoEdgeDissolved(ctx, job, h) || (job.Op != MeshTopologyOp::RotateEdges && ctx.InRegion(job, root, ctx.SrcOpposite(job, h)) && TopoEdgeTwoFaced(ctx, job, h));
+}
+
+// Whether the vertex that `h` ends at lies inside the region `root`. Only the region's first corner there counts it.
+inline bool TopoRegionCountsVertex(TopoContext ctx, device const MeshTopologyJob &job, uint root, uint h) {
+    bool counted = false;
+    for (const uint corner : ctx.SrcFaceCorners(job, ctx.SrcCorners(job)[h])) {
+        if (!ctx.InRegion(job, root, corner)) continue;
+        if (!counted && corner != h) return false;
+        counted = true;
+        if (!TopoRegionAbsorbs(ctx, job, root, corner) || !TopoRegionAbsorbs(ctx, job, root, ctx.SrcNext(job, corner))) return false;
+    }
+    return counted;
+}
+
+// Runs after the labels converge. Pass 0 dissolves each edge with the region on both sides, and sums two per dissolved edge,
+// less two per inner vertex and per face after the first: zero only where one face can replace the region.
+// Pass 1 counts the corners each face leaves on the loop that takes them, once the regions without a loop have their edges back.
 kernel void TopologyDissolveRegions(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(f);
-    if (!TopologyIsDissolve(job.Op) || f >= job.SrcFaceCount) return;
+    if (!TopologyIsDissolve(job.Op) || !ctx.LabelsConverged(job) || f >= job.SrcFaceCount) return;
     const uint root = ctx.FaceLabels(job)[f];
     const uint2 range = ctx.SrcFaceRange(job, f);
-    uint boundary = 0u, first = InvalidOffset;
+    if (pc.PassParameter == 1u) {
+        if (TopoDissolveOwnLoop(ctx, job, f)) {
+            ctx.WalkLength(job)[f] = TopoMappedLoopLength(ctx, job, f);
+            return;
+        }
+        uint kept = 0u;
+        for (uint h = range.x; h < range.y; ++h) kept += uint(!TopoEdgeDissolved(ctx, job, h) && TopoCornerKept(ctx, job, h));
+        if (kept) atomic_fetch_add_explicit(&AtomicWord(ctx.WalkLength(job))[root], kept, memory_order_relaxed);
+        return;
+    }
+    uint boundary = 0u, first = InvalidOffset, excess = f == root ? 0u : -2u;
     for (uint h = range.x; h < range.y; ++h) {
-        if (TopoEdgeDissolved(ctx, job, h)) continue;
-        // The extra count keeps a pinched region's walk from closing in its boundary count.
-        boundary += TopoRegionPinched(ctx, job, root, h) ? 2u : 1u;
+        if (TopoRegionAbsorbs(ctx, job, root, h)) {
+            if (!TopoEdgeDissolved(ctx, job, h)) TopoSetDissolved(ctx, job, h, true);
+            ++excess;
+            if (TopoRegionCountsVertex(ctx, job, root, h)) excess -= 2u;
+            continue;
+        }
+        // The extra count keeps the walk from closing in the boundary count where a region meets itself or keeps an edge inside.
+        boundary += ctx.InRegion(job, root, ctx.SrcOpposite(job, h)) || TopoRegionPinched(ctx, job, root, h) ? 2u : 1u;
         first = min(first, h);
     }
+    if (excess) atomic_fetch_add_explicit(&AtomicWord(ctx.WalkLength(job))[root], excess, memory_order_relaxed);
     if (boundary == 0u) return;
     atomic_fetch_add_explicit(&AtomicWord(ctx.RegionBoundary(job))[root], boundary, memory_order_relaxed);
     atomic_fetch_min_explicit(&AtomicWord(ctx.RegionStart(job))[root], first, memory_order_relaxed);
 }
 
-// Pass 1 counts again, since the restored edges of one region can keep vertices of its neighbors.
+// A region that one loop cannot represent loses its start.
 kernel void TopologyDissolveWalk(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(f);
-    if (!TopologyIsDissolve(job.Op) || f >= job.SrcFaceCount || ctx.FaceLabels(job)[f] != f) return;
-    if (pc.PassParameter == 1u && (!(ctx.State(job)[0] & TopoRegionsRestored) || ctx.WalkLength(job)[f] == 0u)) return;
-    ctx.WalkLength(job)[f] = TopoWalkRegion(ctx, job, f, InvalidOffset, InvalidOffset);
+    if (!TopologyIsDissolve(job.Op) || !ctx.LabelsConverged(job) || f >= job.SrcFaceCount || ctx.FaceLabels(job)[f] != f) return;
+    if (!TopoRegionLoops(ctx, job, f) || ctx.WalkLength(job)[f] != 0u || (job.Op == MeshTopologyOp::RotateEdges && !TopoRotates(ctx, job, f))) ctx.RegionStart(job)[f] = InvalidOffset;
 }
 
-// Restore edges on failed boundary traversal to preserve original faces.
 kernel void TopologyDissolveRevert(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(hi);
     const uint h = ctx.SrcHalfedgeDomain(job).Handle(hi);
-    if (!TopologyIsDissolve(job.Op) || h == InvalidOffset || !TopoEdgeDissolved(ctx, job, h)) return;
-    if (ctx.WalkLength(job)[ctx.FaceLabels(job)[ctx.SrcFaceOf(job, h)]] != 0u) return;
-    ctx.FlagHalfedges(job)[h] &= ~TopoDissolved;
-    if (!ctx.SrcEdgeFirst(job, h)) return;
-    atomic_fetch_or_explicit(AtomicWord(ctx.State(job)), TopoRegionsRestored, memory_order_relaxed);
-    const auto corners = ctx.SrcCorners(job);
-    device atomic_uint *removed = AtomicWord(ctx.VertexEdgeDissolved(job));
-    atomic_fetch_sub_explicit(&removed[corners[h]], 1u, memory_order_relaxed);
-    atomic_fetch_sub_explicit(&removed[ctx.SrcFrom(job, h)], 1u, memory_order_relaxed);
+    if (!TopologyIsDissolve(job.Op) || !ctx.LabelsConverged(job) || h == InvalidOffset || !TopoEdgeDissolved(ctx, job, h)) return;
+    const uint f = ctx.SrcFaceOf(job, h);
+    if (f != InvalidOffset && TopoDissolveOwnLoop(ctx, job, f)) TopoSetDissolved(ctx, job, h, false);
 }
 
 kernel void TopologyMergeTable(TOPOLOGY_ARGS) {
@@ -518,12 +548,15 @@ kernel void TopologyLineKeys(TOPOLOGY_ARGS) {
     }
 }
 
-// A limited dissolve drops vertices left with two edges that nearly continue each other.
+// Passes 1 to 3 link a dissolve's two-edge vertices into chains, find each chain's root and remove the chain's vertices.
 kernel void TopologyFinalizeVertices(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(v);
     if (v>=job.SrcVertexCount) return;
-    if (pc.PassParameter==1u) {
-        if (job.Op==MeshTopologyOp::DissolveLimited) TopoLimitedSimplify(ctx,job,v);
+    if (pc.PassParameter!=0u) {
+        if (!TopologyDissolvesLines(job.Op) || (job.SrcFaceCount && !ctx.LabelsConverged(job))) return;
+        if (pc.PassParameter==1u) TopoLinkChain(ctx,job,v);
+        else if (pc.PassParameter==2u) TopoRootChain(ctx,job,v);
+        else TopoSimplifyChain(ctx,job,v);
         return;
     }
     if (job.Op==MeshTopologyOp::ExtrudeRegion) {
@@ -546,7 +579,6 @@ kernel void TopologyFinalizeVertices(TOPOLOGY_ARGS) {
         ctx.FlagVertices(job)[v]=flags;
         return;
     }
-    if (job.Op==MeshTopologyOp::DissolveLimited) TopoLimitedPrepare(ctx,job,v);
 }
 
 kernel void TopologyListFill(TOPOLOGY_ARGS) {
@@ -1280,8 +1312,7 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         return;
     }
     if (job.Op == MeshTopologyOp::ConnectVertices || job.Op == MeshTopologyOp::RotateEdges) {
-        const bool own_loop = job.Op == MeshTopologyOp::ConnectVertices || TopoDissolveOwnLoop(ctx, job, f);
-        if (own_loop || ctx.FaceLabels(job)[f] == f) TopoEmitConnect(ctx, job, f, own_loop, TopoMeasureConnect(ctx, job, f, own_loop), fd, base);
+        TopoEmitConnect(ctx, job, f, fd, base);
         return;
     }
     if (TopologyIsBevel(job.Op)) {
@@ -1335,8 +1366,8 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         return;
     }
     if (TopologyIsDissolve(job.Op) && !TopoDissolveOwnLoop(ctx, job, f)) {
-        TopoWalkRegion(ctx, job, f, fd, base);
-        TopoEmitFace(ctx, job, fd, base, ctx.WalkLength(job)[f], f, selected || ctx.RegionBoundary(job)[f] != n);
+        const uint written = TopoEmitLoop(ctx, job, ctx.RegionStart(job)[f], base);
+        TopoEmitFace(ctx, job, fd, base, written, f, selected || TopoFaceDissolved(ctx, job, f).x);
         return;
     }
     const bool individual = TopologyBaseOp(job.Op) == MeshTopologyOp::ExtrudeFacesIndividual && selected;

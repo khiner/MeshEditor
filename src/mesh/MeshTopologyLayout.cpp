@@ -175,11 +175,11 @@ uint32_t LayoutTopologyScratch(MeshTopologyJob &job, MeshStore::TopologyCounts s
     const uint64_t split_width = op == MeshTopologyOp::Subdivide ?
         uint64_t(Cuts(job.Flags, job.Param0)) + 1u :
         1u;
-    job.FaceLoopOffset = take(TopologyIsDissolve(op) && TopologyJoinsLines(op) ? ((F ? H : 0ull) + (op == MeshTopologyOp::DissolveLimited ? 4ull * V : 0ull)) : TopologyIsMerge(op) ? (F ? 14ull * H : 0ull) :
-                                  op == MeshTopologyOp::SplitConcaveFaces                                                                                                           ? 29ull * H :
-                                  op == MeshTopologyOp::SplitNonplanarFaces                                                                                                         ? 14ull * H :
-                                  op == MeshTopologyOp::Subdivide                                                                                                                   ? 12ull * H * split_width :
-                                                                                                                                                                                      0u);
+    job.FaceLoopOffset = take(TopologyDissolvesLines(op) ? ((F ? H : 0ull) + 3ull * V) : TopologyIsMerge(op) ? (F ? 14ull * H : 0ull) :
+                                  op == MeshTopologyOp::SplitConcaveFaces                                    ? 29ull * H :
+                                  op == MeshTopologyOp::SplitNonplanarFaces                                  ? 14ull * H :
+                                  op == MeshTopologyOp::Subdivide                                            ? 12ull * H * split_width :
+                                                                                                               0u);
     job.TangentOffset = take(op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagBezier) ? 5ull * H : 0u);
     job.TableOffset = take(table);
     uint64_t collapse_words = 0;

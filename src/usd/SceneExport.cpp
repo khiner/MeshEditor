@@ -662,9 +662,9 @@ struct Writer {
     }
 
     void WriteDome(state::Entity scene) {
-        const auto *light = R.try_get<const ImageLight>(scene);
-        if (!light) return;
-        if (std::holds_alternative<PrefilteredImageLight>(light->Source)) return Problem("Image lights of prefiltered cubemaps are left out");
+        if (!R.all_of<ImageLight>(scene)) return;
+        const auto light = At(scene, R.get<const ImageLight>(scene));
+        if (std::holds_alternative<PrefilteredImageLight>(light.Source)) return Problem("Image lights of prefiltered cubemaps are left out");
         std::string path = "/Environment";
         if (const auto *kept = R.try_get<const KeptPrims>(scene)) {
             for (const auto &[kept_path, prim] : kept->Prims) {
@@ -676,11 +676,26 @@ struct Writer {
         PutCustom(prim, "sceneWorld", "bool", true);
         Apply(prim, "ShadowAPI");
         Put(prim, "inputs:shadow:enable", "bool", false);
-        const auto rotation = Normalize(ToQuat(Transpose(ToMat3(light->Rotation)) * DomeToImage));
-        WriteTransform(prim, state::Null, Transform{.R = rotation});
-        const auto color = Attr(prim, "inputs:color", "color3f");
+        const auto orient = [](const ImageLight &l) { return Normalize(ToQuat(Transpose(ToMat3(l.Rotation)) * DomeToImage)); };
+        std::vector<AnimationClip> turns;
+        if (const auto *keyed = ChannelOf(scene, animation::Target<&ImageLight::Rotation>())) {
+            // Key the prim's orientation at the rotation's key times.
+            const TransformOp op{uint32_t(CompactOffset(OpKind::Orient)), OpKind::Orient, CompactPrecision(OpKind::Orient)};
+            const bool held = keyed->Interp == AnimationInterpolation::Step;
+            AnimationChannel channel{.Target = OpTarget(op), .Interp = held ? AnimationInterpolation::Step : AnimationInterpolation::Linear, .Default = keyed->Default, .Times = keyed->Times, .Blocks = keyed->Blocks};
+            auto previous = orient(light);
+            for (const auto time : keyed->Times) {
+                auto q = orient(At(scene, R.get<const ImageLight>(scene), time));
+                if (Dot(previous, q) < 0) q = -q;
+                channel.Values().insert(channel.Values().end(), {q.x, q.y, q.z, q.w});
+                previous = q;
+            }
+            turns.push_back({*ActiveAnimation, {std::move(channel)}});
+        }
+        WriteTransform(prim, state::Null, Transform{.R = orient(light)}, nullptr, false, turns);
+        const auto color = WriteField(prim, "inputs:color", "color3f", light, ChannelOf(scene, animation::Target<&ImageLight::Tint>()), nullptr, [](const ImageLight &l) { return ToFloat3(l.Tint); });
         SetMetadata(color, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
-        const auto *image = std::get_if<LightTexture>(&light->Source);
+        const auto *image = std::get_if<LightTexture>(&light.Source);
         if (image) {
             const auto file = ImageFile(R, image->ImageEntity);
             const auto texture = Attr(prim, "inputs:texture:file", "asset");
@@ -688,8 +703,7 @@ struct Writer {
             if (!image->ColorSpace.empty()) SetMetadata(texture, "colorSpace", ScalarValue(Token{std::string{mx::ColorInteropName(image->ColorSpace)}}));
             PutHeldImage(prim, file);
         }
-        Put(prim, "inputs:intensity", "float", light->Intensity);
-        Set(color, ToFloat3(light->Tint));
+        WriteField(prim, "inputs:intensity", "float", light, ChannelOf(scene, animation::Target<&ImageLight::Intensity>()), nullptr, [](const ImageLight &l) { return l.Intensity; });
     }
 
     state::Entity ImageOf(const std::string &file) const {

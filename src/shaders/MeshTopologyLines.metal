@@ -20,69 +20,173 @@ inline uint TopoLineHash(uint2 key) { return TopoCellHash(int3(int(key.x), int(k
 
 // Records each kept corner's preceding kept corner around a dissolved boundary.
 inline void TopoDissolveBoundary(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
-    const bool own=TopoDissolveOwnLoop(ctx,job,f);
-    if (!own && ctx.FaceLabels(job)[f]!=f) return;
-    const uint2 range=ctx.SrcFaceRange(job,f);
-    const uint start=own ? range.x : ctx.RegionStart(job)[f];
-    const uint count=own ? TopoMappedLoopLength(ctx,job,f) : ctx.WalkLength(job)[f];
-    if (count<2u) return;
+    const uint start=TopoLoopStart(ctx,job,f);
+    if (start==InvalidOffset) return;
     uint h=start,first=InvalidOffset,previous=InvalidOffset;
     do {
-        if (!TopoVertexRemoved(ctx,job,ctx.SrcCorners(job)[h])) {
+        if (TopoCornerKept(ctx,job,h)) {
             if (first==InvalidOffset) first=h;
             ctx.DissolvePrevious(job)[h]=previous;
             previous=h;
-            if (count>=3u) ctx.FlagHalfedges(job)[h]|=TopoSurfaceEdge;
+            ctx.FlagHalfedges(job)[h]|=TopoSurfaceEdge;
         }
-        h=own ? ctx.SrcNext(job,h) : TopoNextBoundary(ctx,job,h);
+        h=TopoNextBoundary(ctx,job,h);
     } while (h!=start);
     ctx.DissolvePrevious(job)[first]=previous;
+}
+
+// Calls `visit` with the vertex across each edge that remains at `v` and the edge's halfedge.
+template<typename Visit> inline void TopoRemainingNeighbors(TopoContext ctx,device const MeshTopologyJob &job,uint v,Visit visit) {
+    const auto src=ctx.Src(job);
+    const uint handle=ctx.SrcVertexDomain(job).Handle(v);
+    for (const auto item:src.Fan(handle)) {
+        const uint2 sides=uint2(item.x,item.y==InvalidOffset ? InvalidOffset : src.Next(item.x,item.y));
+        for (uint k=0u;k<2u;++k) {
+            const uint h=sides[k];
+            if (h==InvalidOffset || (item.y!=InvalidOffset && !src.EdgeFirst(h))) continue;
+            // An edge outside the edit core has no flags and remains.
+            if (ctx.SrcHalfedgeDomain(job).Index(h)!=InvalidOffset && TopoEdgeDissolved(ctx,job,h)) continue;
+            const uint n=ctx.SrcVertexDomain(job).Index(src.OtherEnd(h,handle));
+            if (n!=InvalidOffset) visit(n,h);
+        }
+    }
 }
 
 // Walks from the removed vertex `v`, entered through its corner `h`, along the lines of removed vertices to the first kept vertex.
 // A chain that closes on itself has no end.
 inline TopoLineEnd TopoLineChainEnd(TopoContext ctx, device const MeshTopologyJob &job, uint v, uint h) {
     const auto src = ctx.Src(job);
-    const auto corners = ctx.SrcCorners(job);
+    uint edge = src.Edge(h);
     for (uint step = 0u; step < job.SrcEdgeCount; ++step) {
-        const uint2 fan = ctx.SrcFan(job, v);
-        uint out = InvalidOffset;
-        for (uint k = 0u; k < fan.y; ++k) {
-            const uint corner = ctx.SrcFanCorner(job, fan.x + k);
-            if (src.Edge(corner) != src.Edge(h) && !(ctx.FlagHalfedges(job)[corner]&TopoWireRemoved)) out = corner;
-        }
-        if (out == InvalidOffset) break;
-        h = src.Opposite(out);
-        v = corners[h];
-        if (!TopoVertexRemoved(ctx, job, v)) return {v, src.EdgeHalfedge(src.Edge(h))};
+        uint next = InvalidOffset, next_edge = InvalidOffset;
+        TopoRemainingNeighbors(ctx, job, v, [&](uint n, uint out) {
+            if (src.Edge(out) != edge) next = n, next_edge = src.Edge(out);
+        });
+        if (next == InvalidOffset) break;
+        v = next;
+        edge = next_edge;
+        if (!TopoVertexRemoved(ctx, job, v)) return {v, src.EdgeHalfedge(edge)};
     }
     return {InvalidOffset, InvalidOffset};
 }
 
-// Whether a line outside the edit core already joins a and b.
-// Inside the core the key table prefers surviving face edges over coincident wires.
-inline bool TopoOuterLine(TopoContext ctx, device const MeshTopologyJob &job, uint a, uint b) {
-    const auto src=ctx.Src(job);
-    for (const auto item:src.Fan(ctx.SrcVertexDomain(job).Handle(a))) {
-        const uint h=item.x;
-        if (item.y==InvalidOffset) {
-            if (ctx.SrcEdge(job,h)==InvalidOffset && ctx.SrcCorners(job)[src.Opposite(h)]==b) return true;
-        } else if (ctx.SrcFaceDomain(job).Index(item.y)==InvalidOffset) {
-            if (ctx.SrcCorners(job)[src.Next(h,item.y)]==b || ctx.SrcCorners(job)[ctx.SrcPrev(job,h)]==b) return true;
-        }
+// A dissolve removes a vertex left with two edges by replacing its chain, the run of such vertices between two others, with fewer edges.
+struct TopoChainWork {
+    device packed_uint2 *Neighbors;
+    device uint *Queue;
+    // The vertex after `at` on a walk that came from `from`, or `at` itself where the chain ends
+    uint Next(uint at,uint from) const {
+        const uint2 links=uint2(Neighbors[at]);
+        return links.x==InvalidOffset ? at : links.x==from ? links.y : links.x;
     }
-    return false;
+};
+inline TopoChainWork TopoChains(TopoContext ctx,device const MeshTopologyJob &job) {
+    device uint *base=ctx.Scratch()+job.FaceLoopOffset+(job.SrcFaceCount ? job.SrcHalfedgeCount : 0u);
+    return {reinterpret_cast<device packed_uint2 *>(base),base+2u*job.SrcVertexCount};
 }
 
-// A dissolve chain joins its kept ends at its lower end line, unless a line outside the core already joins them.
+inline bool TopoChainsAngled(device const MeshTopologyJob &job) { return job.Op==MeshTopologyOp::DissolveLimited && !(job.Flags&TopologyFlagAllBoundaries); }
+
+// Links a vertex that the dissolve may remove across its two remaining edges, and clears its mark, which its chain's root restores.
+inline void TopoLinkChain(TopoContext ctx,device const MeshTopologyJob &job,uint v) {
+    uint2 neighbors=uint2(InvalidOffset);
+    if (TopoRemainingEdges(ctx,job,v)==2u && (ctx.FlagVertices(job)[v]&TopoDissolvable)) {
+        ctx.FlagVertices(job)[v]&=~TopoDissolvable;
+        TopoRemainingNeighbors(ctx,job,v,[&](uint n,uint) { neighbors=uint2(neighbors.y,n); });
+    }
+    TopoChains(ctx,job).Neighbors[v]=packed_uint2(neighbors);
+}
+
+// Whether an edge that remains at `a`, or a chain there, leads to `b`, counting more than the one chain between them.
+inline bool TopoChainEndsJoined(TopoContext ctx,device const MeshTopologyJob &job,uint a,uint b) {
+    const auto work=TopoChains(ctx,job);
+    uint paths=0u;
+    TopoRemainingNeighbors(ctx,job,a,[&](uint n,uint) {
+        uint from=a;
+        for (uint step=0u;step<job.SrcVertexCount && paths<2u;++step) {
+            const uint next=work.Next(n,from);
+            if (next==n) break;
+            from=n;
+            n=next;
+        }
+        paths+=uint(n==b);
+    });
+    return paths>1u;
+}
+
+// Marks each chain's least vertex as its root, and stores there how many vertices stay so that the replacing edges are new and join different vertices:
+// three of a closed chain, two where one vertex is at both ends, and one where another edge or chain joins the ends.
+// Without an angle limit a chain's vertices stay or go together, so a chain that keeps any has no root.
+inline void TopoRootChain(TopoContext ctx,device const MeshTopologyJob &job,uint v) {
+    const auto work=TopoChains(ctx,job);
+    uint2 from=uint2(v),at=uint2(work.Neighbors[v]);
+    if (at.x==InvalidOffset) return;
+    for (uint step=0u;step<job.SrcVertexCount && at.x!=v;++step) {
+        const uint2 next=uint2(work.Next(at.x,from.x),work.Next(at.y,from.y));
+        if (all(next==at)) break;
+        if (any(next!=at && at<uint2(v))) return;
+        from=at;
+        at=next;
+    }
+    const uint keep=at.x==v ? 3u : at.x==at.y ? 2u : uint(TopoChainEndsJoined(ctx,job,at.x,at.y));
+    if (keep && !TopoChainsAngled(job)) return;
+    work.Queue[v]=keep;
+    ctx.FlagVertices(job)[v]|=TopoChainRoot;
+}
+
+// Only the chain root removes vertices. An angle limit removes those that turn by less, each between the vertices that remain beside it.
+inline void TopoSimplifyChain(TopoContext ctx,device const MeshTopologyJob &job,uint root) {
+    const auto work=TopoChains(ctx,job);
+    const auto flags=ctx.FlagVertices(job);
+    if (!(flags[root]&TopoChainRoot)) return;
+    const uint keep=work.Queue[root];
+    uint head=InvalidOffset,tail=InvalidOffset,left=0u;
+    const auto enqueue=[&](uint v) {
+        if (work.Neighbors[v][0]==InvalidOffset || (flags[v]&(TopoChainQueued|TopoDissolvable))) return;
+        flags[v]|=TopoChainQueued;
+        work.Queue[v]=InvalidOffset;
+        if (tail!=InvalidOffset) work.Queue[tail]=v;
+        else head=v;
+        tail=v;
+    };
+    enqueue(root);
+    // Discover the component before changing any links, including closed wires.
+    for (uint v=head;v!=InvalidOffset;v=work.Queue[v]) {
+        const uint2 neighbors=uint2(work.Neighbors[v]);
+        enqueue(neighbors.x); enqueue(neighbors.y);
+        ++left;
+    }
+    const float limit=-cos(job.Param0);
+    while (head!=InvalidOffset && left>keep) {
+        const uint v=head;
+        head=work.Queue[v]; if (head==InvalidOffset) tail=InvalidOffset;
+        flags[v]&=~TopoChainQueued;
+        const uint2 neighbors=uint2(work.Neighbors[v]);
+        if (TopoChainsAngled(job)) {
+            const float3 p=ctx.SrcPosition(job,v),a=ctx.SrcPosition(job,neighbors.x)-p,b=ctx.SrcPosition(job,neighbors.y)-p;
+            const float product=length_squared(a)*length_squared(b);
+            if (product<=0.f || dot(a,b)>=limit*sqrt(product)) continue;
+        }
+        flags[v]|=TopoDissolvable;
+        --left;
+        for (uint k=0u;k<2u;++k) {
+            const uint n=neighbors[k],other=neighbors[1u-k];
+            if (work.Neighbors[n][0]==InvalidOffset) continue;
+            const uint2 links=uint2(work.Neighbors[n]);
+            work.Neighbors[n]=packed_uint2(select(links,uint2(other),links==uint2(v)));
+            enqueue(n);
+        }
+    }
+}
+
+// A dissolve chain joins its kept ends at its lower end line.
 inline TopoLine TopoLineOutput(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     const auto corners = ctx.SrcCorners(job);
     const uint pair = ctx.SrcPrev(job, h), a = corners[pair], b = corners[h];
-    if (TopologyIsDissolve(job.Op) && TopoLineJoins(job) && ctx.Src(job).HalfedgeFace(h)!=InvalidOffset) {
+    if (TopologyDissolvesLines(job.Op) && ctx.Src(job).HalfedgeFace(h)!=InvalidOffset) {
         const uint previous=ctx.DissolvePrevious(job)[h];
         if (previous==InvalidOffset) return {a,b,false};
-        const uint from=corners[previous];
-        return {from,b,(ctx.FlagHalfedges(job)[h]&TopoSurfaceEdge) || !TopoOuterLine(ctx,job,from,b)};
+        return {corners[previous],b,true};
     }
     switch (job.Op) {
         case MeshTopologyOp::KeepSelectedFaces: return {a,b,ctx.SrcSelectedEdge(job,ctx.SrcEdge(job,h))};
@@ -99,14 +203,13 @@ inline TopoLine TopoLineOutput(TopoContext ctx, device const MeshTopologyJob &jo
         case MeshTopologyOp::DissolveVertices:
         case MeshTopologyOp::DissolveEdges:
         case MeshTopologyOp::DissolveLimited: {
-            if (ctx.FlagHalfedges(job)[h]&TopoWireRemoved) return {a,b,false};
+            if (TopoEdgeDissolved(ctx,job,h)) return {a,b,false};
             const bool removed_a = TopoVertexRemoved(ctx, job, a), removed_b = TopoVertexRemoved(ctx, job, b);
             if (removed_a == removed_b) return {a, b, !removed_a};
             const TopoLineEnd end = removed_a ? TopoLineChainEnd(ctx, job, a, pair) : TopoLineChainEnd(ctx, job, b, h);
             const uint from = removed_a ? end.Vertex : a, to = removed_a ? b : end.Vertex;
             const auto lines = ctx.SrcHalfedgeDomain(job);
-            const bool lower = end.Corner != InvalidOffset && lines.Index(h) < lines.Index(end.Corner);
-            return {from, to, lower && from != to && !TopoOuterLine(ctx, job, from, to)};
+            return {from, to, end.Corner != InvalidOffset && lines.Index(h) < lines.Index(end.Corner)};
         }
         default: return {a, b, true};
     }
@@ -114,7 +217,7 @@ inline TopoLine TopoLineOutput(TopoContext ctx, device const MeshTopologyJob &jo
 
 // A surviving face owns its mapped edge in preference to any coincident wire.
 inline bool TopoLineSurface(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
-    return (TopologyIsMerge(job.Op) || (TopologyIsDissolve(job.Op) && TopoLineJoins(job))) && (ctx.FlagHalfedges(job)[h]&TopoSurfaceEdge)!=0u;
+    return (TopologyIsMerge(job.Op) || TopologyDissolvesLines(job.Op)) && (ctx.FlagHalfedges(job)[h]&TopoSurfaceEdge)!=0u;
 }
 
 // Key table priority, lowest first: a surviving face edge, then the line's own unchanged edge, then a new chain or weld line.

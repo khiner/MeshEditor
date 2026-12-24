@@ -11,7 +11,6 @@
 #include "render/RenderChanges.h"
 #include "viewport/ViewportOps.h"
 
-#include "action/Errors.h"
 #include "action/ScopeResolve.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
@@ -121,29 +120,24 @@ std::vector<KeyTarget> Targets(const state::Registry &r, const KeyScope &keys) {
     return targets;
 }
 
-std::vector<double> EvenTimes(size_t keys, float rate) {
-    std::vector<double> times(keys);
-    for (size_t key = 0u; key < keys; ++key) times[key] = double(key) / rate;
-    return times;
-}
-// The value a field returns to: the one that the active animation returns it to, or else its value now
-std::vector<float> RestOf(const state::Registry &r, state::Entity owner, const ChannelTarget &target) {
-    for (const auto &channel : ChannelsOf(::animation::ActiveClip(r, owner))) {
-        if (channel.Target.Component != target.Component || channel.Target.Offset > target.Offset) continue;
-        const auto first = (target.Offset - channel.Target.Offset) / sizeof(float);
-        if (first + target.Count <= channel.Rest.size()) return {channel.Rest.begin() + first, channel.Rest.begin() + first + target.Count};
+struct Track {
+    state::Entity Owner;
+    ChannelTarget Target;
+    std::vector<float> Keys;
+};
+void AddTracks(state::Registry &r, const std::unique_ptr<std::string> &name, const char *default_name, float rate, std::vector<Track> tracks) {
+    std::vector<std::pair<state::Entity, AnimationChannel>> channels;
+    for (auto &[owner, target, keys] : tracks) {
+        auto &channel = channels.emplace_back(owner, AnimationChannel{.Target = target, .Rest = std::vector<float>(target.Count)}).second;
+        for (size_t key = 0u; key < keys.size() / target.Count; ++key) channel.Times.push_back(double(key) / rate);
+        channel.Keys = std::move(keys);
+        ::animation::ReadRest(r, owner, target, channel.Rest);
     }
-    std::vector<float> rest(target.Count);
-    ::animation::ReadField(r, owner, target, rest);
-    return rest;
-}
-// Add an animation of these channels, and select it.
-void AddKeyed(state::Registry &r, std::string name, std::vector<std::pair<state::Entity, AnimationChannel>> channels) {
     const auto index = uint32_t(r.get_or_emplace<Animations>(state::Document).Names.size());
     ::animation::InstallImportedChannels(r, index, channels);
     // The install edits existing clips without publishing an update.
     for (const auto &[owner, _] : channels) r.patch<AnimationClips>(owner);
-    r.patch<Animations>(state::Document, [&](auto &animations) { animations.Names.push_back(std::move(name)); });
+    r.patch<Animations>(state::Document, [&](auto &animations) { animations.Names.emplace_back(name && !name->empty() ? *name : default_name); });
     Apply(r, Action{SelectAnimation{index}});
 }
 
@@ -169,12 +163,12 @@ std::vector<std::pair<uint32_t, uint32_t>> FaceTargets(const state::Registry &r,
         return found;
     }();
     const auto shape_of = [&](std::string_view name) {
-        auto found = shapes.find(LettersOf(name));
-        for (size_t at; found == shapes.end() && (at = name.find_first_of(".:|")) != std::string_view::npos;) {
-            name.remove_prefix(at + 1u);
-            found = shapes.find(LettersOf(name));
+        for (;;) {
+            const auto found = shapes.find(LettersOf(name));
+            const auto end = name.find_first_of(".:|");
+            if (found != shapes.end() || end == std::string_view::npos) return found;
+            name.remove_prefix(end + 1u);
         }
-        return found;
     };
     const auto *weights = r.valid(object) ? r.try_get<const MorphWeightRange>(object) : nullptr;
     const auto *geometry = weights ? r.try_get<const ObjectGeometry>(object) : nullptr;
@@ -241,6 +235,8 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](RecordChanged) { ::animation::RecordChanged(r, ::animation::CurrentSeconds(r)); },
             [&](const AddAnimation &a) {
+                const auto &animations = r.get<const Animations>(state::Document);
+                ::animation::RestoreRest(r, animations.Active, uint32_t(animations.Names.size()));
                 r.patch<Animations>(state::Document, [&](auto &animations) {
                     animations.Names.emplace_back(a.Name);
                     animations.Active = uint32_t(animations.Names.size() - 1);
@@ -266,31 +262,25 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto motion = ml::ReadMotion(project::ResolveAsset(r, a.Path));
                 if (!motion) return Fail(r, "The motion does not read");
                 if (std::ranges::any_of(motion->Bones, [&](uint32_t bone) { return bone >= armature->Bones.size(); })) return Fail(r, "The motion's bones are not the armature's");
-                const size_t keys = motion->Positions.size() / 3u;
-                const auto times = EvenTimes(keys, ml::MotionRate);
-                std::vector<std::pair<state::Entity, AnimationChannel>> channels;
-                const auto add = [&](state::Entity bone, ChannelTarget target, std::span<const float> values) {
-                    channels.emplace_back(bone, AnimationChannel{.Target = target, .Times = times, .Keys = std::vector(values.begin(), values.end()), .Rest = RestOf(r, bone, target)});
-                };
-                for (size_t b = 0u; b < motion->Bones.size(); ++b) add(object->BoneEntities[motion->Bones[b]], ::animation::Target<&BoneDelta::Value, &Transform::R>(), std::span{motion->Rotations}.subspan(b * keys * 4u, keys * 4u));
-                add(object->BoneEntities[motion->Bones[0]], ::animation::Target<&BoneDelta::Value, &Transform::P>(), motion->Positions);
-                AddKeyed(r, a.Name && !a.Name->empty() ? *a.Name : "Motion", std::move(channels));
+                const size_t values = motion->Positions.size() / 3u * 4u;
+                std::vector<Track> tracks;
+                for (size_t b = 0u; b < motion->Bones.size(); ++b) {
+                    tracks.emplace_back(object->BoneEntities[motion->Bones[b]], ::animation::Target<&BoneDelta::Value, &Transform::R>(), std::vector<float>{std::from_range, std::span{motion->Rotations}.subspan(b * values, values)});
+                }
+                tracks.emplace_back(object->BoneEntities[motion->Bones[0]], ::animation::Target<&BoneDelta::Value, &Transform::P>(), motion->Positions);
+                AddTracks(r, a.Name, "Motion", ml::MotionRate, std::move(tracks));
             },
             [&](const ApplyFace &a) {
                 const auto weights = ml::ReadFace(project::ResolveAsset(r, a.Path));
                 if (weights.empty()) return Fail(r, "The face animation does not read");
-                const size_t keys = weights.size() / ml::FaceShapes.size();
-                const auto times = EvenTimes(keys, ml::FaceRate);
-                std::vector<std::pair<state::Entity, AnimationChannel>> channels;
-                for (const auto object : a.Objects ? std::span<const state::Entity>{*a.Objects} : std::span<const state::Entity>{}) {
+                std::vector<Track> tracks;
+                for (const auto object : a.Objects ? *a.Objects : std::vector<state::Entity>{}) {
                     for (const auto [shape, target] : FaceTargets(r, object)) {
-                        std::vector<float> values(keys);
-                        for (size_t key = 0u; key < keys; ++key) values[key] = weights[key * ml::FaceShapes.size() + shape];
-                        channels.emplace_back(object, AnimationChannel{.Target = WeightTarget(target), .Times = times, .Keys = std::move(values), .Rest = RestOf(r, object, WeightTarget(target))});
+                        tracks.emplace_back(object, WeightTarget(target), std::vector<float>{std::from_range, weights | std::views::drop(shape) | std::views::stride(ml::FaceShapes.size())});
                     }
                 }
-                if (channels.empty()) return Fail(r, "A face animation applies to morph targets with the names of ARKit's blend shapes");
-                AddKeyed(r, a.Name && !a.Name->empty() ? *a.Name : "Face", std::move(channels));
+                if (tracks.empty()) return Fail(r, "A face animation applies to morph targets with the names of ARKit's blend shapes");
+                AddTracks(r, a.Name, "Face", ml::FaceRate, std::move(tracks));
             },
         },
         action

@@ -2886,11 +2886,11 @@ struct BakeFormat {
     MTL::PixelFormat Format;
     MTL::TextureSwizzleChannels Sampled, Shown;
 };
-BakeFormat BakeFormatOf(uint32_t components) {
+BakeFormat BakeFormatOf(uint32_t components, bool halves = false) {
     using enum MTL::TextureSwizzle;
-    if (components == 1u) return {MTL::PixelFormatR32Float, {TextureSwizzleRed, TextureSwizzleZero, TextureSwizzleZero, TextureSwizzleZero}, {TextureSwizzleRed, TextureSwizzleRed, TextureSwizzleRed, TextureSwizzleOne}};
-    if (components == 2u) return {MTL::PixelFormatRG32Float, {TextureSwizzleRed, TextureSwizzleGreen, TextureSwizzleZero, TextureSwizzleZero}, {TextureSwizzleRed, TextureSwizzleGreen, TextureSwizzleZero, TextureSwizzleOne}};
-    return {MTL::PixelFormatRGBA32Float, {TextureSwizzleRed, TextureSwizzleGreen, TextureSwizzleBlue, components == 3u ? TextureSwizzleZero : TextureSwizzleAlpha}, {TextureSwizzleRed, TextureSwizzleGreen, TextureSwizzleBlue, TextureSwizzleOne}};
+    if (components == 1u) return {halves ? MTL::PixelFormatR16Float : MTL::PixelFormatR32Float, {TextureSwizzleRed, TextureSwizzleZero, TextureSwizzleZero, TextureSwizzleZero}, {TextureSwizzleRed, TextureSwizzleRed, TextureSwizzleRed, TextureSwizzleOne}};
+    if (components == 2u) return {halves ? MTL::PixelFormatRG16Float : MTL::PixelFormatRG32Float, {TextureSwizzleRed, TextureSwizzleGreen, TextureSwizzleZero, TextureSwizzleZero}, {TextureSwizzleRed, TextureSwizzleGreen, TextureSwizzleZero, TextureSwizzleOne}};
+    return {halves ? MTL::PixelFormatRGBA16Float : MTL::PixelFormatRGBA32Float, {TextureSwizzleRed, TextureSwizzleGreen, TextureSwizzleBlue, components == 3u ? TextureSwizzleZero : TextureSwizzleAlpha}, {TextureSwizzleRed, TextureSwizzleGreen, TextureSwizzleBlue, TextureSwizzleOne}};
 }
 
 // Cache published and display images at the cook frame until their inputs change.
@@ -2914,7 +2914,8 @@ void HoldNone(state::Registry &r, const ImageHolder &holder) {
 // Submit before exceeding the combined scratch and texel budget.
 // Align texels to 256 bytes and at least double the page size on overflow.
 // Show the first component as gray with `gray`, for components that are not a color's.
-ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &holder, uint32_t width, uint32_t height, uint32_t components, std::vector<OccurrenceImage> &transient, auto &&record, bool gray = false, uint32_t output = 0u) {
+// With `halves`, `record` writes 16-bit floats, which the texture holds as they are.
+ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &holder, uint32_t width, uint32_t height, uint32_t components, std::vector<OccurrenceImage> &transient, auto &&record, bool gray = false, uint32_t output = 0u, bool halves = false) {
     if (holder.Keeps) ++r.Resources.get<CookCount>().Images;
     const auto words = uint64_t(width) * height * ops::TexelStride(components);
     const auto scratch = round.Pending ? round.Pending->Scratch.Buffer.UsedSize / sizeof(float) + round.Pending->GatheredWords() : 0u;
@@ -2932,7 +2933,7 @@ ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &h
     // Include texels in the used size for clearing recycled pages.
     page.SetUsedSize((offset + words) * sizeof(float));
     const auto &ctx = r.Resources.get<mtl::LibraryCache>().Ctx;
-    const auto format = BakeFormatOf(components);
+    const auto format = BakeFormatOf(components, halves);
     OccurrenceImage image{.Views = std::make_shared<ImageViews>(), .Components = components};
     auto &views = *image.Views;
     views.Texture = mtl::CreateTexture2D(ctx, format.Format, {width, height}, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite | MTL::TextureUsagePixelFormatView, mtl::MipLevelCount(width, height));
@@ -2943,7 +2944,7 @@ ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &h
     views.Sampled = view(format.Sampled);
     views.Shown = view(gray ? BakeFormatOf(1u).Shown : format.Shown);
     views.Levels = mtl::CreateMipChain(views.Texture);
-    const auto row = width * ops::TexelStride(components) * uint32_t(sizeof(float));
+    const auto row = width * ops::TexelStride(components) * uint32_t(halves ? sizeof(_Float16) : sizeof(float));
     // Each image has an independent lane because texels, textures and scratch ranges are disjoint.
     auto &chain = ChainOf(round);
     chain.Lane([&] {
@@ -4630,10 +4631,13 @@ SocketValue TextValue(OpCook &cook, std::string text) {
     return {.Type = DataType::String, .Text = uint32_t(cook.Texts.size() - 1u)};
 }
 std::expected<FilterValues, NodeFault> ModelOpNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound &round, const Op &op, const ImageHolder &holder) {
-    const auto store = [&](mtl::Extent2D size, uint32_t components, std::vector<float> texels, bool gray = false, uint32_t output = 0u) {
+    const auto store = [&](mtl::Extent2D size, uint32_t components, std::vector<float> texels, bool gray = false, uint32_t output = 0u, bool halves = false) {
         texels = Restrided(std::move(texels), size_t(size.Width) * size.Height, ops::TexelStride(components));
-        const auto record_texels = [&](mtl::ComputeChain &, SlotOffset output) { round.TexelPages.back().Update(std::as_bytes(std::span{texels}), uint64_t(output.Offset) * sizeof(float)); };
-        return Filtered(StoreImage(r, round, holder, size.Width, size.Height, components, cook.Transient, record_texels, gray, output));
+        std::vector<_Float16> narrow(halves ? texels.size() : 0u);
+        std::ranges::transform(std::span{texels}.first(narrow.size()), narrow.begin(), [](float texel) { return _Float16(texel); });
+        const auto bytes = halves ? std::as_bytes(std::span{narrow}) : std::as_bytes(std::span{texels});
+        const auto record_texels = [&](mtl::ComputeChain &, SlotOffset output) { round.TexelPages.back().Update(bytes, uint64_t(output.Offset) * sizeof(float)); };
+        return Filtered(StoreImage(r, round, holder, size.Width, size.Height, components, cook.Transient, record_texels, gray, output, halves));
     };
     const auto input = InputImage(r, cook, node, op, "in");
     if (op.Node == "documentimage") return Filtered(input);
@@ -4657,7 +4661,8 @@ std::expected<FilterValues, NodeFault> ModelOpNode(state::Registry &r, GraphCook
         if (images.size() != ImageSockets(*cook.Plan, node).size() || (masks && images[0].Components != 1u)) return std::unexpected{NodeFault::Model};
         if (!masks) {
             FilterValues values;
-            for (auto &image : images) values.append_range(store(image.Extent, image.Components, std::move(image.Texels), false, uint32_t(values.size())));
+            // The model computes its maps in 16 bits.
+            for (auto &image : images) values.append_range(store(image.Extent, image.Components, std::move(image.Texels), false, uint32_t(values.size()), true));
             return values;
         }
         mask = mtl::Resampled(images[0].Texels, images[0].Extent, {input.Width, input.Height});
@@ -6981,13 +6986,6 @@ const OccurrenceOutputs *HeldOutputs(const state::Registry &r, state::Entity gra
 const OccurrenceImage *HeldOutput(const state::Registry &r, state::Entity graph, const NodePath &path, uint32_t output) {
     const auto *held = HeldOutputs(r, graph, path);
     return held && output < held->Images.size() ? &held->Images[output] : nullptr;
-}
-std::vector<float> Restrided(std::vector<float> texels, size_t count, size_t stride) {
-    const size_t given = texels.size() / count;
-    if (given == stride) return texels;
-    std::vector<float> made(count * stride);
-    for (size_t t = 0u; t < count; ++t) std::copy_n(&texels[given * t], std::min(given, stride), &made[stride * t]);
-    return made;
 }
 CookPlan MaterialImagePlan(const state::Registry &r, state::Entity material) {
     auto plan = Plan(r, material);

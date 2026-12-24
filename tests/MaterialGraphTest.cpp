@@ -1211,6 +1211,72 @@ void TestMaterialGraphs() {
         }
         expect(exported(f, scratch.Dir.Path / "encoded.gltf") <= 4);
     };
+    // A mapped normal turns past the view of each face in small steps.
+    boost::ut::test("material normals facing away") = [&f] {
+        const Scratch scratch{f, "normals-away"};
+        const auto m = MaterialCube(f);
+        f.Do(AddMaterialGraph{m});
+        const auto normal = f.Append(m, "constant");
+        const auto turn = [&](float degrees) {
+            const float angle = degrees * std::numbers::pi_v<float> / 180.f;
+            f.Do(OpInputOf(normal, "value", action::nodes::OpLiteral{mx::Type::Vector3, {std::bit_cast<uint32_t>(std::sin(angle)), 0u, std::bit_cast<uint32_t>(std::cos(angle))}}));
+        };
+        turn(20.f);
+        LinkInput(f, m, normal, PbrInput::Normal);
+        auto last = f.Image();
+        for (float degrees = 21.f; degrees < 88.f; degrees += 1.f) {
+            turn(degrees);
+            auto image = f.Image();
+            expect(Difference(image, last) <= 12) << degrees << Difference(image, last);
+            last = std::move(image);
+        }
+    };
+    // A mirror direction inside the surface leaves a ray nothing to hit, which drew a glossy lobe nearly black.
+    boost::ut::test("ray traced normals facing away") = [&f] {
+        const Scratch scratch{f, "ray-normals-away"};
+        const auto expect_lit = [&](std::string_view lobe) {
+            const auto center = [&](const std::vector<std::byte> &image) {
+                const size_t size = size_t(std::sqrt(image.size() / 4u));
+                float sum = 0.f;
+                for (size_t y = size * 3u / 8u; y < size * 5u / 8u; ++y)
+                    for (size_t x = size * 3u / 8u; x < size * 5u / 8u; ++x) sum += float(image[(y * size + x) * 4u + 1u]);
+                return sum / float(size * size / 16u);
+            };
+            const float raster = center(f.Image());
+            f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(FirstViewport(f.R), true));
+            const float ray = center(RayImage(f));
+            f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(FirstViewport(f.R), false));
+            expect(raster > 20.f && ray > .75f * raster) << lobe << raster << ray;
+        };
+        const primitive::Cube cube{.HalfExtents = vec3(3)};
+        const auto turned = [&](state::Entity m, PbrInput input) {
+            const float angle = 80.f * std::numbers::pi_v<float> / 180.f;
+            f.Do(AddMaterialGraph{m});
+            LinkInput(f, m, Constant(f, m, {std::sin(angle), 0.f, std::cos(angle)}), input);
+        };
+        const auto metal = MaterialCube(f, cube);
+        SetField(f, metal, Offset(&PBRMaterial::MetallicFactor), 1.f);
+        SetField(f, metal, Offset(&PBRMaterial::RoughnessFactor), .3f);
+        turned(metal, PbrInput::Normal);
+        expect_lit("base");
+        // Only the coat reflects.
+        const auto coated = MaterialCube(f, cube);
+        SetField(f, coated, Offset(&PBRMaterial::BaseColorFactor), vec4{0, 0, 0, 1});
+        SetField(f, coated, uint16_t(Offset(&PBRMaterial::Specular) + offsetof(Specular, Factor)), 0.f);
+        SetField(f, coated, uint16_t(Offset(&PBRMaterial::Clearcoat) + offsetof(Clearcoat, Factor)), 1.f);
+        SetField(f, coated, uint16_t(Offset(&PBRMaterial::Clearcoat) + offsetof(Clearcoat, RoughnessFactor)), .1f);
+        turned(coated, PbrInput::ClearcoatNormal);
+        expect_lit("coat");
+        MaterialCube(f, cube);
+        LoadText(f, scratch.Dir.Path / "metal.mtlx", R"(<materialx version="1.39">
+          <normalmap name="turned" type="vector3"><input name="in" type="vector3" value="0.9924,0.5,0.5868"/></normalmap>
+          <conductor_bsdf name="metal" type="BSDF"><input name="roughness" type="vector2" value="0.01,0.01"/><input name="normal" type="vector3" nodename="turned"/></conductor_bsdf>
+          <surface name="s" type="surfaceshader"><input name="bsdf" type="BSDF" nodename="metal"/></surface>
+          <surfacematerial name="m" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
+        </materialx>)");
+        AssignToMeshes(f, NewestMaterial(f));
+        expect_lit("MaterialX lobe");
+    };
     boost::ut::test("material graph subgraphs") = [&f] {
         using namespace action::nodes;
         const Scratch scratch{f, "subgraphs"};

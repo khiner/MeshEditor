@@ -76,6 +76,14 @@ inline auto FaceVertices(const Mesh &mesh, Mesh::FH f) {
     return FaceHalfedges(mesh, f) | std::views::transform([&mesh](Mesh::HH h) { return ToVertex(mesh, h); });
 }
 inline uint32_t Valence(const Mesh &mesh, Mesh::FH f) { return uint32_t(std::ranges::distance(FaceHalfedges(mesh, f))); }
+inline bool DistinctCorners(const Mesh &mesh) {
+    for (const auto face : mesh.faces()) {
+        auto loop = std::ranges::to<std::vector>(FaceVertices(mesh, face) | std::views::transform([](Mesh::VH v) { return *v; }));
+        std::ranges::sort(loop);
+        if (std::ranges::adjacent_find(loop) != loop.end()) return false;
+    }
+    return true;
+}
 inline vec3 Centroid(const Mesh &mesh, Mesh::FH f) {
     vec3 centroid{0};
     uint32_t count = 0;

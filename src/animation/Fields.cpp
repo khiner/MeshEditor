@@ -144,6 +144,17 @@ bool ReadField(const state::Registry &r, state::Entity e, const ChannelTarget &t
     return true;
 }
 
+bool ReadRest(const state::Registry &r, state::Entity e, const ChannelTarget &target, std::span<float> out) {
+    if (!ReadField(r, e, target, out)) return false;
+    for (const auto &ch : ChannelsOf(ActiveClip(r, e))) {
+        if (ch.Target.Component != target.Component) continue;
+        // A channel can hold one weight or all of them.
+        for (size_t i = 0; i < ch.Rest.size(); ++i)
+            if (const auto at = ch.Target.Offset / sizeof(float) + i - target.Offset / sizeof(float); at < out.size()) out[at] = ch.Rest[i];
+    }
+    return true;
+}
+
 double SampleDouble(const AnimationChannel &ch, std::optional<double> seconds) {
     double value = ch.WideRest;
     if (seconds) SampleOperation(ch, *seconds, std::span{&value, 1});

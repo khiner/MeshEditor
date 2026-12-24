@@ -821,6 +821,62 @@ std::optional<DirectImage> DirectRead(const ops::Graph &graph, std::span<const O
     return DirectImage{read, uv_name.value_or(UvSetName(0))};
 }
 
+// The side of the square that holds every texel of the images a graph reads at its layout's coordinates, each image repeated by its tiling.
+// Nothing when anything else in the graph varies over the surface, or when a bake of that side would not sample the centers of an image's texels.
+std::optional<uint32_t> ImageDetail(const ops::Graph &graph, std::span<const ImageValue> images, std::span<const uint32_t> values, ops::Link output) {
+    static constexpr std::array<std::string_view, 8> Pointwise{"math", "channel", "conditional", "organization", "adjustment", "compositing", "procedural", "colortransform"};
+    const auto &lib = mx::Libraries();
+    const auto pair = [&](const ops::Node &node, const mx::Port &port) -> std::optional<vec2> {
+        const auto of = [](std::span<const uint32_t> words) { return words.size() < 2u ? std::optional<vec2>{} : vec2{std::bit_cast<float>(words[0]), std::bit_cast<float>(words[1])}; };
+        const auto *source = SourceOf(node, port.Name);
+        if (!source) return of(std::get<std::vector<uint32_t>>(port.Default));
+        if (const auto *word = std::get_if<ops::Word>(source)) return of(values.subspan(std::min<size_t>(word->Offset, values.size())));
+        const auto *literal = std::get_if<ops::Literal>(source);
+        const auto *words = literal ? std::get_if<std::vector<uint32_t>>(&literal->Value) : nullptr;
+        return words ? of(*words) : std::nullopt;
+    };
+    std::vector<bool> seen(graph.Nodes.size());
+    std::vector<uint32_t> pending{output.Node};
+    float side = 0.f;
+    while (!pending.empty()) {
+        const auto n = pending.back();
+        pending.pop_back();
+        if (seen[n]) continue;
+        seen[n] = true;
+        const auto &node = graph.Nodes[n];
+        const auto *id = std::get_if<uint32_t>(&node.Op);
+        if (!id) return {};
+        const auto &d = lib.Declarations[*id];
+        const bool tiled = d.Node == "tiledimage", image = tiled || d.Node == "image";
+        if (image) {
+            const auto *file = std::get_if<ops::Image>(SourceOf(node, "file"));
+            if (!file || file->Tiled || file->Dynamic) return {};
+            vec2 repeats{1.f};
+            for (const auto &port : d.Inputs) {
+                if (!tiled || port.Type != mx::Type::Vector2 || port.Name == "texcoord") continue;
+                const auto value = pair(node, port);
+                if (!value || (port.Name == "uvoffset" && *value != vec2{0.f})) return {};
+                if (port.Name == "uvtiling" || port.Name == "realworldtilesize") repeats *= *value;
+                else if (port.Name == "realworldimagesize") repeats /= *value;
+            }
+            const auto extent = vec2{float(images[file->Slot].Width), float(images[file->Slot].Height)} * repeats;
+            for (const float texels : {extent.x, extent.y}) {
+                if (!std::isfinite(texels) || texels < 0.f || texels != std::round(texels)) return {};
+                side = std::max(side, texels);
+            }
+        } else if (!std::ranges::contains(Pointwise, d.NodeGroup)) return {};
+        for (const auto &port : d.Inputs) {
+            const auto *source = SourceOf(node, port.Name);
+            const auto *link = source ? std::get_if<ops::Link>(source) : nullptr;
+            if (image && port.Name == "texcoord") {
+                if (source && !(link && DirectCoordinates(&graph.Nodes[link->Node]))) return {};
+            } else if (link) pending.push_back(link->Node);
+            else if (!source && port.DefaultGeomProp) return {};
+        }
+    }
+    return side > 1.f ? std::optional{uint32_t(std::min(side, 65536.f))} : std::nullopt;
+}
+
 // Clear the faults of plan nodes outside `faulted` and leave the others for Keep, which writes only a changed fault.
 // The cook of a material's images keeps their faults.
 void DropFaultsExcept(state::Registry &r, const SurfaceLinks &links, std::span<const uint32_t> faulted) {
@@ -1146,11 +1202,16 @@ static std::expected<std::string, std::string> WriteOpImage(const state::Registr
     const auto &texture = held->Views->Texture;
     const auto [width, height] = texture.Extent;
     const uint32_t stride = ops::TexelStride(held->Components);
-    std::vector<float> texels(size_t(width) * height * stride);
-    texture.Handle->getBytes(texels.data(), width * stride * sizeof(float), MTL::Region::Make2D(0, 0, width, height), 0);
-    // The encoder takes one or four floats per texel.
-    if (stride == 2u) texels = Restrided(std::move(texels), size_t(width) * height, 4u);
-    return EncodeImageExr(texels, width, height).and_then([&](const auto &bytes) { return images->WriteAsset(name, bytes); });
+    const auto encoded = [&]<typename Float>(Float) {
+        std::vector<Float> texels(size_t(width) * height * stride);
+        texture.Handle->getBytes(texels.data(), width * stride * sizeof(Float), MTL::Region::Make2D(0, 0, width, height), 0);
+        // The encoder takes one or four floats per texel.
+        return EncodeImageExr(std::span<const Float>{Restrided(std::move(texels), size_t(width) * height, stride == 2u ? 4u : stride)}, width, height);
+    };
+    // The file holds the texture's floats at their own width.
+    const auto format = texture.Handle->pixelFormat();
+    const bool halves = format == MTL::PixelFormatR16Float || format == MTL::PixelFormatRG16Float || format == MTL::PixelFormatRGBA16Float;
+    return (halves ? encoded(_Float16{}) : encoded(float{})).and_then([&](const auto &bytes) { return images->WriteAsset(name, bytes); });
 }
 
 std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &r, state::Entity material, const PBRMaterial &record, ImageExport *images, MaterialXAuthoring *authoring) {
@@ -1796,9 +1857,9 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 graph.Graph.Outputs = {value};
             }
             const auto direct = preview && !multiply && !graph.Images.empty() ? DirectRead(graph.Graph, graph.Images, graph.Graph.Outputs.front(), true) : std::nullopt;
+            const auto values = block ? buffers.OpValues.Get(block->Block).subspan(graph.Base) : std::span<const uint32_t>{};
             if (direct && direct->Read.Image != InvalidSlot) {
                 const auto &[read, uv] = *direct;
-                const auto values = block ? buffers.OpValues.Get(block->Block).subspan(graph.Base) : std::span<const uint32_t>{};
                 const auto copy = [&](uint32_t offset, std::array<float, 4> fallback, uint32_t count = 4u) {
                     if (offset != InvalidOffset) std::memcpy(fallback.data(), values.data() + offset, count * sizeof(float));
                     return fallback;
@@ -1835,11 +1896,14 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 bake.Unbaked.push_back(std::format("Material '{}' computes its {}, which glTF does not hold{}, so it exports with the stored value", r.get<const Material>(material).Name, detail::SurfaceSockets[uint16_t(input)].Name, storage == gltf::BakeStorage::Uniform ? " as a texture" : ""));
                 continue;
             }
-            auto images = ImagesOf(links.Plan, graph.Images) | std::views::transform([&](const MaterialImage &image) { return ImageOf(r, material, image).Texture; }) | std::ranges::to<std::vector>();
-            baking.push_back({input, compiled, {buffers.OpValues.Buffer.Slot, base + graph.Base}, std::move(images), grid, storage == gltf::BakeStorage::Uniform ? 1u : size, uv, builtin, {}});
+            const auto held = ImagesOf(links.Plan, graph.Images) | std::views::transform([&](const MaterialImage &image) { return ImageOf(r, material, image); }) | std::ranges::to<std::vector>();
+            // A bake larger than the images its graph reads holds nothing more.
+            const auto detail = grid ? ImageDetail(graph.Graph, held, values, graph.Graph.Outputs.front()) : std::nullopt;
+            const uint32_t extent = storage == gltf::BakeStorage::Uniform ? 1u : std::min(size, detail.value_or(size));
+            baking.push_back({input, compiled, {buffers.OpValues.Buffer.Slot, base + graph.Base}, held | std::views::transform(&ImageValue::Texture) | std::ranges::to<std::vector>(), grid, extent, uv, builtin, {}});
         }
         if (preview) return;
-        // glTF packs several inputs into one texture, so lay every input of a material out by one attribute.
+        // glTF packs several inputs into one texture, so lay every input of a material out by one attribute and at one size.
         const auto first = std::ranges::find_if(baking, [](const auto &job) { return job.Grid && !job.Compiled.Program->Attributes.empty(); });
         if (first != baking.end()) {
             const auto uv = first->Uv;
@@ -1848,6 +1912,14 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 job.Uv = uv;
             }
         }
+        uint32_t extent = 0u;
+        for (auto &job : baking) {
+            // A job that lost its own layout reads its images between their texels.
+            if (!job.Grid) job.Extent = size;
+            extent = std::max(extent, job.Extent);
+        }
+        for (auto &job : baking)
+            if (job.Extent > 1u) job.Extent = extent;
         const auto computed = baking | std::views::transform(&BakingInput::Input) | std::ranges::to<std::vector>();
         if (auto conflict = gltf::BakeConflict(r, material, computed)) {
             bake.Unbaked.push_back(std::format("{}, so the material exports with its values", *conflict));

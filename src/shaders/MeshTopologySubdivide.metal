@@ -1156,27 +1156,23 @@ inline uint TopoSubdivideFace(TopoContext ctx, device const MeshTopologyJob &job
     return 0u;
 }
 
-// Connect and edge rotation split a source or dissolved loop between consecutive selected corners by walking its boundary.
-inline uint TopoConnectNext(TopoContext ctx, device const MeshTopologyJob &job, uint h, bool own_loop) {
-    return own_loop ? ctx.SrcNext(job, h) : TopoNextBoundary(ctx, job, h);
-}
-inline bool TopoConnectKept(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
-    return !TopoVertexRemoved(ctx, job, ctx.SrcCorners(job)[h]);
+// Connect and edge rotation split a source or dissolved loop between consecutive cut corners by walking its boundary.
+// A connect cuts at the selected vertices. An edge rotation cuts at the corner after each side of the rotated edge.
+inline bool TopoConnectCuts(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
+    if (job.Op == MeshTopologyOp::RotateEdges) return TopoEdgeDissolved(ctx, job, ctx.SrcPrev(job, h));
+    return ctx.SrcSelectedVertex(job, ctx.SrcCorners(job)[h]);
 }
 struct TopoConnectMeasure {
     uint Start, FirstSelected, Length, Selected, Ears, EarCorners, FirstGap;
 };
-inline TopoConnectMeasure TopoMeasureConnect(TopoContext ctx, device const MeshTopologyJob &job, uint f, bool own_loop) {
-    const uint2 range = ctx.SrcFaceRange(job, f);
-    const uint start = own_loop ? range.x : ctx.RegionStart(job)[f];
-    const uint limit = own_loop ? range.y - range.x : ctx.RegionBoundary(job)[f];
+inline TopoConnectMeasure TopoMeasureConnect(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
+    const uint start = TopoLoopStart(ctx, job, f);
     TopoConnectMeasure result{start, InvalidOffset, 0u, 0u, 0u, 0u, 0u};
-    uint previous_selected = 0u, first_selected = 0u, h = start, steps = 0u;
-    if (start == InvalidOffset || limit == 0u) return result;
+    uint previous_selected = 0u, first_selected = 0u, h = start;
+    if (start == InvalidOffset) return result;
     do {
-        if (++steps > limit) return {start, InvalidOffset, 0u, 0u, 0u, 0u, 0u};
-        if (TopoConnectKept(ctx, job, h)) {
-            if (ctx.SrcSelectedVertex(job, ctx.SrcCorners(job)[h])) {
+        if (TopoCornerKept(ctx, job, h)) {
+            if (TopoConnectCuts(ctx, job, h)) {
                 if (result.Selected == 0u) {
                     result.FirstSelected = h;
                     first_selected = result.Length;
@@ -1189,14 +1185,57 @@ inline TopoConnectMeasure TopoMeasureConnect(TopoContext ctx, device const MeshT
             }
             ++result.Length;
         }
-        h = TopoConnectNext(ctx, job, h, own_loop);
+        h = TopoNextBoundary(ctx, job, h);
     } while (h != start);
-    if (steps != limit) return {start, InvalidOffset, 0u, 0u, 0u, 0u, 0u};
     if (result.Selected > 1u) {
         result.FirstGap = first_selected + result.Length - previous_selected;
         if (result.FirstGap >= 2u) { ++result.Ears; result.EarCorners += result.FirstGap + 1u; }
     }
     return result;
+}
+
+// Whether the two faces of the region `root` exchange their edge for the one between the corners after its sides.
+// Neither face is in another rotation, and the new edge is new to the mesh and to every other rotation and lies inside the joined loop.
+inline bool TopoRotates(TopoContext ctx, device const MeshTopologyJob &job, uint root) {
+    const auto corners = ctx.SrcCorners(job);
+    const auto vertices = ctx.SrcVertexDomain(job);
+    const uint2 dissolved = TopoFaceDissolved(ctx, job, root);
+    if (dissolved.x == 0u) return true;
+    const uint opposite = ctx.SrcOpposite(job, dissolved.y);
+    if (dissolved.x > 1u || TopoFaceDissolved(ctx, job, ctx.SrcFaceOf(job, opposite)).x > 1u) return false;
+    const uint first = ctx.SrcNext(job, dissolved.y), second = ctx.SrcNext(job, opposite);
+    const uint a = corners[first], b = corners[second];
+    if (ctx.Src(job).EdgeBetween(vertices.Handle(a), vertices.Handle(b)) != InvalidOffset) return false;
+    for (const uint corner : ctx.SrcFaceCorners(job, a)) {
+        if (corner == first || ctx.SrcFaceOf(job, corner) == InvalidOffset) continue;
+        const uint other = ctx.SrcPrev(job, corner);
+        if (TopoEdgeDissolved(ctx, job, other) && corners[ctx.SrcNext(job, ctx.SrcOpposite(job, other))] == b) return false;
+    }
+    // Twice the area vectors of the loop's two parts, with `a` as the origin.
+    const float3 origin = ctx.SrcPosition(job, a), chord = ctx.SrcPosition(job, b) - origin;
+    float3 parts[2] = {float3(0.f), float3(0.f)};
+    float3 previous = float3(0.f);
+    uint part = 0u, h = first;
+    do {
+        h = TopoNextBoundary(ctx, job, h);
+        const float3 p = ctx.SrcPosition(job, corners[h]) - origin;
+        parts[part] += cross(previous, p);
+        previous = p;
+        if (h == second) part = 1u;
+    } while (h != first);
+    const float3 normal = parts[0] + parts[1];
+    if (dot(parts[0], normal) <= 0.f || dot(parts[1], normal) <= 0.f) return false;
+    do {
+        const uint next = TopoNextBoundary(ctx, job, h);
+        const float3 p = ctx.SrcPosition(job, corners[next]) - origin, edge = p - previous;
+        // The new edge crosses an edge of the loop, or passes through its vertex. The edges at the ends of the new one meet it only there.
+        if (h != first && h != second && next != first && next != second &&
+            dot(normal, cross(chord, previous)) * dot(normal, cross(chord, p)) <= 0.f &&
+            dot(normal, cross(edge, -previous)) * dot(normal, cross(edge, chord - previous)) < 0.f) return false;
+        previous = p;
+        h = next;
+    } while (h != first);
+    return true;
 }
 
 inline uint2 TopoConnectOutputs(TopoConnectMeasure m) {
@@ -1213,67 +1252,68 @@ inline void TopoConnectWriteCorner(TopoContext ctx, device const MeshTopologyJob
             (job.Op != MeshTopologyOp::ConnectVertices || (job.Flags & TopologyFlagNewLoopsOnly) == 0u)), uint(chord));
 }
 
-inline uint TopoConnectWriteEar(TopoContext ctx, device const MeshTopologyJob &job, uint f, bool own_loop,
+inline uint TopoEmitLoop(TopoContext ctx, device const MeshTopologyJob &job, uint start, uint base) {
+    uint h = start, written = 0u;
+    do {
+        if (TopoCornerKept(ctx, job, h)) TopoConnectWriteCorner(ctx, job, base + written++, h, false);
+        h = TopoNextBoundary(ctx, job, h);
+    } while (h != start);
+    return written;
+}
+
+inline uint TopoConnectWriteEar(TopoContext ctx, device const MeshTopologyJob &job, uint f,
                                uint first, uint gap, uint face, uint base) {
     uint h = first;
     uint written = 0u;
     while (written <= gap) {
-        if (TopoConnectKept(ctx, job, h)) {
+        if (TopoCornerKept(ctx, job, h)) {
             TopoConnectWriteCorner(ctx, job, base + written, h, written == 0u);
             ++written;
         }
-        h = TopoConnectNext(ctx, job, h, own_loop);
+        h = TopoNextBoundary(ctx, job, h);
     }
     TopoEmitFace(ctx, job, face, base, written, f, true);
     return written;
 }
 
-inline void TopoEmitConnect(TopoContext ctx, device const MeshTopologyJob &job, uint f, bool own_loop,
-                             TopoConnectMeasure m, uint face, uint base) {
+inline void TopoEmitConnect(TopoContext ctx, device const MeshTopologyJob &job, uint f, uint face, uint base) {
+    const TopoConnectMeasure m = TopoMeasureConnect(ctx, job, f);
     const uint2 output = TopoConnectOutputs(m);
     if (output.x == 0u) return;
     const uint start = m.Selected ? m.FirstSelected : m.Start;
     if (output.x == 1u && (m.Selected < 3u || m.Ears == 0u)) {
-        const uint whole_start = job.Op == MeshTopologyOp::ConnectVertices ? m.Start : start;
-        uint h = whole_start, written = 0u;
-        do {
-            if (TopoConnectKept(ctx, job, h)) TopoConnectWriteCorner(ctx, job, base + written++, h, false);
-            h = TopoConnectNext(ctx, job, h, own_loop);
-        } while (h != whole_start);
-        const uint2 source_range = ctx.SrcFaceRange(job, f);
-        const bool selected = own_loop ? ctx.SrcSelectedFace(job, f) :
-            ctx.SrcSelectedFace(job, f) || ctx.RegionBoundary(job)[f] != source_range.y - source_range.x;
-        TopoEmitFace(ctx, job, face, base, written, f, selected);
+        const uint written = TopoEmitLoop(ctx, job, job.Op == MeshTopologyOp::ConnectVertices ? m.Start : start, base);
+        TopoEmitFace(ctx, job, face, base, written, f, ctx.SrcSelectedFace(job, f) || TopoFaceDissolved(ctx, job, f).x);
         return;
     }
     uint h = start, previous = start, gap = 0u;
     do {
-        if (TopoConnectKept(ctx, job, h)) {
-            if (ctx.SrcSelectedVertex(job, ctx.SrcCorners(job)[h]) && h != start) {
+        if (TopoCornerKept(ctx, job, h)) {
+            if (TopoConnectCuts(ctx, job, h) && h != start) {
                 if (gap >= 2u) {
-                    base += TopoConnectWriteEar(ctx, job, f, own_loop, previous, gap, face++, base);
+                    base += TopoConnectWriteEar(ctx, job, f, previous, gap, face++, base);
                 }
                 previous = h;
                 gap = 0u;
             }
             ++gap;
         }
-        h = TopoConnectNext(ctx, job, h, own_loop);
+        h = TopoNextBoundary(ctx, job, h);
     } while (h != start);
-    if (gap >= 2u) base += TopoConnectWriteEar(ctx, job, f, own_loop, previous, gap, face++, base);
+    if (gap >= 2u) base += TopoConnectWriteEar(ctx, job, f, previous, gap, face++, base);
     if (m.Selected < 3u) return;
     h = start;
     uint written = 0u;
     gap = m.FirstGap;
     do {
-        if (TopoConnectKept(ctx, job, h)) {
-            if (ctx.SrcSelectedVertex(job, ctx.SrcCorners(job)[h])) {
+        if (TopoCornerKept(ctx, job, h)) {
+            if (TopoConnectCuts(ctx, job, h)) {
                 TopoConnectWriteCorner(ctx, job, base + written++, h, gap >= 2u);
                 gap = 0u;
             }
             ++gap;
         }
-        h = TopoConnectNext(ctx, job, h, own_loop);
+        h = TopoNextBoundary(ctx, job, h);
     } while (h != start);
     TopoEmitFace(ctx, job, face, base, written, f, true);
 }

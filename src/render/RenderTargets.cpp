@@ -12,11 +12,12 @@ namespace {
 uint64_t MaxBufferWords(const mtl::Context &ctx) { return std::min<uint64_t>(std::bit_floor(uint64_t(ctx.Device->maxBufferLength())) / sizeof(uint32_t), std::numeric_limits<uint32_t>::max()); }
 
 // Allocate a new workspace if missing or above twice the requested size because buffers only grow.
+// The GPU writes the words, so count them as used: a recycled workspace clears only its used size.
 void ReserveWords(std::unique_ptr<mtl::Buffer> &buffer, mtl::BufferContext &buffers, uint64_t words) {
     const auto bytes = words * sizeof(uint32_t);
     if (buffer && bytes <= buffer->Contents().size() / 2u) buffer.reset();
-    if (!buffer) buffer = std::make_unique<mtl::Buffer>(buffers, bytes, mtl::BufferLifetime::Workspace);
-    else buffer->Reserve(bytes);
+    if (!buffer) buffer = std::make_unique<mtl::Buffer>(buffers, 0, mtl::BufferLifetime::Workspace);
+    buffer->SetUsedSize(std::max(bytes, buffer->UsedSize));
 }
 
 RenderTargets::ScreenT::Pyramid MakePyramid(const mtl::Context &ctx, mtl::Extent2D extent, mtl::BindlessSet &slots) {

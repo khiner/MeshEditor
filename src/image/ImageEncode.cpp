@@ -1,5 +1,4 @@
 #include "image/ImageEncode.h"
-#include <AppleEXR.h>
 
 #include "Parallel.h"
 
@@ -165,47 +164,83 @@ EncodeImageJpegRgba8(std::span<const std::byte> rgba8, uint32_t width, uint32_t 
     return out;
 }
 
-// AppleEXR reads interleaved scanlines directly from the completed Metal output.
+namespace {
+// Floats in zip blocks: one gray channel, or RGBA with an alpha of one.
 // A single linear representation preserves signed normals, height and HDR values across all tiles.
-std::expected<std::vector<std::byte>, std::string> EncodeImageExr(std::span<const float> texels, uint32_t width, uint32_t height) {
+template<typename Float> std::expected<std::vector<std::byte>, std::string> EncodeExr(std::span<const Float> texels, uint32_t width, uint32_t height) {
     const auto pixels = size_t(width) * height;
     if (!pixels || (texels.size() != pixels && texels.size() != 4 * pixels)) return std::unexpected{"Invalid EXR texture size"};
-    const auto stride = texels.size() / pixels;
-    const axr_channel_type_t channels[]{axr_channel_type_red, axr_channel_type_green, axr_channel_type_blue, axr_channel_type_alpha}, gray[]{axr_channel_type_y};
-    const axr_box2i_t bounds{0, int32_t(width - 1), 0, int32_t(height - 1)};
-    auto encoder = axr_encoder_create(axr_flags_default);
-    auto part = axr_encoder_append_part(encoder, "", nullptr, axr_compression_zip, bounds, bounds, axr_line_order_increasing_y, 1, 0, 0, 1);
-    std::pair source{std::as_bytes(texels), stride};
-    const auto read = [](void *data, size_t bytes, unsigned long, axr_size_t, uintptr_t context) -> long {
-        auto &[in, channels] = *reinterpret_cast<decltype(source) *>(context);
-        if (bytes > in.size()) return -1;
-        std::memcpy(data, in.data(), bytes);
-        if (channels == 4u) {
-            auto *rgba = static_cast<float *>(data);
-            for (size_t i = 3; i < bytes / sizeof(float); i += 4) rgba[i] = 1.f;
+    const auto stride = uint32_t(texels.size() / pixels);
+    constexpr uint32_t BlockLines{16};
+    const uint32_t blocks = (height + BlockLines - 1u) / BlockLines;
+    std::vector<std::vector<Bytef>> made(blocks);
+    ParallelFor(blocks, [&](uint32_t block) {
+        const uint32_t first = block * BlockLines, lines = std::min(BlockLines, height - first);
+        // A line holds its channels one after another in the order of their names: A, B, G, R.
+        std::vector<Float> planar(size_t(lines) * width * stride);
+        auto *value = planar.data();
+        for (uint32_t y = first; y < first + lines; ++y) {
+            const Float *line = texels.data() + size_t(y) * width * stride;
+            if (stride == 4u) value = std::fill_n(value, width, Float(1));
+            for (uint32_t c = std::min(stride, 3u); c-- > 0u;)
+                for (uint32_t x = 0; x < width; ++x) *value++ = line[size_t(x) * stride + c];
         }
-        in = in.subspan(bytes);
-        return long(bytes);
+        // A zip block holds the even bytes and then the odd bytes, each as its difference from the byte before.
+        const auto *plain = reinterpret_cast<const Bytef *>(planar.data());
+        const size_t size = planar.size() * sizeof(Float);
+        std::vector<Bytef> ordered(size);
+        for (size_t i = 0; i < size; ++i) ordered[(i & 1u) * (size / 2u) + i / 2u] = plain[i];
+        for (size_t i = size - 1u; i > 0u; --i) ordered[i] = Bytef(ordered[i] - ordered[i - 1u] + 128u);
+        auto &deflated = made[block];
+        uLongf length = compressBound(uLong(size));
+        deflated.resize(length);
+        deflated.resize(compress2(deflated.data(), &length, ordered.data(), uLong(size), 5) == Z_OK ? length : 0u);
+        // A block that deflate does not shrink holds the lines themselves.
+        if (deflated.size() >= size) deflated.assign(plain, plain + size);
+    });
+    if (std::ranges::any_of(made, [](const auto &block) { return block.empty(); })) return std::unexpected{"Failed to encode a baked OpenEXR texture"};
+
+    std::vector<std::byte> out;
+    const auto put = [&](const auto &value) { Append(out, &value, sizeof value); };
+    const auto attribute = [&](const char *name, const char *type, std::span<const std::byte> value) {
+        Append(out, name, std::strlen(name) + 1u), Append(out, type, std::strlen(type) + 1u);
+        put(int32_t(value.size()));
+        Append(out, value.data(), value.size());
     };
-    struct Buffer {
-        std::vector<std::byte> Data;
-        size_t Position{};
-    } output;
-    const auto seek = [](void *context, unsigned long at) -> long {
-        auto &b = *static_cast<Buffer *>(context);
-        b.Position = at == axr_encoder_seek_end ? b.Data.size() : at;
-        return 0;
-    };
-    const auto write = [](void *context, const uint8_t *data, size_t bytes) -> long {
-        auto &b = *static_cast<Buffer *>(context);
-        if (b.Position + bytes > b.Data.size()) b.Data.resize(b.Position + bytes);
-        std::memcpy(b.Data.data() + b.Position, data, bytes);
-        b.Position += bytes;
-        return long(bytes);
-    };
-    if (part) axr_part_append_channels(part, nullptr, axr_type_float, 1, 1, false, stride == 1 ? gray : channels, nullptr, stride, read, nullptr, uintptr_t(&source));
-    const bool ok = part && axr_encoder_compress(encoder, &output, write, seek, nullptr, axr_flags_default) == axr_error_success;
-    os_release(encoder);
-    if (!ok) return std::unexpected{"Failed to encode a baked OpenEXR texture"};
-    return std::move(output.Data);
+    const auto bytes = [](const auto &value) { return std::as_bytes(std::span{&value, 1u}); };
+    std::vector<std::byte> channels;
+    for (const char name : std::string_view{stride == 1u ? "Y" : "ABGR"}) {
+        // The type (1 for 16-bit floats, 2 for 32-bit), whether it is perceptually linear, and the sampling across and down
+        const int32_t channel[]{sizeof(Float) == 2u ? 1 : 2, 0, 1, 1};
+        channels.insert(channels.end(), {std::byte(name), std::byte{0}});
+        Append(channels, channel, sizeof channel);
+    }
+    channels.push_back(std::byte{0});
+    const int32_t window[]{0, 0, int32_t(width - 1u), int32_t(height - 1u)};
+    const float center[]{0.f, 0.f};
+    // The magic number and the version. Compression 3 is zip, and line order 0 is top first.
+    put(uint32_t{20000630u}), put(uint32_t{2u});
+    attribute("channels", "chlist", channels);
+    attribute("compression", "compression", bytes(uint8_t{3u}));
+    attribute("dataWindow", "box2i", bytes(window));
+    attribute("displayWindow", "box2i", bytes(window));
+    attribute("lineOrder", "lineOrder", bytes(uint8_t{0u}));
+    attribute("pixelAspectRatio", "float", bytes(1.f));
+    attribute("screenWindowCenter", "v2f", bytes(center));
+    attribute("screenWindowWidth", "float", bytes(1.f));
+    attribute("xDensity", "float", bytes(72.f));
+    out.push_back(std::byte{0});
+    // The offset of each block, then the blocks, each after its first line and its size
+    uint64_t offset = out.size() + sizeof(uint64_t) * blocks;
+    for (const auto &block : made) put(offset), offset += 2u * sizeof(int32_t) + block.size();
+    out.reserve(offset);
+    for (uint32_t block = 0; block < blocks; ++block) {
+        put(int32_t(block * BlockLines)), put(int32_t(made[block].size()));
+        Append(out, made[block].data(), made[block].size());
+    }
+    return out;
 }
+} // namespace
+
+std::expected<std::vector<std::byte>, std::string> EncodeImageExr(std::span<const float> texels, uint32_t width, uint32_t height) { return EncodeExr(texels, width, height); }
+std::expected<std::vector<std::byte>, std::string> EncodeImageExr(std::span<const _Float16> texels, uint32_t width, uint32_t height) { return EncodeExr(texels, width, height); }

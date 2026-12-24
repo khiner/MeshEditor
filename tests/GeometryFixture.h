@@ -1,5 +1,6 @@
 #pragma once
 
+#include "MeshWalk.h"
 #include "Paths.h"
 #include "mesh/GeometryRefresh.h"
 #include "mesh/MeshCreate.h"
@@ -40,6 +41,7 @@ struct GeometryFixture {
     GeometryTopologyResult Run(MeshTopologyTask task) {
         auto result = ExecuteGeometryTopology(Scene, std::span{&task, 1u}).front();
         Audit();
+        boost::ut::expect(test::DistinctCorners(Get(result.GeometryId))) << "a face holds a vertex twice";
         return result;
     }
 };

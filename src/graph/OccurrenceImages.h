@@ -38,5 +38,11 @@ ImageValue ValueOf(const OccurrenceImage &);
 const OccurrenceOutputs *HeldOutputs(const state::Registry &, state::Entity graph, const NodePath &);
 const OccurrenceImage *HeldOutput(const state::Registry &, state::Entity graph, const NodePath &, uint32_t output);
 // Cut `count` texels to `stride` floats each, or pad them with zeros.
-std::vector<float> Restrided(std::vector<float> texels, size_t count, size_t stride);
+template<typename Float> std::vector<Float> Restrided(std::vector<Float> texels, size_t count, size_t stride) {
+    const size_t given = texels.size() / count;
+    if (given == stride) return texels;
+    std::vector<Float> made(count * stride);
+    for (size_t t = 0u; t < count; ++t) std::copy_n(&texels[given * t], std::min(given, stride), &made[stride * t]);
+    return made;
+}
 } // namespace graph

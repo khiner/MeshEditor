@@ -105,11 +105,14 @@ constexpr std::array WeldPasses{
     TiledPass{MeshPass::TopologyMarkFaces, SrcFaces, 2},
     TiledPass{MeshPass::TopologyMarkFaces, SrcFaces, 3},
 };
-constexpr std::array CountPasses{
+// Settle which edges each dissolve region removes.
+constexpr std::array RegionPasses{
     TiledPass{MeshPass::TopologyDissolveRegions, SrcFaces},
     TiledPass{MeshPass::TopologyDissolveWalk, SrcFaces},
     TiledPass{MeshPass::TopologyDissolveRevert, SrcHalfedges},
-    TiledPass{MeshPass::TopologyDissolveWalk, SrcFaces, 1},
+};
+constexpr std::array CountPasses{
+    TiledPass{MeshPass::TopologyDissolveRegions, SrcFaces, 1},
     TiledPass{MeshPass::TopologyMarkFaces, SrcFaces, 4},
     TiledPass{MeshPass::TopologyMergeTable, TableEntries},
     TiledPass{MeshPass::TopologyLineKeys, SrcHalfedges},
@@ -314,18 +317,20 @@ Batch::Upload EncodeTopologyCounts(state::Registry &r, mtl::ComputeChain &chain,
         {MeshPass::TopologySelection, SrcHalfedges, 1u},
         {MeshPass::TopologySelection, SrcFaces, 2u}
     };
-    const bool limited = std::ranges::any_of(batch.Jobs, [](const auto &job) { return job.Op == MeshTopologyOp::DissolveLimited; });
-    passes.insert(passes.end(), PreparePasses.begin(), PreparePasses.end());
+    passes.append_range(PreparePasses);
     for (uint32_t round = 0; round < rounds; ++round) {
-        passes.insert(passes.end(), LabelPasses.begin(), LabelPasses.end());
-        if (limited) passes.push_back({MeshPass::TopologyJump, SrcVertices, 2u, true});
+        passes.append_range(LabelPasses);
         passes.push_back({MeshPass::TopologyConverge, Once, (uint32_t(batch.Jobs.size()) << 8) | DomainCount});
     }
     if (std::ranges::any_of(batch.Jobs, [](const auto &job) { return TopologyIsMerge(job.Op); })) {
-        passes.insert(passes.end(), WeldPasses.begin(), WeldPasses.end());
+        passes.append_range(WeldPasses);
     }
-    if (limited) passes.push_back({MeshPass::TopologyFinalizeVertices, SrcVertices, 1u});
-    passes.insert(passes.end(), CountPasses.begin(), CountPasses.end());
+    passes.append_range(RegionPasses);
+    // The chains of two-edge vertices follow the edges that the regions leave.
+    if (std::ranges::any_of(batch.Jobs, [](const auto &job) { return TopologyDissolvesLines(job.Op); })) {
+        for (uint32_t pass = 1u; pass <= 3u; ++pass) passes.push_back({MeshPass::TopologyFinalizeVertices, SrcVertices, pass});
+    }
+    passes.append_range(CountPasses);
     return batch.Encode(chain, GetMeshPipelines(r), pc, passes);
 }
 
@@ -836,7 +841,7 @@ void MeshTopologyEdit::PrepareCounts(state::Registry &r, const MeshTopologyTask 
         job.Attributes = chain.Upload(BytesOf(uvs));
         job.AttributeEnds[uint32_t(AttributeDomain::Corner)] = uint32_t(uvs.size());
     }
-    plan.Iterates = TopologyIterates(task.Op) && !(TopologyIsDissolve(task.Op) && task.Op != MeshTopologyOp::DissolveLimited && !source_counts.Faces);
+    plan.Iterates = TopologyIterates(task.Op) && !(TopologyIsDissolve(task.Op) && !source_counts.Faces);
 }
 
 void MeshTopologyEdit::ReadCounts() {

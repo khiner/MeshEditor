@@ -9,6 +9,7 @@
 #include "timeline/Timeline.h"
 
 #include "Camera.h"
+#include "Parallel.h"
 #include "Profile.h"
 #include "TransformMath.h"
 #include "Variant.h"
@@ -167,10 +168,9 @@ fastgltf::Camera ConvertCameraToFg(const CameraOptics &optics, std::string_view 
     return camera;
 }
 
+// Only the active animation changes a field from its rest.
 template<class T> T RestOf(const state::Registry &r, state::Entity e, T record) {
-    if (const auto *clips = r.try_get<const AnimationClips>(e))
-        for (const auto &clip : clips->Clips)
-            for (const auto &channel : clip.Channels) animation::ApplyChannel(record, channel);
+    for (const auto &channel : ChannelsOf(animation::ActiveClip(r, e))) animation::ApplyChannel(record, channel);
     return record;
 }
 template<class T> T RestOf(const state::Registry &r, state::Entity e) { return RestOf(r, e, r.get<const T>(e)); }
@@ -183,12 +183,7 @@ std::vector<float> LayerWeights(const MeshStore::Record &record, std::span<const
 
 std::vector<float> RestWeights(const state::Registry &r, state::Entity e) {
     auto weights = RecordOf(r, r.get<const ObjectGeometry>(e).Entity).DefaultMorphWeights;
-    if (!animation::ReadField(r, e, animation::WeightsTarget(r, e), weights)) return weights;
-    if (const auto *clips = r.try_get<const AnimationClips>(e))
-        for (const auto &clip : clips->Clips)
-            for (const auto &ch : clip.Channels)
-                if (ch.Target.Component == state::Key<MorphWeightRange>() && ch.Target.Offset / sizeof(float) + ch.Rest.size() <= weights.size())
-                    std::ranges::copy(ch.Rest, weights.begin() + ch.Target.Offset / sizeof(float));
+    animation::ReadRest(r, e, animation::WeightsTarget(r, e), weights);
     return weights;
 }
 
@@ -459,22 +454,25 @@ std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const graph::BakedMateri
         auto &rgba = it->second.Rgba;
         // Alpha stays linear even for sRGB textures.
         const bool srgb = MaterialTextureSlots[target.Slot].Srgb;
-        const float largest = std::ranges::max(input.Texels);
+        const float largest = target.Map == BakedMap::Bounded || target.Map == BakedMap::Range ? std::ranges::max(input.Texels) : 0.f;
         const float divisor = target.Map == BakedMap::Bounded ? std::max(largest, 1.f) : target.Map == BakedMap::Range && largest > 0.f ? largest :
                                                                                                                                           1.f;
-        for (size_t t = 0; t < size_t(input.Width) * input.Height; ++t) {
-            const auto *value = input.Texels.data() + t * input.Components;
-            auto *texel = rgba.data() + t * 4u + target.Channel;
-            if (target.Map == BakedMap::Normal) {
-                const auto n = numeric::Normalize(vec3{value[0], value[1], value[2]});
-                for (uint32_t c = 0; c < 3u; ++c) texel[c] = ChannelByte(n[c] * .5f + .5f, srgb);
-            } else if (target.Map == BakedMap::Direction) {
-                texel[0] = ChannelByte(std::cos(value[0]) * .5f + .5f, srgb);
-                texel[1] = ChannelByte(std::sin(value[0]) * .5f + .5f, srgb);
-            } else {
-                for (uint32_t c = 0; c < input.Components; ++c) texel[c] = ChannelByte(value[c] / divisor, srgb && target.Channel + c < 3u);
+        const auto texels = size_t(input.Width) * input.Height;
+        ParallelRanges(texels, uint32_t(std::clamp<size_t>(texels >> 16u, 1u, 64u)), [&](size_t first, size_t last) {
+            for (size_t t = first; t < last; ++t) {
+                const auto *value = input.Texels.data() + t * input.Components;
+                auto *texel = rgba.data() + t * 4u + target.Channel;
+                if (target.Map == BakedMap::Normal) {
+                    const auto n = numeric::Normalize(vec3{value[0], value[1], value[2]});
+                    for (uint32_t c = 0; c < 3u; ++c) texel[c] = ChannelByte(n[c] * .5f + .5f, srgb);
+                } else if (target.Map == BakedMap::Direction) {
+                    texel[0] = ChannelByte(std::cos(value[0]) * .5f + .5f, srgb);
+                    texel[1] = ChannelByte(std::sin(value[0]) * .5f + .5f, srgb);
+                } else {
+                    for (uint32_t c = 0; c < input.Components; ++c) texel[c] = ChannelByte(value[c] / divisor, srgb && target.Channel + c < 3u);
+                }
             }
-        }
+        });
         // Keep HDR gain on emission strength and map thickness from zero to its full range.
         if (input.Input == PbrInput::IridescenceThickness) pbr.Iridescence.ThicknessMinimum = 0;
         if (input.Input == PbrInput::Emissive) pbr.EmissiveStrength *= divisor;
@@ -1421,13 +1419,20 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         const auto suffix_of = [&](std::span<const graph::BakedInput *const> of) {
             return std::ranges::all_of(of, [](const graph::BakedInput *input) { return input->Mesh == state::Null; }) ? std::string{"baked"} : GetName(r, baked.Mesh);
         };
-        for (const auto &[slot, image] : PackBaked(baked, pbr, meta)) {
+        const auto images = PackBaked(baked, pbr, meta);
+        const auto name_of = [&](size_t i) { return std::format("{}_{}_{}", name, suffix_of(images[i].second.Inputs), MaterialTextureSlots[images[i].first].Label); };
+        std::vector<std::expected<std::vector<std::byte>, std::string>> pngs(images.size());
+        ParallelFor(uint32_t(images.size()), [&](uint32_t i) {
+            const auto &image = images[i].second;
+            if (!baked_textures.contains(image.Inputs)) pngs[i] = EncodeImagePngRgba8(std::as_bytes(std::span{image.Rgba}), image.Width, image.Height, name_of(i));
+        });
+        for (size_t i = 0; i < images.size(); ++i) {
+            const auto &[slot, image] = images[i];
             const auto [texture, packed] = baked_textures.try_emplace(image.Inputs, uint32_t(asset.textures.size()));
             if (packed) {
-                const auto image_name = std::format("{}_{}_{}", name, suffix_of(image.Inputs), MaterialTextureSlots[slot].Label);
-                auto png = EncodeImagePngRgba8(std::as_bytes(std::span{image.Rgba}), image.Width, image.Height, image_name);
-                if (!png) return std::unexpected{std::move(png.error())};
-                const uint32_t bv = AddBufferView(*png);
+                const auto image_name = name_of(i);
+                if (!pngs[i]) return std::unexpected{std::move(pngs[i].error())};
+                const uint32_t bv = AddBufferView(*pngs[i]);
                 asset.images.emplace_back(fastgltf::Image{.data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = fastgltf::MimeType::PNG}, .name = image_name});
                 image_extras.push_back(nullptr);
                 asset.textures.emplace_back(fastgltf::Texture{.imageIndex = asset.images.size() - 1u, .name = image_name});

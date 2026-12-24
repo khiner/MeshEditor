@@ -97,6 +97,7 @@ struct PrimitiveWeld {
     std::vector<std::array<float, 3>> Positions;
     std::vector<float> Attributes;
     uint32_t AttributeCount{};
+    std::vector<uint8_t> Flat; // per weld vertex, whether its triangles are flat
     std::vector<uint32_t> Remap; // canonical weld vertex sharing a position
     std::vector<uint8_t> Locks;
     std::vector<uint8_t> SeamLocks;
@@ -294,12 +295,14 @@ void BuildWeld(const ClusterLodMesh &mesh, const ClusterLodPrimitive &primitive,
         }
     }
     weld.Attributes.resize(size_t(weld_count) * weld.AttributeCount);
+    weld.Flat.resize(weld_count);
     constexpr uint32_t AttributeBlock{16u * 1024u};
     ParallelRanges(weld_count, serial ? 1u : (weld_count + AttributeBlock - 1u) / AttributeBlock, [&](size_t first, size_t last) {
         for (auto v = uint32_t(first); v < last; ++v) {
             const uint32_t handle = key.Handle(weld.Representative[v]), vertex = mesh.CornerVertices[first_index + weld.Representative[v]];
             float *attribute = &weld.Attributes[size_t(v) * weld.AttributeCount]; // NOLINT(misc-const-correctness)
-            const auto normal = key.FlatFaceTriangle(weld.Representative[v] / 3u) ?
+            weld.Flat[v] = key.FlatFaceTriangle(weld.Representative[v] / 3u);
+            const auto normal = weld.Flat[v] ?
                 mesh.Normals.VertexNormals[vertex] / ShadingAttributeScale :
                 mesh.Normals[handle];
             *attribute++ = normal.x;
@@ -556,6 +559,40 @@ std::vector<uint32_t> SimplifyGroup(const PrimitiveWeld &weld, std::span<const u
     return lod;
 }
 
+// Flat triangles are shaded by their own normals, which the interpolated normals of SimplifyGroup leave out.
+// Return the largest height, over its longest side, of a triangle that turns from the triangles it replaces, scaled down for a small turn.
+float FlatShadingError(const PrimitiveWeld &weld, std::span<const uint32_t> replaced, std::span<const uint32_t> simplified) {
+    const auto position = [&](uint32_t vertex) { return std::bit_cast<vec3>(weld.Positions[vertex]); };
+    // Skips a triangle without area.
+    const auto each_flat = [&](std::span<const uint32_t> triangles, auto &&visit) {
+        for (size_t i = 0u; i < triangles.size(); i += 3u) {
+            const auto triangle = triangles.subspan(i, 3u);
+            if (!weld.Flat[triangle[0]]) continue;
+            const auto a = position(triangle[0]), area = Cross(position(triangle[1]) - a, position(triangle[2]) - a);
+            if (Dot(area, area) > 0.f) visit(triangle, area);
+        }
+    };
+    using Corner = std::pair<uint32_t, vec3>;
+    std::vector<Corner> corners;
+    each_flat(replaced, [&](auto triangle, vec3 area) {
+        for (const auto vertex : triangle) corners.emplace_back(vertex, Normalize(area));
+    });
+    if (corners.empty()) return 0.f;
+    std::ranges::sort(corners, {}, &Corner::first);
+    float error = 0.f;
+    each_flat(simplified, [&](auto triangle, vec3 area) {
+        const auto normal = Normalize(area);
+        float turn = 0.f, side = 0.f;
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            const auto held = std::ranges::equal_range(corners, triangle[c], {}, &Corner::first);
+            if (!held.empty()) turn = std::max(turn, std::ranges::min(held | std::views::values | std::views::transform([&](const vec3 &n) { return Length(n - normal); })));
+            side = std::max(side, Length(position(triangle[(c + 1u) % 3u]) - position(triangle[c])));
+        }
+        error = std::max(error, Length(area) / side * std::min(1.f, ShadingAttributeScale * turn));
+    });
+    return error;
+}
+
 std::vector<WorkCluster> Clusterize(const PrimitiveWeld &weld, std::span<const uint32_t> indices) {
     const auto bound = meshopt_buildMeshletsBound(indices.size(), ClusterLodMaxVertices, ClusterLodMinTriangles);
     std::vector<meshopt_Meshlet> built(bound);
@@ -695,7 +732,7 @@ void RunGroup(GroupScratch &scratch, const PrimitiveWeld &weld, std::span<const 
         return;
     }
 
-    scratch.Sphere.Error = std::max(scratch.Sphere.Error, error);
+    scratch.Sphere.Error = std::max({scratch.Sphere.Error, error, FlatShadingError(weld, merged, simplified)});
     scratch.NewClusters = Clusterize(weld, simplified);
     ClassifyOutputBoundaries(weld, artificial, scratch.NewClusters);
     AssignMemberCorners(clusters, members, scratch.NewClusters);

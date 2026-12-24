@@ -155,6 +155,8 @@ private:
     friend std::vector<Buffer> CloneFootprints(BufferContext &, std::span<const BufferFootprint>);
     std::shared_ptr<SparseBuffer> Storage;
     ResidentBuffer Workspace;
+    // The largest used size the workspace has had: the bytes to clear when it is recycled.
+    uint64_t WorkspaceUsed{0};
     std::vector<BufferContext::UsedWorkspace> PreviousWorkspaces;
     BufferLifetime Lifetime{BufferLifetime::Canonical};
     std::unique_ptr<store::Pages> Tracked;

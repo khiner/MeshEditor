@@ -18,7 +18,9 @@
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
 #include "selection/SelectionState.h"
+#include "usd/LightFields.h"
 #include "usd/SceneExport.h"
+#include "usd/ShapeFields.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
 #include "volume/VolumeStore.h"
@@ -792,6 +794,7 @@ void FaceAnimation(Fixture &f, const std::filesystem::path &dir) {
     constexpr size_t Keys{4};
     std::vector<float> weights(Keys * ml::FaceShapes.size());
     for (size_t i = 0; i < weights.size(); ++i) weights[i] = float(i) / 1024;
+    const auto value = [&](size_t key, std::string_view shape) { return weights[key * ml::FaceShapes.size() + shape_of(shape)]; };
     const auto file = dir / "speech.face";
     expect(File::WriteAtomic(file, std::as_bytes(std::span{weights})).has_value());
     const auto apply = [&] { f.Do(action::animation::ApplyFace{std::make_unique<std::vector<state::Entity>>(std::vector{object, other, plain}), file, std::make_unique<std::string>("Hello")}); };
@@ -800,7 +803,7 @@ void FaceAnimation(Fixture &f, const std::filesystem::path &dir) {
         const auto *channel = clip ? clip->Find(WeightTarget(target)) : nullptr;
         if (!expect(channel && channel->Times.size() == Keys)) return;
         for (size_t key = 0; key < Keys; ++key) {
-            expect(channel->Values()[key] == weights[key * ml::FaceShapes.size() + shape_of(shape)]);
+            expect(channel->Values()[key] == value(key, shape));
             expect(channel->Times[key] == double(key) / ml::FaceRate);
         }
     };
@@ -811,14 +814,19 @@ void FaceAnimation(Fixture &f, const std::filesystem::path &dir) {
     expect(animation::ActiveClip(f.R, object)->Channels.size() == 2u && !animation::ActiveClip(f.R, plain));
     expect(f.R.get<const Animations>(state::Document).Names.back() == "Hello");
     // The weight set before the first animation stays the rest of the second.
+    const auto rest = [&] { return animation::ActiveClip(f.R, object)->Find(WeightTarget(1))->Rest; };
     apply();
-    expect(animation::ActiveClip(f.R, object)->Find(WeightTarget(1))->Rest == std::vector{.25f});
-    // A weight set under another animation is the rest of the animation applied next.
+    expect(rest() == std::vector{.25f});
+    // A new animation starts from the rest, and a weight set under it is the rest of the animation applied next.
+    const auto weight = [&] { return f.R.Resources.get<const GpuBuffers>().MorphWeightBuffer.Get(f.R.get<const MorphWeightRange>(object).Weights)[1]; };
+    f.Do(action::timeline::SetFrame{2});
+    expect(weight() != .25f);
     f.Do(action::animation::AddAnimation{"Other"});
+    expect(weight() == .25f);
     f.Do(action::animation::SetWeight{object, 1, .5f});
     apply();
-    expect(animation::ActiveClip(f.R, object)->Find(WeightTarget(1))->Rest == std::vector{.5f});
-    for (int i = 0; i < 3; ++i) f.Undo();
+    expect(rest() == std::vector{.5f});
+    for (int i = 0; i < 4; ++i) f.Undo();
 
     // Between a request and its result, one target loses its name, another gains one, and an object is deleted.
     const auto id = [&](uint32_t target) { return RecordOf(f.R, mesh).Shapes[target].Primary.Id; };
@@ -831,12 +839,8 @@ void FaceAnimation(Fixture &f, const std::filesystem::path &dir) {
     expect(!animation::ActiveClip(f.R, object)->Find(WeightTarget(1)));
 
     // glTF keeps the names, and holds the keys in its own channel for weights.
-    std::vector<float> packed(Keys * 4);
-    for (size_t key = 0; key < Keys; ++key) {
-        packed[4 * key] = weights[key * ml::FaceShapes.size() + shape_of("jawOpen")];
-        packed[4 * key + 1] = .25f;
-        packed[4 * key + 3] = weights[key * ml::FaceShapes.size() + shape_of("eyeBlinkLeft")];
-    }
+    std::vector<float> packed;
+    for (size_t key = 0; key < Keys; ++key) packed.append_range(std::array{value(key, "jawOpen"), .25f, 0.f, value(key, "eyeBlinkLeft")});
     expect(gltf::SaveGltf(dir / "face.glb", f.R).has_value());
     f.Do(action::io::LoadGltf{dir / "face.glb"});
     bool found = false;
@@ -844,11 +848,126 @@ void FaceAnimation(Fixture &f, const std::filesystem::path &dir) {
         const auto &shapes = RecordOf(f.R, geometry.Entity).Shapes;
         if (geometry.Entity == mesh || shapes.size() != 4) continue;
         found = true;
-        expect(shapes[0].Primary.Name == "jawOpen" && shapes[1].Primary.Name == "mouth" && shapes[2].Primary.Name == "eyeLookUpLeft" && shapes[3].Primary.Name == "EYE BLINK LEFT");
+        expect(std::ranges::equal(shapes, std::array{"jawOpen", "mouth", "eyeLookUpLeft", "EYE BLINK LEFT"}, {}, [](const BlendShape &shape) { return std::string_view{shape.Primary.Name}; }));
         const auto &clips = f.R.get<const AnimationClips>(e).Clips;
         expect(!clips.empty() && clips.back().Channels.size() == 1u && clips.back().Channels[0].Values() == packed);
     }
     expect(found);
+}
+
+// A value changed under one animation is exported, although another animation keys the field from an older value.
+void ExportedRest(Fixture &f, const std::filesystem::path &dir) {
+    auto &r = f.R;
+    const auto cube = f.AddCube();
+    f.Do(action::animation::EditShape{r.get<const ObjectGeometry>(cube).Entity, 0, 0, std::make_unique<std::string>("Smile"), 1, false});
+    f.Do(action::object::AddMaterial{0u, r.get<const ObjectGeometry>(cube).Entity});
+    const auto material = SortedEntities(r.view<const Material>()).back();
+    const auto light = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
+    const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>()});
+    struct Field {
+        const char *Name;
+        state::Entity Owner;
+        ChannelTarget Target;
+        std::function<void(float)> Set;
+        float Value;
+    };
+    const std::vector<Field> fields{
+        {"weight", cube, WeightTarget(0), [&](float v) { f.Do(action::animation::SetWeight{cube, 0, v}); }, .5f},
+        {"material", material, animation::Target<&PBRMaterial::MetallicFactor>(), [&](float v) { f.Do(action::object::UpdateMaterial<float>{material, uint16_t(offsetof(PBRMaterial, MetallicFactor)), v}); }, .25f},
+        {"light", light, animation::Target<&SceneLight::Range>(), [&](float v) { f.Do(action::UpdateOf<&SceneLight::Range>(light, v)); }, 7.f},
+        {"camera", camera, animation::Target<&CameraOptics::NearClip>(), [&](float v) { f.Do(action::UpdateOf<&CameraOptics::NearClip>(camera, v)); }, .75f},
+    };
+    const auto read = [&](state::Entity owner, const ChannelTarget &target) {
+        float value = -1.f;
+        animation::ReadField(r, owner, target, {&value, 1});
+        return value;
+    };
+    f.Do(action::animation::AddAnimation{"First"});
+    for (const auto &field : fields) f.Do(action::animation::InsertKey{{field.Owner, field.Target}});
+    f.Do(action::animation::AddAnimation{"Second"});
+    for (const auto &field : fields) {
+        expect(read(field.Owner, field.Target) != field.Value) << field.Name;
+        field.Set(field.Value);
+        expect(read(field.Owner, field.Target) == field.Value) << field.Name;
+    }
+    const std::set<state::Entity> before{std::from_range, r.view<const AnimationClips>()};
+    expect(gltf::SaveGltf(dir / "rest.glb", r).has_value());
+    f.Do(action::io::LoadGltf{dir / "rest.glb"});
+    for (const auto &field : fields) {
+        bool found = false;
+        for (const auto [e, clips] : r.view<const AnimationClips>().each()) {
+            if (before.contains(e) || !std::ranges::any_of(clips.Clips, [&](const auto &clip) { return clip.Find(field.Target); })) continue;
+            found = true;
+            expect(read(e, field.Target) == field.Value) << field.Name << read(e, field.Target);
+        }
+        expect(found) << field.Name;
+    }
+}
+
+// A USD attribute has its keys, and its default is its rest, wherever the playhead is.
+void ExportedUsdRest(Fixture &f, const std::filesystem::path &dir) {
+    auto &r = f.R;
+    const auto cube = f.AddCube();
+    f.Do(action::animation::EditShape{r.get<const ObjectGeometry>(cube).Entity, 0, 0, std::make_unique<std::string>("Smile"), 1, false});
+    f.Do(action::object::AddMaterial{0u, r.get<const ObjectGeometry>(cube).Entity});
+    const auto material = SortedEntities(r.view<const Material>()).back();
+    const auto light = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
+    const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>()});
+    f.Add(action::object::AddMeshPrimitive{primitive::UVSphere{.Slices = usd::ShapeSegments, .Stacks = usd::ShapeSegments / 2u}, std::make_unique<MeshObjectCreateInfo>()});
+    const auto sphere = *r.view<const primitive::UVSphere>().begin();
+    const auto scene = *r.view<const Scene>().begin();
+    f.Do(action::scene::SetEnvironmentImage{scene, UsdFixtures / "package_texture.png"});
+    struct Field {
+        std::string_view Type, Name;
+        state::Entity Owner;
+        ChannelTarget Target;
+        std::function<void(float)> Set;
+    };
+    const std::vector<Field> fields{
+        {"SkelAnimation", "blendShapeWeights", cube, WeightTarget(0), [&](float v) { f.Do(action::animation::SetWeight{cube, 0, v}); }},
+        {"Shader", "inputs:metallic", material, animation::Target<&PBRMaterial::MetallicFactor>(), [&](float v) { f.Do(action::object::UpdateMaterial<float>{material, uint16_t(offsetof(PBRMaterial, MetallicFactor)), v}); }},
+        {"SphereLight", "inputs:specular", light, animation::Target<&SceneLight::Specular>(), [&](float v) { f.Do(action::UpdateOf<&SceneLight::Specular>(light, v)); }},
+        {"Camera", "fStop", camera, animation::Target<&CameraOptics::FStop>(), [&](float v) { f.Do(action::UpdateOf<&CameraOptics::FStop>(camera, v)); }},
+        {"Sphere", "radius", sphere, animation::Target<&primitive::UVSphere::Radius>(), [&](float v) { f.Do(action::UpdateOf<&primitive::UVSphere::Radius>(sphere, v)); }},
+        {"Camera", "visibility", camera, animation::Target<&Visibility::Visible>(), [&](float v) { f.Do(action::object::SetVisible{v == 1.f, camera}); }},
+        // The rest is the object's transform. An edit of it leaves the keyed pose.
+        {"Camera", "xformOp:translate", camera, animation::Target<&Transform::P>(), [&](float v) { f.Do(action::UpdateOf<&Transform::P>(camera, vec3{v == 1.f ? 0.f : 1.f, 0.f, 0.f})); }},
+        {"DomeLight", "inputs:intensity", scene, animation::Target<&ImageLight::Intensity>(), [&](float v) { f.Do(action::UpdateOf<&ImageLight::Intensity>(scene, v)); }},
+        {"DomeLight", "inputs:color", scene, animation::Target<&ImageLight::Tint>(), [&](float v) { f.Do(action::UpdateOf<&ImageLight::Tint>(scene, vec3{v})); }},
+        {"DomeLight", "xformOp:orient", scene, animation::Target<&ImageLight::Rotation>(), [&](float v) { f.Do(action::UpdateOf<&ImageLight::Rotation>(scene, AngleAxis(1.f - v, vec3{0, 1, 0}))); }},
+    };
+    const auto key = [&](double frame, float value) {
+        f.Do(action::timeline::SetFrame{frame});
+        for (const auto &field : fields) {
+            field.Set(value);
+            f.Do(action::animation::InsertKey{{field.Owner, field.Target}});
+        }
+    };
+    // The first key's value becomes the rest.
+    key(1, 1.f);
+    key(11, .5f);
+    for (const auto &field : fields) {
+        std::vector<float> now(field.Target.Count);
+        expect(animation::ReadField(r, field.Owner, field.Target, now) && now.front() != 1.f) << field.Name;
+    }
+    const auto stage = SaveAndOpenUsd(f, dir / "rest.usda");
+    const auto read = [&](const Field &field) {
+        for (const auto prim : usd::Descendants(usd::Root(stage))) {
+            const auto at = usd::TypeName(prim) == field.Type ? usd::AttributeOf(prim, field.Name) : std::nullopt;
+            if (!at || !usd::IsAuthored(*at)) continue;
+            expect(usd::TimeSamples(*at).size() == 2u) << field.Type << field.Name;
+            if (const auto v = usd::Get<float>(*at)) return *v;
+            if (const auto v = usd::Get<double>(*at)) return float(*v);
+            if (const auto v = usd::Get<usd::Float3>(*at)) return (*v)[0];
+            if (const auto v = usd::Get<usd::Double3>(*at)) return float((*v)[0]);
+            if (const auto v = usd::Get<usd::Token>(*at)) return v->Text == "inherited" ? 1.f : 0.f;
+            if (const auto v = usd::GetArray<float>(*at)) return v->Elements.front();
+            // An environment at rest has the orientation of a dome light.
+            if (const auto v = usd::Get<usd::Quatd>(*at)) return std::abs(Dot(quat{float(v->Real), float(v->Imaginary[0]), float(v->Imaginary[1]), float(v->Imaginary[2])}, ToQuat(usd::DomeToImage))) > 1.f - 1e-5f ? 1.f : 0.f;
+        }
+        return -1.f;
+    };
+    for (const auto &field : fields) expect(read(field) == 1.f) << field.Type << field.Name << read(field);
 }
 
 void ImageSequence(Fixture &f, const std::filesystem::path &dir) {
@@ -2053,6 +2172,8 @@ def Xform "Group" {
         Scenario(f, other, "skinning methods", [&](Fixture &f) { SkinningMethods(f, package.Path); });
         Scenario(f, other, "shape editing", [&](Fixture &f) { ShapeEditing(f, package.Path); });
         Scenario(f, other, "face animation", [&](Fixture &f) { FaceAnimation(f, package.Path); });
+        Scenario(f, other, "exported rest", [&](Fixture &f) { ExportedRest(f, package.Path); });
+        Scenario(f, other, "exported USD rest", [&](Fixture &f) { ExportedUsdRest(f, package.Path); });
         Scenario(f, other, "image sequence", [&](Fixture &f) { ImageSequence(f, package.Path); });
         Scenario(f, other, "animated primitive", [&](Fixture &f) { AnimatedPrimitive(f, package.Path); });
         Scenario(f, other, "camera shot", [&](Fixture &f) { CameraShot(f, package.Path); });

@@ -12,6 +12,26 @@ struct NormalInfo {
 };
 
 inline float clampedDot(float3 x, float3 y) { return clamp(dot(x, y), 0.0f, 1.0f); }
+// Put a computed normal on the side of the interpolated normal `ng`, and turn one that still faces away from the viewer just far enough to face it.
+inline float3 VisibleNormal(float3 n, float3 ng, float3 v) {
+    constexpr float Least = 1e-4f;
+    if (dot(n, ng) < 0.f) n = -n;
+    const float nv = dot(n, v);
+    return nv < Least ? normalize(n + (Least - nv) * v) : n;
+}
+
+// Turn a normal toward the geometric normal `ng` just far enough that the mirror direction leaves the surface.
+inline float3 ReflectingNormal(float3 n, float3 ng, float3 v) {
+    if (dot(ng, v) < 0.f) ng = -ng;
+    const float iz = dot(ng, v), least = min(.9f * iz, .01f);
+    if (2.f * dot(n, v) * dot(n, ng) - iz >= least) return n;
+    // Solve for the normal in the plane of `n` and `ng` whose mirror direction has a cosine of `least` with `ng`.
+    const float3 x = safeNormalize(n - dot(n, ng) * ng, RayFrame(ng)[0]);
+    const float ix = dot(v, x), a = max(ix * ix + iz * iz, 1e-12f), b = 2.f * (a + iz * least), c = (least + iz) * (least + iz);
+    const float root = sqrt(max(b * b - 4.f * a * c, 0.f));
+    const float z2 = saturate(.25f * (ix < 0.f ? b + root : b - root) / a);
+    return sqrt(1.f - z2) * x + sqrt(z2) * ng;
+}
 
 // Rotates the tangent frame by the KHR_texture_transform UV rotation to align sampled normal-map components.
 inline float3x3 GetNormalMapTBN(float3 t, float3 b, float3 n, float uv_rotation) {
@@ -258,7 +278,7 @@ struct PbrClosure {
     float Transmission, DiffuseTransmission;
     float3 DiffuseTransmissionColor;
     float Thickness;
-    bool Spatial;
+    bool Traced, Spatial;
     float3 ScatterWeight, ScatterRadius, ScatterThrough;
     float ExitThroughput;
     float3 TransmissionTint;
@@ -367,9 +387,9 @@ struct SurfaceTerms {
     device const SurfaceHeader *Header;
     device const uint *Table;
     device const float *Values, *Hit;
-    float3 V, N, T, B;
+    float3 V, N, T, B, GeometricNormal;
     float Distance, Scale;
-    bool Spatial;
+    bool Traced, Spatial;
     bool Filled; // A volume replaces the surface's medium.
     SurfaceTerms(const thread PbrClosure &cl) {
         const thread auto &ctx = *cl.Surface;
@@ -380,8 +400,10 @@ struct SurfaceTerms {
         Hit = EnablePatterns && ctx.PatternWord ? BindlessBuffer(float, ctx.S.B, ctx.S.View.PatternWordSlot) + ctx.OutputWord() : nullptr;
         V = cl.V;
         Distance = cl.Thickness;
+        Traced = cl.Traced;
         Spatial = cl.Spatial;
         Filled = cl.Material->GraphInputs & GraphVolume;
+        GeometricNormal = ctx.GeometricNormal;
         Scale = ctx.In.WorldScale;
         N = cl.Normal.ng;
         T = cl.Normal.t;
@@ -406,7 +428,8 @@ struct SurfaceTerms {
         t.Kind = l.Kind;
         float3 n = l.Normal == InvalidOffset ? N : safeNormalize(Vector(l.Normal), N);
         if (l.Kind == SurfaceLobeKind::Subsurface && l.Transmission) t.Kind = SurfaceLobeKind::Translucent;
-        if (l.Kind != SurfaceLobeKind::Translucent && dot(n, V) < 0) n = -n;
+        if (l.Kind != SurfaceLobeKind::Translucent) n = VisibleNormal(n, N, V);
+        if (Traced && t.Glossy()) n = ReflectingNormal(n, GeometricNormal, V);
         t.N = t.Kind == SurfaceLobeKind::Translucent ? -n : n;
         t.NdotV = max(dot(n, V), 1e-6f);
         t.Albedo = 1;
@@ -603,15 +626,19 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     device const PBRMaterial &material = scene.Materials(view.MaterialSlot)[in.MaterialIndex];
     PbrClosure cl{};
     cl.Material = &material;
+    cl.Traced = rt;
     cl.Spatial = rt && ctx.InstanceSlot != InvalidOffset && (EnableMaterialXSurface || (EnableOpenPbr && EnableDiffuseTrans));
     cl.BaseColor = base_color;
     cl.Opacity = base_color.a;
 
     const float3 v = ctx.ViewDirection();
     const NormalInfo normal_info = ctx.GetNormalInfo<Fragment>(material);
-    // Keep light rejection, sampling and the library response on the same hemisphere
-    // even when a normal map turns a grazing normal away from the viewer.
-    const float3 n = pbrlib::mx_forward_facing_normal(normal_info.n, v);
+    // Light rejection, sampling and the library response use one hemisphere.
+    const auto facing = [&](float3 normal) {
+        normal = VisibleNormal(normal, normal_info.ng, v);
+        return rt ? ReflectingNormal(normal, ctx.GeometricNormal, v) : normal;
+    };
+    const float3 n = facing(normal_info.n);
     cl.V = v;
     cl.Normal = normal_info;
     cl.N = n;
@@ -688,14 +715,13 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     if (EnableDiffuseTrans && open_pbr && cl.Thickness > 0.f && ctx.Value(PbrInput::SubsurfaceWeight, material.OpenPbr.SubsurfaceWeight) > 0.f)
         cl.Thickness = InteriorDistance(ctx, rt, normal_info.ng, cl.Thickness);
 
-    cl.ClearcoatN = normal_info.ng;
     if (EnableClearcoat) {
         cl.Clearcoat = ctx.Value(PbrInput::Clearcoat, material.Clearcoat.Factor, material.Clearcoat.Texture, ColorChannel::Red);
         cl.ClearcoatRoughness = saturate(ctx.Value(PbrInput::ClearcoatRoughness, saturate(material.Clearcoat.RoughnessFactor), material.Clearcoat.RoughnessTexture, ColorChannel::Green));
-        if (preview) cl.ClearcoatN = cl.N;
-        else if (TangentFrame && (ctx.Computes(PbrInput::ClearcoatNormal) || material.Clearcoat.NormalTexture.Slot != InvalidSlot)) {
+        cl.ClearcoatN = preview ? cl.N : facing(normal_info.ng);
+        if (!preview && TangentFrame && (ctx.Computes(PbrInput::ClearcoatNormal) || material.Clearcoat.NormalTexture.Slot != InvalidSlot)) {
             const auto ntex = ctx.NormalMap(PbrInput::ClearcoatNormal, material.Clearcoat.NormalTexture, material.Clearcoat.NormalScale);
-            cl.ClearcoatN = pbrlib::mx_forward_facing_normal(normalize(GetNormalMapTBN(normal_info.t, normal_info.b, normal_info.ng, material.Clearcoat.NormalTexture.UvRotation) * ntex), v);
+            cl.ClearcoatN = facing(normalize(GetNormalMapTBN(normal_info.t, normal_info.b, normal_info.ng, material.Clearcoat.NormalTexture.UvRotation) * ntex));
         }
         cl.ClearcoatNdotV = clampedDot(cl.ClearcoatN, v);
     }

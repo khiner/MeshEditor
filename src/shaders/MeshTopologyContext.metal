@@ -23,13 +23,12 @@ constant uint TopoRegionUnselected = 0x80000000u; // Edge classification: at lea
 constant uint TopoOnBoundary = 16u; // A vertex on a selected face's open edge
 constant uint TopoDissolvable = 32u; // A vertex a dissolve may drop once two edges remain at it
 constant uint TopoListed = 64u;
-constant uint TopoLimitedQueued = 256u;
+constant uint TopoChainQueued = 256u;
+constant uint TopoChainRoot = 1024u; // The vertex with the least index of a dissolve's chain of two-edge vertices
 constant uint TopoRegionMeets = 512u; // A vertex where several inset region parts meet, with one copy per part
 constant uint TopoLabelsConverged = 4u;
-constant uint TopoRegionsRestored = 8u; // State bit: a dissolved region got its edges back
 constant uint TopoSurfaceVertex = 128u; // A dissolve source vertex with at least one face user
-constant uint TopoDissolved = 4u;
-constant uint TopoWireRemoved = 8u; // A loose edge attached to a dissolved surface vertex
+constant uint TopoDissolved = 4u; // An edge between joined faces, or a loose edge at a dissolved surface vertex
 constant uint TopoSurfaceEdge = 16u; // A mapped halfedge belongs to a surviving simple face loop
 constant uint TopoSide = 1u; // A halfedge that extrudes a side quad
 constant uint TopoSideFlip = 2u; // A side quad wound against the halfedge's own face
@@ -225,12 +224,17 @@ struct TopoContext {
     device uint *VertexTargets(device const MeshTopologyJob &job) const { return Scratch() + job.VertexTargetOffset; }
     device uint *State(device const MeshTopologyJob &job) const { return Scratch() + job.StateOffset; }
     bool DelOrig(device const MeshTopologyJob &job) const { return job.Op == MeshTopologyOp::InsetRegion || (State(job)[0] & TopoDelOrig) != 0u; }
+    bool LabelsConverged(device const MeshTopologyJob &job) const { return (State(job)[0] & TopoLabelsConverged) != 0u; }
     // The label run contains four face arrays then two vertex arrays.
     uint LabelRun(device const MeshTopologyJob &job, uint index) const { return job.LabelOffset + min(index, 4u) * job.SrcFaceCount + (index > 4u ? job.SrcVertexCount : 0u); }
     device uint *FaceLabels(device const MeshTopologyJob &job) const { return Scratch() + LabelRun(job, 0u); }
     device uint *RegionBoundary(device const MeshTopologyJob &job) const { return Scratch() + LabelRun(job, 1u); }
     device uint *RegionStart(device const MeshTopologyJob &job) const { return Scratch() + LabelRun(job, 2u); }
     device uint *WalkLength(device const MeshTopologyJob &job) const { return Scratch() + LabelRun(job, 3u); }
+    bool InRegion(device const MeshTopologyJob &job, uint root, uint h) const {
+        const uint f = SrcFaceOf(job, h);
+        return f != InvalidOffset && FaceLabels(job)[f] == root;
+    }
     device uint *VertexEdgeTotal(device const MeshTopologyJob &job) const { return Scratch() + LabelRun(job, 4u); }
     device uint *VertexEdgeDissolved(device const MeshTopologyJob &job) const { return Scratch() + LabelRun(job, 5u); }
     TopoHalfedgeScratch HalfedgeAux(device const MeshTopologyJob &job) const { return {Scratch() + job.HalfedgeAuxOffset, SrcHalfedgeDomain(job)}; }
@@ -431,6 +435,7 @@ inline bool TopoVertexRemoved(TopoContext ctx, device const MeshTopologyJob &job
     if (remaining==0u) return (flags&TopoSurfaceVertex)!=0u || (job.Op==MeshTopologyOp::DissolveVertices && (flags&TopoDissolvable)!=0u);
     return remaining == 2u && (flags & TopoDissolvable) != 0u;
 }
+inline bool TopoCornerKept(TopoContext ctx, device const MeshTopologyJob &job, uint h) { return !TopoVertexRemoved(ctx, job, ctx.SrcCorners(job)[h]); }
 
 // Count mapped corners after removing repeated targets and deleted vertices.
 inline uint TopoMappedLoopLength(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
@@ -454,49 +459,52 @@ inline uint TopoMappedLoopLength(TopoContext ctx, device const MeshTopologyJob &
 // The boundary halfedge after `h` around a dissolved region: the next in its face, crossing every dissolved edge it meets.
 inline uint TopoNextBoundary(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     uint n = ctx.SrcNext(job, h);
-    for (uint i = 0u; i < 4096u && TopoEdgeDissolved(ctx, job, n); ++i) n = ctx.SrcNext(job, ctx.SrcOpposite(job, n));
+    for (uint i = 0u; i < job.SrcHalfedgeCount && TopoEdgeDissolved(ctx, job, n); ++i) n = ctx.SrcNext(job, ctx.SrcOpposite(job, n));
     return n;
 }
 
-// Whether another part of the dissolved region `root` meets the end of its border halfedge `h` at that vertex alone.
-// An edge that remains inside the region is no border.
+// Whether another border halfedge of the dissolved region `root` ends at the vertex its border halfedge `h` ends at.
 inline bool TopoRegionPinched(TopoContext ctx, device const MeshTopologyJob &job, uint root, uint h) {
-    const auto inside = [&](uint f) { return f != InvalidOffset && ctx.FaceLabels(job)[f] == root; };
-    if (inside(ctx.SrcFaceOf(job, ctx.SrcOpposite(job, h)))) return false;
-    for (const auto item : ctx.Src(job).Fan(ctx.SrcVertexDomain(job).Handle(ctx.SrcCorners(job)[h]))) {
-        if (item.x != h && item.y != InvalidOffset && inside(ctx.SrcFaceDomain(job).Index(item.y)) &&
-            !inside(ctx.SrcFaceOf(job, ctx.SrcOpposite(job, item.x)))) return true;
+    for (const uint other : ctx.SrcFaceCorners(job, ctx.SrcCorners(job)[h])) {
+        if (other != h && ctx.InRegion(job, root, other) && !ctx.InRegion(job, root, ctx.SrcOpposite(job, other))) return true;
     }
     return false;
 }
 
-// Walks a region's boundary from its start halfedge and counts the corners that remain, emitting them when `base` is valid.
-// Returns zero when one loop cannot represent the region: it has several boundaries, is pinched, or would keep a vertex twice in a row.
-inline uint TopoWalkRegion(TopoContext ctx, device const MeshTopologyJob &job, uint root, uint fd, uint base) {
-    const uint start = ctx.RegionStart(job)[root];
-    const uint boundary = ctx.RegionBoundary(job)[root];
-    if (start == InvalidOffset || boundary == 0u) return 0u;
-    const auto corners = ctx.SrcCorners(job);
-    device const uint *vertex_offsets = ctx.Counts(job, TopoCountVertices);
-    uint h = start, steps = 0u, kept = 0u, first = InvalidOffset, previous = InvalidOffset;
+// Whether the walk from a region's start halfedge closes after each of its border halfedges, so that one loop holds them all.
+inline bool TopoRegionLoops(TopoContext ctx, device const MeshTopologyJob &job, uint root) {
+    const uint start = ctx.RegionStart(job)[root], boundary = ctx.RegionBoundary(job)[root];
+    if (start == InvalidOffset) return false;
+    uint h = start, steps = 0u;
     do {
-        if (++steps > boundary) return 0u;
-        const uint v = corners[h];
-        if (!TopoVertexRemoved(ctx, job, v)) {
-            if (base != InvalidOffset) ctx.WriteCorner(job, base + kept, vertex_offsets[v], h, h, 0.f, h, ctx.SrcSelectedEdge(job, ctx.SrcEdge(job, h)));
-            if (v == previous) return 0u;
-            if (kept++ == 0u) first = v;
-            previous = v;
-        }
+        if (++steps > boundary) return false;
         h = TopoNextBoundary(ctx, job, h);
     } while (h != start);
-    return steps == boundary && first != previous ? kept : 0u;
+    return steps == boundary;
+}
+
+// How many of a face's edges dissolve, and the last of their halfedges in the face.
+inline uint2 TopoFaceDissolved(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
+    const uint2 range = ctx.SrcFaceRange(job, f);
+    uint2 dissolved = uint2(0u, InvalidOffset);
+    for (uint h = range.x; h < range.y; ++h) {
+        if (TopoEdgeDissolved(ctx, job, h)) dissolved = uint2(dissolved.x + 1u, h);
+    }
+    return dissolved;
 }
 
 // A source face emits its own loop when its region has none.
 inline bool TopoDissolveOwnLoop(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
-    const uint root = ctx.FaceLabels(job)[f];
-    return ctx.WalkLength(job)[root] == 0u;
+    return ctx.RegionStart(job)[ctx.FaceLabels(job)[f]] == InvalidOffset;
+}
+
+// Where TopoNextBoundary starts around the loop that the source face `f` emits, or InvalidOffset where another face emits its region's loop.
+inline uint TopoLoopStart(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
+    if (TopologyIsDissolve(job.Op)) {
+        if (!ctx.LabelsConverged(job)) return InvalidOffset;
+        if (!TopoDissolveOwnLoop(ctx, job, f)) return ctx.FaceLabels(job)[f] == f ? ctx.RegionStart(job)[f] : InvalidOffset;
+    }
+    return ctx.SrcFaceRange(job, f).x;
 }
 
 // Whether the selection deletes h's edge directly.

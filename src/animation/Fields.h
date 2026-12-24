@@ -82,6 +82,8 @@ std::string FieldLabel(const state::Registry &, state::Entity, const ChannelTarg
 
 // Read the current value, using Transform for a missing pose, and return false for absent fields.
 bool ReadField(const state::Registry &, state::Entity, const ChannelTarget &, std::span<float> out);
+// The value the field returns to when the active animation stops
+bool ReadRest(const state::Registry &, state::Entity, const ChannelTarget &, std::span<float> out);
 // Write changed values only for non-pose targets.
 // Poses derive from Transform and active channels.
 void WriteField(state::Registry &, state::Entity, const AnimationChannel &, std::optional<double> seconds = {}, std::vector<float> *scratch = nullptr);

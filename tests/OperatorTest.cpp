@@ -568,6 +568,81 @@ bool ClosedOutward(const Mesh &mesh, std::span<const std::vector<uint32_t>>) {
     const auto volumes = test::ClosedComponentVolumes(mesh);
     return test::EnclosedVolume(mesh).has_value() && volumes.size() == 1u && volumes[0] > 0.0;
 }
+MeshSource TwoQuads() { return Sourced({{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {0, 1, 0}, {1, 1, 0}, {2, 1, 0}, {3, 1, 0}}, {{0, 1, 4, 3}, {1, 2, 5, 4}}); }
+MeshSource With(MeshSource source, std::vector<vec3> positions, std::vector<std::vector<uint32_t>> faces = {}, std::vector<std::array<uint32_t, 2>> edges = {}) {
+    source.Data.Positions.append_range(positions);
+    for (const auto &face : faces) source.Data.AddFace(face);
+    source.Data.Edges.append_range(edges);
+    return source;
+}
+// Two faces that share the edges from 1 to 2 and from 2 to 3.
+MeshSource FacePair() { return Sourced({{0, 0, 0}, {1, -.5f, 0}, {1, 1, 0}, {1, 2.5f, 0}, {0, 2, 0}, {2, 0, 0}, {2, 2, 0}}, {{0, 1, 2, 3, 4}, {1, 5, 6, 3, 2}}); }
+MeshSource FourQuads() { return Sourced({{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {3, 0, 0}, {4, 0, 0}, {0, 1, 0}, {1, 1, 0}, {2, 1, 0}, {3, 1, 0}, {4, 1, 0}}, {{0, 1, 6, 5}, {1, 2, 7, 6}, {2, 3, 8, 7}, {3, 4, 9, 8}}); }
+// Two faces on each side of a ring of four vertices, 0 to 3, between vertices 4 and 5
+MeshSource RingOfFour() { return Sourced({{1, 0, 0}, {0, 0, 1}, {-1, 0, 0}, {0, 0, -1}, {0, 1, 0}, {0, -1, 0}}, {{4, 0, 1}, {5, 1, 0}, {4, 2, 3}, {5, 3, 2}}); }
+// Two loose edges at vertex 4, the middle of four squares
+MeshSource LooseEdgesAtGrid() { return With(Grid(2u), {{1, 1, 1}, {1, 1, -1}}, {}, {{4, 9}, {4, 10}}); }
+// Six triangles around vertex 6
+MeshSource HexFan() { return Sourced({{2, 0, 0}, {1, 0, 2}, {-1, 0, 2}, {-2, 0, 0}, {-1, 0, -2}, {1, 0, -2}, {0, 0, 0}}, {{6, 0, 1}, {6, 1, 2}, {6, 2, 3}, {6, 3, 4}, {6, 4, 5}, {6, 5, 0}}); }
+// Vertex 1 lies between vertices 0 and 2, which the triangle below it joins.
+MeshSource Wedge() { return Sourced({{0, 0, 0}, {1, 0, .5f}, {2, 0, 0}, {1, 0, 2}, {1, 0, -1}}, {{0, 1, 2, 3}, {0, 4, 2}}); }
+// A ring of eight squares. Vertex 0 turns by more than .77 between vertices 4 and 1, and by less between 4 and 2.
+MeshSource SquareRing() {
+    auto grid = Grid(3u).Data;
+    grid.Positions[0] = {.78f, .48f, 0}, grid.Positions[1] = {1.1f, .59f, 0};
+    std::vector<std::vector<uint32_t>> faces;
+    for (uint32_t face = 0u; face < grid.FaceCount(); ++face)
+        if (face != 4u) faces.push_back(std::ranges::to<std::vector>(grid.Face(face)));
+    return Sourced(std::move(grid.Positions), std::move(faces));
+}
+// Edges of an icosphere with one subdivision. Sixteen rounds of labels do not join every face of the regions they dissolve into.
+const std::vector<uint32_t> SlowLabels{0, 12, 11, 12, 11, 13, 12, 13, 5, 13, 5, 14, 14, 16, 5, 15, 14, 15, 1, 15, 1, 16, 15, 16, 0, 18, 16, 18, 1, 17, 16, 17, 7, 18, 17, 18, 7, 19, 10, 19, 10, 20, 19, 20, 10, 21, 11, 21, 12, 21, 9, 23, 22, 23, 5, 25, 11, 24, 4, 25, 24, 25, 10, 26, 2, 26, 2, 27, 26, 27, 10, 29, 19, 29, 6, 28, 6, 29, 7, 31, 1, 30, 8, 30, 8, 31, 30, 31, 3, 34, 3, 32, 9, 32, 9, 33, 32, 33, 4, 34, 33, 34, 3, 36, 34, 36, 4, 35, 34, 35, 2, 35, 2, 36, 35, 36, 3, 38, 2, 37, 36, 37, 6, 37, 6, 38, 37, 38, 3, 40, 38, 40, 38, 39, 8, 40, 39, 40, 32, 40, 8, 41, 40, 41, 9, 41, 32, 41, 25, 33, 27, 35, 24, 35, 24, 27, 29, 37, 26, 29, 31, 39, 28, 39, 28, 31, 23, 41, 23, 30};
+constexpr primitive::IcoSphere SlowSphere{.Subdivisions = 1u};
+// The sphere and, from vertex 42, a grid of sixteen squares
+MeshSource SphereAndGrid() {
+    auto grid = Grid(4u).Data;
+    std::vector<std::vector<uint32_t>> faces;
+    for (uint32_t face = 0u; face < grid.FaceCount(); ++face) faces.push_back(grid.Face(face) | std::views::transform([](uint32_t v) { return v + 42u; }) | std::ranges::to<std::vector>());
+    for (auto &p : grid.Positions) p.x += 8.f;
+    return With({.Data = primitive::CreateMesh(SlowSphere).Data}, std::move(grid.Positions), std::move(faces));
+}
+std::vector<uint32_t> SlowLabelsAndGrid() {
+    auto pairs = SlowLabels;
+    for (uint32_t v = 42u; v < 67u; ++v) {
+        const uint32_t row = (v - 42u) / 5u, column = (v - 42u) % 5u;
+        if (column < 4u && row % 4u) pairs.insert(pairs.end(), {v, v + 1u});
+        if (row < 4u && column % 4u) pairs.insert(pairs.end(), {v, v + 5u});
+    }
+    return pairs;
+}
+bool GridIsOneFace(const Mesh &, std::span<const std::vector<uint32_t>> loops) {
+    return std::ranges::equal(Canonical({loops.begin(), loops.end()}) | std::views::filter([](const auto &loop) { return loop.front() >= 42u; }), std::vector<std::vector<uint32_t>>{{42, 46, 66, 62}});
+}
+constexpr primitive::Torus SmallTorus{.MajorSegments = 4, .MinorSegments = 3};
+// The faces that hold vertex 0, or the others
+std::vector<uint32_t> TorusFaces(bool at_vertex) {
+    const auto data = primitive::CreateMesh(SmallTorus).Data;
+    return std::views::iota(0u, uint32_t(data.FaceCount())) | std::views::filter([&](uint32_t face) { return std::ranges::contains(data.Face(face), 0u) == at_vertex; }) | std::ranges::to<std::vector>();
+}
+void Poked(GraphFixture &f) {
+    f.Do(action::selection::SelectAll{});
+    f.Do(action::mesh::Poke{});
+}
+// After a poke of Grid(2u) with two more vertices: its four inner edges, and those from each face's new vertex, 11 on, to its corners
+std::vector<uint32_t> PokedInnerEdges() {
+    std::vector<uint32_t> pairs{1, 4, 3, 4, 4, 5, 4, 7};
+    for (uint32_t face = 0u; face < 4u; ++face)
+        for (const auto corner : Grid(2u).Data.Face(face)) pairs.insert(pairs.end(), {corner, 11u + face});
+    return pairs;
+}
+template<uint32_t... Sizes> bool FaceSizes(const Mesh &, std::span<const std::vector<uint32_t>> loops) {
+    return std::ranges::is_permutation(loops | std::views::transform(&std::vector<uint32_t>::size), std::array<size_t, sizeof...(Sizes)>{Sizes...});
+}
+template<uint32_t Vertices, uint32_t Edges, uint32_t Faces> bool Counts(const Mesh &mesh, std::span<const std::vector<uint32_t>>) {
+    return mesh.VertexCount() == Vertices && mesh.EdgeCount() == Edges && mesh.FaceCount() == Faces;
+}
+template<action::mesh::Dissolve Parameters = action::mesh::Dissolve{}> void Dissolves(GraphFixture &f, const Transform &) { f.Do(Parameters); }
+void RotatesEdges(GraphFixture &f, const Transform &) { f.Do(action::mesh::EdgeRotate{}); }
 state::Entity SetUpRow(GraphFixture &f, const OperatorRow &row, const Transform &frame) {
     auto &r = f.R;
     const auto &meshes = f.Store();
@@ -801,6 +876,53 @@ void RecordedOperators(GraphFixture &f, GraphFixture &other) {
         // NaN shear evaluates to identity, while single-axis shear, ineffective separation and edits to absent layers add no node.
         {.Name = "ShearSameAxis", .Shape = primitive::Cube{}, .Domain = Element::Vertex, .Kind = NoKind, .Gesture = [](GraphFixture &f, const Transform &) { f.Do(action::mesh::Shear{.6f, ShearAxis::X, ShearAxis::X}); }},
         {.Name = "ShearNan", .Shape = primitive::Cube{}, .Domain = Element::Vertex, .Kind = KindOf<graph::Shear>, .Gesture = [](GraphFixture &f, const Transform &) { f.Do(action::mesh::Shear{std::numeric_limits<float>::quiet_NaN()}); }, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveEdgeKeepVertices", .Shape = FacePair, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{.KeepVertices = true}>, .Select = {2, 3}, .Expected = {.Faces = {{0, 1, 5, 6, 3, 4}}}},
+        {.Name = "DissolveEdge", .Shape = FacePair, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<>, .Select = {2, 3}, .Expected = {.Faces = {{0, 1, 5, 6, 4}}}},
+        {.Name = "DissolveVertex", .Shape = FacePair, .Domain = Element::Vertex, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Vertices}>, .Select = {3}, .Expected = {.Faces = {{0, 1, 5, 6, 4}}}},
+        {.Name = "DissolveLimitedEdge", .Shape = FacePair, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Limited, .3f}>, .Select = {2, 3}, .Expected = {.Faces = {{0, 1, 5, 6, 3, 4}}}},
+        {.Name = "DissolveSpokesKeepVertices", .Shape = +[] { return Grid(2u); }, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{.KeepVertices = true}>, .Select = {1, 4, 3, 4, 4, 5}, .Expected = {.Faces = {{0, 1, 2, 5, 8, 7, 6, 3}}}},
+        {.Name = "DissolveSpokes", .Shape = +[] { return Grid(2u); }, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<>, .Select = {1, 4, 3, 4, 4, 5}, .Expected = {.Faces = {{0, 2, 8, 7, 6}}}},
+        {.Name = "DissolveSpokeEnds", .Shape = +[] { return Grid(2u); }, .Domain = Element::Vertex, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Vertices}>, .Select = {1, 3, 5}, .Expected = {.Faces = {{0, 2, 8, 7, 6}}}},
+        // A cube's faces are 0 3 2 1, 4 5 6 7, 0 1 5 4, 3 7 6 2, 0 4 7 3 and 1 2 6 5.
+        {.Name = "DissolveCornerKeepVertices", .Shape = primitive::Cube{}, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{.KeepVertices = true}>, .Select = {4, 7, 3, 7}, .Expected = {.Faces = {{0, 1, 5, 4}, {0, 3, 2, 1}, {0, 4, 5, 6, 2, 3}, {1, 2, 6, 5}}}},
+        {.Name = "DissolveCorner", .Shape = primitive::Cube{}, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<>, .Select = {4, 7, 3, 7}, .Expected = {.Faces = {{0, 1, 5}, {0, 2, 1}, {0, 5, 6, 2}, {1, 2, 6, 5}}}},
+        {.Name = "DissolveVertexOfTwoEdges", .Shape = FacePair, .Domain = Element::Vertex, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Vertices}>, .Select = {2}, .Expected = {.Faces = {{0, 1, 3, 4}, {1, 5, 6, 3}}}},
+        {.Name = "DissolveEdgeOfThreeFaces", .Shape = +[] { return With(TwoQuads(), {{1, .5f, 1}}, {{1, 4, 7}}); }, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{.KeepVertices = true}>, .Select = {1, 4}, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveEdgeBesideThreeFaces", .Shape = +[] { return With(FacePair(), {{1, 0, 1}}, {{1, 2, 7}}); }, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{.KeepVertices = true}>, .Select = {2, 3}, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveSlowLabels", .Shape = SlowSphere, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{.KeepVertices = true}>, .Select = SlowLabels},
+        {.Name = "DissolveGridWithSlowLabels", .Shape = SphereAndGrid, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<>, .Select = SlowLabelsAndGrid(), .Expected = {.Holds = GridIsOneFace}},
+        {.Name = "DissolveToLooseEdges", .Shape = LooseEdgesAtGrid, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<>, .Select = {1, 4, 3, 4, 4, 5, 4, 7}, .Expected = {.Faces = {{0, 2, 8, 6}}, .Holds = Counts<6, 5, 1>}},
+        // After a poke the faces' halfedges follow the loose edges'.
+        {.Name = "DissolvePokedToLooseEdges", .Shape = LooseEdgesAtGrid, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<>, .Prepare = Poked, .Select = PokedInnerEdges(), .Expected = {.Faces = {{0, 1, 2, 5, 8, 7, 6, 3}}, .Holds = Counts<10, 9, 1>}},
+        {.Name = "DissolveFan", .Shape = primitive::Circle{.Segments = 5000u, .Fill = primitive::FillType::Fan}, .Domain = Element::Face, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Faces}>, .Select = Ordinals(1u, 4999u), .Expected = {.Holds = FaceSizes<3, 5001>}},
+        {.Name = "DissolveLimitedSpokes", .Shape = +[] { return Grid(2u); }, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Limited, .3f}>, .Select = {1, 4, 3, 4, 4, 5}, .Expected = {.Faces = {{0, 2, 8, 7, 6}}}},
+        {.Name = "DissolveLimitedAllSpokes", .Shape = +[] { return Grid(2u); }, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Limited, .3f}>, .Select = {1, 4, 3, 4, 4, 5, 4, 7}, .Expected = {.Faces = {{0, 2, 8, 6}}}},
+        {.Name = "DissolveLimitedRing", .Shape = SquareRing, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Limited, .77f}>, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveDiagonal", .Shape = +[] { return Sourced({{0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {0, 0, 1}}, {{0, 1, 2}, {0, 2, 3}}); }, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<>, .Select = {0, 2}, .Expected = {.Faces = {{0, 1, 2, 3}}}},
+        {.Name = "DissolveFanSpokes", .Shape = HexFan, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<>, .Select = {0, 6, 1, 6, 2, 6, 3, 6, 4, 6, 5, 6}, .Expected = {.Faces = {{0, 1, 2, 3, 4, 5}}}},
+        {.Name = "DissolveLimitedFanBoundaries", .Shape = HexFan, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{.Mode = DissolveMode::Limited, .Angle = .3f, .AllBoundaries = true}>, .Select = {0, 6, 1, 6, 2, 6, 3, 6, 4, 6, 5, 6}, .Expected = {.Faces = {{0, 1, 2, 3, 4, 5}}}},
+        {.Name = "DissolveLimitedSliver", .Shape = +[] { return Sourced({{0, 0, 0}, {1, -.01f, 0}, {2, 0, 0}, {1, .01f, 0}, {1, 0, 0}}, {{4, 0, 1}, {4, 1, 2}, {4, 2, 3}, {4, 3, 0}}); }, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Limited, .3f}>, .Expected = {.Holds = FaceSizes<3>}},
+        {.Name = "DissolveSquareVertices", .Shape = +[] { return Grid(1u); }, .Domain = Element::Vertex, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Vertices}>, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveTriangleVertex", .Shape = +[] { return Sourced({{0, 0, 0}, {1, 0, 0}, {1, 0, 1}}, {{0, 1, 2}}); }, .Domain = Element::Vertex, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Vertices}>, .Select = {1}, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveCubeLoop", .Shape = primitive::Cube{}, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<>, .Select = {0, 1, 1, 2, 2, 3, 0, 3, 4, 5}, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveCubeFaces", .Shape = primitive::Cube{}, .Domain = Element::Face, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Faces}>, .Expected = {.Unchanged = true}},
+        // The other eight faces have the same border and a handle.
+        {.Name = "DissolveTorusFaces", .Shape = SmallTorus, .Domain = Element::Face, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Faces}>, .Select = TorusFaces(true), .Expected = {.Holds = Counts<11, 20, 9>}},
+        {.Name = "DissolveTorusHandle", .Shape = SmallTorus, .Domain = Element::Face, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Faces}>, .Select = TorusFaces(false), .Expected = {.Unchanged = true}},
+        {.Name = "DissolveVertexBesideEdge", .Shape = Wedge, .Domain = Element::Vertex, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Vertices}>, .Select = {1}, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveLimitedBesideEdge", .Shape = Wedge, .Domain = Element::Edge, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{.Mode = DissolveMode::Limited, .Angle = .3f, .AllBoundaries = true}>, .Select = {0, 1}, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveVerticesBesideEachOther", .Shape = +[] { return Sourced({{0, 0, 0}, {1, 0, .5f}, {2, 0, 0}, {1, 0, 2}, {1, 0, -.5f}, {1, 0, -2}}, {{0, 1, 2, 3}, {0, 5, 2, 4}}); }, .Domain = Element::Vertex, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Vertices}>, .Select = {1, 4}, .Expected = {.Unchanged = true}},
+        {.Name = "DissolveVertexBesideLooseEdge", .Shape = +[] { return With(Grid(1u), {}, {}, {{0, 3}}); }, .Domain = Element::Vertex, .Kind = KindOf<Dissolve>, .Gesture = Dissolves<Dissolve{DissolveMode::Vertices}>, .Select = {1}, .Expected = {.Unchanged = true}},
+        {.Name = "RotateEdgesOfRow", .Shape = FourQuads, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {1, 6, 3, 8}, .Expected = {.Faces = {{0, 1, 2, 5}, {2, 3, 4, 7}, {2, 7, 6, 5}, {4, 9, 8, 7}}}},
+        {.Name = "RotateEdgeOfRing", .Shape = RingOfFour, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {0, 1}, .Expected = {.Faces = {{0, 5, 4}, {1, 4, 5}, {2, 3, 4}, {2, 5, 3}}}},
+        {.Name = "RotateEdgeOfFacePair", .Shape = FacePair, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {2, 3}, .Expected = {.Unchanged = true}},
+        {.Name = "RotateEdgesOfOneFace", .Shape = FourQuads, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {1, 6, 2, 7}, .Expected = {.Unchanged = true}},
+        {.Name = "RotateEdgeOntoLooseEdge", .Shape = +[] { return With(TwoQuads(), {}, {}, {{2, 3}}); }, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {1, 4}, .Expected = {.Unchanged = true}},
+        {.Name = "RotateEdgeOntoFace", .Shape = +[] { return With(TwoQuads(), {{1, .5f, 1}}, {{2, 3, 7}}); }, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {1, 4}, .Expected = {.Unchanged = true}},
+        {.Name = "RotateEdgesOntoOneEdge", .Shape = RingOfFour, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {0, 1, 2, 3}, .Expected = {.Unchanged = true}},
+        {.Name = "RotateEdgeOutside", .Shape = +[] { return Sourced({{0, 0, 0}, {3, -2, 0}, {1, 0, 0}, {3, 2, 0}}, {{0, 1, 2}, {0, 2, 3}}); }, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {0, 2}, .Expected = {.Unchanged = true}},
+        {.Name = "RotateEdgeAcrossEdges", .Shape = +[] { return Sourced({{0, -1, 0}, {0, 1, 0}, {-1, 2, 0}, {-2, 0, 0}, {1, -2, 0}, {2, -2, 0}, {.2f, -.9f, 0}, {2, 0, 0}}, {{0, 1, 2, 3}, {1, 0, 4, 5, 6, 7}}); }, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {0, 1}, .Expected = {.Unchanged = true}},
+        {.Name = "RotateEdgeThroughVertex", .Shape = +[] { return Sourced({{0, -1, 0}, {0, 1, 0}, {-1, 2, 0}, {-2, 0, 0}, {1, -2, 0}, {2, -2, 0}, {.25f, -.5f, 0}, {2, 0, 0}}, {{0, 1, 2, 3}, {1, 0, 4, 5, 6, 7}}); }, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {0, 1}, .Expected = {.Unchanged = true}},
         {.Name = "SeparateLooseCube", .Shape = primitive::Cube{}, .Domain = Element::Face, .Kind = NoKind, .Gesture = [](GraphFixture &f, const Transform &) { f.Do(Separate{SeparateMode::LooseParts}); }},
         {.Name = "SeparateMaterialCube", .Shape = primitive::Cube{}, .Domain = Element::Face, .Kind = NoKind, .Gesture = [](GraphFixture &f, const Transform &) { f.Do(Separate{SeparateMode::Material}); }},
         {.Name = "AbsentFaceLayers", .Shape = primitive::Cube{}, .Domain = Element::Face, .Kind = NoKind, .Gesture = [](GraphFixture &f, const Transform &) {
@@ -947,7 +1069,6 @@ void RecordedOperators(GraphFixture &f, GraphFixture &other) {
 std::string_view DomainName(Element domain) { return domain == Element::Vertex ? "Vertices" : domain == Element::Edge ? "Edges" :
                                                                                                                         "Faces"; }
 
-MeshSource TwoQuads() { return Sourced({{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {0, 1, 0}, {1, 1, 0}, {2, 1, 0}, {3, 1, 0}}, {{0, 1, 4, 3}, {1, 2, 5, 4}}); }
 // Blender 5.2.2 mesh.hide over the two quads, hiding the selection or the rest with vertex 1, face 0 or the edge from 1 to 4 selected.
 struct VisibilityReference {
     Element Mode;

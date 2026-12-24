@@ -15,7 +15,7 @@ struct Load {
 struct LoadGltf {
     std::filesystem::path Path;
 };
-// Bake graph inputs into BakeSize square textures and report each fallback to stored material values.
+// Bake graph inputs into square textures of BakeSize, or of the size of the images a graph reads if smaller, and report each fallback to stored material values.
 struct SaveGltf {
     std::filesystem::path Path;
     uint32_t BakeSize{1024};

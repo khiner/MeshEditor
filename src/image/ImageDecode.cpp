@@ -213,14 +213,16 @@ std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> 
     const auto size = axr_data_get_level_size(data.get(), 0, level);
     // Match ImageIO by mapping RGB and luminance/chroma to RGBA and single channels to gray.
     OsOwned<axr_decoder_t> decoder{axr_decoder_create_rgba(data.get(), layer, 0, level, axr_flags_default)};
-    const uint32_t channels = decoder ? 4u : 1u;
     if (!decoder) {
         if (layer || axr_data_get_channel_count(data.get(), 0) != 1u) return {};
         decoder.reset(axr_decoder_create(data.get(), 0, level, axr_flags_default));
         if (axr_decoder_clear_channel_list(decoder.get()) != axr_error_success || axr_decoder_append_channel(decoder.get(), 0, axr_flags_default) != axr_error_success) return {};
     }
+    // Read gray, with or without alpha, as it is stored: AppleEXR's RGBA read of it fails or returns other values (macOS 27.2).
+    const uint32_t stored = axr_decoder_get_channel_count(decoder.get()), channels = stored > 2u ? 4u : stored;
     const auto type = axr_decoder_get_channel_info(decoder.get(), 0).sampleType;
     if (type != axr_type_half && type != axr_type_float) return {};
+    if (channels == 2u && (axr_decoder_get_channel_info(decoder.get(), 1).sampleType != type || axr_decoder_get_channel_info(decoder.get(), 1).channelType != axr_channel_type_alpha)) return {};
     const size_t sample_bytes = axr_type_get_size(type), row_bytes = size_t(size.width) * channels * sample_bytes;
     std::vector<std::byte> pixels(row_bytes * size.height);
     const auto read = channels == 4u ? axr_decoder_read_rgba_pixels(decoder.get(), pixels.data(), row_bytes, 1.0, axr_flags_default) : axr_decoder_read_pixels(decoder.get(), pixels.data(), row_bytes, axr_flags_default);
@@ -228,7 +230,7 @@ std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> 
     const CFOwned<CGColorSpaceRef> space{static_cast<CGColorSpaceRef>(channels == 4u ? axr_decoder_create_rgba_colorspace(decoder.get(), axr_flags_default, nullptr) : axr_decoder_create_colorspace(decoder.get(), axr_flags_default, nullptr))};
     if (!space) return {};
     const CFOwned<CGDataProviderRef> provider{CGDataProviderCreateWithData(nullptr, pixels.data(), pixels.size(), nullptr)};
-    const CGBitmapInfo info = CGBitmapInfo(channels == 4u ? kCGImageAlphaLast : kCGImageAlphaNone) | (sample_bytes == 2u ? kCGBitmapByteOrder16Little : kCGBitmapByteOrder32Little) | kCGBitmapFloatComponents;
+    const CGBitmapInfo info = CGBitmapInfo(channels == 1u ? kCGImageAlphaNone : kCGImageAlphaLast) | (sample_bytes == 2u ? kCGBitmapByteOrder16Little : kCGBitmapByteOrder32Little) | kCGBitmapFloatComponents;
     const CFOwned<CGImageRef> image{CGImageCreate(size.width, size.height, 8u * sample_bytes, 8u * sample_bytes * channels, row_bytes, space.get(), info, provider.get(), nullptr, false, kCGRenderingIntentDefault)};
     if (!image) return {};
     auto converted = ConvertImage<DecodedImageF16, _Float16>(image, {});

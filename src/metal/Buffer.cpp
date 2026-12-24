@@ -143,7 +143,7 @@ Buffer::Buffer(BufferContext &ctx, uint64_t size, NoSlot) : Ctx(ctx) { Reserve(s
 
 Buffer::Buffer(Buffer &&other) noexcept
     : Ctx(other.Ctx), Slot(other.Slot), UsedSize(other.UsedSize),
-      Storage(std::move(other.Storage)), Workspace(std::move(other.Workspace)), PreviousWorkspaces(std::move(other.PreviousWorkspaces)), Lifetime(other.Lifetime), Tracked(std::move(other.Tracked)) {
+      Storage(std::move(other.Storage)), Workspace(std::move(other.Workspace)), WorkspaceUsed(other.WorkspaceUsed), PreviousWorkspaces(std::move(other.PreviousWorkspaces)), Lifetime(other.Lifetime), Tracked(std::move(other.Tracked)) {
     BindTracked();
     other.Slot = InvalidSlot;
 }
@@ -156,6 +156,7 @@ Buffer &Buffer::operator=(Buffer &&other) noexcept {
         UsedSize = other.UsedSize;
         Storage = std::move(other.Storage);
         Workspace = std::move(other.Workspace);
+        WorkspaceUsed = other.WorkspaceUsed;
         PreviousWorkspaces = std::move(other.PreviousWorkspaces);
         Lifetime = other.Lifetime;
         Tracked = std::move(other.Tracked);
@@ -184,7 +185,7 @@ void Buffer::RetirePreviousWorkspaces() {
 void Buffer::Retire() {
     RetirePreviousWorkspaces();
     if (Workspace) {
-        Ctx.Retired.push_back({.Slot = Slot, .Workspace = {std::move(Workspace), UsedSize}});
+        Ctx.Retired.push_back({.Slot = Slot, .Workspace = {std::move(Workspace), std::max(WorkspaceUsed, UsedSize)}});
         Slot = InvalidSlot;
     }
     if (Storage) {
@@ -228,8 +229,9 @@ void Buffer::Reserve(uint64_t required_size) {
         const AutoreleaseScope pool;
         auto next = Ctx.AcquireWorkspace(required_size, Contents().first(UsedSize));
         // Retain old allocations until completion of any commands with direct bindings from before growth.
-        if (Workspace) PreviousWorkspaces.push_back({std::move(Workspace), UsedSize});
+        if (Workspace) PreviousWorkspaces.push_back({std::move(Workspace), std::max(WorkspaceUsed, UsedSize)});
         Workspace = std::move(next);
+        WorkspaceUsed = UsedSize;
         UpdateSlot();
         return;
     }
@@ -326,6 +328,7 @@ void Buffer::SetUsedSize(uint64_t size) {
         if (size < UsedSize) std::memset(Contents().data() + size, 0, count);
     }
     UsedSize = size;
+    WorkspaceUsed = std::max(WorkspaceUsed, size);
 }
 
 void Buffer::Track(store::History &history, std::string name, uint64_t page_bytes) {

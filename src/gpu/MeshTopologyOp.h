@@ -159,9 +159,12 @@ inline bool TopologyIsBevel(MeshTopologyOp op) { return op == MeshTopologyOp::Be
 inline bool TopologyMapsWireEdges(MeshTopologyOp op) {
     return TopologyClassifiesEdges(op) || TopologyIsMerge(op) || TopologyIsDissolve(op) || op == MeshTopologyOp::ExtrudeEdges || op == MeshTopologyOp::Subdivide || TopologyIsBevel(op) || op == MeshTopologyOp::Wireframe || op == MeshTopologyOp::EdgeSplit;
 }
+inline bool TopologyDissolvesLines(MeshTopologyOp op) {
+    return op == MeshTopologyOp::DissolveVertices || op == MeshTopologyOp::DissolveEdges || op == MeshTopologyOp::DissolveLimited;
+}
 // Merge output lines with matching endpoints.
 inline bool TopologyJoinsLines(MeshTopologyOp op) {
-    return TopologyIsMerge(op) || op == MeshTopologyOp::DissolveVertices || op == MeshTopologyOp::DissolveEdges || op == MeshTopologyOp::DissolveLimited;
+    return TopologyIsMerge(op) || TopologyDissolvesLines(op);
 }
 inline bool TopologyIterates(MeshTopologyOp op) {
     return TopologyIsDissolve(op) || op == MeshTopologyOp::TrisToQuads || op == MeshTopologyOp::MergeByDistance || op == MeshTopologyOp::MergeCollapse || op == MeshTopologyOp::DissolveDegenerate;

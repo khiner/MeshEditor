@@ -350,15 +350,6 @@ void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_
     });
 }
 
-bool DistinctCorners(const Mesh &mesh) {
-    for (const auto face : mesh.faces()) {
-        std::set<uint32_t> seen;
-        for (const auto v : test::FaceVertices(mesh, face))
-            if (!seen.insert(*v).second) return false;
-    }
-    return true;
-}
-
 GeometrySelection FaceSelection(const Mesh &mesh, std::vector<uint32_t> faces) {
     std::set<uint32_t> vertices;
     for (const auto face : faces) {
@@ -907,7 +898,7 @@ void RegisterGeometryOperationsTests() {
                 if (!valid) break;
                 const auto after = f.Get(id);
                 const bool finite = Finite(after);
-                const bool distinct = DistinctCorners(after);
+                const bool distinct = test::DistinctCorners(after);
                 valid = finite && distinct;
                 expect(finite) << chain << "leaves a position that is not finite";
                 expect(distinct) << chain << "leaves a face that holds a vertex twice";
@@ -959,7 +950,7 @@ void RegisterGeometryOperationsTests() {
     "a dissolve restores a region that one loop cannot represent, and its neighbor keeps their shared vertices"_test = [] {
         GeometryFixture f;
         // Dissolves the edges between squares of one letter.
-        const auto dissolved = [&](uint32_t side, std::string squares, std::pair<uint32_t, uint32_t> kept = {}) {
+        const auto dissolved = [&](uint32_t side, std::string squares, std::pair<uint32_t, uint32_t> kept = {}, uint32_t flags = 0u) {
             const auto id = f.Create(Grid(side, squares));
             std::erase(squares, ' ');
             std::vector<uint32_t> edges;
@@ -972,9 +963,8 @@ void RegisterGeometryOperationsTests() {
                     if (opposite && region(h) == region(opposite) && std::minmax(*a, *b) != kept) edges.push_back(*e);
                 }
             }
-            const auto result = f.Run({.SourceId = id, .Op = MeshTopologyOp::DissolveEdges, .Selection = GeometrySelection{.Edges = edges}});
+            const auto result = f.Run({.SourceId = id, .Op = MeshTopologyOp::DissolveEdges, .Flags = flags, .Selection = GeometrySelection{.Edges = edges}});
             const auto mesh = f.Get(result.GeometryId);
-            expect(DistinctCorners(mesh));
             std::vector<size_t> sizes;
             for (const auto face : mesh.faces()) sizes.push_back(test::Valence(mesh, face));
             std::ranges::sort(sizes);
@@ -984,6 +974,7 @@ void RegisterGeometryOperationsTests() {
         expect(dissolved(3u, " aaa aaaa") == std::vector<size_t>(7u, 4u));
         // An edge that stays joins the outer boundary to the hole.
         expect(dissolved(3u, "aaaa aaaa", {1u, 5u}) == std::vector<size_t>(8u, 4u));
+        expect(dissolved(3u, "aaaa aaaa", {1u, 5u}, TopologyFlagKeepVertices) == std::vector<size_t>(8u, 4u));
         // The ring stays, so the two squares beside it keep the vertex between them.
         std::vector<size_t> expected(15u, 4u);
         expected.back() = 5u;
