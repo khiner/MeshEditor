@@ -104,18 +104,18 @@ ModelResults::Request SpeechRequest(state::Registry &r, const std::string &text,
     auto &samples = r.Resources.get<AudioGraphChanges>().Samples[result];
     if (!samples) samples = std::make_shared<ClipSamples>(DeviceSampleRate(r));
     return {std::move(result), [text, name, samples](const fs::path &writing) {
-        samples->Begin();
-        WavWriter writer{writing, ml::SpeechRate};
-        const auto resample = MakeResampler(ml::SpeechRate, samples->Rate);
-        bool wrote = writer.IsOpen();
-        const bool spoke = ml::Speak(text, name, [&](std::span<const float> run) {
-            wrote = wrote && writer.Write(run);
-            samples->Append(resample(run));
-        });
-        samples->Append(resample({}));
-        samples->End();
-        return spoke && wrote;
-    }};
+                samples->Begin();
+                WavWriter writer{writing, ml::SpeechRate};
+                const auto resample = MakeResampler(ml::SpeechRate, samples->Rate);
+                bool wrote = writer.IsOpen();
+                const bool spoke = ml::Speak(text, name, [&](std::span<const float> run) {
+                    wrote = wrote && writer.Write(run);
+                    samples->Append(resample(run));
+                });
+                samples->Append(resample({}));
+                samples->End();
+                return spoke && wrote;
+            }};
 }
 
 ClipValue OutputClip(state::Registry &, state::Entity node, uint16_t socket);
@@ -144,9 +144,10 @@ template<auto M> ClipValue DescribedClip(state::Registry &r, state::Entity node,
     const auto &p = r.get<const field::Owner<M>>(node);
     const auto seconds = ml::NearestLength(lengths, p.Seconds);
     return HeldOf(r, node, {ModelResultName(model, std::format("{}\n{}\n{}", seconds, p.Seed, text), ".wav"), [text, seconds, seed = int32_t(p.Seed), rate, make](const fs::path &writing) {
-        const auto stereo = make(text, seconds, seed);
-        return !stereo.empty() && WavWriter{writing, rate, 2u}.Write(stereo);
-    }}, model);
+                                const auto stereo = make(text, seconds, seed);
+                                return !stereo.empty() && WavWriter{writing, rate, 2u}.Write(stereo);
+                            }},
+                  model);
 }
 ClipValue OutputClip(state::Registry &r, state::Entity node, uint16_t socket) {
     DropModelRequest(r, std::array{node});
@@ -313,17 +314,17 @@ void SettleAudioGraph(state::Registry &r, EventPass pass) {
         } else if (const auto *music = r.try_get<const TextToMusicStream>(node)) {
             auto clip = HeardOf(r, ClipOf<&TextToMusicStream::File>(r, node));
             add_worker(ml::MakeMusicStream, ml::MusicSteering{
-                .Prompt = TextOf<&TextToMusicStream::Prompt>(r, node),
-                .ClipName = std::move(clip.Identity),
-                .Clip = std::move(clip.Samples),
-                .ClipShare = music->FileShare,
-                .Drums = music->Drums,
-                .PromptGuidance = music->PromptGuidance,
-                .DrumGuidance = music->DrumGuidance,
-                .Temperature = music->Temperature,
-                .TopK = music->TopK,
-                .Seed = music->Seed,
-            });
+                                                .Prompt = TextOf<&TextToMusicStream::Prompt>(r, node),
+                                                .ClipName = std::move(clip.Identity),
+                                                .Clip = std::move(clip.Samples),
+                                                .ClipShare = music->FileShare,
+                                                .Drums = music->Drums,
+                                                .PromptGuidance = music->PromptGuidance,
+                                                .DrumGuidance = music->DrumGuidance,
+                                                .Temperature = music->Temperature,
+                                                .TopK = music->TopK,
+                                                .Seed = music->Seed,
+                                            });
             step.Settings.Level = music->Level;
         } else if (const auto *transfer = r.try_get<const TransferTimbre>(node)) {
             const auto timbre = uint32_t(transfer->Timbre);

@@ -1014,8 +1014,7 @@ template<typename... C> void Repoint(state::Registry &r, const std::map<state::E
                 if (changed) r.replace<C>(e, std::move(value));
             }
         }(),
-        ...
-    );
+        ...);
 }
 } // namespace
 

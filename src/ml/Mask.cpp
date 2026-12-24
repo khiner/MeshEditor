@@ -11,6 +11,7 @@ bool ImageMask(std::string_view prompt, std::span<const std::byte> image, std::s
         auto inputs = TokenRows(tokens, {int(PromptLength)}, tokens.back());
         inputs.insert(inputs.begin(), ByteImage(image, MaskImageSide));
         return Copied(FunctionOf("image2mask.mlx")(inputs)[0], mask);
-    }, MediumCacheBytes);
+    },
+               MediumCacheBytes);
 }
 } // namespace ml

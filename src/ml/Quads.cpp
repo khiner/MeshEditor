@@ -231,7 +231,8 @@ std::vector<float> QuadFields(std::span<const vec3> points, std::span<const vec3
             fields.insert(fields.end(), found.data<float>(), found.data<float>() + part.size() * QuadFieldCount);
         }
         return fields;
-    }, 3u * CacheBytes);
+    },
+               3u * CacheBytes);
 }
 } // namespace
 

@@ -48,8 +48,26 @@ void Replace(std::string &text, std::span<const Rewrite> pairs) {
 // Kokoro writes a diphthong or an affricate as one letter, and has its own letters for some of espeak's.
 std::string WordPhonemes(const std::string &words, bool british) {
     static constexpr Rewrite Rewrites[]{
-        {"ʔˌn̩", "ʔn"}, {"ʔn̩", "ʔn"}, {"a^ɪ", "I"}, {"a^ʊ", "W"}, {"d^ʒ", "ʤ"}, {"e^ɪ", "A"}, {"t^ʃ", "ʧ"}, {"ɔ^ɪ", "Y"}, {"ə^l", "ᵊl"},
-        {"ʲo", "jo"}, {"ʲə", "jə"}, {"ʲ", ""}, {"ɚ", "əɹ"}, {"e", "A"}, {"r", "ɹ"}, {"x", "k"}, {"ç", "k"}, {"ɐ", "ə"}, {"ɬ", "l"}, {"̃", ""},
+        {"ʔˌn̩", "ʔn"},
+        {"ʔn̩", "ʔn"},
+        {"a^ɪ", "I"},
+        {"a^ʊ", "W"},
+        {"d^ʒ", "ʤ"},
+        {"e^ɪ", "A"},
+        {"t^ʃ", "ʧ"},
+        {"ɔ^ɪ", "Y"},
+        {"ə^l", "ᵊl"},
+        {"ʲo", "jo"},
+        {"ʲə", "jə"},
+        {"ʲ", ""},
+        {"ɚ", "əɹ"},
+        {"e", "A"},
+        {"r", "ɹ"},
+        {"x", "k"},
+        {"ç", "k"},
+        {"ɐ", "ə"},
+        {"ɬ", "l"},
+        {"̃", ""},
     };
     static constexpr Rewrite British[]{{"e^ə", "ɛː"}, {"iə", "ɪə"}, {"ə^ʊ", "Q"}};
     static constexpr Rewrite American[]{{"o^ʊ", "O"}, {"ɜːɹ", "ɜɹ"}, {"ɜː", "ɜɹ"}, {"ɪə", "iə"}, {"ː", ""}};
@@ -145,7 +163,8 @@ std::vector<float> SpeechSamples(std::span<const int32_t> tokens, std::span<cons
         auto samples = Values(FunctionOf("text2speech.speech.mlx")({mx::expand_dims(mx::take(read.at(1), along, 0), 0), mx::expand_dims(mx::take(read.at(2), along, 0), 0), mx::array(count), voice, start, noise})[0]);
         samples.resize(std::min(samples.size(), size_t(count) * FrameSamples));
         return samples;
-    }, size_t{64} << 20u);
+    },
+               size_t{64} << 20u);
 }
 } // namespace
 

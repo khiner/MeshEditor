@@ -117,7 +117,8 @@ bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2
         // Copied evaluates `farthest`, so item() does not compute it again.
         const auto farthest = mx::max(arrays[0]);
         return Copied(mx::stack({arrays[0] / farthest, Sureness(arrays.at(1))}, -1), estimate) && farthest.item<float>() > 0.f;
-    }, CacheBytes, false);
+    },
+               CacheBytes, false);
 }
 
 bool SceneDepth(std::span<const float> pictures, Extent2D grid, uint32_t views, std::span<const ImageCamera> given, bool metres, std::span<float> estimate) {
@@ -143,7 +144,8 @@ bool SceneDepth(std::span<const float> pictures, Extent2D grid, uint32_t views, 
         if (!given.empty()) inputs.push_back(View(std::span{reinterpret_cast<const float *>(given.data()), views * size_t(SceneCameraFloats)}, {int(views), int(SceneCameraFloats)}));
         const auto arrays = FunctionOf("image2depth.mlx")(inputs);
         return Copied(arrays[0], depth) && Copied(Sureness(arrays.at(1)), confidence) && Copied(arrays.at(2), cameras);
-    }, CacheBytes, false);
+    },
+               CacheBytes, false);
 }
 
 std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::byte> picture) {
@@ -162,7 +164,8 @@ std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt,
         std::vector<std::byte> bytes(drawn.size() / 3u * 4u, std::byte{255});
         for (size_t i = 0u; i < drawn.size(); ++i) bytes[i / 3u * 4u + i % 3u] = std::byte{ChannelByte(drawn[i], false)};
         return bytes;
-    }, MediumCacheBytes);
+    },
+               MediumCacheBytes);
 }
 
 namespace {
@@ -246,7 +249,8 @@ std::vector<float> TextMusic(std::string_view description, uint32_t seconds, int
         // Match the Python pipeline's noise. Its length selects the function's trace.
         inputs.push_back(mx::random::normal({1, int(seconds) * MusicFrames, MusicChannels}, mx::float32, mx::random::key(uint64_t(seed))));
         return Values(FunctionOf("text2music.mlx")(inputs)[0]);
-    }, CacheBytes, false);
+    },
+               CacheBytes, false);
 }
 
 std::vector<float> TextSound(std::string_view description, uint32_t seconds, int32_t seed) {
@@ -268,7 +272,8 @@ std::vector<float> TextSound(std::string_view description, uint32_t seconds, int
         auto inputs = TokenRows(tokens, {1, SoundTokens}, int32_t{0});
         inputs.push_back(mx::concatenate(noises, 0));
         return Values(FunctionOf("text2sfx.mlx")(inputs)[0]);
-    }, CacheBytes, false);
+    },
+               CacheBytes, false);
 }
 
 std::vector<float> SeparateAudio(std::span<const float> stereo) {
@@ -293,17 +298,18 @@ std::vector<float> SeparateAudio(std::span<const float> stereo) {
         for (size_t i = 0u; i < 2u * count; ++i) segment[i % 2u * Segment + i / 2u] = (stereo[2u * start + i] - mean) / deviation;
         // One segment per task, so other nodes' models can run in between
         if (!Run([&] {
-            // Output layout: stem, then channel, then sample
-            const auto separate = Floats(FunctionOf("audio-separate.mlx")({View<float>(segment, {1, 2, int(Segment)})})[0], Channels * Segment);
-            const float *values = separate.data<float>();
-            for (size_t i = 0u; i < count; ++i) {
-                // Triangular window
-                const float weight = float(std::min(i + 1u, Segment - i)) / float(Segment / 2u);
-                total[start + i] += weight;
-                for (size_t channel = 0u; channel < Channels; ++channel) stems[(start + i) * Channels + channel] += weight * values[channel * Segment + i];
-            }
-            return true;
-        }, LargeCacheBytes)) return {};
+                // Output layout: stem, then channel, then sample
+                const auto separate = Floats(FunctionOf("audio-separate.mlx")({View<float>(segment, {1, 2, int(Segment)})})[0], Channels * Segment);
+                const float *values = separate.data<float>();
+                for (size_t i = 0u; i < count; ++i) {
+                    // Triangular window
+                    const float weight = float(std::min(i + 1u, Segment - i)) / float(Segment / 2u);
+                    total[start + i] += weight;
+                    for (size_t channel = 0u; channel < Channels; ++channel) stems[(start + i) * Channels + channel] += weight * values[channel * Segment + i];
+                }
+                return true;
+            },
+                 LargeCacheBytes)) return {};
     }
     for (size_t i = 0u; i < stems.size(); ++i) stems[i] = stems[i] / total[i / Channels] * deviation + mean;
     return stems;

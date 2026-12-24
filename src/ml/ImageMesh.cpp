@@ -197,7 +197,8 @@ auto ObjectSurface(std::span<const float> image, std::span<const float> position
         const auto texture = Sampled(Texture, noise, Rows(levels[0].Coords, 3), cond, &shape);
         surface.second = Decoded("texture-decoder", texture, levels), surface.first = std::move(levels.back().Coords);
         return surface;
-    }, LargeCacheBytes);
+    },
+               LargeCacheBytes);
 }
 
 // Call `texel(x, y, a, b, c)` with barycentric weights for each texel of the triangle in rows [first_row, last_row) until it returns false. Coordinates wrap as in a repeating texture read.
@@ -291,7 +292,8 @@ std::optional<ColoredMesh> ObjectMesh(std::span<const std::byte> rgba, Extent2D 
             mesh.Metallic[vertex] = std::clamp(at[3], 0.f, 1.f), mesh.Roughness[vertex] = std::clamp(at[4], 0.f, 1.f);
         }
         return mesh.Indices.empty() ? std::nullopt : std::optional{std::move(mesh)};
-    }, LargeCacheBytes);
+    },
+               LargeCacheBytes);
 }
 
 bool WritePaintedMesh(const FacedMesh &mesh, std::span<const std::byte> rgba, Extent2D extent, uint64_t seed, const std::filesystem::path &file) {
@@ -364,10 +366,6 @@ bool WritePaintedMesh(const FacedMesh &mesh, std::span<const std::byte> rgba, Ex
     });
     std::expected<std::vector<std::byte>, std::string> encoded[2];
     ParallelFor(2u, [&](uint32_t which) { encoded[which] = EncodeImagePngRgba8(which ? material : color, PaintedSide, PaintedSide, which ? "metallic and roughness" : "base color"); });
-    return encoded[0] && encoded[1] && WriteGlb(
-        file,
-        R"("materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}}],"textures":[{"source":0},{"source":1}],"images":[{"bufferView":0,"mimeType":"image/png"},{"bufferView":1,"mimeType":"image/png"}])",
-        std::array{std::span<const std::byte>{*encoded[0]}, std::span<const std::byte>{*encoded[1]}}
-    );
+    return encoded[0] && encoded[1] && WriteGlb(file, R"("materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}}],"textures":[{"source":0},{"source":1}],"images":[{"bufferView":0,"mimeType":"image/png"},{"bufferView":1,"mimeType":"image/png"}])", std::array{std::span<const std::byte>{*encoded[0]}, std::span<const std::byte>{*encoded[1]}});
 }
 } // namespace ml

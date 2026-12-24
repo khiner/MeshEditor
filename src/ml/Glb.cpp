@@ -8,9 +8,10 @@
 namespace ml {
 bool WriteRuns(const std::filesystem::path &file, std::span<const std::span<const std::byte>> runs) {
     return File::WriteAtomic(file, [&](std::ostream &out) {
-        for (const auto run : runs) out.write(reinterpret_cast<const char *>(run.data()), std::streamsize(run.size()));
-        return bool(out);
-    }).has_value();
+               for (const auto run : runs) out.write(reinterpret_cast<const char *>(run.data()), std::streamsize(run.size()));
+               return bool(out);
+           })
+        .has_value();
 }
 
 bool WriteGlb(const std::filesystem::path &file, std::string_view members, std::span<const std::span<const std::byte>> runs) {

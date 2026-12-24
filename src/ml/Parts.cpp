@@ -66,7 +66,8 @@ std::vector<float> PartPlanes(std::span<const float> points) {
         std::vector<float> planes(3u * texels * PartFeatures);
         Copied(function({View<float>(laid, {3 * int(PartPlaneSide), int(PartPlaneSide), int(width)})})[0], planes);
         return planes;
-    }, 2u * CacheBytes);
+    },
+               2u * CacheBytes);
 }
 } // namespace
 

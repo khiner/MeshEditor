@@ -65,7 +65,9 @@ inline std::vector<float> Values(const mx::array &array) {
     return {values.data<float>(), values.data<float>() + values.size()};
 }
 // The values must outlive the array.
-template<typename T> mx::array View(std::span<const T> values, mx::Shape shape) { return mx::array{const_cast<T *>(values.data()), std::move(shape), mx::TypeToDtype<T>(), [](void *) {}}; }
+template<typename T> mx::array View(std::span<const T> values, mx::Shape shape) {
+    return mx::array{const_cast<T *>(values.data()), std::move(shape), mx::TypeToDtype<T>(), [](void *) {}};
+}
 // The first of `tokens` that fit in `shape`, padded with `pad`, then a mask of their positions
 template<typename T> std::vector<mx::array> TokenRows(std::span<const int32_t> tokens, const mx::Shape &shape, T pad) {
     std::vector<T> ids(size_t(shape.back()), pad), mask(ids.size(), T{0});

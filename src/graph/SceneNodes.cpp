@@ -84,7 +84,9 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
             if (Button(label.c_str())) EnterGraph(panel, entered, object, std::move(path));
             PopID();
         };
-        if (!holds_items || (owner != state::Document && owner != FrameScene(r))) button(owner, r.all_of<AudioGraph>(owner) ? std::string{"Audio graph"} : r.all_of<MaterialGraph>(owner) ? ItemName(r, owner) : GetName(r, object != state::Null ? object : owner), owner, {});
+        if (!holds_items || (owner != state::Document && owner != FrameScene(r))) button(owner, r.all_of<AudioGraph>(owner) ? std::string{"Audio graph"} : r.all_of<MaterialGraph>(owner) ? ItemName(r, owner) :
+                                                                                                                                                                                            GetName(r, object != state::Null ? object : owner),
+                                                                                         owner, {});
         for (size_t i = 0; i < subgraphs.size(); ++i) button(subgraphs[i], SubgraphNodeName(r, subgraphs[i]), owner, {subgraphs.begin(), subgraphs.begin() + i + 1});
         if (holds_items) {
             std::vector<state::Entity> path;

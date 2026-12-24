@@ -785,8 +785,7 @@ std::vector<state::Entity> ExpandNode(state::Registry &r, state::Entity use) {
     RewritePaths(r, [&](state::Entity node) { return node == use; }, [&](NodePath &path, auto at) {
         if (at + 1 == path.end()) return;
         *(at + 1) = copies(*(at + 1));
-        path.erase(at);
-    });
+        path.erase(at); });
     std::vector<state::Entity> order{nodes.begin(), position}, selection;
     for (const auto original : originals) selection.push_back(copies(original));
     order.append_range(selection);
@@ -849,8 +848,7 @@ void Apply(state::Registry &r, const MakeUnique &a) {
     if (const auto *clips = subgraph.Registry->try_get<const AnimationClips>(subgraph.Entity)) r.emplace<AnimationClips>(copy, *clips);
     r.patch<SubgraphNode>(a.Use, [&](SubgraphNode &use) { use.SubgraphId = copy; });
     RewritePaths(r, [&](state::Entity node) { return node == a.Use; }, [&](NodePath &path, auto at) {
-        if (at + 1 != path.end()) *(at + 1) = copies(*(at + 1));
-    });
+        if (at + 1 != path.end()) *(at + 1) = copies(*(at + 1)); });
 }
 bool SubgraphUsed(const state::Registry &r, state::Entity subgraph) {
     return std::ranges::any_of(r.view<const SubgraphNode>(), [&](state::Entity node) { return UserSubgraph(r.get<const SubgraphNode>(node).SubgraphId) == subgraph; });

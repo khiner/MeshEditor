@@ -28,7 +28,7 @@ inline constexpr bool ModelNodesBuilt{true};
 #define MODEL_FUNCTION(...) __VA_ARGS__
 #else
 inline constexpr bool ModelNodesBuilt{false};
-#define MODEL_FUNCTION(...) \
+#define MODEL_FUNCTION(...)                                                                                                       \
     _Pragma("clang diagnostic push") _Pragma("clang diagnostic ignored \"-Wunused-parameter\"") inline __VA_ARGS__ { return {}; } \
     _Pragma("clang diagnostic pop")
 #endif
@@ -185,12 +185,61 @@ struct FaceStyle {
 };
 // ARKit's names, then NVIDIA's tongue shapes. The model never moves the eyes' directions, jawLeft, jawRight, mouthLeft, mouthRight and tongueOut.
 inline constexpr std::array<std::string_view, 55> FaceShapes{
-    "eyeBlinkLeft", "eyeSquintLeft", "eyeWideLeft", "eyeBlinkRight", "eyeSquintRight", "eyeWideRight", "jawForward", "jawOpen", "mouthClose", "mouthFunnel",
-    "mouthPucker", "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "mouthFrownRight", "mouthDimpleLeft", "mouthDimpleRight", "mouthStretchLeft", "mouthStretchRight", "mouthRollLower",
-    "mouthRollUpper", "mouthShrugLower", "mouthShrugUpper", "mouthPressLeft", "mouthPressRight", "mouthLowerDownLeft", "mouthLowerDownRight", "mouthUpperUpLeft", "mouthUpperUpRight", "browDownLeft",
-    "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight", "cheekPuff", "cheekSquintLeft", "cheekSquintRight", "noseSneerLeft", "noseSneerRight",
-    "tongueTipUp", "tongueTipDown", "tongueTipLeft", "tongueTipRight", "tongueRollUp", "tongueRollDown", "tongueRollLeft", "tongueRollRight",
-    "tongueUp", "tongueDown", "tongueLeft", "tongueRight", "tongueIn", "tongueStretch", "tongueWide", "tongueNarrow",
+    "eyeBlinkLeft",
+    "eyeSquintLeft",
+    "eyeWideLeft",
+    "eyeBlinkRight",
+    "eyeSquintRight",
+    "eyeWideRight",
+    "jawForward",
+    "jawOpen",
+    "mouthClose",
+    "mouthFunnel",
+    "mouthPucker",
+    "mouthSmileLeft",
+    "mouthSmileRight",
+    "mouthFrownLeft",
+    "mouthFrownRight",
+    "mouthDimpleLeft",
+    "mouthDimpleRight",
+    "mouthStretchLeft",
+    "mouthStretchRight",
+    "mouthRollLower",
+    "mouthRollUpper",
+    "mouthShrugLower",
+    "mouthShrugUpper",
+    "mouthPressLeft",
+    "mouthPressRight",
+    "mouthLowerDownLeft",
+    "mouthLowerDownRight",
+    "mouthUpperUpLeft",
+    "mouthUpperUpRight",
+    "browDownLeft",
+    "browDownRight",
+    "browInnerUp",
+    "browOuterUpLeft",
+    "browOuterUpRight",
+    "cheekPuff",
+    "cheekSquintLeft",
+    "cheekSquintRight",
+    "noseSneerLeft",
+    "noseSneerRight",
+    "tongueTipUp",
+    "tongueTipDown",
+    "tongueTipLeft",
+    "tongueTipRight",
+    "tongueRollUp",
+    "tongueRollDown",
+    "tongueRollLeft",
+    "tongueRollRight",
+    "tongueUp",
+    "tongueDown",
+    "tongueLeft",
+    "tongueRight",
+    "tongueIn",
+    "tongueStretch",
+    "tongueWide",
+    "tongueNarrow",
 };
 inline constexpr float FaceRate{60.f}; // Keys per second
 // `samples` is one channel at HearingRate. File layout: the weights of FaceShapes for each key.
