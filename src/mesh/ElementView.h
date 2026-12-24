@@ -3,76 +3,51 @@
 #include <algorithm>
 #include <cassert>
 
-// Visit live elements in handle order and index Values by arena address.
-// Use direct ordinal offsets for dense inputs and prefix counts in local block order for sparse sets.
+// Visit live elements in handle order, or every value without live bits.
 template<typename T> struct ElementView {
-    std::span<const T> Values;
-    std::span<const MeshElementBlock> Blocks;
-    std::span<const uint32_t> Order, Prefix;
-    uint32_t Base{}, Count{};
+    std::span<const T> Values; // By handle
+    std::span<const uint32_t> Live; // One bit per handle
+    std::span<const uint32_t> Before; // Live elements in each block's earlier blocks
+    uint32_t Count{};
     ElementView() = default;
     ElementView(std::span<const T> values) : Values(values), Count(uint32_t(values.size())) {}
-    ElementView(std::span<const T> values, uint32_t base, uint32_t count) : Values(values), Base(base), Count(count) {}
-    ElementView(std::span<const T> values, std::span<const MeshElementBlock> blocks, std::span<const uint32_t> order, std::span<const uint32_t> prefix, uint32_t count)
-        : Values(values), Blocks(blocks), Order(order), Prefix(prefix), Count(count) {}
+    ElementView(std::span<const T> values, std::span<const uint32_t> live, std::span<const uint32_t> before, uint32_t count)
+        : Values(values), Live(live), Before(before), Count(count) {}
     uint32_t size() const { return Count; }
     bool empty() const { return !Count; }
-    std::pair<uint32_t, uint32_t> Locate(uint32_t ordinal) const {
+    uint32_t Handle(uint32_t ordinal) const {
         assert(ordinal < Count);
-        const auto at = uint32_t(std::ranges::upper_bound(Prefix, ordinal) - Prefix.begin());
-        if (at >= Order.size()) throw std::logic_error("Live element count disagrees with membership.");
-        ordinal -= at ? Prefix[at - 1u] : 0u;
-        const auto &live = Blocks[Order[at]].Live;
-        for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) {
-            auto bits = live[w];
+        if (Live.empty()) return ordinal;
+        const auto block = uint32_t(std::ranges::upper_bound(Before, ordinal) - Before.begin()) - 1u;
+        ordinal -= Before[block];
+        for (auto w = block * MeshElementBlockWords; w < Live.size(); ++w) {
+            auto bits = Live[w];
             const uint32_t n = std::popcount(bits);
             if (ordinal >= n) {
                 ordinal -= n;
                 continue;
             }
             while (ordinal--) bits &= bits - 1u;
-            return {at, w * 32u + uint32_t(std::countr_zero(bits))};
+            return w * 32u + uint32_t(std::countr_zero(bits));
         }
-        throw std::logic_error("Live element count disagrees with membership.");
+        throw std::logic_error("Live element counts disagree with live bits.");
     }
-    uint32_t Handle(uint32_t ordinal) const {
-        if (Order.empty()) return ordinal;
-        const auto [at, slot] = Locate(ordinal);
-        return Blocks[Order[at]].Local * MeshElementBlockSize + slot;
-    }
-    const T &operator[](uint32_t ordinal) const {
-        if (Order.empty()) return Values[Base + ordinal];
-        const auto [at, slot] = Locate(ordinal);
-        return Values[Order[at] * MeshElementBlockSize + slot];
-    }
+    const T &operator[](uint32_t ordinal) const { return Values[Handle(ordinal)]; }
     struct Iterator {
         const ElementView *View;
-        uint32_t At{}, Word{}, Bits{}, Ordinal{};
+        uint32_t Word{}, Bits{}, Ordinal{}; // Word follows the word of Bits
         using value_type = T;
         using difference_type = std::ptrdiff_t;
         using iterator_category = std::forward_iterator_tag;
         void Seek() {
-            while (!Bits && At < View->Order.size()) {
-                if (Word == MeshElementBlockWords) {
-                    ++At;
-                    Word = 0u;
-                }
-                if (At < View->Order.size()) Bits = View->Blocks[View->Order[At]].Live[Word++];
-            }
+            while (!Bits && Word < View->Live.size()) Bits = View->Live[Word++];
         }
-        uint32_t Address() const {
-            return View->Order.empty() ? View->Base + Ordinal :
-                                         View->Order[At] * MeshElementBlockSize + (Word - 1u) * 32u + uint32_t(std::countr_zero(Bits));
-        }
-        const T &operator*() const {
-            return View->Values[Address()];
-        }
+        uint32_t Handle() const { return View->Live.empty() ? Ordinal : (Word - 1u) * 32u + uint32_t(std::countr_zero(Bits)); }
+        const T &operator*() const { return View->Values[Handle()]; }
         Iterator &operator++() {
             ++Ordinal;
-            if (!View->Order.empty()) {
-                Bits &= Bits - 1u;
-                Seek();
-            }
+            Bits &= Bits - 1u;
+            Seek();
             return *this;
         }
         Iterator operator++(int) {
@@ -84,14 +59,8 @@ template<typename T> struct ElementView {
     };
     Iterator begin() const {
         Iterator i{this};
-        if (!Order.empty()) i.Seek();
+        i.Seek();
         return i;
     }
-    Iterator end() const { return {this, 0u, 0u, 0u, Count}; }
-};
-
-template<typename T> struct HandleValues {
-    std::span<const T> Values;
-    std::span<const uint32_t> Table;
-    const T &operator[](uint32_t handle) const { return Values[Resolve<MeshElementBlockSize>(Table, ElementHandle{handle}).Value()]; }
+    Iterator end() const { return {this, 0u, 0u, Count}; }
 };

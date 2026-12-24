@@ -38,7 +38,9 @@ inline MeshletRoute OpaqueVisibilityRoute(bool cull_backfaces, Affine world) {
 }
 
 struct CullInstance {
-    uint Mesh, Flags, MeshletCount, FirstBoundsBlock, MaterialOffset;
+    uint Mesh, Flags, MeshletCount;
+    uint BoundsOffset; // Add a meshlet address to index the pose's bounds.
+    uint MaterialOffset;
     bool Deformed, MaterialLodPinned, PointSurface;
 };
 
@@ -51,9 +53,9 @@ inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPu
         record.Mesh,
         InstanceFlags(display.Flags, display.PrimaryEditInstanceIndex, instance_slot, state),
         display.MeshletCount,
-        record.FirstBoundsBlock,
+        record.FirstBounds - display.Bases.Meshlets,
         record.MaterialOffset,
-        record.FirstPositionBlock != InvalidOffset,
+        record.FirstPosition != InvalidOffset,
         record.MaterialLodPinned != 0u,
         scene.MeshRecords(scene.View.MeshRecordSlot)[record.Mesh].PointData.Slot != InvalidSlot,
     };
@@ -82,15 +84,14 @@ inline float LodGroupErrorPixels(const thread Scene &scene, ClusterGroup group, 
 }
 
 inline bool LodClusterVisible(
-    const thread Scene &scene, MeshletCullPushConstants pc, MeshletRecord meshlet, Affine world, bool finest_only, uint group_table
+    const thread Scene &scene, MeshletCullPushConstants pc, MeshletRecord meshlet, Affine world, bool finest_only, uint first_group
 ) {
     if (meshlet.GroupIndex == InvalidOffset) return true;
     if (finest_only) return meshlet.RefinedGroup == InvalidOffset;
-    device const ClusterGroup *groups = BindlessBuffer(ClusterGroup, scene.B, pc.ClusterGroupSlot);
-    device const uint *table = BindlessBuffer(uint, scene.B, pc.Groups.Table) + group_table;
-    if (LodGroupErrorPixels(scene, groups[Resolve<RenderBlockSize>(table, meshlet.GroupIndex)], world) <= scene.View.LodErrorPixels) return false;
+    device const ClusterGroup *groups = BindlessBuffer(ClusterGroup, scene.B, pc.ClusterGroupSlot) + first_group;
+    if (LodGroupErrorPixels(scene, groups[meshlet.GroupIndex], world) <= scene.View.LodErrorPixels) return false;
     return meshlet.RefinedGroup == InvalidOffset ||
-        LodGroupErrorPixels(scene, groups[Resolve<RenderBlockSize>(table, meshlet.RefinedGroup)], world) <= scene.View.LodErrorPixels;
+        LodGroupErrorPixels(scene, groups[meshlet.RefinedGroup], world) <= scene.View.LodErrorPixels;
 }
 
 inline bool MeshletConeVisible(
@@ -127,8 +128,7 @@ inline OrientedBounds DeformedMeshletBounds(
     const thread Scene &scene, MeshletCullPushConstants pc, VisibleMeshlet candidate,
     CullInstance instance, Affine world
 ) {
-    const uint index = PosedIndex<RenderBlockSize>(scene.Indices(scene.View.MeshletPlacesSlot), instance.FirstBoundsBlock, candidate.MeshletAddress);
-    const AABB bounds = BindlessBuffer(AABB, scene.B, scene.View.PosedBoundsSlot)[index];
+    const AABB bounds = BindlessBuffer(AABB, scene.B, scene.View.PosedBoundsSlot)[instance.BoundsOffset + candidate.MeshletAddress];
     return TransformBounds(bounds, world);
 }
 
@@ -315,10 +315,9 @@ inline CullCandidate ResolveMeshlet(
     }
     const MeshletWorkRange range = ranges[lo];
     const uint handle = range.First + NthSetBit(range.Live, work_index - range.WorkOffset);
-    const uint meshlet = Resolve<RenderBlockSize>(BindlessBuffer(uint, bindless, pc.Meshlets.Table) + range.Tables.Meshlets, handle);
-    const uint primitive = BindlessBuffer(MeshletRecord, bindless, pc.MeshletSlot)[meshlet].Primitive;
-    device const uint *primitive_table = BindlessBuffer(uint, bindless, pc.Primitives.Table) + range.Tables.Primitives;
-    return {{range.Instance, meshlet, InvalidOffset, Resolve<RenderBlockSize>(primitive_table, primitive)}, range.Tables.Groups};
+    const uint meshlet = range.Bases.Meshlets + handle;
+    const uint primitive = range.Bases.Primitives + BindlessBuffer(MeshletRecord, bindless, pc.MeshletSlot)[meshlet].Primitive;
+    return {{range.Instance, meshlet, InvalidOffset, primitive}, range.Bases.Groups};
 }
 
 constant MeshletRoute SurfaceRoutes[]{
@@ -376,11 +375,6 @@ kernel void SilhouetteCullSize(
     const uint blocks = (end + CullBlockSize - 1u) / CullBlockSize;
     BindlessBufferMutable(MeshletWorkState, bindless, pc.WorkStateSlot)[0].CullBlockCount = blocks;
     BindlessBufferMutable(MeshDispatchArgs, bindless, pc.WorkDispatchArgsSlot)[0] = {blocks, 1u, 1u};
-}
-
-// The table run of the arena's set at index `set`, or InvalidOffset for an absent set.
-inline uint SetTableOffset(const thread Scene &scene, SetArenaSlots arena, uint set) {
-    return set == InvalidOffset ? InvalidOffset : BindlessBuffer(MeshElementSet, scene.B, arena.Sets)[set].First;
 }
 
 // Skip a node only when classification would reject every meshlet below it.
@@ -525,7 +519,7 @@ kernel void LodFrontierEmit(
         const uint work_offset = block.MeshletCount + meshlet_rank;
         BindlessBufferMutable(MeshletWorkRange, bindless, pc.WorkRangeSlot)[output] = {
             BindlessBuffer(LodNode, bindless, pc.LodNodeSlot)[work.Entry.Nodes + work.Entry.Node].Live,
-            work.Entry.Instance, TreeFirstChild(work.Entry.Node) - work.Entry.FirstMeshlet, work_offset, work.Entry.Tables
+            work.Entry.Instance, TreeFirstChild(work.Entry.Node) - work.Entry.FirstMeshlet, work_offset, work.Entry.Bases
         };
         device uint *work_blocks = BindlessBufferMutable(uint, bindless, pc.WorkBlockSlot);
         const uint first_block = (work_offset + CullBlockSize - 1u) / CullBlockSize;
@@ -538,7 +532,6 @@ kernel void LodFrontierEmit(
     if (pc.LodSeedLevel != 0u) {
         const uint instance_slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[work.Entry.Instance];
         const CullInstance instance = ResolveCullInstance(scene, pc, instance_slot);
-        // The seed resolves the record's set headers once for every entry its traversal emits.
         device const MeshDisplay &display = scene.MeshRecords(scene.View.MeshRecordSlot)[instance.Mesh].Display;
         next[output] = {
             work.Entry.Instance,
@@ -546,7 +539,7 @@ kernel void LodFrontierEmit(
             display.LodNodes,
             display.LodFirstMeshlet,
             !InstanceFinestOnly(scene, pc, instance) ? LodCut::Error : instance.Deformed ? LodCut::FinestPosed : LodCut::Finest,
-            {SetTableOffset(scene, pc.Meshlets, display.MeshletSet), SetTableOffset(scene, pc.Primitives, display.PrimitiveSet), SetTableOffset(scene, pc.Groups, display.GroupSet)},
+            display.Bases,
         };
         return;
     }

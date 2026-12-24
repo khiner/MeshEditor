@@ -29,5 +29,5 @@ struct TopologyReadView {
 
 private:
     PageFootprint Pages;
-    ConnectivityRef Connectivity; // Clone slots without source offsets
+    ConnectivityRef Connectivity; // Clone slots without source bases
 };

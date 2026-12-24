@@ -303,7 +303,7 @@ Refined Cooked(const MeshStore &meshes, uint32_t id, uint32_t holes = InvalidOff
     for (const auto v : mesh.vertices())
         if (index[mesh.VertexOrdinal(v)] != InvalidOffset) {
             refined.Positions.emplace_back(test::Position(mesh, v));
-            refined.Normals.emplace_back(a.BaseVertexNormals.Buffer.GetSpan<vec3>()[a.Vertices.Address(record.Vertices, ElementHandle{*v}).Value()]);
+            refined.Normals.emplace_back(meshes.GetHandleValues(id, MeshStore::ElementDomain::Vertex, a.BaseVertexNormals)[*v]);
         }
     const auto uv = meshes.AttributeView<vec2>(meshes.FindAttribute(id, CornerUv)), st = test::Texcoords(meshes, id);
     for (const auto face : mesh.faces()) {

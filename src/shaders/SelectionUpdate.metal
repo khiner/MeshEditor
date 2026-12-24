@@ -2,7 +2,7 @@
 #include "gpu/SelectionAggregate.h"
 #include "gpu/SelectionUpdatePushConstants.h"
 
-// Use arena addresses for masks, blocks, seeds and the dirty list and record-relative handles for connectivity.
+// Index live and hidden bits by base plus handle and masks by handle, and list dirty blocks by the base's block plus the mesh's block.
 struct SelectionContext {
     device const BindlessSet &B;
     constant SelectionUpdatePushConstants &Pc;
@@ -15,18 +15,18 @@ struct SelectionContext {
           Conn(b, Mesh.Connectivity) {}
 
     device uint *Work() const { return BindlessBufferMutable(uint, B, Pc.WorkSlot); }
-    uint Address(uint domain, uint handle) const {
-        return domain == 0u ? Conn.VertexAddress(handle) : domain == 1u ? Conn.EdgeAddress(handle) : domain == 2u ? Conn.FaceAddress(handle) : Conn.HalfedgeAddress(handle);
+    uint Base(uint domain) const {
+        const ElementBases bases = Mesh.Connectivity.Bases;
+        return domain == 0u ? bases.Vertices : domain == 1u ? bases.Edges : domain == 2u ? bases.Faces : bases.Halfedges;
     }
-    device const MeshElementBlock &Block(uint domain, uint address) const { return BindlessBuffer(MeshElementBlock, B, Pc.Blocks[domain])[address / MeshElementBlockSize]; }
+    bool Live(uint domain, uint handle) const { return MaskBit(BindlessBuffer(uint, B, Pc.Live[domain]), Base(domain) + handle); }
     uint Corner(uint h) const { return Conn.VertexOf(h); }
-    bool HiddenAt(uint domain, uint address) const {
-        return Pc.Hidden[domain]!=InvalidSlot && MaskBit(BindlessBuffer(uint,B,Pc.Hidden[domain]), address);
+    bool Hidden(uint domain, uint handle) const {
+        return Pc.Hidden[domain]!=InvalidSlot && MaskBit(BindlessBuffer(uint,B,Pc.Hidden[domain]), Base(domain) + handle);
     }
-    bool SelectedAt(uint domain, uint address) const {
-        return MaskBit(BindlessBuffer(uint, B, Mesh.Masks[domain].Slot) + Mesh.Masks[domain].Offset, address);
+    bool Selected(uint domain, uint handle) const {
+        return handle != InvalidOffset && MaskBit(BindlessBuffer(uint, B, Mesh.Masks[domain].Slot) + Mesh.Masks[domain].Offset, handle);
     }
-    bool Selected(uint domain, uint handle) const { return handle != InvalidOffset && SelectedAt(domain, Address(domain, handle)); }
     // Both endpoints, with an invalid second endpoint for an unpaired face-less halfedge.
     uint2 EdgeVertices(uint edge) const {
         const auto conn = Conn;
@@ -34,8 +34,8 @@ struct SelectionContext {
         const uint from = opposite != InvalidOffset ? opposite : Mesh.FaceCount ? conn.Previous(h) : InvalidOffset;
         return uint2(Corner(h), from == InvalidOffset ? InvalidOffset : Corner(from));
     }
-    bool Derived(uint domain, uint handle, uint address) const {
-        if (HiddenAt(domain, address)) return false;
+    bool Derived(uint domain, uint handle) const {
+        if (Hidden(domain, handle)) return false;
         const auto conn = Conn;
         const uint source = Mesh.Source;
         if (domain == 0u) {
@@ -59,8 +59,9 @@ struct SelectionContext {
         return true;
     }
 
-    void MarkAddress(uint domain, uint address) const {
-        const uint block = address / MeshElementBlockSize;
+    void Mark(uint domain, uint handle) const {
+        if (handle == InvalidOffset) return;
+        const uint block = (Base(domain) + handle) / MeshElementBlockSize;
         const uint key = ((domain << 30u) | block) + 1u;
         auto at = HashMix(key) & Pc.DirtyMask;
         device atomic_uint *table = AtomicWord(Work());
@@ -75,9 +76,6 @@ struct SelectionContext {
         list[3u + 2u * output] = (domain << 30u) | block;
         list[4u + 2u * output] = Update;
     }
-    void Mark(uint domain, uint handle) const {
-        if (handle != InvalidOffset) MarkAddress(domain, Address(domain, handle));
-    }
 };
 
 // One thread per seed bit marks the seed's own block and the blocks of its incident elements.
@@ -91,12 +89,9 @@ kernel void MarkSelectionNeighbors(
     const SelectionContext ctx{b, pc, work[pc.SeedUpdates + i / 32u]};
     device const uint *words = work + pc.Seeds + 3u * (i / 32u);
     const SelectionSeed seed{words[0], words[1], words[2]};
-    const uint address = seed.Word * 32u + i % 32u, slot = address % MeshElementBlockSize;
-    if (i % 32u == 0u && seed.Domain != SelectionHalfedgeDomain) ctx.MarkAddress(seed.Domain, address);
-    if (!(seed.Bits & (1u << (i % 32u)))) return;
-    device const MeshElementBlock &block = ctx.Block(seed.Domain, address);
-    if (!SlotLive(block, slot)) return;
-    const uint handle = block.Local * MeshElementBlockSize + slot;
+    const uint handle = seed.Word * 32u + i % 32u;
+    if (i % 32u == 0u && seed.Domain != SelectionHalfedgeDomain) ctx.Mark(seed.Domain, handle);
+    if (!(seed.Bits & (1u << (i % 32u))) || !ctx.Live(seed.Domain, handle)) return;
     const auto conn = ctx.Conn;
     if (seed.Domain == 0u) {
         for (const auto item : conn.Fan(handle)) ctx.Mark(2u, item.y);
@@ -165,24 +160,21 @@ kernel void UpdateSelectionBlocks(
     const SelectionContext ctx{b, pc, pair[1]};
     const uint entry = pair[0];
     const uint domain = entry >> 30u, block = entry & ((1u << 30u) - 1u);
-    const uint source = ctx.Mesh.Source, address = block * MeshElementBlockSize + lane;
-    device const MeshElementBlock &members = ctx.Block(domain, address);
-    if (members.Owner != ctx.Mesh.Owners[domain]) return;
-    const uint handle = members.Local * MeshElementBlockSize + lane;
-    const bool live = SlotLive(members, lane);
-    bool selected = ctx.SelectedAt(domain, address);
+    const uint source = ctx.Mesh.Source, handle = block * MeshElementBlockSize + lane - ctx.Base(domain);
+    const bool live = ctx.Live(domain, handle);
+    bool selected = ctx.Selected(domain, handle);
     if (source != InvalidOffset && domain != source) {
-        selected = live && ctx.Derived(domain, handle, address);
+        selected = live && ctx.Derived(domain, handle);
         const uint word = uint((simd_vote::vote_t)simd_ballot(selected));
         if (simd_lane == 0u) {
             if (pc.Staged != InvalidOffset) ctx.Work()[pc.Staged + group * MeshElementBlockWords + simd_group] = word;
-            else BindlessBufferMutable(uint, b, ctx.Mesh.Masks[domain].Slot)[ctx.Mesh.Masks[domain].Offset + block * MeshElementBlockWords + simd_group] = word;
+            else BindlessBufferMutable(uint, b, ctx.Mesh.Masks[domain].Slot)[ctx.Mesh.Masks[domain].Offset + handle / 32u] = word;
         }
     }
     if (pc.Leaves[domain] == InvalidSlot) return;
     float3 sum = 0.0f, low = FLT_MAX, high = -FLT_MAX;
     if (live && domain == 0u) {
-        const float3 position = float3(BindlessBuffer(Vertex, b, pc.VerticesSlot)[address].Position);
+        const float3 position = float3(BindlessBuffer(Vertex, b, pc.VerticesSlot)[ctx.Conn.VertexAddress(handle)].Position);
         low = position;
         high = position;
         if (selected) sum = position;
@@ -195,7 +187,7 @@ kernel void UpdateSelectionBlocks(
             high = max(high, position);
         }
     }
-    const auto aggregate = ReduceSelectionAggregate(scratch, lane, simd_group, sum, low, high, uint(selected && live), uint(live), uint(live && ctx.HiddenAt(domain,address)));
+    const auto aggregate = ReduceSelectionAggregate(scratch, lane, simd_group, sum, low, high, uint(selected && live), uint(live), uint(live && ctx.Hidden(domain, handle)));
     if (lane == 0u) BindlessBufferMutable(SelectionAggregate, b, pc.Leaves[domain])[block] = aggregate;
 }
 
@@ -208,10 +200,10 @@ kernel void GatherSelectedElements(
     if (group >= pc.Count) return;
     device const uint *pairs = BindlessBuffer(uint, b, pc.Blocks.Slot) + pc.Blocks.Offset + 2u * group;
     const uint2 entry = uint2(pairs[0], pairs[1]);
-    device const uint *words = BindlessBuffer(uint, b, pc.MaskSlot) + entry.x * MeshElementBlockWords;
+    device const uint *words = BindlessBuffer(uint, b, pc.MaskSlot) + pc.Base / 32u + entry.x * MeshElementBlockWords;
     const uint word = lane / 32u, bit = 1u << (lane % 32u);
     if (!(words[word] & bit)) return;
     uint rank = popcount(words[word] & (bit - 1u));
     for (uint w = 0u; w < word; ++w) rank += popcount(words[w]);
-    BindlessBufferMutable(uint, b, pc.Output.Slot)[pc.Output.Offset + entry.y + rank] = BindlessBuffer(MeshElementBlock, b, pc.BlocksSlot)[entry.x].Local * MeshElementBlockSize + lane;
+    BindlessBufferMutable(uint, b, pc.Output.Slot)[pc.Output.Offset + entry.y + rank] = entry.x * MeshElementBlockSize + lane;
 }

@@ -8,31 +8,13 @@
 using OpProgramFunction = void(const thread OpPoint &, device const uint *, thread uint *);
 using OpPrograms = visible_function_table<OpProgramFunction>;
 
-// Rank live elements within the record.
-inline uint ElementOrdinal(device const BindlessSet &b, DomainBlocks blocks, uint k, uint lane) {
-    device const uint *list = BindlessBuffer(uint, b, blocks.Blocks.Slot) + blocks.Blocks.Offset;
-    device const MeshElementBlock &membership = BindlessBuffer(MeshElementBlock, b, blocks.MembershipSlot)[list[k]];
-    const uint word = lane / 32u;
-    uint ordinal = (k ? list[blocks.Count + k - 1u] : 0u) + popcount(membership.Live[word] & ((1u << (lane % 32u)) - 1u));
-    for (uint w = 0u; w < word; ++w) ordinal += popcount(membership.Live[w]);
-    return ordinal;
-}
-inline uint AddressOrdinal(device const BindlessSet &b, DomainBlocks blocks, uint address) {
-    const uint k = LowerBound(BindlessBuffer(uint, b, blocks.Blocks.Slot) + blocks.Blocks.Offset, blocks.Count, address / MeshElementBlockSize);
-    return ElementOrdinal(b, blocks, k, address % MeshElementBlockSize);
-}
-
 struct DomainElement {
     bool Live;
     uint Address, Handle, Ordinal;
 };
 inline DomainElement ElementAt(device const BindlessSet &b, DomainBlocks blocks, uint i) {
-    const uint k = i / MeshElementBlockSize, lane = i % MeshElementBlockSize;
-    if (k >= blocks.Count) return {false, 0u, 0u, 0u};
-    const uint block = BindlessBuffer(uint, b, blocks.Blocks.Slot)[blocks.Blocks.Offset + k];
-    device const MeshElementBlock &membership = BindlessBuffer(MeshElementBlock, b, blocks.MembershipSlot)[block];
-    if (!SlotLive(membership, lane)) return {false, 0u, 0u, 0u};
-    return {true, block * MeshElementBlockSize + lane, membership.Local * MeshElementBlockSize + lane, ElementOrdinal(b, blocks, k, lane)};
+    if (BlockHandle(i, b, blocks) == InvalidOffset) return {false, 0u, 0u, 0u};
+    return {true, blocks.First * MeshElementBlockSize + i, i, LiveOrdinal(b, blocks, i)};
 }
 
 // The words from a word offset into a buffer slot, or null for no slot.

@@ -19,13 +19,12 @@ std::vector<uint32_t> ChangedClusters(state::Registry &r, const MeshStore::Recor
     if (changed.Storage.Slot == InvalidSlot) return clusters;
     const auto &render = r.Resources.get<const MeshStore>().Render();
     const auto owners = render.ElementMeshlets[0].View(owner.ElementMeshlets[0]);
-    const auto records = render.Meshlets.Buffer.GetSpan<MeshletRecord>();
-    const auto meshlet_entries = render.Meshlets.Entries(owner.MeshletData);
+    const auto records = render.Meshlets.Get({render.Meshlets.Base(owner.MeshletData), render.Meshlets.HandleBound(owner.MeshletData)});
     const auto vertex_corners = render.MeshletVertexCorners.Get(owner.MeshletVertices.Values);
     ForEachWorkElement(storage, changed, [&](uint32_t triangle) {
         const auto cluster = owners[triangle];
         if (cluster == InvalidOffset) return;
-        const auto &record = records[Resolve<RenderBlockSize>(meshlet_entries, ElementHandle{cluster}).Value()];
+        const auto &record = records[cluster];
         const auto corners = vertex_corners.subspan(record.VertexOffset, record.VertexCount);
         if (!stable_keys || Contains(storage, removed, triangle) ||
             std::ranges::any_of(corners, [&](uint32_t corner) { return Contains(storage, replaced_corners, corner); })) {
@@ -40,33 +39,27 @@ MeshletPatch PlanMeshletPatch(state::Registry &r, MeshStore::Record &owner, cons
     const profile::CpuScope scope{"MeshletPatchPlan"};
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &render = meshes.Render();
-    const auto records = render.Meshlets.Buffer.GetSpan<MeshletRecord>();
-    const auto meshlet_entries = render.Meshlets.Entries(owner.MeshletData);
-    const auto record_of = [&](uint32_t cluster) -> const MeshletRecord & { return records[Resolve<RenderBlockSize>(meshlet_entries, ElementHandle{cluster}).Value()]; };
+    const auto records = render.Meshlets.Get({render.Meshlets.Base(owner.MeshletData), render.Meshlets.HandleBound(owner.MeshletData)});
     const auto triangle_ids = render.MeshletTriangleIds.Get(owner.MeshletTriangles.Values);
-    const auto triangle_entries = meshes.Arenas().Triangles.Entries(owner.TriangleData);
+    const auto triangles = meshes.GetHandleValues(owner.StoreId, MeshStore::ElementDomain::Triangle, meshes.Arenas().Triangles);
+    const auto corner_faces = meshes.GetHandleValues(owner.StoreId, MeshStore::ElementDomain::Halfedge, meshes.Arenas().HalfedgeFaces);
     MeshletPatch patch;
     // Grouped partitions precede ungrouped ones, each in ascending order.
     std::map<std::pair<bool, uint32_t>, MeshletPatchPartition> partitions;
     for (const auto cluster : input.Clusters) {
-        const auto &record = record_of(cluster);
+        const auto &record = records[cluster];
         const bool grouped = record.GroupIndex != InvalidOffset;
         // Clusters ascend, so a partition's first one is its lowest.
         partitions.try_emplace({!grouped, grouped ? record.GroupIndex : record.Primitive}, MeshletPatchPartition{.Group = record.GroupIndex, .Primitive = record.Primitive, .Near = cluster});
     }
-    const auto &a = meshes.Arenas();
     const auto face_materials = meshes.FacePrimitives(owner.StoreId);
-    const auto corner_entries = a.FaceCorners.Entries(owner.FaceCorners);
     // Reuse the last material's partition because neighboring new triangles usually share one.
     uint32_t last_material = InvalidOffset;
     MeshletPatchPartition *unowned = nullptr;
     const auto place = [&](uint32_t triangle, uint32_t cluster) {
         if (cluster == InvalidOffset) {
             uint32_t material = 0u;
-            if (!face_materials.empty()) {
-                const auto corner = a.Triangles.Get({Resolve<MeshElementBlockSize>(triangle_entries, ElementHandle{triangle}).Value(), 1u})[0].x;
-                material = face_materials.GetOr(a.HalfedgeFaces.Get({Resolve<MeshElementBlockSize>(corner_entries, ElementHandle{corner}).Value(), 1u})[0]);
-            }
+            if (!face_materials.empty()) material = face_materials.GetOr(corner_faces[triangles[triangle].x]);
             if (!unowned || material != last_material) {
                 const auto primitive = EnsureMeshletPrimitive(r, owner, material, 0u);
                 unowned = &partitions[{true, primitive}];
@@ -76,12 +69,12 @@ MeshletPatch PlanMeshletPatch(state::Registry &r, MeshStore::Record &owner, cons
             unowned->Elements.push_back(triangle);
             return;
         }
-        const auto &record = record_of(cluster);
+        const auto &record = records[cluster];
         const bool grouped = record.GroupIndex != InvalidOffset;
         partitions.at({!grouped, grouped ? record.GroupIndex : record.Primitive}).Elements.push_back(triangle);
     };
     for (const auto cluster : input.Clusters) {
-        const auto &record = record_of(cluster);
+        const auto &record = records[cluster];
         for (const auto triangle : triangle_ids.subspan(record.TriangleOffset, record.TriangleCount)) {
             if (!Contains(storage, input.Removed, triangle)) place(triangle, cluster);
         }
@@ -104,7 +97,7 @@ std::vector<Range> AdoptMeshletFragments(state::Registry &r, MeshStore::Record &
     for (uint32_t p = 0u; p < fragments.size(); ++p) {
         added.push_back(fragments[p].Meshlets);
         count += added.back().Count;
-        if (topology != 0u) render.Primitives.GetMutable({render.Primitives.Address(owner.PrimitiveData, ElementHandle{partitions[p].Primitive}).Value(), 1u})[0].TriangleCount += uint32_t(partitions[p].Elements.size());
+        if (topology != 0u) render.Primitives.GetMutable({render.Primitives.Base(owner.PrimitiveData) + partitions[p].Primitive, 1u})[0].TriangleCount += uint32_t(partitions[p].Elements.size());
         // Transfer all payloads to the owner before exception cleanup.
         fragments[p] = {};
     }
@@ -118,12 +111,12 @@ std::vector<Range> AdoptMeshletFragments(state::Registry &r, MeshStore::Record &
 void ReplaceGroupClusters(MeshStore &meshes, MeshStore::Record &owner, const MeshletPatch &patch, std::span<const uint32_t> retired, std::span<const Range> added) {
     if (patch.Groups.empty()) return;
     auto &render = meshes.Render();
-    const auto entries = render.ClusterGroups.Entries(owner.GroupData);
+    const auto first_group = render.ClusterGroups.Base(owner.GroupData);
     const auto members = render.GroupClusterIds.Get(owner.GroupClusters.Values);
     std::vector<uint32_t> addresses, counts, ids;
     std::vector<Range> replaced;
     for (uint32_t p = 0u; const auto group : patch.Groups) {
-        addresses.push_back(Resolve<RenderBlockSize>(entries, ElementHandle{group}).Value());
+        addresses.push_back(first_group + group);
         const auto &links = render.GroupLinks.Get({addresses.back(), 1u})[0];
         const auto first = ids.size();
         for (const auto id : members.subspan(links.MemberOffset, links.MemberCount)) {

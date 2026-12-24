@@ -222,14 +222,12 @@ struct GpuBuffers {
 
     // One entry per run of mesh instance slots sharing a deform state, in each laid-out mesh's range.
     BufferArena<BoundsEntry> BoundsReduceEntries{Ctx};
-    // Current-pose values in blocks of element slots, in one run of blocks per pose.
+    // Current-pose values by vertex handle, in one run of blocks per pose.
     BufferArena<std::array<vec3, MeshElementBlockSize>> PosedPositions{Ctx};
     // Derived normals of vertices, then faces, then corners, or authored morph normal deltas of vertices.
     BufferArena<std::array<vec3, MeshElementBlockSize>> PosedNormals{Ctx};
-    // One box per vertex block, padded to a whole block, then the boxes of the finest clusters.
+    // One box per vertex block, padded to a whole block, then the boxes of the finest clusters by handle.
     BufferArena<std::array<AABB, RenderBlockSize>> PosedBounds{Ctx};
-    // The place of each arena block of a posed mesh in the runs of all the mesh's poses.
-    mtl::Buffer VertexPlaces{Ctx, 0}, FacePlaces{Ctx, 0}, CornerPlaces{Ctx, 0}, MeshletPlaces{Ctx, 0};
     // One entry per posed bounds entry whose normals derive, in each laid-out mesh's range.
     BufferArena<NormalDeriveEntry> NormalDeriveEntries{Ctx};
     BufferArena<uint32_t> PreludeTiles{Ctx};

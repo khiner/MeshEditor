@@ -20,7 +20,7 @@ struct NewTriangles {
     uint32_t Corners{};
     uint64_t Words{};
 };
-// Require dense element sets and initialized face loops.
+// Require consecutive live handles from zero and initialized face loops.
 NewTriangles PlanNewTriangles(const MeshStore &, uint32_t id);
 void EncodeNewTriangles(state::Registry &, mtl::ComputeChain &, std::span<const NewTriangles>);
 // Refresh tessellation, normals and bounds for all vertices and return changes as in EncodeRetessellation.

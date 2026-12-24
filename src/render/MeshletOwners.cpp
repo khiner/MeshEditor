@@ -9,17 +9,12 @@ void PrepareMeshletOwners(state::Registry &r, MeshStore::Record &owner, uint32_t
     auto &meshes = r.Resources.get<MeshStore>();
     auto &owners = meshes.Render().ElementMeshlets[topology];
     auto &layer = owner.ElementMeshlets[topology];
-    const auto bound = meshes.WithRenderDomain(owner, topology, [&](const auto &arena, ElementSetRef set) {
-        const auto entries = arena.Entries(set);
-        for (const auto local : blocks) {
-            if (local >= entries.size() || entries[local] == InvalidOffset) throw std::out_of_range("Meshlet owner block is outside its element domain.");
-        }
-        return uint32_t(entries.size());
-    });
+    const auto bound = meshes.WithRenderDomain(owner, topology, [](const auto &, const MeshElements &elements) { return elements.Blocks.Values.Count; });
+    if (std::ranges::any_of(blocks, [&](uint32_t block) { return block >= bound; })) throw std::out_of_range("Meshlet owner block is outside its element domain.");
     // Initialize elements without owners and count each block on its first cluster assignment.
     const bool fresh = !layer.Count;
     if (fresh) {
-        owners.Cover(layer, bound);
+        owners.Values.Grow(layer, 0u, bound);
         owners.Clear(layer, {0u, bound});
     }
     const auto values = owners.View(layer).Values;
@@ -31,7 +26,7 @@ void PrepareMeshletOwners(state::Registry &r, MeshStore::Record &owner, uint32_t
     }
     owners.Values.Buffer.CaptureWriteElements(written, sizeof(std::remove_cvref_t<decltype(owners)>::Block));
     for (const auto range : clusters) {
-        if (range.Count) jobs.push_back({range.Offset, range.Count, owner.MeshletData.Index, owner.MeshletTriangles.Values.Offset, topology, owners.Ref(layer), bound * MeshElementBlockSize});
+        if (range.Count) jobs.push_back({range.Offset, range.Count, meshes.Render().Meshlets.Base(owner.MeshletData), owner.MeshletTriangles.Values.Offset, topology, owners.Ref(layer), bound * MeshElementBlockSize});
     }
 }
 
@@ -40,7 +35,6 @@ void RecordMeshletOwners(state::Registry &r, mtl::ComputeChain &chain, std::span
     const auto &render = r.Resources.get<const MeshStore>().Render();
     // Every job reads the same cluster buffers and marks the chain's error word, with a tile per cluster.
     const auto bound = jobs | std::views::transform([&](MeshletOwnersJob job) {
-                           job.Meshlets = render.Meshlets.Slots();
                            job.MeshletSlot = render.Meshlets.Buffer.Slot;
                            job.TriangleIdsSlot = render.MeshletTriangleIds.Buffer.Slot;
                            job.ErrorSlot = chain.Scratch.Buffer.Slot;
@@ -59,7 +53,7 @@ void RetireMeshletOwners(state::Registry &r, MeshStore::Record &owner, std::span
     uint32_t topologies = 0u;
     std::ranges::sort(sorted);
     for (const auto cluster : sorted) {
-        const auto &record = render.Meshlets.Get({render.Meshlets.Address(owner.MeshletData, ElementHandle{cluster}).Value(), 1u})[0];
+        const auto &record = render.Meshlets.Get({render.Meshlets.Base(owner.MeshletData) + cluster, 1u})[0];
         if (record.Topology >= 3u || record.RefinedGroup != InvalidOffset) {
             throw std::invalid_argument("Meshlet owner retirement requires finest canonical clusters.");
         }

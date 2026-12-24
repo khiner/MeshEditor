@@ -81,7 +81,7 @@ inline float4 VisibilityMotion(
                                                   NonTriangleVertexId(resolved.Payloads, resolved.Meshlet, topology, resolved.LocalTriangle / 2u, quad_corner);
                 clip[i] = triangle ? MeshletPosition(scene, draw, current, vertex_id) :
                                      NonTrianglePosition(scene, resolved.Payloads, draw, resolved.Meshlet, topology, resolved.LocalTriangle / 2u, quad_corner);
-                if (draw.FirstPositionBlock != InvalidOffset && previous.View.PosedPositionSlot != scene.View.PosedPositionSlot) {
+                if (draw.FirstPosition != InvalidOffset && previous.View.PosedPositionSlot != scene.View.PosedPositionSlot) {
                     prev_position[i] = TransformPoint(prev, previous.GetLocalPosition(before_draw, vertex_id));
                     next_position[i] = TransformPoint(after, next.GetLocalPosition(after_draw, vertex_id));
                 } else {

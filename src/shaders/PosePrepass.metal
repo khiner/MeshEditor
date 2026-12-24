@@ -18,10 +18,9 @@ kernel void PosePrepassKernel(
     const uint2 tile = VertexBoundsTile(bindless,pc,group_id);
     const BoundsEntry entry = scene.BoundsEntries(pc.BoundsEntrySlot)[tile.x];
     DrawData draw = scene.BoundsDraw(entry);
-    const uint vertex_id = tile.y*256u+local_id;
+    const uint i = tile.y*256u+local_id;
     float3 lo=AabbEmptyMin, hi=AabbEmptyMax;
-    if (pc.Level || BoundsVertexLive(bindless,entry,tile.y,local_id)) {
-        const uint i=pc.Level ? vertex_id : BindlessBuffer(MeshElementBlock,bindless,entry.VertexBlocksSlot)[tile.y].Local*MeshElementBlockSize+local_id;
+    if (pc.Level || MaskBit(BindlessBuffer(uint,bindless,entry.VertexLiveSlot),scene.VertexAddress(draw,i))) {
         float3 pos;
         float3 morph_normal_delta = 0.f;
         const auto deform = [&](DrawData data,float3 point) {
@@ -31,7 +30,7 @@ kernel void PosePrepassKernel(
             device const auto *points = reinterpret_cast<device const packed_float3 *>(BindlessBuffer(uint,bindless,pc.TileMapSlot)+pc.Displacement);
             pos = float3(points[group_id*MeshElementBlockSize+local_id]);
         } else if (entry.Surface == InvalidOffset) {
-            pos = deform(draw, float3(scene.Vertices(draw.VertexSlot)[vertex_id].Position));
+            pos = deform(draw, float3(scene.Vertices(draw.VertexSlot)[scene.VertexAddress(draw,i)].Position));
         } else {
             device uint *words = BindlessBufferMutable(uint,bindless,pc.TileMapSlot);
             device const SurfacePose &pose = reinterpret_cast<device const SurfacePose *>(words+pc.BoundsSlot)[entry.Surface];
@@ -51,17 +50,15 @@ kernel void PosePrepassKernel(
             if (pc.Level) points[(stage&1u)*pose.Stride+i] = packed_float3(pos);
         }
         if (pc.Level) return;
-        device const uint *places=scene.Indices(view.VertexPlacesSlot);
-        BindlessBufferMutable(packed_float3,bindless,view.PosedPositionSlot)[PosedIndex(places,draw.FirstPositionBlock,vertex_id)]=packed_float3(pos);
+        BindlessBufferMutable(packed_float3,bindless,view.PosedPositionSlot)[draw.FirstPosition+i]=packed_float3(pos);
         if (pc.PositionsOnly) return;
         if (draw.MorphShadingAuthored != 0u)
-            BindlessBufferMutable(packed_float3,bindless,view.PosedNormalSlot)[PosedIndex(places,draw.FirstMorphNormalBlock,vertex_id)]=packed_float3(morph_normal_delta);
+            BindlessBufferMutable(packed_float3,bindless,view.PosedNormalSlot)[draw.FirstMorphNormal+i]=packed_float3(morph_normal_delta);
         lo=pos; hi=pos;
     }
     if (pc.Level || pc.PositionsOnly) return;
     FoldSharedAabb(shared_min,shared_max,BoundsFoldLanes,local_id,lo,hi);
     if (local_id == 0u) {
-        const uint destination=PosedVertexBoundsIndex(scene.Indices(view.VertexPlacesSlot),entry.FirstBoundsBlock,tile.y);
-        BindlessBufferMutable(AABB,bindless,view.PosedBoundsSlot)[destination]={packed_float3(shared_min[0]),packed_float3(shared_max[0])};
+        BindlessBufferMutable(AABB,bindless,view.PosedBoundsSlot)[entry.FirstBounds+tile.y]={packed_float3(shared_min[0]),packed_float3(shared_max[0])};
     }
 }

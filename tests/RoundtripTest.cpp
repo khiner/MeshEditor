@@ -867,8 +867,8 @@ MeshContent ContentOf(const state::Registry &r, uint32_t store_id) {
     const auto &record = meshes.Get(store_id);
     const Mesh mesh{meshes, store_id};
     const auto &c = mesh.GetConnectivity();
-    const auto corner_vertices = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
-    const auto ordinal = [&](uint32_t corner) { return mesh.VertexOrdinal(Mesh::VH{corner_vertices[c.HalfedgeAddress(corner).Value()]}); };
+    const auto corner_vertices = meshes.GetHandleValues(store_id, MeshStore::ElementDomain::Halfedge, arenas.FaceCorners);
+    const auto ordinal = [&](uint32_t corner) { return mesh.VertexOrdinal(Mesh::VH{corner_vertices[corner]}); };
     for (const auto v : mesh.vertices()) m.Positions.push_back(test::Position(mesh, v));
     const auto primitives = arenas.PrimitiveMaterials.Get(record.PrimitiveMaterials);
     const auto face_primitives = meshes.FacePrimitives(store_id);
@@ -893,9 +893,9 @@ MeshContent ContentOf(const state::Registry &r, uint32_t store_id) {
             for (const auto f : mesh.faces()) {
                 const auto range = c.FaceRange(*f);
                 for (auto corner = range.x; corner < range.y; ++corner) {
-                    const auto element = domain == AttributeDomain::Vertex ? corner_vertices[c.HalfedgeAddress(corner).Value()] : domain == AttributeDomain::Face ? *f :
-                        domain == AttributeDomain::Edge                                                                                                           ? *c.Edge(he::HH{corner}) :
-                                                                                                                                                                    corner;
+                    const auto element = domain == AttributeDomain::Vertex ? corner_vertices[corner] : domain == AttributeDomain::Face ? *f :
+                        domain == AttributeDomain::Edge                                                                                ? *c.Edge(he::HH{corner}) :
+                                                                                                                                         corner;
                     const T value = values[element];
                     bytes.insert(bytes.end(), reinterpret_cast<const uint8_t *>(&value), reinterpret_cast<const uint8_t *>(&value) + sizeof(T));
                 }

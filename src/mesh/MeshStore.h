@@ -10,10 +10,10 @@
 #include "gpu/ClusterGroup.h"
 #include "gpu/ClusterGroupLinks.h"
 #include "gpu/EditSelectionSummary.h"
+#include "gpu/ElementWork.h"
 #include "gpu/LodNode.h"
 #include "gpu/MeshRecord.h"
 #include "gpu/MeshletRecord.h"
-#include "gpu/PosedIndex.h"
 #include "gpu/PrimitiveRecord.h"
 #include "gpu/SelectionUpdatePushConstants.h"
 #include "mesh/CornerNormalView.h"
@@ -23,6 +23,8 @@
 #include "mesh/SelectionView.h"
 #include "mesh/VertexFanStore.h"
 #include "project/store/LiveTrie.h"
+
+#include <set>
 
 namespace mtl {
 struct ComputeChain;
@@ -40,12 +42,10 @@ struct ConcatPart {
     SlotOffset Transforms{};
 };
 
-// Borrows canonical normal arrays, or the normals of one pose when FirstNormalBlock is set.
+// Borrows a mesh's normals by handle, with sector normals from a pose or from the mesh.
 struct CornerNormalSources {
     std::span<const vec3> VertexNormals, FaceNormals;
-    std::span<const vec3> PosedNormals{};
-    uint32_t FirstNormalBlock{InvalidOffset};
-    std::span<const uint32_t> VertexPlaces{}, FacePlaces{}, CornerPlaces{};
+    std::span<const vec3> PosedSectorNormals{};
 };
 
 // Index material and attribute flags by source primitive.
@@ -55,28 +55,12 @@ struct MeshPrimitives {
     std::vector<uint32_t> AttributeFlags{}; // bitmask of MeshAttributeBit_*
 };
 
-enum class RenderSet : uint8_t { Meshlets,
-                                 Primitives,
-                                 Groups };
-constexpr std::array RenderSets{RenderSet::Meshlets, RenderSet::Primitives, RenderSet::Groups};
 enum class RenderPayload : uint8_t { TriangleIds,
                                      VertexCorners,
                                      LocalTriangles,
                                      GroupClusters };
 constexpr std::array RenderPayloads{RenderPayload::TriangleIds, RenderPayload::VertexCorners, RenderPayload::LocalTriangles, RenderPayload::GroupClusters};
-// Payload offsets are relative to Values.Offset, so the run relocates without rewriting them.
-struct PayloadRange {
-    Range Values{};
-    uint32_t Capacity{};
-};
 
-struct RenderRun {
-    ElementHandle Handle{};
-    ElementAddress Address{};
-    uint32_t Count{};
-};
-
-// Use one block set per collection with record-relative render handles.
 struct RenderArenas {
     explicit RenderArenas(mtl::BufferContext &);
 
@@ -102,23 +86,12 @@ struct RenderArenas {
     // The drawing meshlet of each triangle, loose edge and isolated vertex.
     std::array<ElementAttribute<uint32_t>, 3> ElementMeshlets;
 
-    // Place meshlets in the tree node of the meshlet `near` when it has room.
-    RenderRun Insert(RenderSet, ElementSetRef &, uint32_t count, uint32_t near = InvalidOffset);
-    void SyncMirrors();
     MeshletPayloadSlots PayloadSlots() const;
 };
 // Masks use one word per block and one bit per slot.
-bool MaskHas(const BufferArena<uint32_t> &, ElementAddress);
-void MaskSet(BufferArena<uint32_t> &, ElementAddress);
-void MaskClear(BufferArena<uint32_t> &, ElementAddress);
-decltype(auto) WithRenderSet(auto &render, RenderSet set, auto &&fn) {
-    switch (set) {
-        case RenderSet::Meshlets: return fn(render.Meshlets);
-        case RenderSet::Primitives: return fn(render.Primitives);
-        case RenderSet::Groups: return fn(render.ClusterGroups);
-    }
-    std::unreachable();
-}
+bool MaskHas(const BufferArena<uint32_t> &, uint32_t address);
+void MaskSet(BufferArena<uint32_t> &, uint32_t address);
+void MaskClear(BufferArena<uint32_t> &, uint32_t address);
 
 // Index each named attribute's value range by domain block.
 struct AttributeArenas {
@@ -142,12 +115,12 @@ decltype(auto) WithAttributeValues(auto &arenas, AttributeType type, auto &&fn) 
     return WithAttributeScalar(type, [&]<AttributeScalar T>() -> decltype(auto) { return fn(ValuesOf<T>(arenas)); });
 }
 
-// Index mirrors by the original domain's canonical element or block indices.
+// Mirrors share the range of the element arena they follow, by element or by block.
 struct MeshArenas {
     explicit MeshArenas(mtl::BufferContext &);
 
     ElementArena<Vertex> Vertices;
-    ElementArena<uint32_t> FaceTriangles; // First triangle address, with loop length minus two triangles
+    ElementArena<uint32_t> FaceTriangles; // First triangle handle, with loop length minus two triangles
     ElementArena<uint32_t> FaceCorners;
     ElementArena<uvec3> Triangles; // Polygon corner handles per derived triangle
     BufferArena<uint32_t> OutgoingHalfedges; // Mirrors Vertices
@@ -187,7 +160,7 @@ struct MeshSlots {
     uint32_t BaseVertexNormal, BaseFaceNormal;
 };
 
-vec3 ComposeCornerNormal(const MeshStore &, uint32_t id, CornerAttributeView<uint32_t> sectors, ElementAttributeView<NormalSector> normal_sectors, NamedAttributeView<bool> sharp_faces, uint32_t mode, uint32_t ci, TriangleVertexView vertices, TriangleFaceView face_ids, const CornerNormalSources &);
+vec3 ComposeCornerNormal(CornerAttributeView<uint32_t> sectors, ElementAttributeView<NormalSector> normal_sectors, NamedAttributeView<bool> sharp_faces, uint32_t mode, uint32_t ci, TriangleVertexView vertices, TriangleFaceView face_ids, const CornerNormalSources &);
 
 // Mutators capture history pages before writing.
 struct MeshStore {
@@ -200,8 +173,13 @@ struct MeshStore {
                                Halfedge,
                                Edge,
                                Face,
-                               Triangle };
+                               Triangle,
+                               Meshlet,
+                               Primitive,
+                               Group };
     static constexpr std::array ElementDomains{ElementDomain::Vertex, ElementDomain::Halfedge, ElementDomain::Edge, ElementDomain::Face, ElementDomain::Triangle};
+    static constexpr std::array RenderDomains{ElementDomain::Meshlet, ElementDomain::Primitive, ElementDomain::Group};
+    static constexpr uint32_t DomainCount = uint32_t(ElementDomain::Group) + 1u;
 
     enum ChangeBits : uint32_t {
         GeometryChanged = 1u << 0,
@@ -214,22 +192,21 @@ struct MeshStore {
     struct Change {
         uint32_t StoreId, Bits;
         std::vector<Range> VertexRanges{}; // Vertex handles with changed positions after restore
-        // List changed vertex, edge, face and halfedge blocks in ascending order.
+        // List changed vertex, edge, face and halfedge blocks of the mesh in ascending order.
         std::array<std::vector<uint32_t>, 4> Blocks{};
         // Refresh VertexRanges to update retained tessellation and render data after restore.
         bool LiveRender{};
     };
 
-    // Index selection masks by block and attributes by record-relative handle.
     struct Record {
         uint32_t StoreId{InvalidOffset}; // InvalidOffset for fragments outside the store
-        ElementSetRef Vertices{};
-        ElementSetRef FaceData{}; // Shared by FaceRanges, FaceTriangles and BaseFaceNormals
+        MeshElements Vertices{};
+        MeshElements FaceData{}; // Shared by FaceRanges, FaceTriangles and BaseFaceNormals
         uint32_t SubdivisionLevel{};
-        ElementSetRef EdgeData{};
-        ElementSetRef TriangleData{};
+        MeshElements EdgeData{};
+        MeshElements TriangleData{};
         Range PrimitiveMaterials{};
-        ElementSetRef FaceCorners{};
+        MeshElements FaceCorners{};
         uint32_t UnpairedCorners{0}; // Unpaired face corners at last build or repair
         Range SelectionSummary{};
         bool ConnectivityFaceStarts{false}; // Explicit polygon ranges instead of implicit triangles
@@ -240,7 +217,6 @@ struct MeshStore {
         uint32_t StoredSkinGroups() const { return CageDeform ? 0 : SkinGroups; }
         uint32_t StoredTargets() const { return CageDeform ? 0 : MorphTargetCount; }
         uint32_t MorphTargetCount{0};
-        uint32_t TriangleCount{0};
         bool HasAuthoredNormals{false};
         std::vector<float> DefaultMorphWeights{};
         std::vector<BlendShape> Shapes{};
@@ -251,9 +227,9 @@ struct MeshStore {
         uint32_t Classification{uint32_t(CornerClassMode::UniformVertex)};
         bool MorphShadingAuthored{};
         Range ExtrasFaces{}, ExtrasEdges{}; // Bone and joint indices for extras records only
-        ElementSetRef MeshletData{}, PrimitiveData{}, GroupData{};
+        MeshElements MeshletData{}, PrimitiveData{}, GroupData{};
         // Cluster and group payload offsets are relative to these per-record ranges.
-        PayloadRange MeshletTriangles{}, MeshletVertices{}, MeshletLocalTriangles{}, GroupClusters{};
+        ArenaRange MeshletTriangles{}, MeshletVertices{}, MeshletLocalTriangles{}, GroupClusters{};
         // Meshlet handles from the last build, relative to the render owner.
         Range Meshlets{};
         Range PrimitiveRoutes{}; // Three render primitive handles per source material, indexed by topology.
@@ -283,13 +259,18 @@ struct MeshStore {
     uint64_t RecordWords(TopologyCounts) const;
     uint32_t BeginTopologyOutput(uint32_t source, std::span<const uint32_t> materials);
 
-    // Insert unselected elements with default attributes and capture their pages.
-    // Return consecutive handles unless a bindless `list` is provided and refresh selection aggregates before publishing.
-    ElementHandleRange InsertElements(uint32_t id, ElementDomain, uint32_t count, BufferArena<uint32_t> *list);
-    // Erase selection with elements and return changed membership blocks for the caller to refresh.
+    // Insert unselected elements with default attributes, capture their pages and return their consecutive handles.
+    // Place meshlets in the tree node of the meshlet `near` when it has room, and refresh selection aggregates before publishing.
+    // Submit GPU writes to the mesh first, since its ranges move when they cannot extend in place.
+    Range InsertElements(uint32_t id, ElementDomain, uint32_t count, uint32_t near = InvalidOffset);
+    // Erase selection with elements and return the mesh's changed blocks for the caller to refresh.
     std::vector<uint32_t> EraseElements(uint32_t id, ElementDomain, const BufferArena<uint32_t> &storage, ElementWork);
-    // Retains the first `used` inserted handles and releases the rest, which must be unselected.
-    void TrimInsertedElements(uint32_t id, ElementDomain, ElementHandleRange &inserted, const BufferArena<uint32_t> &list, uint32_t used);
+    // Erase elements of a render domain with their dirty marks.
+    void EraseRenderElements(uint32_t id, ElementDomain, std::span<const uint32_t> handles);
+    // Retain the first `used` inserted handles and release the rest, which must be unselected.
+    void TrimInsertedElements(uint32_t id, ElementDomain, Range &inserted, uint32_t used);
+    // Renumber the vertices of a mesh without edges consecutively from zero, in handle order.
+    void PackVertices(state::Registry &, mtl::ComputeChain &, uint32_t id);
 
     void Track(store::History &);
     // Use replay history for all state reads and writes during this scope.
@@ -301,7 +282,6 @@ struct MeshStore {
     };
     void FinishRestore();
     void IndexHistory();
-    // Returns the restored changes and invalidates their cached block lists.
     std::vector<Change> TakeChanges();
     void ReconcileSelection(state::Registry &, mtl::ComputeChain &, std::span<const Change>);
 
@@ -316,8 +296,9 @@ struct MeshStore {
     void Restore(const Version &);
     void Release(Version &);
     // Cache the latest version and return its hash.
+    // First leave room in the records of `growing`, which later nodes add elements to, so that each restore of the state can grow them in place.
     // Retain new states until RecordKeptStates and evict recorded states by least recent use beyond MaxKeptStates.
-    store::Hash128 KeepState();
+    store::Hash128 KeepState(std::span<const uint32_t> growing = {});
     struct StoredState;
     // Share readers only while changes are limited to cloning or restoring records they read.
     struct StateReaders {
@@ -376,22 +357,13 @@ struct MeshStore {
     // Reserve up to one edge per halfedge in source order and omit `face_offsets` for GPU-written starts.
     void AllocateConnectivity(uint32_t id, uint32_t halfedge_count, uint32_t face_count, bool face_starts, std::span<const uint32_t> face_offsets = {}, std::span<const std::array<uint32_t, 2>> wire_edges = {});
     void FinishConnectivity(uint32_t id, uint32_t edge_count, uint32_t open_edges);
+    // View a mesh's values of an arena indexed by the domain from its handle zero.
+    template<typename T> std::span<const T> GetHandleValues(uint32_t id, ElementDomain, const BufferArena<T> &) const;
     MeshConnectivity GetConnectivity(uint32_t id) const;
     ConnectivityRef GetConnectivityRef(uint32_t id) const;
-    ElementTables GetElementTables(uint32_t id) const;
-    // Use local block order and inclusive live counts and rebuild on first read after membership changes.
-    struct BlockList {
-        std::span<const uint32_t> Blocks, LivePrefix;
-        SlotOffset Gpu; // Blocks followed by prefix counts
-    };
-    BlockList GetBlockList(uint32_t id, ElementDomain) const;
-    // Retains replaced block-list storage until the submitted frame completes.
-    void FrameSubmitted();
-    void FrameCompleted();
-    // The live handle at an arena address, or none outside the record.
-    std::optional<ElementHandle> LiveHandleAt(uint32_t id, Element, ElementAddress) const;
-    ElementAddress HandleAddress(uint32_t id, ElementDomain, ElementHandle) const;
-    std::vector<uint32_t> ArenaBlocks(uint32_t id, ElementDomain, const BufferArena<uint32_t> &storage, ElementWork) const;
+    ElementBases GetElementBases(uint32_t id) const;
+    // The live handle at an address, or none outside the mesh.
+    std::optional<ElementHandle> LiveHandleAt(uint32_t id, Element, uint32_t address) const;
     // Packed ordinals count live elements in ascending handle order.
     ElementHandle LiveElementAt(uint32_t id, ElementDomain, uint32_t ordinal) const;
     uint32_t LiveElementOrdinal(uint32_t id, ElementDomain, ElementHandle) const;
@@ -423,7 +395,7 @@ struct MeshStore {
     // Zero storage for records created and released in the same step.
     void Release(uint32_t id);
     void Release(std::span<const uint32_t> ids);
-    void ReleaseRender(std::span<Record *const>);
+    void ReleaseRender(std::span<const uint32_t> ids);
     using PayloadRuns = std::array<std::vector<Range>, RenderPayloads.size()>;
     // Erase the meshlets and release their payload runs as ReleasePayloadRuns does.
     PayloadRuns ReleaseMeshletStorage(Record &owner, std::span<const uint32_t> handles);
@@ -461,13 +433,10 @@ struct MeshStore {
     const RenderArenas &Render() const { return Buffers.Render; }
     const MeshSlots &Slots() const { return SlotTable; }
 
-    uint32_t MeshletCount(const Record &r) const { return Buffers.Render.Meshlets.Count(r.MeshletData); }
-    uint32_t PrimitiveCount(const Record &r) const { return Buffers.Render.Primitives.Count(r.PrimitiveData); }
-    uint32_t ClusterGroupCount(const Record &r) const { return Buffers.Render.ClusterGroups.Count(r.GroupData); }
     // Visit primitives in ascending handle order.
     void ForEachPrimitive(const Record &r, auto &&fn) const {
         const auto &primitives = Buffers.Render.Primitives;
-        primitives.ForEach(r.PrimitiveData, [&](ElementHandle handle, ElementAddress address) { fn(handle, primitives.Get({address.Value(), 1u})[0]); });
+        primitives.ForEach(r.PrimitiveData, [&](ElementHandle handle, uint32_t address) { fn(handle, primitives.Get({address, 1u})[0]); });
     }
     bool HasDirtyPositions(const Record &) const;
     bool HasDirtyGroups(const Record &) const;
@@ -559,7 +528,7 @@ struct MeshStore {
         }
     }
     NamedAttributeRef AttributeRef(uint32_t attribute) const;
-    // Capture attribute blocks before GPU writes to the domain.
+    // Capture the mesh's blocks of the domain's attributes before GPU writes.
     void CaptureAttributeWrites(uint32_t id, AttributeDomain, std::span<const uint32_t> blocks) const;
     void CaptureAttributeWrite(uint32_t attribute, Range handles) const; // Numeric types only
 
@@ -573,29 +542,21 @@ struct MeshStore {
     SelectionView GetSelectedElements(uint32_t id, Element) const;
     SelectionView GetHiddenElements(uint32_t id, Element) const;
     uint32_t GetHiddenSlot(Element) const;
-    void EditHiddenBlocks(Element element, std::span<const uint32_t> blocks, auto &&write) {
+    // Capture the mesh's ascending mask blocks before calling `write(block, words)`.
+    void EditHiddenBlocks(uint32_t id, Element element, std::span<const uint32_t> blocks, auto &&write) {
         auto &bits = element == Element::Vertex ? Buffers.VertexHidden : element == Element::Edge ? Buffers.EdgeHidden :
                                                                                                     Buffers.FaceHidden;
-        bits.Buffer.CaptureWriteElements(blocks, sizeof(SelectionBlock));
-        ForEachIndexRun(blocks, [&](size_t first, size_t count) {
-            const auto words = bits.GetMutable({blocks[first], uint32_t(count)});
-            for (size_t j = 0u; j < count; ++j) write(blocks[first + j], words[j]);
-        });
+        EditMaskBlocks(bits, id, element, blocks, write);
+    }
+    void EditSelectionBlocks(uint32_t id, Element element, std::span<const uint32_t> blocks, auto &&write) {
+        auto &bits = element == Element::Vertex ? Buffers.VertexSelection : element == Element::Edge ? Buffers.EdgeSelection :
+                                                                                                       Buffers.FaceSelection;
+        EditMaskBlocks(bits, id, element, blocks, write);
     }
     const SelectionAggregate &GetSelectionRoot(uint32_t id, Element) const;
     // The vertex root, followed by the edge and face roots.
     SlotOffset GetVertexSelectionRoot(uint32_t id) const;
-    // Capture ascending mask blocks before calling `write(block, words)`.
-    void EditSelectionBlocks(Element element, std::span<const uint32_t> blocks, auto &&write) {
-        auto &bits = element == Element::Vertex ? Buffers.VertexSelection : element == Element::Edge ? Buffers.EdgeSelection :
-                                                                                                       Buffers.FaceSelection;
-        bits.Buffer.CaptureWriteElements(blocks, sizeof(SelectionBlock));
-        ForEachIndexRun(blocks, [&](size_t first, size_t count) {
-            const auto words = bits.GetMutable({blocks[first], uint32_t(count)});
-            for (size_t j = 0u; j < count; ++j) write(blocks[first + j], words[j]);
-        });
-    }
-    // Refresh Blocks and blocks incident to Seeds, deriving other masks from a valid Source.
+    // Refresh the mesh's Blocks and blocks incident to Seeds, deriving other masks from a valid Source.
     // Read masks and updated roots after submission.
     struct SelectionUpdate {
         uint32_t StoreId;
@@ -643,23 +604,12 @@ struct MeshStore {
 
 private:
     void PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t corners, uint32_t triangles, uint32_t words, uint32_t materials);
-    void RecordSelectionUpdate(state::Registry &, mtl::ComputeChain &, std::span<const SelectionUpdate>);
+    void RecordSelectionUpdate(state::Registry &, mtl::ComputeChain &, std::vector<SelectionUpdate>);
     void UpdateSelectionTrees(uint32_t id, const std::array<std::vector<uint32_t>, 3> &changed);
     MeshArenas Buffers;
     MeshSlots SlotTable;
     std::vector<Record> Records{};
     std::vector<DerivedRecord> DerivedRecords{};
-    // Serialize stale list updates for concurrent const reads.
-    struct BlockListEntry {
-        ElementSetRef Set{};
-        uint32_t Revision{};
-        Range Words{};
-    };
-    mutable std::mutex BlockListLock;
-    mutable BufferArena<uint32_t> BlockLists;
-    mutable std::vector<std::array<BlockListEntry, 5>> BlockListEntries{};
-    bool FrameReadsBlockLists{};
-    mutable std::vector<Range> RetiredBlockLists{}; // Retain replaced words through frame completion
     uint64_t NextNormalRevision{};
     // Advance on capture, pin, restore or step end so current-step records remain outside saved states.
     // Hash-only checks preserve the counter to keep later release writes unchanged.
@@ -697,13 +647,18 @@ private:
     KeptState *UseKept(store::Hash128);
     void TrimKept();
 
-    // Pairs of source and destination arena blocks, indexed by ElementDomain.
-    // RefreshMeshBinding updates cloned GPU records afterward.
-    void CloneRenderRecords(CloneCopies &, std::span<const uint32_t> source_ids, std::span<const uint32_t> clone_ids);
-    void ReleaseBlockLists(uint32_t id);
-    void ReleaseBlockLists(std::span<const uint32_t> ids);
-    void RetireBlockListWords(Range) const;
+    // Allocate at least `capacity` blocks for a domain and move its elements when they cannot extend in place.
+    void ReserveElements(uint32_t id, ElementDomain, uint32_t capacity);
+    // Reserve and use `blocks` blocks of a domain, with no live elements in the added ones.
+    void UseElementBlocks(uint32_t id, ElementDomain, uint32_t blocks);
+    // Create the mesh's elements of a domain with handles from zero.
+    void CreateElements(uint32_t id, ElementDomain, uint32_t count);
+    // Give a domain's arrays the size of its live allocations.
+    void MirrorDomain(ElementDomain);
+    // Clear the marks and release the fans of dead elements in the mesh's blocks.
     void FinishEraseElements(uint32_t id, ElementDomain, std::span<const uint32_t> blocks);
+    // Write the mesh's current offsets to its GPU record.
+    void PublishOffsets(const Record &);
     uint32_t AcquireId(Record &&);
     // Point a record's render primitives at its current material table.
     void RebindPrimitiveMaterials(const Record &);
@@ -715,20 +670,32 @@ private:
     // Return none, leaving a partial record, if the state lost pages.
     std::optional<Change> RestoreStored(StoredState &, const Record &stored, uint32_t id, RestoreMode);
     bool SetElementPrimitives(uint32_t id, std::span<const uint32_t> primitives);
-    void SyncMirrors();
     // Copy point normals and clear triangle mesh normals before derivation.
-    void InitializeVertexNormals(ElementSetRef, std::span<const vec3>);
+    void InitializeVertexNormals(uint32_t id, std::span<const vec3>);
+    void EditMaskBlocks(BufferArena<SelectionBlock> &bits, uint32_t id, Element element, std::span<const uint32_t> blocks, auto &&write) {
+        const auto &r = Records.at(id);
+        const auto first = (element == Element::Vertex ? r.Vertices : element == Element::Edge ? r.EdgeData :
+                                                                                                 r.FaceData)
+                               .Blocks.Values.Offset;
+        ForEachIndexRun(blocks, [&](size_t at, size_t count) {
+            const auto words = bits.GetMutable({first + blocks[at], uint32_t(count)});
+            for (size_t i = 0u; i < count; ++i) write(blocks[at + i], words[i]);
+        });
+    }
 
     template<AttributeScalar T> const NamedAttribute &TypedAttribute(uint32_t attribute) const {
         const auto &entry = NamedAttributes.at(attribute);
         if (entry.Record == InvalidOffset || entry.Type != AttributeTypeOf<T>) throw std::invalid_argument("Attribute type differs from its access.");
         return entry;
     }
+    // Allocate twice the values in use in each of the record's ranges that has less than half as much room as values.
+    void LeaveRoom(uint32_t id);
     NamedAttribute &WriteAttribute(uint32_t attribute);
     uint32_t AcquireAttribute(NamedAttribute &&);
     void IndexAttribute(uint32_t attribute);
 };
 
+constexpr bool IsRenderDomain(MeshStore::ElementDomain domain) { return std::ranges::contains(MeshStore::RenderDomains, domain); }
 decltype(auto) WithDomain(auto &arenas, MeshStore::ElementDomain domain, auto &&fn) {
     switch (domain) {
         case MeshStore::ElementDomain::Vertex: return fn(arenas.Vertices);
@@ -736,8 +703,12 @@ decltype(auto) WithDomain(auto &arenas, MeshStore::ElementDomain domain, auto &&
         case MeshStore::ElementDomain::Edge: return fn(arenas.EdgeHalfedges);
         case MeshStore::ElementDomain::Face: return fn(arenas.FaceTriangles);
         case MeshStore::ElementDomain::Triangle: return fn(arenas.Triangles);
-        case MeshStore::ElementDomain::None: std::unreachable();
+        case MeshStore::ElementDomain::Meshlet: return fn(arenas.Render.Meshlets);
+        case MeshStore::ElementDomain::Primitive: return fn(arenas.Render.Primitives);
+        case MeshStore::ElementDomain::Group: return fn(arenas.Render.ClusterGroups);
+        case MeshStore::ElementDomain::None: break;
     }
+    std::unreachable();
 }
 DomainBlocks BlocksOf(const MeshStore &, uint32_t id, MeshStore::ElementDomain);
 constexpr MeshStore::ElementDomain ElementDomainOf(AttributeDomain domain) {
@@ -758,29 +729,32 @@ constexpr AttributeDomain AttributeDomainOf(Element element) { return element ==
 constexpr std::array SelectionElements{Element::Vertex, Element::Edge, Element::Face};
 constexpr std::array SelectionDomains{MeshStore::ElementDomain::Vertex, MeshStore::ElementDomain::Edge, MeshStore::ElementDomain::Face};
 constexpr uint32_t SelectionIndexOf(Element element) { return uint32_t(std::countr_zero(uint32_t(element))); }
-auto &DomainSet(auto &record, MeshStore::ElementDomain domain) {
+auto &DomainRange(auto &record, MeshStore::ElementDomain domain) {
     switch (domain) {
         case MeshStore::ElementDomain::Vertex: return record.Vertices;
         case MeshStore::ElementDomain::Halfedge: return record.FaceCorners;
         case MeshStore::ElementDomain::Edge: return record.EdgeData;
         case MeshStore::ElementDomain::Face: return record.FaceData;
         case MeshStore::ElementDomain::Triangle: return record.TriangleData;
-        case MeshStore::ElementDomain::None: std::unreachable();
-    }
-}
-decltype(auto) MeshStore::WithRenderDomain(const Record &r, uint32_t topology, auto &&fn) const {
-    const auto domain = RenderDomain(topology);
-    return WithDomain(Buffers, domain, [&](const auto &arena) { return fn(arena, DomainSet(r, domain)); });
-}
-
-auto &RenderSetOf(auto &record, RenderSet set) {
-    switch (set) {
-        case RenderSet::Meshlets: return record.MeshletData;
-        case RenderSet::Primitives: return record.PrimitiveData;
-        case RenderSet::Groups: return record.GroupData;
+        case MeshStore::ElementDomain::Meshlet: return record.MeshletData;
+        case MeshStore::ElementDomain::Primitive: return record.PrimitiveData;
+        case MeshStore::ElementDomain::Group: return record.GroupData;
+        case MeshStore::ElementDomain::None: break;
     }
     std::unreachable();
 }
+template<typename T> std::span<const T> MeshStore::GetHandleValues(uint32_t id, ElementDomain domain, const BufferArena<T> &values) const {
+    const auto blocks = DomainRange(Records.at(id), domain).Blocks.Values;
+    return values.Get({blocks.Offset * MeshElementBlockSize, blocks.Count * MeshElementBlockSize});
+}
+decltype(auto) MeshStore::WithRenderDomain(const Record &r, uint32_t topology, auto &&fn) const {
+    switch (RenderDomain(topology)) {
+        case ElementDomain::Triangle: return fn(Buffers.Triangles, r.TriangleData);
+        case ElementDomain::Edge: return fn(Buffers.EdgeHalfedges, r.EdgeData);
+        default: return fn(Buffers.Vertices, r.Vertices);
+    }
+}
+
 decltype(auto) WithPayload(auto &render, auto &record, RenderPayload payload, auto &&fn) {
     switch (payload) {
         case RenderPayload::TriangleIds: return fn(render.MeshletTriangleIds, record.MeshletTriangles);
@@ -790,6 +764,7 @@ decltype(auto) WithPayload(auto &render, auto &record, RenderPayload payload, au
     }
     std::unreachable();
 }
+inline RenderBases RenderBasesOf(const MeshStore::Record &record) { return {ElementArena<MeshletRecord, RenderBlockSize>::Base(record.MeshletData), ElementArena<PrimitiveRecord, RenderBlockSize>::Base(record.PrimitiveData), ElementArena<ClusterGroup, RenderBlockSize>::Base(record.GroupData)}; }
 inline MeshletPayloadBases PayloadBasesOf(const MeshStore::Record &record) { return {record.MeshletTriangles.Values.Offset, record.MeshletVertices.Values.Offset, record.MeshletLocalTriangles.Values.Offset}; }
 
 const MeshStore::Record *TryRecordOf(const state::Registry &, state::Entity);

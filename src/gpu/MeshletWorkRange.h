@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu/RenderTableRuns.h"
+#include "gpu/RenderBases.h"
 
 // List the live meshlets among 64 handles from First, in WorkOffset order across ranges.
 struct MeshletWorkRange {
@@ -8,5 +8,5 @@ struct MeshletWorkRange {
     uint32_t Instance DEFAULT();
     uint32_t First DEFAULT();
     uint32_t WorkOffset DEFAULT();
-    RenderTableRuns Tables DEFAULT();
+    RenderBases Bases DEFAULT();
 };

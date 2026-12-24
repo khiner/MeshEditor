@@ -1274,11 +1274,13 @@ struct SourceState {
 // Input identifies the preceding result or is empty at the root.
 // The last node uses the live record with a pending zero state.
 // Outputs hashes hidden attributes or is zero for none.
+// Room is set if the saved state leaves room for the elements that later nodes add.
 struct NodeResult {
     NodePath Input{};
     store::Hash128 State{};
     uint32_t StoreId{InvalidOffset};
     store::Hash128 Outputs{};
+    bool Room{};
     bool operator==(const NodeResult &) const = default;
 };
 // Cache topology before applying scalar offsets and key it by selection, other topology parameters and hidden outputs.
@@ -1288,6 +1290,7 @@ struct NodeTopology {
     vec3 RegionNormal{};
     std::vector<ExtrusionSource> Extruded;
     std::vector<uint32_t> Placed;
+    bool Room{}; // As in NodeResult
     bool operator==(const NodeTopology &) const = default;
 };
 struct NodeHandle {

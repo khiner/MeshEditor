@@ -66,11 +66,10 @@ struct DomainConversionJob {
 };
 
 // Copy boolean attributes to masks with one thread per word.
-// Mask block b covers element block b at word Masks.Offset + 8b.
+// Mask word Masks.Offset + w covers the mesh's elements from 32w.
 // Use zero masks for missing attributes.
 struct AttributeMaskJob {
     NamedAttributeRef Attribute;
-    uint32_t MembershipSlot; // The domain's block metadata
-    SlotOffset Blocks, Masks; // The listed element blocks, one word each
+    SlotOffset Masks;
     uint32_t Words;
 };

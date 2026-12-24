@@ -69,8 +69,8 @@ struct SelectionRequest {
     std::span<const uint32_t> List{};
 };
 
-// `picked` is an arena address, and `query` merges the pending box query.
-void ApplySelection(state::Registry &, std::span<const SelectionRequest>, Element, std::optional<ElementAddress> picked = {}, bool query = false);
+// `query` merges the pending box query.
+void ApplySelection(state::Registry &, std::span<const SelectionRequest>, Element, std::optional<ElementHit> picked = {}, bool query = false);
 std::vector<SelectionRequest> SelectionRequests(std::span<const ElementRange> ranges, EditSelectionOperation operation) {
     std::vector<SelectionRequest> requests;
     requests.reserve(ranges.size());
@@ -217,7 +217,7 @@ void RenderElementSelectionPass(
     const bool degenerate_point_pass = write_bitset && xray_selection && element != Element::Vertex;
     for (const auto &range : ranges) {
         [[maybe_unused]] const auto &mesh_buffers = RecordOf(r, range.MeshEntity);
-        assert(meshes.MeshletCount(mesh_buffers) > 0u && "selectable mesh geometry must have persistent meshlets");
+        assert(mesh_buffers.MeshletData.Count > 0u && "selectable mesh geometry must have persistent meshlets");
     }
 
     const auto target = viewport.Targets.Screen->ScratchDepth.Extent;
@@ -281,8 +281,7 @@ std::optional<ElementHit> RunEditElementPick(
     SubmitSelectionPasses(r, [&](mtl::PassChain &chain) {
         RenderElementSelectionPass(r, viewport, chain, ranges, element, false, {}, {}, ElementPickTarget{mouse_px, ElementPickRadiusSq(element)});
     });
-    const auto id = ReadNearestPickedElement(buffers, UINT32_MAX);
-    const auto picked = id.transform(ElementAddress::Stored);
+    const auto picked = ReadNearestPickedElement(buffers, UINT32_MAX);
     if (!picked) return {};
     const auto &meshes = r.Resources.get<const MeshStore>();
     for (const auto &range : ranges) {
@@ -559,13 +558,12 @@ std::vector<state::Entity> RunBoxSelect(state::Registry &r, state::Entity viewpo
 }
 
 namespace {
-void ApplySelection(state::Registry &r, std::span<const SelectionRequest> requests, Element element, std::optional<ElementAddress> picked, bool query) {
+void ApplySelection(state::Registry &r, std::span<const SelectionRequest> requests, Element element, std::optional<ElementHit> picked, bool query) {
     if (requests.empty() || element == Element::None) return;
     const profile::CpuScope scope{"ApplySelection"};
     auto &meshes = r.Resources.get<MeshStore>();
     const auto &arenas = meshes.Arenas();
     const auto source = SelectionIndexOf(element);
-    const std::array memberships{arenas.Vertices.Blocks.Buffer.GetSpan<MeshElementBlock>(), arenas.EdgeHalfedges.Blocks.Buffer.GetSpan<MeshElementBlock>(), arenas.FaceTriangles.Blocks.Buffer.GetSpan<MeshElementBlock>()};
     std::vector<std::pair<uint32_t, uint32_t>> query_words;
     if (query) {
         const auto &pending = arenas.Query;
@@ -586,13 +584,13 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
         const auto id = ids[i];
         const auto operation = request.Operation;
         const auto &record = meshes.Get(id);
-        const std::array owners{record.Vertices, record.EdgeData, record.FaceData};
+        const auto range = DomainRange(record, SelectionDomains[source]);
+        const auto [first_block, block_count] = range.Blocks.Values;
         const auto summary = meshes.GetSelectionSummary(id);
         const bool rederive = operation == EditSelectionOperation::Derive || operation == EditSelectionOperation::ClearActive || summary.Mode != element;
         const bool replace = operation == EditSelectionOperation::Clear || operation == EditSelectionOperation::FillList ||
             operation == EditSelectionOperation::PickReplace || operation == EditSelectionOperation::RestoreBaseline;
-        const auto picked_handle = picked ? meshes.LiveHandleAt(id, element, *picked) : std::nullopt;
-        const auto picked_local = picked_handle ? picked_handle->Value : InvalidOffset;
+        const auto picked_handle = picked && picked->MeshEntity == request.MeshEntity ? picked->Handle : InvalidOffset;
         const auto bits = meshes.GetSelectedElements(id, element).Bits;
         const auto hidden = meshes.GetHiddenElements(id, element).Bits;
         auto &update = updates.emplace_back(MeshStore::SelectionUpdate{.StoreId = id, .Source = element});
@@ -613,14 +611,13 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
         if (replace || rederive) update.Blocks = selected;
         // Add these bits after replacement clears old source blocks.
         std::vector<std::pair<uint32_t, uint32_t>> additions;
-        const auto add = [&](ElementAddress address) { additions.emplace_back(address.Value() / 32u, 1u << (address.Value() % 32u)); };
+        const auto add = [&](uint32_t handle) { additions.emplace_back(handle / 32u, 1u << (handle % 32u)); };
         WithDomain(meshes.Arenas(), SelectionDomains[source], [&](const auto &arena) {
-            const auto entries = arena.Entries(owners[source]);
             for (const auto handle : request.List) {
-                if (const ElementHandle element{handle}; arena.Contains(entries, element)) add(Resolve<MeshElementBlockSize>(entries, element));
+                if (arena.Contains(range, ElementHandle{handle})) add(handle);
             }
         });
-        if (operation == EditSelectionOperation::PickReplace && picked_handle) add(*picked);
+        if (operation == EditSelectionOperation::PickReplace && picked_handle != InvalidOffset) add(picked_handle);
         if (operation == EditSelectionOperation::RestoreBaseline) {
             for (const auto &[block, words] : meshes.GetDerived(id).SelectionBaseline) {
                 for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) {
@@ -629,33 +626,33 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
             }
         }
         for (const auto &[word, value] : query_words) {
-            if (owners[source] && memberships[source][word / MeshElementBlockWords].Owner == owners[source].Index) additions.emplace_back(word, value);
+            if (const auto local = word - first_block * MeshElementBlockWords; local < block_count * MeshElementBlockWords) additions.emplace_back(local, value);
         }
-        const bool toggle = operation == EditSelectionOperation::PickToggle && picked_handle;
-        if (toggle) additions.emplace_back(picked->Value() / 32u, 0u);
+        const bool toggle = operation == EditSelectionOperation::PickToggle && picked_handle != InvalidOffset;
+        if (toggle) additions.emplace_back(picked_handle / 32u, 0u);
         std::ranges::sort(additions);
         std::vector<uint32_t> blocks = replace ? selected[source] : std::vector<uint32_t>{};
         for (const auto &[word, value] : additions) blocks.push_back(word / MeshElementBlockWords);
         SortUnique(blocks);
         if (operation == EditSelectionOperation::Fill) {
             for (uint32_t d = 0u; d < 3u; ++d) {
-                const auto all = meshes.GetBlockList(id, SelectionDomains[d]).Blocks;
-                update.Blocks[d].assign(all.begin(), all.end());
+                update.Blocks[d].assign_range(std::views::iota(0u, DomainRange(record, SelectionDomains[d]).Blocks.Values.Count));
             }
             blocks = update.Blocks[source];
-            meshes.EditSelectionBlocks(element, blocks, [&](uint32_t block, auto &words) {
-                for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) words[w] = memberships[source][block].Live[w] & ~hidden[block * MeshElementBlockWords + w];
+            const auto live = WithDomain(arenas, SelectionDomains[source], [&](const auto &arena) { return arena.LiveWords(range); });
+            meshes.EditSelectionBlocks(id, element, blocks, [&](uint32_t block, auto &words) {
+                for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) words[w] = live[block * MeshElementBlockWords + w] & ~hidden[block * MeshElementBlockWords + w];
             });
         } else {
             auto next = additions.begin();
-            meshes.EditSelectionBlocks(element, blocks, [&](uint32_t block, auto &words) {
+            meshes.EditSelectionBlocks(id, element, blocks, [&](uint32_t block, auto &words) {
                 for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) {
                     const auto word = block * MeshElementBlockWords + w, before = words[w];
                     auto after = replace ? 0u : before;
                     for (; next != additions.end() && next->first == word; ++next) after |= next->second;
-                    if (toggle && word == picked->Value() / 32u) {
-                        const auto bit = 1u << (picked->Value() % 32u);
-                        after = summary.ActiveHandle == picked_local ? after & ~bit : after | bit;
+                    if (toggle && word == picked_handle / 32u) {
+                        const auto bit = 1u << (picked_handle % 32u);
+                        after = summary.ActiveHandle == picked_handle ? after & ~bit : after | bit;
                     }
                     after &= ~hidden[word];
                     words[w] = after;
@@ -673,9 +670,9 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
         auto &written = meshes.WriteSelectionSummary(id);
         written.Mode = element;
         if (operation == EditSelectionOperation::Clear || operation == EditSelectionOperation::FillList ||
-            operation == EditSelectionOperation::ClearActive || operation == EditSelectionOperation::PickReplace) written.ActiveHandle = picked_local;
+            operation == EditSelectionOperation::ClearActive || operation == EditSelectionOperation::PickReplace) written.ActiveHandle = picked_handle;
         else if (operation == EditSelectionOperation::RestoreBaseline) written.ActiveHandle = meshes.GetDerived(id).SelectionBaselineActive;
-        else if (toggle) written.ActiveHandle = summary.ActiveHandle == picked_local ? InvalidOffset : picked_local;
+        else if (toggle) written.ActiveHandle = summary.ActiveHandle == picked_handle ? InvalidOffset : picked_handle;
         if (std::ranges::all_of(update.Blocks, [](const auto &domain) { return domain.empty(); }) && update.Seeds.empty()) updates.pop_back();
     }
     meshes.UpdateSelection(r, chain, updates);
@@ -688,16 +685,10 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
 std::optional<ElementHit> ApplyEditElementPick(state::Registry &r, std::span<const ElementRange> ranges, Element element, std::optional<ElementHit> hit, bool toggle) {
     if (element == Element::None) return {};
     const auto &meshes = r.Resources.get<const MeshStore>();
-    std::optional<ElementAddress> picked;
-    if (hit && std::ranges::contains(ranges, hit->MeshEntity, &ElementRange::MeshEntity)) {
-        const auto id = DrawnStoreId(r, hit->MeshEntity);
-        if (id && meshes.IsLiveElement(*id, element, ElementHandle{hit->Handle})) {
-            const auto domain = SelectionDomains[SelectionIndexOf(element)];
-            picked = meshes.HandleAddress(*id, domain, ElementHandle{hit->Handle});
-        }
-    }
-    ApplySelection(r, SelectionRequests(ranges, toggle ? EditSelectionOperation::PickToggle : EditSelectionOperation::PickReplace), element, picked);
-    return picked ? hit : std::nullopt;
+    const auto id = hit && std::ranges::contains(ranges, hit->MeshEntity, &ElementRange::MeshEntity) ? DrawnStoreId(r, hit->MeshEntity) : std::nullopt;
+    if (!id || !meshes.IsLiveElement(*id, element, ElementHandle{hit->Handle})) hit = {};
+    ApplySelection(r, SelectionRequests(ranges, toggle ? EditSelectionOperation::PickToggle : EditSelectionOperation::PickReplace), element, hit);
+    return hit;
 }
 
 void SelectWholeStrands(state::Registry &r, std::span<const state::Entity> entities) {
@@ -721,10 +712,10 @@ void SelectWholeStrands(state::Registry &r, std::span<const state::Entity> entit
         job.Count = v.Count;
         job.Prefix = chain.Scratch.Allocate(view->Curves).Offset;
         job.Scratch = {chain.Scratch.Buffer.Slot, 0};
-        const auto blocks = store.GetBlockList(id, SelectionDomains[0]).Blocks;
-        a.VertexSelection.Buffer.CaptureWriteElements(blocks, sizeof(SelectionBlock));
+        const auto blocks = record.Vertices.Blocks.Values;
+        a.VertexSelection.CaptureWrite(blocks);
         auto &update = updates.emplace_back(MeshStore::SelectionUpdate{.StoreId = id, .Source = Element::Vertex});
-        update.Blocks[0].assign(blocks.begin(), blocks.end());
+        update.Blocks[0].assign_range(std::views::iota(0u, blocks.Count));
         store.WriteSelectionSummary(id).ActiveHandle = InvalidOffset;
     }
     if (jobs.empty()) return;

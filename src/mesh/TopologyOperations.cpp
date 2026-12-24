@@ -14,6 +14,7 @@
 #include "numeric/MatrixMath.h"
 #include "state/Registry.h"
 #include <map>
+#include <set>
 
 namespace {
 bool FiniteMatrix(const auto &value, uint32_t size) {

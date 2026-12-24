@@ -43,9 +43,8 @@ MeshTopologyPushConstants TopologyPushConstants(const MeshStore &meshes) {
     return {.Source = arenas, .Destination = arenas};
 }
 
-void PublishStoreSelection(const MeshStore &meshes, MeshTopologyTask &task) {
-    const auto &a = meshes.Arenas();
-    task.SelectionOutput = GeometryMasks{{&a.VertexSelection}, {&a.EdgeSelection}, {&a.FaceSelection}};
+void PublishStoreSelection(MeshTopologyTask &task) {
+    task.StoresSelection = true;
     if (task.Op == MeshTopologyOp::ExtrudeVertices) task.StoreSelectionSource = Element::Vertex;
 }
 
@@ -501,18 +500,6 @@ void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t
     job.Attributes = chain.Upload(BytesOf(attributes));
 }
 
-std::vector<uint32_t> InsertedBlocks(ElementHandleRange handles, const mtl::Buffer &list, std::span<const uint32_t> table) {
-    std::vector<uint32_t> blocks;
-    if (handles.Handles.Slot == InvalidSlot) blocks = RunBlocks(table, handles.First, handles.Count);
-    else {
-        std::vector<uint32_t> locals;
-        for (const auto handle : list.GetSpan<uint32_t>({handles.Handles.Offset, handles.Count})) locals.push_back(handle / MeshElementBlockSize);
-        SortUnique(locals);
-        blocks = TableBlocks(table, locals);
-    }
-    SortUnique(blocks);
-    return blocks;
-}
 } // namespace
 
 struct MeshTopologyEdit::Group {
@@ -536,7 +523,7 @@ struct MeshTopologyEdit::Prepared {
     std::shared_ptr<Group> Jobs;
     uint32_t Job{};
     MeshStore::TopologyCounts Counts{};
-    ElementHandleRange NewVertices{}, NewFaces{}, NewEdges{};
+    Range NewVertices{}, NewFaces{}, NewEdges{};
     uint32_t ProvenancePairs{}; // Allocate blended provenance pairs during emission
     std::shared_ptr<ConnectivityBatch> Connectivity;
     uint32_t ConnectivityJob{};
@@ -560,7 +547,7 @@ struct MeshTopologyEdit::Closures {
 };
 
 MeshTopologyEdit::MeshTopologyEdit(mtl::ComputeChain &chain, const MeshTopologyTask &task)
-    : Chain{chain}, SourceId{task.SourceId}, StoreId{task.SourceId}, Op{task.Op}, SelectionOutput{task.SelectionOutput}, StoreSelectionSource{task.StoreSelectionSource}, NodeOutputs{task.NodeOutputs}, BoundaryHoleAttribute{task.BoundaryHoleAttribute}, Stencil{task.Stencil}, Places{task.Places} {}
+    : Chain{chain}, SourceId{task.SourceId}, StoreId{task.SourceId}, Op{task.Op}, StoresSelection{task.StoresSelection}, StoreSelectionSource{task.StoreSelectionSource}, NodeOutputs{task.NodeOutputs}, BoundaryHoleAttribute{task.BoundaryHoleAttribute}, Stencil{task.Stencil}, Places{task.Places} {}
 MeshTopologyEdit::MeshTopologyEdit(MeshTopologyEdit &&) noexcept = default;
 MeshTopologyEdit::~MeshTopologyEdit() = default;
 
@@ -734,16 +721,13 @@ std::optional<MeshTopologyEdit::Closures> MeshTopologyEdit::RecordClosures(state
         // Offset the second mesh's faces past the first mesh's last handle.
         const auto &a = meshes.Arenas();
         const auto &other = meshes.Get(task.SecondSourceId);
-        const auto entries = a.FaceTriangles.Entries(original.FaceData);
         const auto split = a.FaceTriangles.LiveBound(original.FaceData) - a.FaceTriangles.LiveBound(other.FaceData);
-        const std::array counts{a.FaceTriangles.Count(original.FaceData) - a.FaceTriangles.Count(other.FaceData), a.FaceTriangles.Count(other.FaceData)};
-        const std::array corners{a.FaceCorners.Count(original.FaceCorners) - a.FaceCorners.Count(other.FaceCorners), a.FaceCorners.Count(other.FaceCorners)};
+        const std::array counts{original.FaceData.Count - other.FaceData.Count, other.FaceData.Count};
+        const std::array corners{original.FaceCorners.Count - other.FaceCorners.Count, other.FaceCorners.Count};
         std::array<ElementWorkSeedJob, 2> jobs;
         for (uint32_t side = 0u; side < 2u; ++side) {
-            std::vector<uint32_t> blocks;
-            for (uint32_t local = 0u; local < entries.size(); ++local) {
-                if (entries[local] != InvalidOffset && (side ? (local + 1u) * MeshElementBlockSize > split : local * MeshElementBlockSize < split)) blocks.push_back(entries[local]);
-            }
+            const auto first = side ? split / MeshElementBlockSize * MeshElementBlockSize : 0u;
+            const auto blocks = RunBlocks(first, (side ? a.FaceTriangles.HandleBound(original.FaceData) : split) - first);
             jobs[side] = PrepareBlockMembershipWork(chain.Scratch, a.FaceTriangles, original.FaceData, blocks, AllocateElementWork(chain.Scratch, a.FaceTriangles.HandleBound(original.FaceData), uint32_t(blocks.size())));
             jobs[side].First = side ? split : 0u;
             jobs[side].End = side ? InvalidOffset : split;
@@ -863,6 +847,14 @@ void MeshTopologyEdit::PrepareCounts(state::Registry &r, const MeshTopologyTask 
     job.SrcConnectivity = fresh ? meshes.GetConnectivityRef(SourceId) : source_view->SourceConnectivity(meshes, SourceId);
     job.SrcLayers = fresh ? meshes.Layers(SourceId) : source_view->SourceLayers(meshes, SourceId);
     plan.SourceAttributes = SourceAttributeRefs(meshes, SourceId, fresh ? nullptr : source_view.get());
+    // Parameters are attributes of the source, which insertions can move before the emission passes read them.
+    for (auto *parameter : {&job.Param0Attribute, &job.Param1Attribute}) {
+        const auto source = std::ranges::find_if(plan.SourceAttributes, [&](const auto &entry) {
+            const auto live = meshes.AttributeRef(entry.first);
+            return live.ValuesSlot == parameter->ValuesSlot && live.Offset == parameter->Offset;
+        });
+        if (source != plan.SourceAttributes.end()) *parameter = source->second;
+    }
     if (job.Flags & TopologyFlagDelimitUV) {
         std::vector<TopologyAttribute> uvs;
         for (const auto &[attribute, ref] : plan.SourceAttributes) {
@@ -1115,7 +1107,7 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         edit->SourceTriangles = chain.Scratch.Allocate(edit->AddedTriangleCount);
         job.DstTriangleSources = {chain.Scratch.Buffer.Slot, edit->SourceTriangles.Offset};
         if (edit->Stencil && (edit->Stencil->Control.Span || edit->Stencil->Control.PreviewLayer != InvalidOffset)) meshes.UseCageDeform(edit->StoreId);
-        plan.NewVertices = meshes.InsertElements(edit->StoreId, D::Vertex, edit->Output->NewCounts[0], &chain.Scratch);
+        plan.NewVertices = meshes.InsertElements(edit->StoreId, D::Vertex, edit->Output->NewCounts[0]);
         if (auto *stencil = edit->Stencil) {
             // Inputs use compact topology ordinals. Outputs retain the mesh's sparse handles.
             stencil->Count = job.DstVertexCount;
@@ -1127,11 +1119,11 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
             job.Control = stencil->Control;
             job.Provenance = {job.Stencil.Slot, job.Stencil.Offset + 2u * stencil->Span};
         } else if (plan.ProvenancePairs) job.Provenance = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(2u * plan.ProvenancePairs).Offset};
-        plan.NewFaces = meshes.InsertElements(edit->StoreId, D::Face, edit->Output->NewCounts[1], &chain.Scratch);
-        job.DstCornerOffset = meshes.InsertElements(edit->StoreId, D::Halfedge, counts.Halfedges, nullptr).First;
-        job.DstTriangleOffset = edit->FirstTriangle = meshes.InsertElements(edit->StoreId, D::Triangle, edit->AddedTriangleCount, nullptr).First;
+        plan.NewFaces = meshes.InsertElements(edit->StoreId, D::Face, edit->Output->NewCounts[1]);
+        job.DstCornerOffset = meshes.InsertElements(edit->StoreId, D::Halfedge, counts.Halfedges).Offset;
+        job.DstTriangleOffset = edit->FirstTriangle = meshes.InsertElements(edit->StoreId, D::Triangle, edit->AddedTriangleCount).Offset;
         // Each new edge requires an emitted halfedge and a line requires two.
-        plan.NewEdges = meshes.InsertElements(edit->StoreId, D::Edge, counts.Faces ? counts.Halfedges : counts.Halfedges / 2u, &chain.Scratch);
+        plan.NewEdges = meshes.InsertElements(edit->StoreId, D::Edge, counts.Faces ? counts.Halfedges : counts.Halfedges / 2u);
         chain.Lane([&] { edit->Output->Assign(r, chain, {plan.NewVertices, plan.NewFaces}); });
     }
     // Reserve host bounds for edges and fan items and trim after submission.
@@ -1145,21 +1137,20 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         const bool fresh = plan.Identity == TopologyIdentityPolicy::Fresh;
         auto &job = plan.JobOf();
         const auto counts = plan.Counts;
-        const auto &record = meshes.Get(edit->StoreId);
-        const auto vertex_table = a.Vertices.Entries(record.Vertices), corner_table = a.FaceCorners.Entries(record.FaceCorners), face_table = a.FaceTriangles.Entries(record.FaceData);
-        const auto inserted_vertices = InsertedBlocks(plan.NewVertices, chain.Scratch.Buffer, vertex_table), inserted_faces = InsertedBlocks(plan.NewFaces, chain.Scratch.Buffer, face_table);
-        vertex_blocks = fresh ? inserted_vertices : Union(WorkBlocks(chain.Scratch, plan.Core.Elements[0], 0u, vertex_table), inserted_vertices);
-        face_blocks = fresh ? inserted_faces : Union(WorkBlocks(chain.Scratch, plan.Core.Elements[2], 0u, face_table), inserted_faces);
+        const auto inserted_vertices = RunBlocks(plan.NewVertices.Offset, plan.NewVertices.Count), inserted_faces = RunBlocks(plan.NewFaces.Offset, plan.NewFaces.Count);
+        vertex_blocks = fresh ? inserted_vertices : Union(WorkBlocks(chain.Scratch, plan.Core.Elements[0], 0u), inserted_vertices);
+        face_blocks = fresh ? inserted_faces : Union(WorkBlocks(chain.Scratch, plan.Core.Elements[2], 0u), inserted_faces);
         job.DstVertexHandles = {chain.Scratch.Buffer.Slot, edit->Output->Vertices.Offset};
         job.DstFaceHandles = {chain.Scratch.Buffer.Slot, edit->Output->Faces.Offset};
         job.DstConnectivity = meshes.GetConnectivityRef(edit->StoreId);
         // Full creases mark their edges sharp.
         if (job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagCreased)) meshes.EnsureAttribute(edit->StoreId, AttributeDomain::Edge, AttributeType::Bool, SharpEdgeName);
         job.DstLayers = meshes.Layers(edit->StoreId);
-        if (const auto &output = edit->SelectionOutput) {
-            job.DstVertexBits = MaskBinding(output->Vertices);
-            job.DstEdgeBits = MaskBinding(output->Edges);
-            job.DstFaceBits = MaskBinding(output->Faces);
+        if (edit->StoresSelection) {
+            const auto stored = meshes.GetEditSelectionStorage(edit->StoreId);
+            job.DstVertexBits = stored.VertexBits;
+            job.DstEdgeBits = stored.EdgeBits;
+            job.DstFaceBits = stored.FaceBits;
         }
         UploadTopologyAttributes(meshes, edit->SourceId, edit->StoreId, edit->BoundaryHoleAttribute, plan.SourceAttributes, chain, job);
         // Initialize missing output masks to false and accumulate marks in existing masks.
@@ -1174,10 +1165,10 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
             job.PlacementSecond = meshes.AttributeRef(placement[1]);
             job.PlacementMark = meshes.AttributeRef(placement[2]);
         }
-        CaptureTopologyEmitWrites(r, edit->StoreId, job, edit->AddedTriangleCount, vertex_blocks, face_blocks, edit->SelectionOutput);
+        CaptureTopologyEmitWrites(r, edit->StoreId, job, edit->AddedTriangleCount, vertex_blocks, face_blocks, edit->StoresSelection);
         meshes.CaptureAttributeWrites(edit->StoreId, AttributeDomain::Vertex, vertex_blocks);
         meshes.CaptureAttributeWrites(edit->StoreId, AttributeDomain::Face, face_blocks);
-        corner_blocks = RunBlocks(corner_table, job.DstCornerOffset, counts.Halfedges);
+        corner_blocks = RunBlocks(job.DstCornerOffset, counts.Halfedges);
         meshes.CaptureAttributeWrites(edit->StoreId, AttributeDomain::Corner, corner_blocks);
     }
     const auto tiles = [&](Group &group, uint32_t domain, auto &&count) {
@@ -1211,7 +1202,7 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
                 .Vertices = edit->Repair->Elements[0],
                 .Halfedges = edit->Repair->Elements[1],
                 .Faces = edit->Repair->Elements[2],
-                .EdgeHandles = plan.NewEdges,
+                .FirstEdge = plan.NewEdges.Offset,
                 .SourceConnectivity = job.SrcConnectivity,
                 .SourceEdges = before.Elements[3],
                 .ConvertedEdges = job.Op == MeshTopologyOp::AddPrimitives || TopologyMapsWireEdges(job.Op) ? plan.Core.Elements[3] : ElementWork{},
@@ -1229,26 +1220,23 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
     if (connectivity_words > UINT32_MAX) throw std::length_error("GPU connectivity scratch exceeds its address space.");
     const auto rebuilt = std::make_shared<ConnectivityBatch>(chain.Scratch, uint32_t(connectivity_words));
     rebuilt->Begin();
-    std::vector<uint32_t> fan_vertex_blocks;
+    std::vector<std::vector<uint32_t>> fan_vertex_blocks;
     for (uint32_t i = 0u; auto *edit : edits) {
         auto &plan = *edit->Plan;
         const auto &before = plan.Neighborhood;
         const auto &[vertex_blocks, face_blocks, corner_blocks] = written[i];
-        const auto &record = meshes.Get(edit->StoreId);
-        const auto corner_table = a.FaceCorners.Entries(record.FaceCorners), face_table = a.FaceTriangles.Entries(record.FaceData), edge_table = a.EdgeHalfedges.Entries(record.EdgeData);
         plan.Connectivity = rebuilt;
         plan.ConnectivityJob = uint32_t(rebuilt->Jobs.size());
         AddConnectivityJob(*rebuilt, connectivity_jobs[i++]);
-        auto edge_blocks = Union(WorkBlocks(chain.Scratch, before.Elements[3], 0u, edge_table), InsertedBlocks(plan.NewEdges, chain.Scratch.Buffer, edge_table));
-        auto repaired_face_blocks = Union(WorkBlocks(chain.Scratch, before.Elements[2], 0u, face_table), face_blocks);
-        CaptureConnectivityPrepareWrites(r, rebuilt->Jobs.back(), vertex_blocks, Union(WorkBlocks(chain.Scratch, before.Elements[1], 0u, corner_table), corner_blocks), repaired_face_blocks);
-        CaptureTopologyEdgeWrites(r, edge_blocks, edit->SelectionOutput);
+        auto edge_blocks = Union(WorkBlocks(chain.Scratch, before.Elements[3], 0u), RunBlocks(plan.NewEdges.Offset, plan.NewEdges.Count));
+        auto repaired_face_blocks = Union(WorkBlocks(chain.Scratch, before.Elements[2], 0u), face_blocks);
+        CaptureConnectivityPrepareWrites(r, edit->StoreId, rebuilt->Jobs.back(), vertex_blocks, Union(WorkBlocks(chain.Scratch, before.Elements[1], 0u), corner_blocks), repaired_face_blocks);
+        CaptureTopologyEdgeWrites(r, edit->StoreId, edge_blocks, edit->StoresSelection);
         meshes.CaptureAttributeWrites(edit->StoreId, AttributeDomain::Edge, edge_blocks);
-        fan_vertex_blocks.insert(fan_vertex_blocks.end(), vertex_blocks.begin(), vertex_blocks.end());
+        fan_vertex_blocks.push_back(vertex_blocks);
         edit->RepairedBlocks = {std::move(edge_blocks), std::move(repaired_face_blocks)};
     }
     rebuilt->Encode(chain, pipelines, TiledJobPushConstants{}, ConnectivityPasses);
-    SortUnique(fan_vertex_blocks);
     EncodeVertexFans(r, chain, rebuilt->Jobs, edits | std::views::transform([](const auto *edit) { return edit->StoreId; }) | std::ranges::to<std::vector>(), fan_vertex_blocks);
     for (uint32_t i = 0u; auto *group : groups) group->Jobs.Record(chain, pipelines, emissions[i++], group->Constants, std::array{TiledPass{MeshPass::TopologyEdgeAttributes, DstHalfedges}});
     std::vector<ElementWork> retired;
@@ -1278,14 +1266,14 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
             throw std::logic_error("Connectivity repair disagrees with its emitted closure.");
         }
         const auto state = rebuilt->ScratchSpan().subspan(connected.StateOffset, 4u);
-        meshes.TrimInsertedElements(edit->StoreId, D::Edge, plan.NewEdges, chain.Scratch, state[0]);
+        meshes.TrimInsertedElements(edit->StoreId, D::Edge, plan.NewEdges, state[0]);
         // Each closed edge contributes two paired halfedges and each open edge contributes none.
         meshes.WriteRecord(edit->StoreId).UnpairedCorners += connected.HalfedgeCount - plan.Neighborhood.Counts[1] - 2u * (state[0] - state[1]) + 2u * (state[2] - state[3]);
         CheckElementWork(chain.Scratch, edit->RetiredEdges);
         normals.push_back({edit->StoreId, edit->Repair->Elements[0], edit->Repair->Counts[0], edit->Repair->Elements[2], edit->Repair->Counts[2]});
         const auto &job = plan.JobOf();
         if (job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagLimit))
-            normals.back().Limit = {{plan.Jobs->Constants.Source.VertexSlot, 0}, job.SrcConnectivity.Tables.Vertices};
+            normals.back().Limit = {{plan.Jobs->Constants.Source.VertexSlot, job.SrcConnectivity.Bases.Vertices}, 1u};
     }
     meshes.PlanCornerClassification(r, chain, classes);
     EncodeDeriveMeshNormals(r, chain, chain.Scratch, normals);
@@ -1326,10 +1314,8 @@ void MeshTopologyEdit::FinishAll(state::Registry &r, std::span<MeshTopologyEdit 
         if (!edit->Output) continue;
         auto &update = updates.emplace_back(MeshStore::SelectionUpdate{.StoreId = edit->StoreId, .Source = edit->StoreSelectionSource});
         if (edit->StoreId != edit->SourceId) {
-            for (uint32_t d = 0u; const auto domain : SelectionDomains) {
-                const auto blocks = meshes.GetBlockList(edit->StoreId, domain).Blocks;
-                update.Blocks[d++].assign(blocks.begin(), blocks.end());
-            }
+            const auto &record = meshes.Get(edit->StoreId);
+            for (uint32_t d = 0u; const auto *elements : {&record.Vertices, &record.EdgeData, &record.FaceData}) update.Blocks[d++] = RunBlocks(0u, elements->Blocks.Values.Count * MeshElementBlockSize);
             continue;
         }
         const auto &storage = edit->Chain.Scratch;
@@ -1339,7 +1325,7 @@ void MeshTopologyEdit::FinishAll(state::Registry &r, std::span<MeshTopologyEdit 
         meshes.EraseElements(edit->StoreId, MeshStore::ElementDomain::Triangle, storage, output.Replaced[1]);
         if (output.RetiredCounts[1]) update.Blocks[2] = meshes.EraseElements(edit->StoreId, MeshStore::ElementDomain::Face, storage, output.Retired[1]);
         if (output.RetiredCounts[0]) update.Blocks[0] = meshes.EraseElements(edit->StoreId, MeshStore::ElementDomain::Vertex, storage, output.Retired[0]);
-        update.Blocks[0].append_range(meshes.ArenaBlocks(edit->StoreId, MeshStore::ElementDomain::Vertex, storage, edit->Repair->Elements[0]));
+        update.Blocks[0].append_range(WorkBlocks(storage, edit->Repair->Elements[0], 0u));
         update.Blocks[1].insert(update.Blocks[1].end(), edit->RepairedBlocks[0].begin(), edit->RepairedBlocks[0].end());
         update.Blocks[2].insert(update.Blocks[2].end(), edit->RepairedBlocks[1].begin(), edit->RepairedBlocks[1].end());
     }
@@ -1369,7 +1355,7 @@ std::vector<GeometryTopologyResult> ExecuteGeometryTopology(state::Registry &r, 
                            const Mesh first{meshes, task.SourceId};
                            const bool boolean = task.Op == MeshTopologyOp::Boolean;
                            const uint64_t vertices = uint64_t(first.VertexCount()) + (boolean ? Mesh{meshes, task.SecondSourceId}.VertexCount() : 0u);
-                           const uint64_t triangles = boolean ? uint64_t(meshes.Get(task.SourceId).TriangleCount) + meshes.Get(task.SecondSourceId).TriangleCount : 0u;
+                           const uint64_t triangles = boolean ? uint64_t(meshes.Get(task.SourceId).TriangleData.Count) + meshes.Get(task.SecondSourceId).TriangleData.Count : 0u;
                            const auto clamped = [](uint64_t count) { return uint32_t(std::min<uint64_t>(count, UINT32_MAX)); };
                            const MeshStore::TopologyCounts source = boolean ? MeshStore::TopologyCounts{clamped(vertices), clamped(3u * triangles), clamped(triangles)} : MeshStore::TopologyCounts{first.VertexCount(), first.HalfEdgeCount(), first.FaceCount()};
                            MeshTopologyJob job{.Op = task.Op, .Flags = task.Flags, .Steps = task.Steps, .Param0 = task.Param0, .CornerAttributes = MeshAttributeBit_Normal, .OutputDomains = OutputDomainsOf(task)};
@@ -1439,7 +1425,7 @@ std::vector<std::vector<uint32_t>> Junctions(state::Registry &r, std::span<const
     jobs.reserve(ids.size());
     for (uint32_t i = 0u; i < ids.size(); ++i) {
         auto &job = jobs.emplace_back(ShortEdgesOf(meshes, ids[i], distances[i]));
-        job.Capacity = meshes.Arenas().EdgeHalfedges.Count(meshes.Get(ids[i]).EdgeData);
+        job.Capacity = meshes.Get(ids[i]).EdgeData.Count;
         const auto list = chain.Scratch.Allocate(1u + 2u * job.Capacity);
         chain.Scratch.GetMutable({list.Offset, 1u})[0] = 0u;
         job.Junctions = {chain.Scratch.Buffer.Slot, list.Offset};
@@ -1459,7 +1445,7 @@ std::vector<std::vector<uint32_t>> Junctions(state::Registry &r, std::span<const
 std::vector<uint32_t> NonmanifoldEdges(const Mesh &mesh) {
     const auto &c = mesh.GetConnectivity();
     std::vector<uint32_t> edges;
-    for (const auto h : he::HandleRange<he::HH>{c.HalfedgeTable, c.HalfedgeBlocks}) {
+    for (const auto h : he::HandleRange<he::HH>{c.HalfedgeLive}) {
         const auto e = c.Edge(h);
         const auto first = c.EdgeHalfedge(*e);
         if (h != first && h != c.Opposite(first)) edges.push_back(*e);

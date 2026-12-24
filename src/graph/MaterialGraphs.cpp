@@ -1484,6 +1484,7 @@ void IndexTiles(const Mesh &mesh, std::string_view uv_name, BakeLayouts &layouts
     const auto uvs = store.AttributeView<vec2>(store.FindTexcoords(mesh.GetStoreId(), uv_name));
     const auto primitives = store.FacePrimitives(mesh.GetStoreId());
     const auto triangles = mesh.DerivedTriangles();
+    const auto first = store.Arenas().Triangles.Base(store.Get(mesh.GetStoreId()).TriangleData);
     for (auto it = triangles.begin(); it != triangles.end(); ++it) {
         const auto corners = *it;
         const auto face = mesh.GetConnectivity().FaceOf(he::HH{corners.x});
@@ -1510,7 +1511,7 @@ void IndexTiles(const Mesh &mesh, std::string_view uv_name, BakeLayouts &layouts
                 if (!intersects(float(x), float(y))) continue;
                 for (auto *layout : slot->second) {
                     auto &list = layout->Tiles[y * 10 + x];
-                    if (layout->Addresses) list.push_back(it.Address());
+                    if (layout->Addresses) list.push_back(first + it.Handle());
                 }
             }
     }
@@ -1681,7 +1682,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
         SortUnique(entities);
         for (const auto mesh : entities) {
             const auto &record = meshes.Get(GetMesh(r, mesh).GetStoreId());
-            if (!record.TriangleCount) continue;
+            if (!record.TriangleData.Count) continue;
             std::vector<uint32_t> indices{std::from_range, meshes.Arenas().PrimitiveMaterials.Get(record.PrimitiveMaterials)};
             SortUnique(indices);
             for (const auto index : indices)
@@ -1717,7 +1718,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
         if (slots.size() > 1) SortUnique(slots);
         for (auto &job : it->second) {
             const bool uniform = job.Extent == 1 && job.Grid;
-            if (!uniform && (id == InvalidStoreId || !meshes.Get(id).TriangleCount || meshes.FindTexcoords(id, job.Uv) == InvalidOffset)) {
+            if (!uniform && (id == InvalidStoreId || !meshes.Get(id).TriangleData.Count || meshes.FindTexcoords(id, job.Uv) == InvalidOffset)) {
                 const auto &name = r.get<const Material>(material).Name;
                 const auto field = detail::SurfaceSockets[uint32_t(job.Input)].Name;
                 if (mesh == state::Null) bake.Unbaked.push_back(std::format("Unbound material '{}' uses its stored {} for Preview Surface", name, field));

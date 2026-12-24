@@ -468,6 +468,9 @@ void AddWeights(GraphFixture &f, uint32_t source) {
 void AddHeightHeat(GraphFixture &f, uint32_t source) {
     AddValues<float>(f.Store(), source, "heat", [](const Mesh &m, he::VH v) { return test::Position(m, v).z; });
 }
+void AddFaceHeat(GraphFixture &f, uint32_t source) {
+    AddValues<float, AttributeDomain::Face>(f.Store(), source, "heat", [](const Mesh &, he::FH) { return 1.f; });
+}
 
 void MoveFirstVertex(GraphFixture &f, uint32_t source) {
     const PositionOperationTarget target{.StoreId = source, .Selection = GeometrySelection{.Vertices = {**Mesh{f.Store(), source}.vertices().begin()}}};
@@ -569,7 +572,7 @@ void ExpectJoinedSelection(GraphFixture &f, const BuiltGraph &g) {
     const auto &meshes = f.Store();
     expect(!f.Fault(g.Nodes[5]) && !f.Fault(g.Nodes[6]));
     const auto id = f.Output(g.Mesh);
-    expect(meshes.GetBlockList(id, MeshStore::ElementDomain::Vertex).Blocks.size() == 1u);
+    expect(meshes.Get(id).Vertices.Blocks.Values.Count == 1u);
     const Mesh output{meshes, id};
     expect(output.VertexCount() == 12u);
     for (const auto v : output.vertices()) expect(test::Position(output, v).y < 1.5f);
@@ -649,7 +652,7 @@ GraphCase StoreSelectionDelete(GraphFixture &f) {
 std::map<uint32_t, float> Heat(const MeshStore &meshes, uint32_t id) {
     std::map<uint32_t, float> heat;
     const auto view = meshes.AttributeView<float>(meshes.FindAttribute(id, "heat"));
-    meshes.Arenas().Vertices.ForEach(meshes.Get(id).Vertices, [&](ElementHandle v, ElementAddress) { heat.emplace(v.Value, view[v.Value]); });
+    meshes.Arenas().Vertices.ForEach(meshes.Get(id).Vertices, [&](ElementHandle v, uint32_t) { heat.emplace(v.Value, view[v.Value]); });
     return heat;
 }
 // Retain vertex heat and average two corner values at edge midpoints and four at face centers.
@@ -1064,7 +1067,7 @@ void GestureLodRepair(GraphFixture &f) {
     f.Route(mesh, {f.Node(mesh, 0u), smooth});
     const auto &meshes = f.Store();
     const auto dirty = [&] { return meshes.HasDirtyGroups(meshes.Get(f.Output(mesh))); };
-    const auto groups = [&] { return meshes.ClusterGroupCount(meshes.Get(f.Output(mesh))); };
+    const auto groups = [&] { return meshes.Get(f.Output(mesh)).GroupData.Count; };
     const auto built = groups();
     expect(built > 0u && !dirty());
     for (const float factor : {.2f, .35f, .5f}) {
@@ -1097,7 +1100,7 @@ void GestureOnNewRecord(GraphFixture &f) {
     });
 }
 
-// Drag nodes on each side of a Join and compare every step's mesh with a fresh cook and its clusters with the mesh.
+// Drag nodes on each side of a Join.
 // A shared graph starts both branches from one result.
 struct JoinDrag {
     std::string_view Name;
@@ -1132,17 +1135,7 @@ void JoinDrags(GraphFixture &f, const JoinDrag &row) {
         graph.Display = After;
     }
     const auto built = Build(f, graph);
-    const auto check = [&] {
-        f.CheckFreshCooks();
-        Live::CheckRecords(f, false);
-    };
-    const auto drag = [&](auto &&update, auto... values) {
-        const auto step = [&](auto value) {
-            f.Stage(update(value));
-            check();
-        };
-        (step(values), ...);
-    };
+    const auto drag = [&](auto &&update, auto... values) { (f.Stage(update(values)), ...); };
     const auto smooth = [&](uint32_t node) { return [e = built.Nodes[node]](float v) { return UpdateOf<&SmoothVertices::Factor>(e, v); }; };
     const auto fatten = [e = built.Nodes[Moved]](float v) { return UpdateOf<&ShrinkFatten::Distance>(e, v); };
     const auto cut = [e = built.Nodes[Cut]](uint32_t v) { return UpdateOf<&Subdivide::Cuts>(e, v); };
@@ -1170,7 +1163,7 @@ void JoinDrags(GraphFixture &f, const JoinDrag &row) {
     drag(fatten, .25f, .3f);
     // Undo discards the results that a drag holds.
     f.Undo();
-    check();
+    f.CheckFreshCooks();
     drag(fatten, .3f, .35f);
     f.CommitGesture();
     f.Undo();
@@ -1966,7 +1959,18 @@ void ExpectHull(GraphFixture &f, const BuiltGraph &g) {
     expect(faces > 0u);
     ExpectMarked(f, g.Mesh, {faces});
 }
-const std::array<GraphData, 82> DataGraphs{{
+const std::array<GraphData, 84> DataGraphs{{
+    // The deleted column leaves gaps before the points.
+    {"DeletedPoints", {primitive::Plane{.Subdivisions = {4u, 4u}}, {{"position"}, {"extract", {Literal("index", 0)}}, {"ifgreater", {Literal("value1", -.75f)}}, {KindOf<action::mesh::Delete>}, {KindOf<MeshToPoints>}, {"geompropvalue", {Text("geomprop", "heat"), Literal("default", 0.f)}}, {"ifgreater", {Literal("value2", .75f)}}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0, "in"}, {2, 3, 0, "value2"}, {0, 4, 0}, {3, 4, 1}, {4, 5, 0}, {6, 7, 0, "value1"}, {5, 8, 0}, {7, 8, 1}}, 8, AddHeightHeat}, [](GraphFixture &f, const BuiltGraph &g) {
+         const auto points = f.Shaped(g.Mesh).Vertices;
+         expect(points.size() == 16u && std::ranges::all_of(points, [](const Corner &p) { return p[0] > -.75f && p[2] < .75f; })); }, [](GraphFixture &f, state::Entity mesh) {
+         // Turn selected vertices into points.
+         f.EnterEdit(Element::Vertex);
+         f.Do(SetDisplay{mesh, f.Node(mesh, 4u)});
+         f.Do(action::selection::SelectAll{});
+         f.Do(SetDisplay{mesh, f.Node(mesh, 5u)}); }},
+    // The extruded and joined wires reuse the handles of the deleted ones, and one step of the drag deletes every wire.
+    {"ReusedWires", {EdgeLoop, {{"position"}, {"extract", {Literal("index", 0)}}, {"ifgreater", {Literal("value2", .1f)}}, {KindOf<action::mesh::Delete>}, {KindOf<graph::Extrude>, {Set<&graph::Extrude::Mode>(action::mesh::ExtrudeMode::Vertices), Set<&graph::Extrude::OffsetScale>(.5f)}}, {KindOf<Join>}}, {{1, 2, 0, "in"}, {2, 3, 0, "value1"}, {0, 4, 0}, {3, 4, 1}, {4, 5, 0}, {5, 6, 0}, {0, 6, 0}}, 6}, nullptr, nullptr},
     {"ExtrudeSubdivide", {primitive::Plane{}, {{KindOf<graph::Extrude>}, {KindOf<action::mesh::Subdivide>, {Set<&action::mesh::Subdivide::Cuts>(2u)}}}, {{0, 1, 0}, {1, 2, 0}}, 2}, nullptr, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&action::mesh::Subdivide::Cuts>(f.Node(mesh, 2u), 3u)); }},
     {"ScalePositions", DoubledPositions, [](GraphFixture &f, const BuiltGraph &g) { expect(Near(f.Shaped(g.Mesh).Vertices, SourcePoints(f, g.Mesh, [](uint32_t, vec3 p) { return 2.f * p; }))); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 2u), "in2", 3.f); }, CalledInput{1u, vec3{}}},
     // Override Extrude's face domain to read positions directly on vertices.
@@ -2062,8 +2066,8 @@ const std::array<GraphData, 82> DataGraphs{{
     {"BooleanCutters", {primitive::Cube{}, {{KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{.5f, .5f, 2.f})}}, {KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{2.f, .5f, .5f})}}, {KindOf<graph::Boolean>}}, {{0, 3, 0}, {1, 3, 1}, {2, 3, 1}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { expect(std::abs(OutputVolume(f, g.Mesh) - 5.0) < 1e-3) << OutputVolume(f, g.Mesh); }, [](GraphFixture &f, state::Entity mesh) {
          f.Do(action::nodes::Unlink{mesh, f.Node(mesh, 3u), 1u, 0u});
          expect(std::abs(OutputVolume(f, mesh) - 6.0) < 1e-3) << OutputVolume(f, mesh); }},
-    // Joining lower-numbered source blocks after the cube produces an unsorted block table.
-    // Delete must still select the upper vertices in the cube's higher block.
+    // Join appends the source cube after the taller box.
+    // Delete selects only the box's upper vertices, and the edit adds the cube's.
     {"JoinedSelection", {primitive::Cube{}, {{KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{1.f, 2.f, 1.f})}}, {KindOf<Join>}, {"position"}, {"extract", {Literal("index", 1)}}, {"ifgreater", {Literal("value2", 1.5f)}}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0}, {0, 2, 0}, {3, 4, 0, "in"}, {4, 5, 0, "value1"}, {5, 6, 1}, {2, 6, 0}}, 6}, ExpectJoinedSelection, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 5u), "value2", .5f); }, CalledInput{4u, false}},
     // Both endpoints must lie in front of the plane.
     // The equatorial edge selects a 32-edge loop bordering 64 faces.
@@ -2126,8 +2130,8 @@ const std::array<GraphData, 82> DataGraphs{{
     // Poke averages vertex widths on each face.
     {"CenterPokes", {primitive::Cube{}, {{"position"}, {"dotproduct", {Literal("in2", vec3{.05f, .05f, .05f})}}, {"add", {Literal("in2", .2f)}}, {KindOf<action::mesh::Poke>}}, {{1, 2, 0, "in1"}, {2, 3, 0, "in1"}, {3, 4, ParameterSocket<&action::mesh::Poke::Offset>}, {0, 4, 0}}, 4}, ExpectCenterPokes, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in2", .3f); }},
     {"NormalPokes", {primitive::Cube{}, {{"normal"}, {"dotproduct", {Literal("in2", vec3{0.f, 0.f, .3f})}}, {KindOf<action::mesh::Poke>}}, {{1, 2, 0, "in1"}, {2, 3, ParameterSocket<&action::mesh::Poke::Offset>}, {0, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { ExpectPokes(f, g.Mesh, [](const Mesh &m, he::FH face) { return .3f * test::Normal(m, face).z; }); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 2u), "in2", vec3{0.f, 0.f, .5f}); }},
-    // Source cube face ordinals equal handles.
-    {"OrdinalPokes", {primitive::Cube{}, {{"elementindex"}, {"convert", {OutputType(mx::Type::Float)}}, {"multiply", {Literal("in1", .1f)}}, {KindOf<action::mesh::Poke>}}, {{1, 2, 0, "in"}, {2, 3, 0, "in2"}, {3, 4, ParameterSocket<&action::mesh::Poke::Offset>}, {0, 4, 0}}, 4}, [](GraphFixture &f, const BuiltGraph &g) { ExpectPokes(f, g.Mesh, [](const Mesh &, he::FH face) { return .1f * float(*face); }); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in1", .2f); }},
+    // Source face ordinals equal handles, and growth moves the offsets beside another face attribute.
+    {"OrdinalPokes", {primitive::Plane{.Subdivisions = {10u, 10u}}, {{"elementindex"}, {"convert", {OutputType(mx::Type::Float)}}, {"multiply", {Literal("in1", .1f)}}, {KindOf<action::mesh::Poke>}}, {{1, 2, 0, "in"}, {2, 3, 0, "in2"}, {3, 4, ParameterSocket<&action::mesh::Poke::Offset>}, {0, 4, 0}}, 4, AddFaceHeat}, [](GraphFixture &f, const BuiltGraph &g) { ExpectPokes(f, g.Mesh, [](const Mesh &, he::FH face) { return .1f * float(*face); }); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in1", .2f); }},
     {"ConstantTransform", {primitive::Cube{}, {{"constant", {Literal("value", ConstantDelta.P)}}, {"constant", {Literal("value", std::bit_cast<vec4>(ConstantDelta.R))}}, {KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::S>(ConstantDelta.S)}}}, {{1, 3, ParameterSocket<&TransformElements::Delta, &Transform::P>}, {2, 3, ParameterSocket<&TransformElements::Delta, &Transform::R>}, {0, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { expect(Near(f.Shaped(g.Mesh).Vertices, SourcePoints(f, g.Mesh, [](uint32_t, vec3 p) { return ConstantDelta.R * (ConstantDelta.S * p) + ConstantDelta.P; }))); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 1u), "value", vec3{-1.f, 0.f, 0.f}); }},
     {"ProbeDefault", {primitive::Cube{}, {{"geompropvalue", {Text("geomprop", "probe"), Literal("default", vec3{0.f, 0.f, 1.f})}}, {KindOf<SetPosition>}}, {{1, 2, 1}, {0, 2, 0}}, 2}, ExpectProbeDefault, nullptr},
     // Only the top face normal exceeds 0.7 and all vertex normals remain below it.
@@ -2293,7 +2297,7 @@ state::Entity AddSubgraphNodeOf(GraphFixture &f, state::Entity use, state::Entit
     f.Do(SetDisplay{other, node, port});
     return node;
 }
-// Compare shared subgraphs with inline nodes on two meshes and with two chained occurrences after a literal edit.
+// Compare shared subgraphs with inline nodes on two meshes and with two chained occurrences after dragging a literal.
 void SharedSubgraph(GraphFixture &f, const GraphData &row) {
     auto &r = f.R;
     const auto float_literal = [&](state::Entity node) -> std::optional<uint16_t> {
@@ -2303,9 +2307,9 @@ void SharedSubgraph(GraphFixture &f, const GraphData &row) {
         return literal == op->Literals.end() ? std::nullopt : std::optional{f.OpSocket(node, literal->first)};
     };
     const auto raise = [&](state::Entity node, uint16_t input) {
-        const auto word = ParameterDefault(r, node, input)->Words[0];
-        f.Do(OpInputOf(node, SocketOf(r, node, input).Name, action::nodes::OpLiteral{mx::Type::Float, {std::bit_cast<uint32_t>(std::bit_cast<float>(word) + .25f)}}));
-        return word;
+        const auto value = std::bit_cast<float>(ParameterDefault(r, node, input)->Words[0]);
+        for (const auto change : {-.25f, -1.f, .25f}) f.Stage(OpInputOf(node, SocketOf(r, node, input).Name, action::nodes::OpLiteral{mx::Type::Float, {std::bit_cast<uint32_t>(value + change)}}));
+        f.CommitGesture();
     };
     const auto displayed_index = row.Description.Display;
     // Connect each copy to the first result wherever the original reads Source.

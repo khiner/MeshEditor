@@ -1503,7 +1503,7 @@ kernel void PrimitivePoints(JOB_TABLE_ARGS(PrimitivePointsJob)) {
         float u = 2.f * i / n;
         p = float3(r * cospi(u), y, r * sinpi(u));
     }
-    const uint at = HandleAddress<MeshElementBlockSize>(b, pc.Table, d);
+    const uint at = pc.First + d;
     BindlessBufferMutable(Vertex, b, pc.Slot)[at].Position = pc.Rotation.Unpack() * p;
 }
 
@@ -1513,10 +1513,8 @@ kernel void RefinePoints(JOB_TABLE_ARGS(RefinePointsJob)) {
     const SurfaceWeights weights{BindlessBuffer(uint,b,pc.Weights.Slot) + pc.Weights.Offset, pc.Count};
     if (!weights.Live(d)) return;
     device const packed_float3 *src = reinterpret_cast<device const packed_float3 *>(BindlessBuffer(uint,b,pc.Input.Slot)+pc.Input.Offset);
-    const uint at = pc.Table.Slot == InvalidSlot ? d : Resolve<MeshElementBlockSize>(BindlessBuffer(uint,b,pc.Table.Slot)+pc.Table.Offset,d);
-    reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b,pc.Output.Slot)+pc.Output.Offset)[at] = weights.Evaluate(d,[&](uint v) {
-        const uint address = pc.InputTable.Slot == InvalidSlot ? v : HandleAddress<MeshElementBlockSize>(b,pc.InputTable,v);
-        return ShapePosition(b, pc.Shape, v, float3(src[address]));
+    reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b,pc.Output.Slot)+pc.Output.Offset)[d] = weights.Evaluate(d,[&](uint v) {
+        return ShapePosition(b, pc.Shape, v, float3(src[v]));
     });
 }
 

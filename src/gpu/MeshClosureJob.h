@@ -15,13 +15,12 @@ struct MeshClosureJob {
 };
 
 // Check triangulation against face and triangle ownership.
-// Resolve handles below each domain bound through Tables.
 struct FaceTriangleJob {
     ElementWork Faces DEFAULT(), Triangles DEFAULT();
     SlotOffset Error DEFAULT(), Total DEFAULT();
-    ElementTables Tables DEFAULT();
-    uint32_t FaceBound DEFAULT(), FaceOwner DEFAULT(), TriangleOwner DEFAULT();
-    uint32_t FaceBlocksSlot DEFAULT(), TriangleBlocksSlot DEFAULT();
+    ElementBases Bases DEFAULT();
+    uint32_t FaceBound DEFAULT();
+    uint32_t FaceLiveSlot DEFAULT(), TriangleLiveSlot DEFAULT();
     uint32_t FaceRangesSlot DEFAULT(), FaceTrianglesSlot DEFAULT(), TrianglesSlot DEFAULT();
     uint32_t FaceHandles DEFAULT(), TriangleHandles DEFAULT(), CornerHandles DEFAULT();
 };

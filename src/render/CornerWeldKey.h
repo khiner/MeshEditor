@@ -60,12 +60,6 @@ struct CornerWeldKey {
         return true;
     }
 
-    // Index faces by corner arena address and layers by handle.
-    uint32_t Address(uint32_t handle) const {
-        const auto &table = Source.TriangleFaces.Corners.CornerTable;
-        return table.empty() ? handle : Resolve<MeshElementBlockSize>(table, ElementHandle{handle}).Value();
-    }
-
     uint32_t Handle(uint32_t corner) const {
         const auto global = FirstCorner + corner;
         return Source.TriangleFaces.Corners.Values.empty() ? global : Source.TriangleFaces.Corners[global];
@@ -84,7 +78,7 @@ struct CornerWeldKey {
         words[2] = InvalidOffset;
         // Face identity must retain all 32 bits independently of the class tag.
         if (!flat_face && corner_class == uint32_t(CornerClass::Face)) {
-            words[2] = Source.TriangleFaces.HalfedgeFaces[Address(handle)];
+            words[2] = Source.TriangleFaces.HalfedgeFaces[handle];
         }
         if (corner_class == uint32_t(CornerClass::Seam)) words[2] = Source.CornerSectors.GetOr(handle, InvalidOffset);
         words[1] = corner_class;
@@ -108,7 +102,7 @@ private:
     uint32_t ClassHandle(uint32_t handle) const {
         if (Source.CornerClassMode == uint32_t(CornerClassMode::UniformFace)) return uint32_t(CornerClass::Face);
         if (Source.CornerClassMode == uint32_t(CornerClassMode::UniformVertex)) return uint32_t(CornerClass::Vertex);
-        if (Source.SharpFaces.GetOr(Source.TriangleFaces.HalfedgeFaces[Address(handle)])) return uint32_t(CornerClass::Face);
+        if (Source.SharpFaces.GetOr(Source.TriangleFaces.HalfedgeFaces[handle])) return uint32_t(CornerClass::Face);
         return uint32_t(Source.CornerSectors.GetOr(handle, InvalidOffset) == InvalidOffset ? CornerClass::Vertex : CornerClass::Seam);
     }
 

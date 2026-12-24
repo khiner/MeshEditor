@@ -49,45 +49,30 @@ using HH = Handle<tag::Halfedge>;
 using EH = Handle<tag::Edge>;
 using FH = Handle<tag::Face>;
 
+// Visit the handles of set bits.
 template<typename H>
 struct HandleRange {
+    std::span<const uint32_t> Live;
     struct Iterator {
-        std::span<const uint32_t> Table;
-        std::span<const MeshElementBlock> Blocks;
-        uint32_t Local{null}, Word{}, Bits{};
-        H operator*() const { return {Local * MeshElementBlockSize + Word * 32u + uint32_t(std::countr_zero(Bits))}; }
+        std::span<const uint32_t> Live;
+        uint32_t Word{}, Bits{}; // Word follows the word of Bits
+        H operator*() const { return {(Word - 1u) * 32u + uint32_t(std::countr_zero(Bits))}; }
         Iterator &operator++() {
             Bits &= Bits - 1u;
-            if (!Bits) {
-                ++Word;
-                Seek();
-            }
+            Seek();
             return *this;
         }
-        bool operator==(const Iterator &other) const {
-            return Local == other.Local && (Local == null || (Word == other.Word && Bits == other.Bits));
-        }
+        bool operator==(const Iterator &other) const { return Word == other.Word && Bits == other.Bits; }
         void Seek() {
-            while (Local != null) {
-                if (Table[Local] != null) {
-                    for (; Word < MeshElementBlockWords; ++Word) {
-                        Bits = Blocks[Table[Local]].Live[Word];
-                        if (Bits) return;
-                    }
-                }
-                Word = 0;
-                if (++Local == Table.size()) Local = null;
-            }
+            while (!Bits && Word < Live.size()) Bits = Live[Word++];
         }
     };
-    std::span<const uint32_t> Table;
-    std::span<const MeshElementBlock> Blocks;
     Iterator begin() const {
-        Iterator it{Table, Blocks, Table.empty() ? null : 0u};
+        Iterator it{Live};
         it.Seek();
         return it;
     }
-    Iterator end() const { return {Table, Blocks}; }
+    Iterator end() const { return {Live, uint32_t(Live.size())}; }
 };
 } // namespace he
 
@@ -101,34 +86,27 @@ static constexpr uint32_t InvalidStoreId{~0u};
 
 struct MeshStore;
 
-// Use record-relative handles for arguments and stored references and resolve addresses through domain tables.
+// Index values by handle and store references as handles.
 struct MeshConnectivity {
-    std::span<const uint32_t> VertexTable, HalfedgeTable, EdgeTable, FaceTable;
-    std::span<const MeshElementBlock> VertexBlocks, HalfedgeBlocks, EdgeBlocks, FaceBlocks;
+    std::span<const uint32_t> VertexLive, HalfedgeLive, EdgeLive, FaceLive; // One bit per handle
     uint32_t VertexCount{}, HalfedgeCount{}, EdgeCount{}, FaceCount{};
     uint32_t UnpairedCornerCount{}; // Face corners without an opposite
     std::span<const uint32_t> OutgoingValues, OppositeValues, HalfedgeEdgeValues, HalfedgeFaceValues, EdgeHalfedgeValues;
     std::span<const uvec2> FaceRangeValues, VertexCornerValues;
     std::span<const uvec2> FanItems; // (corner, face) in fan runs, indexed by a vertex's incoming run
 
-    ElementAddress VertexAddress(uint32_t v) const { return Resolve<MeshElementBlockSize>(VertexTable, ElementHandle{v}); }
-    ElementAddress HalfedgeAddress(uint32_t h) const { return Resolve<MeshElementBlockSize>(HalfedgeTable, ElementHandle{h}); }
-    ElementAddress EdgeAddress(uint32_t e) const { return Resolve<MeshElementBlockSize>(EdgeTable, ElementHandle{e}); }
-    ElementAddress FaceAddress(uint32_t f) const { return Resolve<MeshElementBlockSize>(FaceTable, ElementHandle{f}); }
-    bool HasVertexBlock(uint32_t v) const { return v / MeshElementBlockSize < VertexTable.size() && VertexTable[v / MeshElementBlockSize] != he::null; }
-
-    he::HH Outgoing(he::VH v) const { return {OutgoingValues[VertexAddress(*v).Value()]}; }
-    he::HH Opposite(he::HH hh) const { return {OppositeValues[HalfedgeAddress(*hh).Value()]}; }
-    he::EH Edge(he::HH hh) const { return {HalfedgeEdgeValues[HalfedgeAddress(*hh).Value()]}; }
-    he::HH EdgeHalfedge(uint32_t edge) const { return {EdgeHalfedgeValues[EdgeAddress(edge).Value()]}; }
+    he::HH Outgoing(he::VH v) const { return {OutgoingValues[*v]}; }
+    he::HH Opposite(he::HH hh) const { return {OppositeValues[*hh]}; }
+    he::EH Edge(he::HH hh) const { return {HalfedgeEdgeValues[*hh]}; }
+    he::HH EdgeHalfedge(uint32_t edge) const { return {EdgeHalfedgeValues[edge]}; }
     // Each face owns its half-open loop range.
-    uvec2 FaceRange(uint32_t face) const { return FaceRangeValues[FaceAddress(face).Value()]; }
+    uvec2 FaceRange(uint32_t face) const { return FaceRangeValues[face]; }
     he::HH FaceHalfedge(uint32_t face) const { return {FaceRange(face).x}; }
     // Fan offset and count.
-    uvec2 Incoming(he::VH v) const { return VertexCornerValues[VertexAddress(*v).Value()]; }
+    uvec2 Incoming(he::VH v) const { return VertexCornerValues[*v]; }
 
     // Wire corners have no face.
-    he::FH FaceOf(he::HH hh) const { return {HalfedgeFaceValues[HalfedgeAddress(*hh).Value()]}; }
+    he::FH FaceOf(he::HH hh) const { return {HalfedgeFaceValues[*hh]}; }
 
     he::HH Next(he::HH hh) const {
         const auto face = FaceOf(hh);
@@ -171,12 +149,12 @@ struct Mesh {
     const MeshConnectivity &GetConnectivity() const { return C; }
     ElementView<uvec3> DerivedTriangles() const;
     TriangleVertexView TriangleVertices() const;
-    HandleValues<Vertex> VertexValues() const;
+    std::span<const Vertex> VertexValues() const; // By handle
     uint32_t TriangleIndexCount() const;
 
-    he::HandleRange<VH> vertices() const { return {C.VertexTable, C.VertexBlocks}; }
-    he::HandleRange<EH> edges() const { return {C.EdgeTable, C.EdgeBlocks}; }
-    he::HandleRange<FH> faces() const { return {C.FaceTable, C.FaceBlocks}; }
+    he::HandleRange<VH> vertices() const { return {C.VertexLive}; }
+    he::HandleRange<EH> edges() const { return {C.EdgeLive}; }
+    he::HandleRange<FH> faces() const { return {C.FaceLive}; }
     uint32_t ElementCount(Element element) const {
         return element == Element::Vertex ? VertexCount() : element == Element::Edge ? EdgeCount() :
             element == Element::Face                                                 ? FaceCount() :

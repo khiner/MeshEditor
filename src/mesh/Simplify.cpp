@@ -121,8 +121,8 @@ void Reduce(const Run &s, float floor) {
 void Decimated(const Run &s, uint32_t reduced, float crossing) {
     const auto &meshes = s->R.Resources.get<const MeshStore>();
     const auto &vertices = meshes.Arenas().Vertices;
-    const auto entries = vertices.Entries(meshes.Get(s->Id).Vertices);
-    std::erase_if(s->Live.Vertices, [&](uint32_t v) { return !vertices.Contains(entries, ElementHandle{v}); });
+    const auto &range = meshes.Get(s->Id).Vertices;
+    std::erase_if(s->Live.Vertices, [&](uint32_t v) { return !vertices.Contains(range, ElementHandle{v}); });
     s->Triangles -= std::min(reduced, s->Triangles);
     if (!reduced) {
         if (s->Reducing) s->Done(s->Changed);

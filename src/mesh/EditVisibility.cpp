@@ -12,7 +12,6 @@ bool EditVisibility(state::Registry &r, std::span<const uint32_t> ids, Element e
     const bool reveal = operation == EditVisibilityOperation::Reveal || operation == EditVisibilityOperation::RevealSelected;
     const bool select = operation == EditVisibilityOperation::RevealSelected;
     auto &meshes = r.Resources.get<MeshStore>();
-    const auto &a = meshes.Arenas();
     const auto &pipelines = GetMeshPipelines(r);
     mtl::ComputeChain chain{meshes.BufferContext()};
     auto &scratch = chain.Scratch;
@@ -27,7 +26,7 @@ bool EditVisibility(state::Registry &r, std::span<const uint32_t> ids, Element e
         Job job{.Id = id};
         auto &pc = job.Pc;
         pc.Connectivity = meshes.GetConnectivityRef(id);
-        pc.FaceCount = a.FaceTriangles.Count(record.FaceData);
+        pc.FaceCount = record.FaceData.Count;
         pc.ScratchSlot = scratch.Buffer.Slot;
         pc.Source = source;
         pc.Unselected = operation == EditVisibilityOperation::HideUnselected ? 1u : 0u;
@@ -68,18 +67,12 @@ bool EditVisibility(state::Registry &r, std::span<const uint32_t> ids, Element e
     uint64_t changed = 0u;
     for (const auto &job : jobs) {
         const auto id = job.Id;
-        // Map change bits by handle to mask bits by arena address.
         std::array<std::vector<std::pair<uint32_t, uint32_t>>, 3> words;
         for (uint32_t d = 0u; d < 3u; ++d) {
-            const auto blocks = meshes.GetBlockList(id, SelectionDomains[d]).Blocks;
-            const auto membership = WithDomain(a, SelectionDomains[d], [](const auto &arena) { return arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(); });
             const auto changes = scratch.Get({job.Pc.Changes[d], job.Words[d]});
-            for (const auto block : blocks) {
-                for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) {
-                    if (const auto bits = changes[membership[block].Local * MeshElementBlockWords + w]) words[d].emplace_back(block * MeshElementBlockWords + w, bits);
-                }
+            for (uint32_t w = 0u; w < changes.size(); ++w) {
+                if (changes[w]) words[d].emplace_back(w, changes[w]);
             }
-            std::ranges::sort(words[d], {}, &std::pair<uint32_t, uint32_t>::first);
         }
         if (std::ranges::all_of(words, [](const auto &domain) { return domain.empty(); })) continue;
         auto &update = updates.emplace_back(MeshStore::SelectionUpdate{.StoreId = id, .Source = element});
@@ -99,8 +92,8 @@ bool EditVisibility(state::Registry &r, std::span<const uint32_t> ids, Element e
                     }
                 };
             };
-            meshes.EditHiddenBlocks(SelectionElements[d], blocks, write(!reveal));
-            if (!reveal || (select && d == source)) meshes.EditSelectionBlocks(SelectionElements[d], blocks, write(reveal));
+            meshes.EditHiddenBlocks(id, SelectionElements[d], blocks, write(!reveal));
+            if (!reveal || (select && d == source)) meshes.EditSelectionBlocks(id, SelectionElements[d], blocks, write(reveal));
         }
         auto &summary = meshes.WriteSelectionSummary(id);
         summary.ActiveHandle = InvalidOffset;

@@ -7,15 +7,15 @@
 GPU_CONSTANT uint32_t SelectionHalfedgeDomain = 3u;
 
 // Invalidate changed element blocks and all incident blocks.
+// Word w covers the mesh's elements from 32w.
 struct SelectionSeed {
     uint32_t Domain DEFAULT(), Word DEFAULT(), Bits DEFAULT();
 };
 
 // Derive the other two domains from Source when valid.
-// Masks[d].Offset + a / 32 contains the bit for arena address a.
+// Index the bits of Masks[d] and Hidden[d] by base plus handle and Leaves[d] by the base's block plus the mesh's block.
 struct SelectionMeshUpdate {
     ConnectivityRef Connectivity DEFAULT();
-    GpuArray<uint32_t, 3> Owners DEFAULT(); // The mesh's element sets, or InvalidOffset
     uint32_t FaceCount DEFAULT();
     uint32_t Source DEFAULT(InvalidOffset);
     GpuArray<SlotOffset, 3> Masks DEFAULT();
@@ -26,11 +26,11 @@ struct SelectionMeshUpdate {
 // InvalidSlot Hidden treats all elements as visible.
 // Use DirtyMask+1 words for open addressing from HashMix(key), with key = entry+1 and zero for empty slots.
 // SeedUpdates maps Seeds to mesh updates.
-// The dirty list contains count, two dispatch dimensions, then (domain << 30 | block, update) pairs.
+// The dirty list contains count, two dispatch dimensions, then (domain << 30 | base's block + mesh block, update) pairs.
 // A valid Staged offset redirects derived masks to eight words per dirty entry in list order.
 struct SelectionUpdatePushConstants {
     uint32_t VerticesSlot DEFAULT(InvalidSlot);
-    GpuArray<uint32_t, 4> Blocks DEFAULT(); // Vertex, edge, face and halfedge membership
+    GpuArray<uint32_t, 4> Live DEFAULT(); // Vertex, edge, face and halfedge live bits
     GpuArray<uint32_t, 3> Leaves DEFAULT();
     GpuArray<uint32_t, 3> Hidden DEFAULT();
     uint32_t DirtyMask DEFAULT(), WorkSlot DEFAULT(InvalidSlot);
@@ -39,9 +39,9 @@ struct SelectionUpdatePushConstants {
     uint32_t Staged DEFAULT(InvalidOffset);
 };
 
-// Scatter selected handles from (arena block, first output index) pairs in ascending local block order.
+// Scatter selected handles from (block of the mesh, first output index) pairs in ascending block order.
 struct SelectionGatherPushConstants {
     SlotOffset Blocks DEFAULT();
     SlotOffset Output DEFAULT();
-    uint32_t MaskSlot DEFAULT(InvalidSlot), BlocksSlot DEFAULT(InvalidSlot), Count DEFAULT();
+    uint32_t MaskSlot DEFAULT(InvalidSlot), Base DEFAULT(), Count DEFAULT();
 };

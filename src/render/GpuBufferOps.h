@@ -16,7 +16,7 @@ struct MeshMaterialCache {
 };
 
 inline bool Traceable(const MeshStore &meshes, const MeshStore::Record &mesh) {
-    if (!mesh.TriangleCount && !(mesh.PointData.Count && meshes.Arenas().Vertices.Count(mesh.Vertices))) return false;
+    if (!mesh.TriangleData.Count && !(mesh.PointData.Count && mesh.Vertices.Count)) return false;
     const auto flags = meshes.Arenas().Render.MeshRecords.Get({mesh.StoreId, 1u})[0].Display.Flags;
     constexpr auto cage = uint32_t(MeshletInstanceFlag::OverlayOnly) | uint32_t(MeshletInstanceFlag::Surface);
     return (flags & cage) != cage;

@@ -211,7 +211,7 @@ inline void CheckLayout(Fixture &f) {
         const auto *record = TryRecordOf(r, entity);
         if (!record) continue;
         const auto states = r.get<const SceneBuffers>(*r.view<const SceneBuffers>().begin()).States.GetSpan<uint8_t>({models.InstanceRange.Offset, models.InstanceCount});
-        if (std::ranges::any_of(states, [](uint8_t state) { return (state & InstanceStateHidden) == 0u; }) && meshes.MeshletCount(*record) > 0u) {
+        if (std::ranges::any_of(states, [](uint8_t state) { return (state & InstanceStateHidden) == 0u; }) && record->MeshletData.Count > 0u) {
             for (uint32_t topology = 0u; topology < 3u; ++topology) topology_meshes[topology] += (record->RenderTopologies >> topology) & 1u;
             const auto flags = record->RenderTopologies ? render.MeshRecords.Get({record->StoreId, 1u})[0].Display.Flags : 0u;
             if ((flags & uint32_t(MeshletInstanceFlag::EditOverlay)) && meshes.HasSharpEdges(record->StoreId)) ++sharp_meshes;
@@ -241,10 +241,10 @@ inline void CheckLayout(Fixture &f) {
                 deformed |= record->MorphTargetCount && r.all_of<MorphWeightRange>(object);
             }
         }
-        // Displacement that varies by instance also separates poses, which their first position blocks identify.
+        // Displacement that varies by instance also separates poses, which their first positions identify.
         const auto *displacement = r.try_get<const MeshDisplacement>(entity);
         const auto pose_of = [&](const InstanceRecord &instance) {
-            return std::array{instance.ArmatureDeformOffset, instance.MorphWeightsOffset, displacement && displacement->PerInstance ? instance.FirstPositionBlock : InvalidOffset};
+            return std::array{instance.ArmatureDeformOffset, instance.MorphWeightsOffset, displacement && displacement->PerInstance ? instance.FirstPosition : InvalidOffset};
         };
         std::map<std::array<uint32_t, 3>, std::vector<uint32_t>> groups;
         for (uint32_t i = 0; i < models.InstanceCount; ++i) {
@@ -260,7 +260,6 @@ inline void CheckLayout(Fixture &f) {
                 const auto &slots = groups.at(pose_of(records[entries[i].FirstInstance]));
                 if (entries[i].FirstInstance != slots.front() || entries[i].InstanceCount != slots.size()) fail("entry instances");
             } else if (entries[i].FirstInstance != models.InstanceRange.Offset || entries[i].InstanceCount != models.InstanceCount) fail("entry instances");
-            if (entries[i].VertexOwner != record->Vertices.Index) fail("entry vertex owner");
         }
         runs[0].push_back(run->Entries);
         runs[1].push_back(run->DeriveEntries);
@@ -269,23 +268,17 @@ inline void CheckLayout(Fixture &f) {
             if (run->DeriveEntries.Count || run->Tiles.Count) fail("a static run holds derive entries or tile words");
             continue;
         }
-        const auto &a = meshes.Arenas();
-        // Released block slots can remain in the table.
-        const auto blocks_of = [](const auto &arena, ElementSetRef set) {
-            uint32_t blocks = 0u;
-            arena.ForEachBlock(set, [&](uint32_t, const auto &) { ++blocks; });
-            return blocks;
-        };
+        const auto blocks_of = [](const MeshElements &elements) { return elements.Blocks.Values.Count; };
         const bool authored_morph = !displaced && record->MorphShadingAuthored && std::ranges::any_of(groups, [](const auto &g) { return g.first[1] != InvalidOffset; });
         const bool derive = !authored_morph && MakeDeriveEntryInputs(meshes, record->StoreId).has_value();
         std::vector<Range> cluster_runs;
-        render.Meshlets.ForEach(record->MeshletData, [&](ElementHandle meshlet, ElementAddress address) {
-            if (render.Meshlets.Get({address.Value(), 1u})[0].RefinedGroup != InvalidOffset) return;
+        render.Meshlets.ForEach(record->MeshletData, [&](ElementHandle meshlet, uint32_t address) {
+            if (render.Meshlets.Get({address, 1u})[0].RefinedGroup != InvalidOffset) return;
             const auto first = meshlet.Value / RenderBlockSize * RenderBlockSize;
             if (cluster_runs.empty() || cluster_runs.back().Offset + cluster_runs.back().Count <= first) AppendRange(cluster_runs, {first, RenderBlockSize});
         });
-        const auto vertex_blocks = blocks_of(a.Vertices, record->Vertices);
-        const auto normal_blocks = vertex_blocks + (derive ? blocks_of(a.FaceTriangles, record->FaceData) + (record->NormalSectors.Count ? blocks_of(a.FaceCorners, record->FaceCorners) : 0u) : 0u);
+        const auto vertex_blocks = blocks_of(record->Vertices);
+        const auto normal_blocks = vertex_blocks + (derive ? blocks_of(record->FaceData) + (record->NormalSectors.Count ? blocks_of(record->FaceCorners) : 0u) : 0u);
         if (run->DeriveEntries.Count != (derive ? count : 0u)) fail("derive entry count");
         if (run->Positions.Count != count * vertex_blocks) fail("posed position blocks");
         if (run->Normals.Count != (derive || authored_morph ? count * normal_blocks : 0u)) fail("posed normal blocks");
@@ -601,7 +594,7 @@ struct Live {
                 if (SurfacePoseOf(f.R, entity, surface)) continue;
                 const Mesh mesh{meshes, record->StoreId};
                 for (const auto &instance : instances.subspan(models.InstanceRange.Offset, models.InstanceCount)) {
-                    const auto root = instance.FirstPositionBlock;
+                    const auto root = instance.FirstPosition;
                     if ((instance.ArmatureDeformOffset & DualQuaternionBit) || root == InvalidOffset) continue;
                     for (const auto v : mesh.vertices()) {
                         const auto position = test::Position(mesh, v);
@@ -613,8 +606,7 @@ struct Live {
                                 expected += deform.Weights[k] * vec3{m[0] * position.x + m[1] * position.y + m[2] * position.z + m[3]};
                             }
                         }
-                        const auto address = meshes.Arenas().Vertices.Address(record->Vertices, ElementHandle{*v}).Value();
-                        const auto actual = buffers.PosedPositions.Buffer.GetSpan<vec3>()[PosedIndex(buffers.VertexPlaces.GetSpan<uint32_t>(), root, address)];
+                        const auto actual = buffers.PosedPositions.Buffer.GetSpan<vec3>()[root + *v];
                         boost::ut::expect(numeric::Length(actual - expected) <= 1e-4f * std::max(1.f, numeric::Length(expected)));
                     }
                 }

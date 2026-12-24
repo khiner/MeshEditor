@@ -9,7 +9,6 @@
 #include "gpu/InstanceRecord.h"
 #include "gpu/LightRecord.h"
 #include "gpu/MeshElementBlock.h"
-#include "gpu/MeshElementSet.h"
 #include "gpu/MeshRecord.h"
 #include "gpu/MeshletInstanceFlag.h"
 #include "gpu/MorphTargetVertex.h"
@@ -17,7 +16,6 @@
 #include "gpu/NormalSector.h"
 #include "gpu/OpPoint.h"
 #include "gpu/PBRMaterial.h"
-#include "gpu/PosedIndex.h"
 #include "gpu/SceneViewUBO.h"
 #include "gpu/Vertex.h"
 #include "gpu/ViewportTheme.h"
@@ -99,33 +97,6 @@ template<typename Record> struct TableJobContext {
     operator JobRuns() const { return Storage; }
 };
 
-template<uint BlockSize, typename SetT> inline uint HandleAddress(device const SetT &b, SlotOffset table, uint handle) {
-    return Resolve<BlockSize>(BindlessBuffer(uint, b, table.Slot) + table.Offset, handle);
-}
-// Return the first table entry or null for a missing set.
-template<typename SetT> inline device const uint *SetTable(device const SetT &b, SetArenaSlots arena, uint set) {
-    return set == InvalidOffset ? nullptr : BindlessBuffer(uint, b, arena.Table) + BindlessBuffer(MeshElementSet, b, arena.Sets)[set].First;
-}
-// Return the arena address of a live render handle, or InvalidOffset.
-template<typename SetT> inline uint LiveAddress(device const SetT &b, SetArenaSlots arena, uint set, uint handle) {
-    const MeshElementSet header = BindlessBuffer(MeshElementSet, b, arena.Sets)[set];
-    if (handle / RenderBlockSize >= header.BlockCount) return InvalidOffset;
-    const uint block = BindlessBuffer(uint, b, arena.Table)[header.First + handle / RenderBlockSize], slot = handle % RenderBlockSize;
-    return block != InvalidOffset && SlotLive(BindlessBuffer(MeshElementBlock, b, arena.Blocks)[block], slot) ? block * RenderBlockSize + slot : InvalidOffset;
-}
-template<typename T> struct ElementValues {
-    device T *Values;
-    device const uint *Table;
-    uint Address(uint handle) const { return Resolve<MeshElementBlockSize>(Table, handle); }
-    device T &operator[](uint handle) const { return Values[Address(handle)]; }
-};
-template<typename T> inline ElementValues<const T> ReadElements(device const BindlessSet &b, uint values_slot, SlotOffset table) {
-    return {BindlessBuffer(T, b, values_slot), BindlessBuffer(uint, b, table.Slot) + table.Offset};
-}
-template<typename T> inline ElementValues<T> WriteElements(device const BindlessSet &b, uint values_slot, SlotOffset table) {
-    return {BindlessBufferMutable(T, b, values_slot), BindlessBuffer(uint, b, table.Slot) + table.Offset};
-}
-
 // Resolve handles through consecutive layer entries per block.
 inline uint LayerEntryIndex(SlotOffset layer, uint handle, uint entry, uint entries) {
     return layer.Offset + (handle / MeshElementBlockSize * entries + entry) * MeshElementBlockSize + handle % MeshElementBlockSize;
@@ -161,11 +132,11 @@ inline uint CornerSectorRoot(device const BindlessSet &b, SlotOffset sectors, ui
 }
 
 inline uint TriangleCornerHandle(device const BindlessSet &b, uint slot, ConnectivityRef connectivity, uint first, uint corner) {
-    return BindlessBuffer(packed_uint3, b, slot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Triangles, first + corner / 3u)][corner % 3u];
+    return BindlessBuffer(packed_uint3, b, slot)[connectivity.Bases.Triangles + first + corner / 3u][corner % 3u];
 }
 inline uint TriangleFaceHandle(device const BindlessSet &b, ConnectivityRef connectivity, uint slot, uint triangle) {
-    const uint h = BindlessBuffer(packed_uint3, b, slot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Triangles, triangle)].x;
-    return BindlessBuffer(uint, b, connectivity.HalfedgeFacesSlot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Halfedges, h)];
+    const uint h = BindlessBuffer(packed_uint3, b, slot)[connectivity.Bases.Triangles + triangle].x;
+    return BindlessBuffer(uint, b, connectivity.HalfedgeFacesSlot)[connectivity.Bases.Halfedges + h];
 }
 
 // Combine mesh flags and selection-based Silhouette, restricting primary-only flags to the primary instance.
@@ -206,9 +177,11 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
         .MorphTargetCount = display.MorphTargetCount,
         .MorphShadingAuthored = mesh.MorphShadingAuthored != 0u && instance.MorphWeightsOffset != InvalidOffset ? 1u : 0u,
         .SkinShadingAuthored = mesh.SkinShadingAuthored,
-        .FirstPositionBlock = instance.FirstPositionBlock,
-        .FirstNormalBlock = instance.FirstNormalBlock,
-        .FirstMorphNormalBlock = instance.FirstMorphNormalBlock,
+        .FirstPosition = instance.FirstPosition,
+        .FirstNormal = instance.FirstNormal,
+        .FirstMorphNormal = instance.FirstMorphNormal,
+        .PosedFaces = display.PosedFaces,
+        .PosedCorners = display.PosedCorners,
         .InstanceMaterialOffset = instance.MaterialOffset,
         .PrimitiveMaterialOffset = mesh.PrimitiveMaterialOffset,
         .ElementPrimitives = faces ? layers.FacePrimitives : layers.VertexPrimitives,
@@ -270,10 +243,10 @@ struct SceneT {
         if (mesh_offset == InvalidOffset) return 0u;
         return BindlessBuffer(uint, B, View.PrimitiveMaterialSlot)[mesh_offset + slot];
     }
-    uint VertexAddress(DrawData draw, uint v) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Vertices, v); }
-    uint CornerAddress(DrawData draw, uint h) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Halfedges, h); }
-    uint EdgeAddress(DrawData draw, uint e) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Edges, e); }
-    uint FaceAddress(DrawData draw, uint f) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Faces, f); }
+    uint VertexAddress(DrawData draw, uint v) const { return draw.Connectivity.Bases.Vertices + v; }
+    uint CornerAddress(DrawData draw, uint h) const { return draw.Connectivity.Bases.Halfedges + h; }
+    uint EdgeAddress(DrawData draw, uint e) const { return draw.Connectivity.Bases.Edges + e; }
+    uint FaceAddress(DrawData draw, uint f) const { return draw.Connectivity.Bases.Faces + f; }
     uint ElementPrimitive(SlotOffset primitives, uint handle) const { return primitives.Slot == InvalidSlot ? 0u : BindlessBuffer(uint, B, primitives.Slot)[primitives.Offset + handle]; }
     uint CornerVertex(DrawData draw, uint corner) const {
         return Indices(draw.IndexSlotOffset.Slot)[CornerAddress(draw, corner)];
@@ -310,13 +283,7 @@ struct SceneT {
     float4 ColorAt(DrawData draw, ColorRefs colors, uint handle) const { return float4(ColorAt(draw, colors.Color, handle), OpacityAt(draw, colors.Opacity, handle)); }
     float4 TangentAt(DrawData draw, OpAttributeRef tangents, uint corner) const { return Held(tangents) ? float4(BindlessBuffer(packed_float4, B, tangents.Values.ValuesSlot)[AttributeIndex(draw, tangents, corner)]) : float4(0.0f); }
 
-    float3 PosedPosition(uint first_block, uint address) const {
-        return float3(BindlessBuffer(packed_float3, B, View.PosedPositionSlot)[PosedIndex(Indices(View.VertexPlacesSlot), first_block, address)]);
-    }
-    // Pass the slot of the places in the address's element domain.
-    float3 PosedNormal(uint places_slot, uint first_block, uint address) const {
-        return float3(BindlessBuffer(packed_float3, B, View.PosedNormalSlot)[PosedIndex(Indices(places_slot), first_block, address)]);
-    }
+    float3 PosedNormal(uint index) const { return float3(BindlessBuffer(packed_float3, B, View.PosedNormalSlot)[index]); }
 
     float4 SampleTex(uint slot, float2 uv) const { return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv); }
     float4 SampleTexLod(uint slot, float2 uv, float lod) const { return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv, level(lod)); }
@@ -343,26 +310,21 @@ struct SceneT {
         return draw;
     }
 
-    // Mesh-local position at a vertex's arena address: the pose pre-pass's current-pose position when the draw has one.
-    float3 LocalPositionAt(DrawData draw, uint address) const {
-        return draw.FirstPositionBlock != InvalidOffset ? PosedPosition(draw.FirstPositionBlock, address) :
-                                                          float3(Vertices(draw.VertexSlot)[address].Position);
+    // Mesh-local position of a vertex: the pose pre-pass's current-pose position when the draw has one.
+    float3 GetLocalPosition(DrawData draw, uint v) const {
+        return draw.FirstPosition != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedPositionSlot)[draw.FirstPosition + v]) :
+                                                     float3(Vertices(draw.VertexSlot)[VertexAddress(draw, v)].Position);
     }
-    float3 GetLocalPosition(DrawData draw, uint v) const { return LocalPositionAt(draw, VertexAddress(draw, v)); }
 
     float3 GetVertexNormal(DrawData draw, uint v) const {
-        const uint address = VertexAddress(draw, v);
-        return draw.FirstNormalBlock != InvalidOffset ? PosedNormal(View.VertexPlacesSlot, draw.FirstNormalBlock, address) :
-                                                        float3(BindlessBuffer(packed_float3, B, View.BaseVertexNormalSlot)[address]);
+        return draw.FirstNormal != InvalidOffset ? PosedNormal(draw.FirstNormal + v) : float3(BindlessBuffer(packed_float3, B, View.BaseVertexNormalSlot)[VertexAddress(draw, v)]);
     }
 
     float3 GetFaceNormal(DrawData draw, uint face) const {
-        const uint address = FaceAddress(draw, face);
-        return draw.FirstNormalBlock != InvalidOffset ? PosedNormal(View.FacePlacesSlot, draw.FirstNormalBlock, address) :
-                                                        float3(BindlessBuffer(packed_float3, B, View.BaseFaceNormalSlot)[address]);
+        return draw.FirstNormal != InvalidOffset ? PosedNormal(draw.FirstNormal + draw.PosedFaces + face) : float3(BindlessBuffer(packed_float3, B, View.BaseFaceNormalSlot)[FaceAddress(draw, face)]);
     }
 
-    // A pick id is an element's arena address plus one, unique across records, and zero means no hit.
+    // A pick id is an element's base plus handle plus one, unique across records, and zero means no hit.
     uint FacePickId(DrawData draw, uint face) const { return face == InvalidOffset ? 0u : FaceAddress(draw, face) + 1u; }
     uint ElementPickId(DrawData draw, bool lines, uint element) const { return (lines ? EdgeAddress(draw, element) : VertexAddress(draw, element)) + 1u; }
 

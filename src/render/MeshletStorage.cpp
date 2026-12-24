@@ -9,7 +9,7 @@ MeshStore::PayloadRuns RetireMeshletStorage(state::Registry &r, MeshStore::Recor
     uint32_t finest = 0u;
     for (const auto id : clusters) {
         if (!render.Meshlets.Contains(owner.MeshletData, ElementHandle{id})) throw std::invalid_argument("Meshlet retirement references foreign or invalid storage.");
-        const auto &record = render.Meshlets.Get({render.Meshlets.Address(owner.MeshletData, ElementHandle{id}).Value(), 1u})[0];
+        const auto &record = render.Meshlets.Get({render.Meshlets.Base(owner.MeshletData) + id, 1u})[0];
         const bool refined = record.RefinedGroup != InvalidOffset;
         if (record.Topology > 2u || !record.VertexCount || record.VertexCount > 64u || !record.TriangleCount ||
             record.TriangleCount > (record.Topology ? 16u : 48u) ||

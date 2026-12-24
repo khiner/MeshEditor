@@ -3,7 +3,6 @@
 
 #include "gpu/EditSelectionStorage.h"
 
-// Resolve record-relative handles through connectivity tables independently of primitive ranges.
 struct DrawData {
     uint32_t VertexSlot DEFAULT(InvalidSlot);
     SlotOffset IndexSlotOffset DEFAULT(); // Corner vertex handles, or an extras record's bone and joint index run
@@ -22,10 +21,11 @@ struct DrawData {
     uint32_t MorphTargetCount DEFAULT();
     // Authored morph normals combine base normals with weighted authored deltas.
     uint32_t MorphShadingAuthored DEFAULT(), SkinShadingAuthored DEFAULT();
-    // First blocks of the current pose.
-    uint32_t FirstPositionBlock DEFAULT(InvalidOffset);
-    uint32_t FirstNormalBlock DEFAULT(InvalidOffset);
-    uint32_t FirstMorphNormalBlock DEFAULT(InvalidOffset);
+    // The first values of the current pose. PosedFaces and PosedCorners follow the vertices after FirstNormal.
+    uint32_t FirstPosition DEFAULT(InvalidOffset);
+    uint32_t FirstNormal DEFAULT(InvalidOffset);
+    uint32_t FirstMorphNormal DEFAULT(InvalidOffset);
+    uint32_t PosedFaces DEFAULT(), PosedCorners DEFAULT();
     uint32_t InstanceMaterialOffset DEFAULT(InvalidOffset);
     uint32_t PrimitiveMaterialOffset DEFAULT(InvalidOffset);
     SlotOffset ElementPrimitives DEFAULT();

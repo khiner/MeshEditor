@@ -13,8 +13,8 @@ struct FanBuildContext {
     VertexFanBuildJob Job(uint index) const { return reinterpret_cast<device const VertexFanBuildJob *>(Storage()+Pc.JobsOffset)[index]; }
     ElementWorkDomain Vertices(VertexFanBuildJob job) const { return {B,job.Vertices}; }
     ElementWorkDomain Halfedges(VertexFanBuildJob job) const { return {B,job.Halfedges}; }
-    uint VertexAddress(VertexFanBuildJob job, uint v) const { return HandleAddress<MeshElementBlockSize>(B,job.Tables.Vertices,v); }
-    uint CornerAddress(VertexFanBuildJob job, uint h) const { return HandleAddress<MeshElementBlockSize>(B,job.Tables.Halfedges,h); }
+    uint VertexAddress(VertexFanBuildJob job, uint v) const { return job.Bases.Vertices + v; }
+    uint CornerAddress(VertexFanBuildJob job, uint h) const { return job.Bases.Halfedges + h; }
     uint CountWord(VertexFanBuildJob job, uint i) const { return job.Metadata+(job.Fresh ? i : 4u*i+1u); }
     RadixSortView Sort(VertexFanBuildJob job) const {
         device uint *s = Scratch();

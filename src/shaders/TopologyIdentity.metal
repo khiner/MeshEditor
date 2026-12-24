@@ -78,13 +78,11 @@ kernel void TopologyIdentityNew(JOB_TABLE_LAYERED_ARGS(TopologyIdentityJob)) {
 kernel void TopologyIdentityAssign(JOB_TABLE_LAYERED_ARGS(TopologyIdentityJob)) {
     JOB_THREAD(identity, i);
     const uint d = group.z;
-    const ElementHandleRange inserted = identity.Inserted[d];
-    if (i >= inserted.Count) return;
+    if (i >= identity.InsertedCount[d]) return;
     const uint ordinal = WorkGroupElement(b,identity.NewElements[d],i);
     if (ordinal == InvalidOffset) {
         atomic_store_explicit(BindlessBufferMutable(atomic_uint,b,identity.ErrorSlot),1u,memory_order_relaxed);
         return;
     }
-    IdentityOutput(b,identity.Outputs[d])[ordinal] = inserted.Handles.Slot == InvalidSlot ? inserted.First+i :
-        BindlessBuffer(uint,b,inserted.Handles.Slot)[inserted.Handles.Offset+i];
+    IdentityOutput(b,identity.Outputs[d])[ordinal] = identity.FirstInserted[d]+i;
 }

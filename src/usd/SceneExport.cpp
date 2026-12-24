@@ -1837,7 +1837,7 @@ struct Writer {
     void WriteSubdivisionAttributes(PrimSpec prim, uint32_t store_id) {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const Mesh mesh{meshes, store_id};
-        const auto corners = meshes.Arenas().FaceCorners.Buffer.GetSpan<uint32_t>();
+        const auto corners = meshes.GetHandleValues(store_id, MeshStore::ElementDomain::Halfedge, meshes.Arenas().FaceCorners);
         if (const auto attribute = FindSubdivisionAttribute(meshes, store_id, EdgeCreaseName); attribute != InvalidOffset) {
             const auto values = meshes.AttributeView<float>(attribute);
             std::vector<int32_t> indices, lengths;
@@ -2000,7 +2000,7 @@ struct Writer {
     static std::array<uint32_t, 2> EdgeEnds(const Mesh &mesh, std::span<const uint32_t> corners, uint32_t edge) {
         const auto &c = mesh.GetConnectivity();
         const auto h = c.EdgeHalfedge(edge);
-        const auto vertex = [&](Mesh::HH hh) { return mesh.VertexOrdinal(Mesh::VH{corners[c.HalfedgeAddress(*hh).Value()]}); };
+        const auto vertex = [&](Mesh::HH hh) { return mesh.VertexOrdinal(Mesh::VH{corners[*hh]}); };
         return {vertex(c.Previous(h)), vertex(h)};
     }
 
@@ -2476,7 +2476,7 @@ struct Writer {
         const auto &arenas = meshes.Arenas();
         vec3 low{INFINITY}, high{-INFINITY};
         std::vector<vec3> points;
-        arenas.Vertices.ForEach(meshes.Get(store_id).Vertices, [&](ElementHandle, ElementAddress address) { points.push_back(arenas.Vertices.Get({address.Value(), 1u})[0].Position); });
+        arenas.Vertices.ForEach(meshes.Get(store_id).Vertices, [&](ElementHandle, uint32_t address) { points.push_back(arenas.Vertices.Get({address, 1u})[0].Position); });
         for (const auto &p : points) low = Min(low, p), high = Max(high, p);
         const auto center = (low + high) / 2.f;
         if (collider.LocalOffset != center) return {};
@@ -3837,7 +3837,7 @@ struct Writer {
         }
         const auto ordinal = [&](uint32_t h) { return ordinals.empty() ? h : ordinals[h]; };
         const auto vertices = mesh.VertexValues();
-        const auto corners = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
+        const auto corners = meshes.GetHandleValues(store_id, MeshStore::ElementDomain::Halfedge, arenas.FaceCorners);
         vec3 lo{std::numeric_limits<float>::max()}, hi{-std::numeric_limits<float>::max()};
         const auto points = Attr(prim, "points", "point3f[]");
         WriteArray(points, point_vertices, [&](uint32_t v) {
@@ -3857,7 +3857,7 @@ struct Writer {
                 const auto range = c.FaceRange(f);
                 return int32_t(range.y - range.x);
             });
-            WriteArray(Attr(prim, "faceVertexIndices", "int[]"), halfedges, [&](uint32_t h) { return int32_t(ordinal(corners[c.HalfedgeAddress(h).Value()])); });
+            WriteArray(Attr(prim, "faceVertexIndices", "int[]"), halfedges, [&](uint32_t h) { return int32_t(ordinal(corners[h])); });
         } else if (mesh.EdgeCount()) {
             // Group connected loose edges into linear curves.
             PutToken(prim, "type", "linear");
@@ -3906,10 +3906,10 @@ struct Writer {
         }
         const bool polygons = face_count > 0 && !cage;
         if (!face_count && record.HasAuthoredNormals && record.PointNormalCount == vertex_count) {
-            const auto normals = arenas.BaseVertexNormals.Buffer.GetSpan<vec3>();
+            const auto normals = meshes.GetHandleValues(store_id, MeshStore::ElementDomain::Vertex, arenas.BaseVertexNormals);
             const auto attribute = Attr(prim, "normals", "normal3f[]");
             SetMetadata(attribute, "interpolation", ScalarValue(Token{"vertex"}));
-            WriteArray(attribute, point_vertices, [&](uint32_t v) { return ToFloat3(normals[c.VertexAddress(v).Value()]); });
+            WriteArray(attribute, point_vertices, [&](uint32_t v) { return ToFloat3(normals[v]); });
         }
         const auto sharp_faces = meshes.SharpFaces(store_id), sharp_edges = meshes.SharpEdges(store_id);
         const auto flat = [&](uint32_t f) { return sharp_faces.GetOr(f); };
@@ -3965,7 +3965,7 @@ struct Writer {
                     const auto range = c.FaceRange(faces[fi]);
                     for (uint32_t h = range.x; h < range.y; ++h) {
                         auto &prior = first[constant ? 0u : uniform ? fi :
-                                                                      ordinal(corners[c.HalfedgeAddress(h).Value()])];
+                                                                      ordinal(corners[h])];
                         if (prior == InvalidOffset) prior = h;
                         else if (get(prior) != get(h)) {
                             agrees = false;
@@ -3987,7 +3987,7 @@ struct Writer {
             std::map<std::pair<uint32_t, Bits>, int32_t> ids;
             std::vector<uint32_t> representatives;
             WriteArray(Attr(prim, std::format("primvars:{}:indices", name), "int[]"), halfedges, [&](uint32_t h) {
-                const uint32_t key = i == InvalidOffset ? corners[c.HalfedgeAddress(h).Value()] : uint32_t(indices[h]);
+                const uint32_t key = i == InvalidOffset ? corners[h] : uint32_t(indices[h]);
                 const auto [it, added] = ids.try_emplace(std::pair{key, std::bit_cast<Bits>(get(h))}, int32_t(ids.size()));
                 if (added) representatives.push_back(h);
                 return it->second;
@@ -4590,7 +4590,7 @@ std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesy
         std::erase_if(cages, [&](const auto &entry) {
             const auto [mesh, id] = entry;
             const auto *record = store.TryGet(id);
-            return !record || (r.get<const graph::SubdivisionSurface>(graph::TerminalSurface(r, mesh)).Scheme == SubdivisionScheme::Loop && record->TriangleCount != Mesh{store, id}.FaceCount());
+            return !record || (r.get<const graph::SubdivisionSurface>(graph::TerminalSurface(r, mesh)).Scheme == SubdivisionScheme::Loop && record->TriangleData.Count != Mesh{store, id}.FaceCount());
         });
         std::set<state::Entity> unmapped;
         for (;;) {

@@ -232,7 +232,7 @@ kernel void BooleanTriangles(JOB_TABLE_ARGS(SlotOffset)) {
     const ConnectivityView connectivity{b, job.Connectivity};
     const uint2 range = connectivity.FaceHalfedges(handle);
     const uint first = BindlessBuffer(uint, b, job.FaceTriangleStartSlot)[connectivity.FaceAddress(handle)];
-    const auto triangles = ReadElements<packed_uint3>(b, job.TriangleSlot, job.Connectivity.Tables.Triangles);
+    const auto triangles = BindlessBuffer(packed_uint3, b, job.TriangleSlot) + job.Connectivity.Bases.Triangles;
     device const packed_float3 *positions = ctx.Run<packed_float3>(job.Positions);
     const uint base = ctx.Run<uint>(job.FaceTriangleFirst)[f];
     for (uint k = 0u; k + 2u < range.y - range.x; ++k) {

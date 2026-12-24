@@ -101,20 +101,19 @@ double EnclosedVolume(const state::Registry &r, state::Entity e) {
     if (!owner || !HasDrawnSurface(*owner)) return 0.0;
     const auto mesh = GetMesh(r, inst->Entity);
     if (!mesh.HasClosedSurface()) return 0.0;
-    const auto &elements = r.Resources.get<const MeshStore>().Arenas().Triangles;
     const auto vertices = mesh.VertexValues();
     const auto triangles = mesh.TriangleVertices();
-    std::vector<uint32_t> blocks;
-    elements.ForEachBlock(owner->TriangleData, [&](uint32_t b, const auto &) { blocks.push_back(b); });
+    const auto live = r.Resources.get<const MeshStore>().Arenas().Triangles.LiveWords(owner->TriangleData);
     // Sum block totals in block order for a repeatable result.
-    std::vector<double> volumes(blocks.size());
-    ParallelFor(uint32_t(blocks.size()), [&](uint32_t i) {
-        const auto first = elements.Blocks.Get({blocks[i], 1u})[0].Local * MeshElementBlockSize;
-        elements.ForEachSlot(blocks[i], [&](uint32_t slot) {
-            const auto corners = triangles.TriangleAtHandle(first + slot);
-            const numeric::dvec3 a{vertices[corners[0]].Position}, b{vertices[corners[1]].Position}, c{vertices[corners[2]].Position};
-            volumes[i] += Dot(a, Cross(b, c)) / 6.0;
-        });
+    std::vector<double> volumes(live.size() / MeshElementBlockWords);
+    ParallelFor(uint32_t(volumes.size()), [&](uint32_t block) {
+        for (auto w = block * MeshElementBlockWords; w < (block + 1u) * MeshElementBlockWords; ++w) {
+            for (auto bits = live[w]; bits; bits &= bits - 1u) {
+                const auto corners = triangles.TriangleAtHandle(w * 32u + uint32_t(std::countr_zero(bits)));
+                const numeric::dvec3 a{vertices[corners[0]].Position}, b{vertices[corners[1]].Position}, c{vertices[corners[2]].Position};
+                volumes[block] += Dot(a, Cross(b, c)) / 6.0;
+            }
+        }
     });
     const double scale = WorldMeanScale(r, e);
     return std::abs(std::ranges::fold_left(volumes, 0.0, std::plus{})) * scale * scale * scale;

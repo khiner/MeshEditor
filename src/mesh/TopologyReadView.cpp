@@ -5,7 +5,7 @@
 #include "mesh/MeshStore.h"
 #include "state/Registry.h"
 
-#include <numeric>
+using Domain = MeshStore::ElementDomain;
 
 void TopologyReadView::Add(state::Registry &r, uint32_t id, const MeshClosure &neighborhood, const BufferArena<uint32_t> &storage) {
     const profile::CpuScope scope{"TopologyReadView"};
@@ -13,83 +13,64 @@ void TopologyReadView::Add(state::Registry &r, uint32_t id, const MeshClosure &n
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
-    const auto vertex_table = a.Vertices.Entries(record.Vertices), corner_table = a.FaceCorners.Entries(record.FaceCorners);
-    const auto face_table = a.FaceTriangles.Entries(record.FaceData), edge_table = a.EdgeHalfedges.Entries(record.EdgeData);
-    const auto vertices = WorkBlocks(storage, neighborhood.Elements[0], neighborhood.Counts[0], vertex_table);
-    const auto halfedges = WorkBlocks(storage, neighborhood.Elements[1], neighborhood.Counts[1], corner_table);
-    const auto faces = WorkBlocks(storage, neighborhood.Elements[2], neighborhood.Counts[2], face_table);
-    const auto edges = WorkBlocks(storage, neighborhood.Elements[3], neighborhood.Counts[3], edge_table);
+    const auto vertices = WorkBlocks(storage, neighborhood.Elements[0], neighborhood.Counts[0]);
+    const auto halfedges = WorkBlocks(storage, neighborhood.Elements[1], neighborhood.Counts[1]);
+    const auto faces = WorkBlocks(storage, neighborhood.Elements[2], neighborhood.Counts[2]);
+    const auto edges = WorkBlocks(storage, neighborhood.Elements[3], neighborhood.Counts[3]);
     // Include wire corners explicitly because they lie outside loops and mark loop blocks to handle unordered visits.
     IndexMarks corner_marks, ring_marks, root_marks;
     for (const auto block : vertices) ring_marks.Mark(block);
     std::vector<uint32_t> fans;
-    const bool whole = neighborhood.Counts[0] == a.Vertices.Count(record.Vertices) && neighborhood.Counts[1] == a.FaceCorners.Count(record.FaceCorners);
+    const bool whole = neighborhood.Counts[0] == record.Vertices.Count && neighborhood.Counts[1] == record.FaceCorners.Count;
     if (!whole) {
-        const auto ranges = a.FaceRanges.Buffer.GetSpan<uvec2>();
-        const auto corner_vertices = a.FaceCorners.Buffer.GetSpan<uint32_t>();
+        const auto ranges = meshes.GetHandleValues(id, Domain::Face, a.FaceRanges);
+        const auto corner_vertices = meshes.GetHandleValues(id, Domain::Halfedge, a.FaceCorners);
         const auto add = [&](uint32_t h) {
-            const auto address = Resolve<MeshElementBlockSize>(corner_table, ElementHandle{h}).Value();
-            corner_marks.Mark(address / MeshElementBlockSize);
-            ring_marks.Mark(Resolve<MeshElementBlockSize>(vertex_table, ElementHandle{corner_vertices[address]}).Value() / MeshElementBlockSize);
+            corner_marks.Mark(h / MeshElementBlockSize);
+            ring_marks.Mark(corner_vertices[h] / MeshElementBlockSize);
         };
         ForEachWorkHandle(storage, neighborhood.Elements[2], neighborhood.Counts[2], 0u, [&](uint32_t face) {
-            const auto range = ranges[Resolve<MeshElementBlockSize>(face_table, ElementHandle{face}).Value()];
+            const auto range = ranges[face];
             for (auto h = range.x; h < range.y; ++h) add(h);
         });
         ForEachWorkHandle(storage, neighborhood.Elements[1], neighborhood.Counts[1], 0u, add);
     }
     {
-        const auto incoming = a.VertexCorners.Buffer.GetSpan<uvec2>();
+        const auto incoming = meshes.GetHandleValues(id, Domain::Vertex, a.VertexCorners);
         ForEachWorkHandle(storage, neighborhood.Elements[0], neighborhood.Counts[0], 0u, [&](uint32_t v) {
-            const auto fan = incoming[Resolve<MeshElementBlockSize>(vertex_table, ElementHandle{v}).Value()];
+            const auto fan = incoming[v];
             for (auto item = fan.x; item < fan.x + fan.y; item = (item / MeshElementBlockSize + 1u) * MeshElementBlockSize) AddBlock(fans, item);
         });
     }
     if (const auto sectors = a.CornerSectors.View(record.CornerSectors); !sectors.empty()) {
         // A sector root can be a corner outside the neighborhood.
         ForEachWorkHandle(storage, neighborhood.Elements[1], neighborhood.Counts[1], 0u, [&](uint32_t h) {
-            if (const auto root = sectors[h]; root != InvalidOffset) root_marks.Mark(Resolve<MeshElementBlockSize>(corner_table, ElementHandle{root}).Value() / MeshElementBlockSize);
+            if (const auto root = sectors[h]; root != InvalidOffset) root_marks.Mark(root / MeshElementBlockSize);
         });
     }
     const auto corners = whole ? halfedges : corner_marks.Ascending(), ring = ring_marks.Ascending(), roots = root_marks.Ascending();
-    const auto table = [&](const auto &arena, ElementSetRef set) {
-        if (!set) return;
-        const auto &header = arena.Set(set);
-        std::vector<uint32_t> entries(header.BlockCount);
-        std::ranges::iota(entries, header.First);
-        Pages.Add(arena.Table.Buffer, entries, sizeof(uint32_t));
-    };
-    table(a.Vertices, record.Vertices);
-    table(a.FaceCorners, record.FaceCorners);
-    table(a.EdgeHalfedges, record.EdgeData);
-    table(a.FaceTriangles, record.FaceData);
-    table(a.Triangles, record.TriangleData);
-    Pages.Add(a.Vertices.Buffer, ring, BlockBytes<Vertex>);
-    Pages.Add(a.BaseVertexNormals.Buffer, ring, BlockBytes<vec3>);
-    Pages.Add(a.OutgoingHalfedges.Buffer, vertices, BlockBytes<uint32_t>);
-    Pages.Add(a.VertexCorners.Buffer, vertices, BlockBytes<uvec2>);
-    Pages.Add(a.VertexFans.Items.Buffer, fans, BlockBytes<uvec2>);
-    Pages.Add(a.VertexHidden.Buffer, vertices, sizeof(SelectionBlock));
-    const auto vertex_members = a.Vertices.Blocks.Buffer.GetSpan<MeshElementBlock>(), corner_members = a.FaceCorners.Blocks.Buffer.GetSpan<MeshElementBlock>();
-    Pages.Layer(a.Skin.Values, record.Skin, vertex_members, vertices, record.StoredSkinGroups());
-    Pages.Layer(a.Morph.Values, record.Morph, vertex_members, vertices, record.StoredTargets());
-    Pages.Add(a.FaceCorners.Buffer, corners, BlockBytes<uint32_t>);
-    for (const auto *buffer : {&a.OppositeHalfedges.Buffer, &a.HalfedgeEdges.Buffer, &a.HalfedgeFaces.Buffer}) {
-        Pages.Add(*buffer, halfedges, BlockBytes<uint32_t>);
-    }
-    Pages.Layer(a.CornerSectors.Values, record.CornerSectors, corner_members, halfedges);
-    Pages.Layer(a.NormalSectors.Values, record.NormalSectors, corner_members, roots);
-    Pages.Add(a.FaceTriangles.Buffer, faces, BlockBytes<uint32_t>);
-    Pages.Add(a.FaceRanges.Buffer, faces, BlockBytes<uvec2>);
-    Pages.Add(a.BaseFaceNormals.Buffer, faces, BlockBytes<vec3>);
-    Pages.Add(a.FaceHidden.Buffer, faces, sizeof(SelectionBlock));
-    Pages.Add(a.EdgeHalfedges.Buffer, edges, BlockBytes<uint32_t>);
-    Pages.Add(a.EdgeHidden.Buffer, edges, sizeof(SelectionBlock));
+    Pages.Add(a.Vertices, record.Vertices, ring);
+    Pages.Add(a.BaseVertexNormals, record.Vertices, ring);
+    Pages.Add(a.OutgoingHalfedges, record.Vertices, vertices);
+    Pages.Add(a.VertexCorners, record.Vertices, vertices);
+    Pages.Add(a.VertexFans.Items.Buffer, 0u, fans, BlockBytes<uvec2>);
+    Pages.Layer(a.VertexHidden, record.Vertices.Blocks.Values, vertices);
+    Pages.Layer(a.Skin.Values, record.Skin, vertices, record.StoredSkinGroups());
+    Pages.Layer(a.Morph.Values, record.Morph, vertices, record.StoredTargets());
+    Pages.Add(a.FaceCorners, record.FaceCorners, corners);
+    for (const auto *values : {&a.OppositeHalfedges, &a.HalfedgeEdges, &a.HalfedgeFaces}) Pages.Add(*values, record.FaceCorners, halfedges);
+    Pages.Layer(a.CornerSectors.Values, record.CornerSectors, halfedges);
+    Pages.Layer(a.NormalSectors.Values, record.NormalSectors, roots);
+    Pages.Add(a.FaceTriangles, record.FaceData, faces);
+    Pages.Add(a.FaceRanges, record.FaceData, faces);
+    Pages.Add(a.BaseFaceNormals, record.FaceData, faces);
+    Pages.Layer(a.FaceHidden, record.FaceData.Blocks.Values, faces);
+    Pages.Add(a.EdgeHalfedges, record.EdgeData, edges);
+    Pages.Layer(a.EdgeHidden, record.EdgeData.Blocks.Values, edges);
     // Bind named attributes at pre-insertion offsets.
     const std::array domain_blocks{&vertices, &edges, &faces, &halfedges}; // By AttributeDomain
     meshes.ForEachNamedAttribute(id, [&](uint32_t, const NamedAttribute &entry) {
-        const auto members = WithDomain(a, ElementDomainOf(entry.Domain), [](const auto &arena) { return arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(); });
-        WithAttributeValues(a.Named, entry.Type, [&](const auto &values) { Pages.Layer(values, entry.Values, members, *domain_blocks[uint32_t(entry.Domain)]); });
+        WithAttributeValues(a.Named, entry.Type, [&](const auto &values) { Pages.Layer(values, entry.Values, *domain_blocks[uint32_t(entry.Domain)]); });
     });
 }
 
@@ -111,11 +92,6 @@ void TopologyReadView::Clone(state::Registry &r) {
         {&a.EdgeHalfedges.Buffer, &Connectivity.EdgesSlot},
         {&a.VertexCorners.Buffer, &Connectivity.VertexCornersSlot},
         {&a.VertexFans.Items.Buffer, &Connectivity.FanItemsSlot},
-        {&a.Vertices.Table.Buffer, &Connectivity.Tables.Vertices.Slot},
-        {&a.FaceCorners.Table.Buffer, &Connectivity.Tables.Halfedges.Slot},
-        {&a.EdgeHalfedges.Table.Buffer, &Connectivity.Tables.Edges.Slot},
-        {&a.FaceTriangles.Table.Buffer, &Connectivity.Tables.Faces.Slot},
-        {&a.Triangles.Table.Buffer, &Connectivity.Tables.Triangles.Slot},
         {&a.VertexHidden.Buffer, &Arenas.VertexHiddenSlot},
         {&a.EdgeHidden.Buffer, &Arenas.EdgeHiddenSlot},
         {&a.FaceHidden.Buffer, &Arenas.FaceHiddenSlot},
@@ -141,13 +117,8 @@ void TopologyReadView::Clone(state::Registry &r) {
 }
 
 ConnectivityRef TopologyReadView::SourceConnectivity(const MeshStore &meshes, uint32_t id) const {
-    const auto tables = meshes.GetElementTables(id);
     auto source = Connectivity;
-    source.Tables.Vertices.Offset = tables.Vertices.Offset;
-    source.Tables.Halfedges.Offset = tables.Halfedges.Offset;
-    source.Tables.Edges.Offset = tables.Edges.Offset;
-    source.Tables.Faces.Offset = tables.Faces.Offset;
-    source.Tables.Triangles.Offset = tables.Triangles.Offset;
+    source.Bases = meshes.GetElementBases(id);
     return source;
 }
 

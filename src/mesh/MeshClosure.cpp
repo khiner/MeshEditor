@@ -27,15 +27,15 @@ void UniqueAscending(std::vector<uint32_t> &handles, uint32_t bound) {
 }
 struct HostIncidence {
     MeshConnectivity C;
-    std::span<const uint32_t> CornerVertices; // By corner address
+    std::span<const uint32_t> CornerVertices; // By corner handle
     uint32_t Corners;
-    HostIncidence(const MeshStore &meshes, uint32_t id) : C{meshes.GetConnectivity(id)}, CornerVertices{meshes.Arenas().FaceCorners.Buffer.GetSpan<uint32_t>()}, Corners{C.HalfedgeCount} {}
-    uint32_t CornerVertex(he::HH h) const { return CornerVertices[C.HalfedgeAddress(*h).Value()]; }
-    uint32_t Fan(uint32_t v) const { return C.HasVertexBlock(v) ? C.Incoming(he::VH{v}).y : 0u; }
+    HostIncidence(const MeshStore &meshes, uint32_t id) : C{meshes.GetConnectivity(id)}, CornerVertices{meshes.GetHandleValues(id, MeshStore::ElementDomain::Halfedge, meshes.Arenas().FaceCorners)}, Corners{C.HalfedgeCount} {}
+    uint32_t CornerVertex(he::HH h) const { return CornerVertices[*h]; }
+    uint32_t Fan(uint32_t v) const { return v < VertexBound() ? C.Incoming(he::VH{v}).y : 0u; }
     uint32_t Clamped(uint64_t corners) const { return uint32_t(std::min<uint64_t>(corners, Corners)); }
     // Visit incident elements once per occurrence in the vertex fan.
     void ForEachAround(Element element, uint32_t v, auto &&visit) const {
-        if (!C.HasVertexBlock(v)) return;
+        if (v >= VertexBound()) return;
         const auto run = C.Incoming(he::VH{v});
         for (const auto item : C.FanItems.subspan(run.x, run.y)) {
             const he::HH h{item.x};
@@ -71,18 +71,18 @@ struct HostIncidence {
     uint32_t Add(Element element, uint32_t handle, std::vector<uint32_t> &vertices) const {
         return Visit(element, handle, [&](uint32_t v) { vertices.push_back(v); });
     }
-    uint32_t VertexBound() const { return uint32_t(C.VertexTable.size()) * MeshElementBlockSize; }
+    uint32_t VertexBound() const { return uint32_t(C.VertexLive.size()) * 32u; }
     uint32_t Fans(std::vector<uint32_t> &vertices) const {
         UniqueAscending(vertices, VertexBound());
         return Sum(vertices);
     }
 };
 
-uint32_t DomainBlockCount(const MeshArenas &a, const MeshStore::Record &record, uint32_t d) {
-    const auto blocks = [](const auto &arena, ElementSetRef set) { return set ? arena.Set(set).BlockCount : 0u; };
-    return d == 0u ? blocks(a.Vertices, record.Vertices) : d == 1u ? blocks(a.FaceCorners, record.FaceCorners) :
-        d == 2u                                                    ? blocks(a.FaceTriangles, record.FaceData) :
-                                                                     blocks(a.EdgeHalfedges, record.EdgeData);
+uint32_t DomainBlockCount(const MeshStore::Record &record, uint32_t d) {
+    return (d == 0u ? record.Vertices : d == 1u ? record.FaceCorners :
+                d == 2u                         ? record.FaceData :
+                                                  record.EdgeData)
+        .Blocks.Values.Count;
 }
 struct StoreRecord {
     const MeshStore &Meshes;
@@ -94,7 +94,7 @@ StoreRecord RecordAt(const state::Registry &r, uint32_t id) {
     return {meshes, meshes.Arenas(), meshes.Get(id)};
 }
 
-uint32_t DomainBound(const MeshArenas &a, const MeshStore::Record &record, uint32_t d) { return DomainBlockCount(a, record, d) * MeshElementBlockSize; }
+uint32_t DomainBound(const MeshStore::Record &record, uint32_t d) { return DomainBlockCount(record, d) * MeshElementBlockSize; }
 
 uint32_t InputTiles(const MeshClosureJob &job) { return TileCount(job.InputBound, TileElements); }
 
@@ -109,7 +109,7 @@ MeshClosure EncodeClosure(state::Registry &r, mtl::ComputeChain &chain, uint32_t
     std::vector<ElementWork> sorted;
     for (uint32_t d = 0u; d < 4u; ++d) {
         if (d == domain) continue;
-        closure.Elements[d] = work[d] = AllocateElementWork(chain.Scratch, DomainBound(a, record, d), std::min(bounds[d], DomainBlockCount(a, record, d)));
+        closure.Elements[d] = work[d] = AllocateElementWork(chain.Scratch, DomainBound(record, d), std::min(bounds[d], DomainBlockCount(record, d)));
         sorted.push_back(work[d]);
     }
     const auto connectivity = meshes.GetConnectivityRef(id);
@@ -129,7 +129,7 @@ MeshClosure EncodePrimitiveClosure(state::Registry &r, mtl::ComputeChain &chain,
     const uint64_t corners = uint64_t(faces.Incidence) + 2ull * wires.Count;
     auto closure = EncodeClosure(r, chain, id, 2u, faces, {ClampWords(corners + retained.Count), ClampWords(corners), faces.Count, ClampWords(uint64_t(faces.Incidence) + wires.Count)}, retained, wires, retain_isolated_only);
     const auto &meshes = r.Resources.get<const MeshStore>();
-    closure.VertexFans = uint32_t(std::min<uint64_t>(uint64_t(faces.LoopFans) + wires.Incidence + retained.Incidence, meshes.Arenas().FaceCorners.Count(meshes.Get(id).FaceCorners)));
+    closure.VertexFans = uint32_t(std::min<uint64_t>(uint64_t(faces.LoopFans) + wires.Incidence + retained.Incidence, meshes.Get(id).FaceCorners.Count));
     return closure;
 }
 
@@ -172,8 +172,8 @@ ClosureSeed MeshClosure::Seed(Element element) const {
 
 ClosureSeed EncodeEdgeVertices(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, const ClosureSeed &edges) {
     const auto [meshes, a, record] = RecordAt(r, id);
-    const auto count = uint32_t(std::min<uint64_t>(2ull * edges.Count, a.Vertices.Count(record.Vertices)));
-    const auto vertices = AllocateElementWork(chain.Scratch, DomainBound(a, record, 0u), std::min(count, DomainBlockCount(a, record, 0u)));
+    const auto count = uint32_t(std::min<uint64_t>(2ull * edges.Count, record.Vertices.Count));
+    const auto vertices = AllocateElementWork(chain.Scratch, DomainBound(record, 0u), std::min(count, DomainBlockCount(record, 0u)));
     if (!edges.Count) return {vertices};
     const MeshClosureJob job{.Connectivity = meshes.GetConnectivityRef(id), .Work = {vertices}, .Input = edges.Work, .InputDomain = 3u, .InputBound = edges.Count};
     mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::MeshClosureEdgeVertices], std::span{&job, 1u}, std::array{InputTiles(job)}, TileElements);
@@ -186,11 +186,11 @@ ClosureSeed EncodeAllSeed(state::Registry &r, mtl::ComputeChain &chain, uint32_t
         throw std::invalid_argument("A closure seed requires vertices, edges or faces.");
     }
     const auto [meshes, a, record] = RecordAt(r, id);
-    const auto corners = a.FaceCorners.Count(record.FaceCorners);
+    const auto corners = record.FaceCorners.Count;
     ClosureSeed result{.Incidence = corners, .LoopFans = corners, .All = true};
-    const auto gather = [&](const auto &arena, ElementSetRef set) {
-        result.Count = arena.Count(set);
-        return PrepareElementMembershipWork(chain.Scratch, arena, set);
+    const auto gather = [&](const auto &arena, const MeshElements &elements) {
+        result.Count = elements.Count;
+        return PrepareElementMembershipWork(chain.Scratch, arena, elements);
     };
     const auto job = element == Element::Vertex ? gather(a.Vertices, record.Vertices) :
         element == Element::Face                ? gather(a.FaceTriangles, record.FaceData) :
@@ -210,12 +210,12 @@ ClosureSeed ListSeed(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, 
     const HostIncidence incidence{meshes, id};
     const auto d = element == Element::Vertex ? 0u : element == Element::Face ? 2u :
                                                                                 3u;
-    ClosureSeed seed{.Work = SeedElementWorkHandles(chain.Scratch, DomainBound(a, record, d), handles, DomainBlockCount(a, record, d))};
+    ClosureSeed seed{.Work = SeedElementWorkHandles(chain.Scratch, DomainBound(record, d), handles, DomainBlockCount(record, d))};
     seed.Count = ElementWorkCount(chain.Scratch, seed.Work);
     if (element == Element::Vertex) {
         seed.Vertices.assign(handles.begin(), handles.end());
         seed.Incidence = incidence.Fans(seed.Vertices);
-        seed.All = seed.Count == a.Vertices.Count(record.Vertices);
+        seed.All = seed.Count == record.Vertices.Count;
         return seed;
     }
     uint64_t sum = 0u;
@@ -229,7 +229,7 @@ ClosureSeed FaceSeed(const state::Registry &r, uint32_t id, const BufferArena<ui
     const auto [meshes, a, record] = RecordAt(r, id);
     const HostIncidence incidence{meshes, id};
     ClosureSeed seed{.Work = faces, .Count = ElementWorkCount(storage, faces)};
-    if (seed.Count == a.FaceTriangles.Count(record.FaceData)) {
+    if (seed.Count == record.FaceData.Count) {
         seed.Incidence = seed.LoopFans = incidence.Corners;
         seed.All = true;
         return seed;
@@ -246,11 +246,11 @@ ClosureSeed AroundVertices(const state::Registry &r, uint32_t id, Element elemen
     const HostIncidence incidence{meshes, id};
     ClosureSeed seed{.Work = work, .All = vertices.All};
     if (vertices.All) {
-        seed.Count = element == Element::Face ? a.FaceTriangles.Count(record.FaceData) : a.EdgeHalfedges.Count(record.EdgeData);
+        seed.Count = element == Element::Face ? record.FaceData.Count : record.EdgeData.Count;
         seed.Incidence = seed.LoopFans = incidence.Corners;
         return seed;
     }
-    std::vector<uint32_t> around((DomainBound(a, record, element == Element::Face ? 2u : 3u) + 31u) / 32u), loops((incidence.VertexBound() + 31u) / 32u);
+    std::vector<uint32_t> around((DomainBound(record, element == Element::Face ? 2u : 3u) + 31u) / 32u), loops((incidence.VertexBound() + 31u) / 32u);
     for (const auto v : vertices.Vertices) incidence.ForEachAround(element, v, [&](uint32_t handle) { Mark(around, handle); });
     uint64_t corners = 0u;
     for (uint32_t w = 0u; w < around.size(); ++w) {
@@ -268,7 +268,7 @@ ClosureSeed AroundVertices(const state::Registry &r, uint32_t id, Element elemen
 VertexNeighborhood MarkVertexNeighborhood(const state::Registry &r, uint32_t id, std::span<const uint32_t> vertices) {
     const auto [meshes, a, record] = RecordAt(r, id);
     const HostIncidence incidence{meshes, id};
-    VertexNeighborhood marks{.Listed = std::vector<uint32_t>(DomainBound(a, record, 0u) / 32u), .Faces = std::vector<uint32_t>(DomainBound(a, record, 2u) / 32u)};
+    VertexNeighborhood marks{.Listed = std::vector<uint32_t>(DomainBound(record, 0u) / 32u), .Faces = std::vector<uint32_t>(DomainBound(record, 2u) / 32u)};
     if (std::ranges::any_of(vertices, [&](uint32_t v) { return v / 32u >= marks.Listed.size(); })) throw std::out_of_range("Element work handle exceeds its domain.");
     // Skip redundant atomic writes for already marked corners in dense neighborhoods.
     const auto mark = [](std::vector<uint32_t> &bits, uint32_t handle) {
@@ -300,19 +300,17 @@ FaceTriangles EncodeFaceTriangles(state::Registry &r, mtl::ComputeChain &chain, 
     FaceTriangles result;
     result.TotalWord = IncidenceWord(chain);
     const auto bound = faces.Incidence;
-    result.Triangles = AllocateElementWork(chain.Scratch, a.Triangles.HandleBound(record.TriangleData), std::min(bound, record.TriangleData ? a.Triangles.Set(record.TriangleData).BlockCount : 0u));
+    result.Triangles = AllocateElementWork(chain.Scratch, a.Triangles.HandleBound(record.TriangleData), std::min(bound, record.TriangleData.Blocks.Values.Count));
     if (!faces.Count) return result;
     const FaceTriangleJob job{
         .Faces = faces.Work,
         .Triangles = result.Triangles,
         .Error = {chain.Scratch.Buffer.Slot, 0u},
         .Total = {chain.Scratch.Buffer.Slot, result.TotalWord},
-        .Tables = meshes.GetElementTables(id),
+        .Bases = meshes.GetElementBases(id),
         .FaceBound = faces.Count,
-        .FaceOwner = record.FaceData.Index,
-        .TriangleOwner = record.TriangleData.Index,
-        .FaceBlocksSlot = a.FaceTriangles.Blocks.Buffer.Slot,
-        .TriangleBlocksSlot = a.Triangles.Blocks.Buffer.Slot,
+        .FaceLiveSlot = a.FaceTriangles.Live.Buffer.Slot,
+        .TriangleLiveSlot = a.Triangles.Live.Buffer.Slot,
         .FaceRangesSlot = a.FaceRanges.Buffer.Slot,
         .FaceTrianglesSlot = a.FaceTriangles.Buffer.Slot,
         .TrianglesSlot = a.Triangles.Buffer.Slot,

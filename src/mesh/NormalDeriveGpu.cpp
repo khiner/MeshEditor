@@ -8,17 +8,20 @@
 
 std::optional<NormalDeriveEntry> MakeDeriveEntryInputs(const MeshStore &meshes, uint32_t store_id) {
     const auto &record = meshes.Get(store_id);
-    if (meshes.Arenas().FaceTriangles.Count(record.FaceData) == 0) return {};
+    if (!record.FaceData.Count) return {};
     const auto layers = meshes.Layers(store_id);
+    const auto bases = meshes.GetElementBases(store_id);
     return NormalDeriveEntry{
         .VerticesSlot = meshes.Slots().Vertices,
-        .VertexBlocksSlot = meshes.Arenas().Vertices.Blocks.Buffer.Slot,
+        .VertexLiveSlot = meshes.Arenas().Vertices.Live.Buffer.Slot,
+        .FaceLiveSlot = meshes.Arenas().FaceTriangles.Live.Buffer.Slot,
         .Connectivity = meshes.GetConnectivityRef(store_id),
-        .FaceBlocksSlot = meshes.Arenas().FaceTriangles.Blocks.Buffer.Slot,
         .CornerSectors = layers.CornerSectors,
         .NormalSectors = layers.NormalSectors,
         .SharpFaces = layers.SharpFaces,
         .SharpEdges = layers.SharpEdges,
+        .FirstVertexNormal = bases.Vertices,
+        .FirstFaceNormal = bases.Faces,
     };
 }
 
@@ -38,11 +41,9 @@ void EncodeDeriveNormals(state::Registry &r, mtl::ComputeChain &chain, std::span
         if (work.Storage.Slot != InvalidSlot) {
             const auto count = faces ? entry.FaceWorkCount : entry.VertexWorkCount;
             for (uint32_t t = 0u; t < TileCount(count, TileElements); ++t) tiles.emplace_back(first_entry + i, t);
-        } else if (const auto &record = meshes.Get(ids[i]); faces ? meshes.Arenas().FaceTriangles.Count(record.FaceData) : meshes.Arenas().Vertices.Count(record.Vertices)) {
-            const auto domain = faces ? MeshStore::ElementDomain::Face : MeshStore::ElementDomain::Vertex;
-            WithDomain(meshes.Arenas(), domain, [&](const auto &arena) {
-                arena.ForEachBlock(DomainSet(record, domain), [&](uint32_t b, const auto &block) { if (block.Count) tiles.emplace_back(first_entry + i, b); });
-            });
+        } else {
+            const auto &record = meshes.Get(ids[i]);
+            for (uint32_t t = 0u; t < (faces ? record.FaceData : record.Vertices).Blocks.Values.Count; ++t) tiles.emplace_back(first_entry + i, t);
         }
     };
     for (uint32_t i = 0u; i < entries.size(); ++i) append(i, true);
@@ -67,21 +68,20 @@ void CaptureNormalWrites(state::Registry &r, uint32_t id, const NormalDeriveEntr
     const auto &a = meshes.Arenas();
     if (!a.BaseVertexNormals.Buffer.History() && !a.BaseFaceNormals.Buffer.History() && !a.NormalSectors.Values.Buffer.History()) return;
     const auto &record = meshes.Get(id);
-    const auto vertex_table = a.Vertices.Entries(record.Vertices), corner_table = a.FaceCorners.Entries(record.FaceCorners);
     // Update normal sectors in the changed vertices' fan blocks when present.
     std::vector<uint32_t> corners;
     if (record.NormalSectors.Count) {
-        const auto incoming = a.VertexCorners.Buffer.GetSpan<uvec2>();
+        const auto incoming = meshes.GetHandleValues(id, MeshStore::ElementDomain::Vertex, a.VertexCorners);
         const auto items = a.VertexFans.Items.Buffer.GetSpan<uvec2>();
         ForEachWorkHandle(work, entry.VerticesWork, entry.VertexWorkCount, 0u, [&](uint32_t v) {
-            const auto fan = incoming[Resolve<MeshElementBlockSize>(vertex_table, ElementHandle{v}).Value()];
-            for (auto item = fan.x; item < fan.x + fan.y; ++item) AddBlock(corners, Resolve<MeshElementBlockSize>(corner_table, ElementHandle{items[item].x}).Value());
+            const auto fan = incoming[v];
+            for (auto item = fan.x; item < fan.x + fan.y; ++item) AddBlock(corners, items[item].x);
         });
     }
     PageFootprint pages;
-    pages.Add(a.BaseVertexNormals.Buffer, WorkBlocks(work, entry.VerticesWork, entry.VertexWorkCount, vertex_table), BlockBytes<vec3>);
-    pages.Add(a.BaseFaceNormals.Buffer, WorkBlocks(work, entry.FacesWork, entry.FaceWorkCount, a.FaceTriangles.Entries(record.FaceData)), BlockBytes<vec3>);
-    pages.Layer(a.NormalSectors.Values, record.NormalSectors, a.FaceCorners.Blocks.Buffer.GetSpan<MeshElementBlock>(), corners);
+    pages.Add(a.BaseVertexNormals, record.Vertices, WorkBlocks(work, entry.VerticesWork, entry.VertexWorkCount));
+    pages.Add(a.BaseFaceNormals, record.FaceData, WorkBlocks(work, entry.FacesWork, entry.FaceWorkCount));
+    pages.Layer(a.NormalSectors.Values, record.NormalSectors, corners);
     pages.CaptureWrites();
 }
 
@@ -136,7 +136,7 @@ void EncodeDeriveMeshNormals(state::Registry &r, mtl::ComputeChain &chain, const
 void EncodeDeriveRecordNormals(state::Registry &r, mtl::ComputeChain &chain, std::span<const uint32_t> store_ids) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &a = meshes.Arenas();
-    const auto blocks = [](std::span<const uint32_t> entries) { return entries | std::views::filter([](uint32_t block) { return block != InvalidOffset; }) | std::ranges::to<std::vector>(); };
+    const auto blocks = [](const MeshElements &elements) { return RunBlocks(0u, elements.Blocks.Values.Count * MeshElementBlockSize); };
     std::vector<uint32_t> ids;
     std::vector<NormalDeriveEntry> entries;
     PageFootprint pages;
@@ -147,9 +147,9 @@ void EncodeDeriveRecordNormals(state::Registry &r, mtl::ComputeChain &chain, std
         ids.push_back(id);
         entries.push_back(*entry);
         const auto &record = meshes.Get(id);
-        pages.Add(a.BaseVertexNormals.Buffer, blocks(a.Vertices.Entries(record.Vertices)), BlockBytes<vec3>);
-        pages.Add(a.BaseFaceNormals.Buffer, blocks(a.FaceTriangles.Entries(record.FaceData)), BlockBytes<vec3>);
-        pages.Layer(a.NormalSectors.Values, record.NormalSectors, a.FaceCorners.Blocks.Buffer.GetSpan<MeshElementBlock>(), blocks(a.FaceCorners.Entries(record.FaceCorners)));
+        pages.Add(a.BaseVertexNormals, record.Vertices, blocks(record.Vertices));
+        pages.Add(a.BaseFaceNormals, record.FaceData, blocks(record.FaceData));
+        pages.Layer(a.NormalSectors.Values, record.NormalSectors, blocks(record.FaceCorners));
     }
     pages.CaptureWrites();
     EncodeDeriveBaseEntries(r, chain, chain.Scratch, ids, entries);

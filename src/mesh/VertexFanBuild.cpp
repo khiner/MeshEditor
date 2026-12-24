@@ -35,7 +35,7 @@ void ReleaseFormerFans(MeshStore &meshes, const FanBatch &batch, std::span<const
 }
 } // namespace
 
-void EncodeVertexFans(state::Registry &r, mtl::ComputeChain &chain, std::span<const MeshConnectivityJob> sources, std::span<const uint32_t> store_ids, std::span<const uint32_t> vertex_blocks, bool fresh) {
+void EncodeVertexFans(state::Registry &r, mtl::ComputeChain &chain, std::span<const MeshConnectivityJob> sources, std::span<const uint32_t> store_ids, std::span<const std::vector<uint32_t>> vertex_blocks, bool fresh) {
     const auto scratch_words = [&](const MeshConnectivityJob &source) {
         const uint64_t h = source.HalfedgeCount, v = source.VertexCount;
         return (fresh ? 1u : 4u) * v + (fresh ? 3u : 4u) * h + 16u * TileCount(h, TileElements) + 17u + TileCount(v, TileElements);
@@ -56,7 +56,7 @@ void EncodeVertexFans(state::Registry &r, mtl::ComputeChain &chain, std::span<co
         const auto &source = sources[s];
         if (!source.VertexCount) continue;
         job_ids.push_back(store_ids[s]);
-        VertexFanBuildJob job{.Vertices = source.Vertices, .Halfedges = source.Halfedges, .Tables = source.Connectivity.Tables, .CornersSlot = source.Connectivity.CornersSlot, .RootsSlot = source.Connectivity.VertexCornersSlot, .ItemsSlot = fans.Items.Buffer.Slot, .FaceOwnersSlot = source.Connectivity.HalfedgeFacesSlot, .FaceCount = source.FaceCount, .VertexCount = source.VertexCount, .HalfedgeCount = source.HalfedgeCount, .Fresh = fresh ? 1u : 0u};
+        VertexFanBuildJob job{.Vertices = source.Vertices, .Halfedges = source.Halfedges, .Bases = source.Connectivity.Bases, .CornersSlot = source.Connectivity.CornersSlot, .RootsSlot = source.Connectivity.VertexCornersSlot, .ItemsSlot = fans.Items.Buffer.Slot, .FaceOwnersSlot = source.Connectivity.HalfedgeFacesSlot, .FaceCount = source.FaceCount, .VertexCount = source.VertexCount, .HalfedgeCount = source.HalfedgeCount, .Fresh = fresh ? 1u : 0u};
         if (job.Vertices.Storage.Slot == InvalidSlot) job.Vertices.Count = job.VertexCount;
         if (job.Halfedges.Storage.Slot == InvalidSlot) job.Halfedges.Count = job.HalfedgeCount;
         // Keep InvalidOffset above valid ranks after radix truncation, including power-of-two domains.
@@ -81,7 +81,7 @@ void EncodeVertexFans(state::Registry &r, mtl::ComputeChain &chain, std::span<co
     }
     fans.Items.Buffer.CaptureWriteRanges(runs, sizeof(uvec2));
     PageFootprint roots;
-    roots.Add(meshes.Arenas().VertexCorners.Buffer, vertex_blocks, BlockBytes<uvec2>);
+    for (uint32_t s = 0u; s < sources.size(); ++s) roots.Add(meshes.Arenas().VertexCorners, meshes.Get(store_ids[s]).Vertices, vertex_blocks[s]);
     roots.CaptureWrites();
     std::vector<TiledPass> passes{{MeshPass::VertexFanInit, 0u}, {MeshPass::VertexFanKeys, 1u}, {MeshPass::VertexFanTileScan, 0u}, {MeshPass::VertexFanTilePrefix, PerJob}};
     // Preserve ascending corner handles within fans by sorting vertex ranks stably.

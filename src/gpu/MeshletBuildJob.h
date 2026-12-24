@@ -37,9 +37,8 @@ struct MeshletBuildJob {
     uint32_t MeshletAddress DEFAULT(), MeshletHandle DEFAULT();
     uint32_t PrimitiveAddress DEFAULT(), PrimitiveHandle DEFAULT();
     uint32_t PrimitiveRoutes DEFAULT(); // The destination's first route, indexed by source material * 3 + topology
-    // Canonical membership to gather, absent when a local edit supplies Elements.
-    SlotOffset ElementBlockIds DEFAULT();
-    uint32_t ElementBlockCount DEFAULT(), ElementBlocksSlot DEFAULT(InvalidSlot), ElementOwner DEFAULT(InvalidOffset);
+    // Live elements to gather, absent when a local edit supplies Elements.
+    uint32_t ElementBlockCount DEFAULT(), ElementBase DEFAULT(), ElementLiveSlot DEFAULT(InvalidSlot);
     ElementWork Elements DEFAULT(), Materials DEFAULT();
     uint32_t ExistingPrimitive DEFAULT(InvalidOffset), ExistingGroup DEFAULT(InvalidOffset);
 };

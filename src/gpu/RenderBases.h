@@ -1,8 +1,7 @@
 #pragma once
-
 #include "gpu/Types.h"
 
-// Groups is InvalidOffset for a record without groups.
-struct RenderTableRuns {
+// Add a record-relative handle to its domain's base to index the domain's records.
+struct RenderBases {
     uint32_t Meshlets DEFAULT(), Primitives DEFAULT(), Groups DEFAULT();
 };

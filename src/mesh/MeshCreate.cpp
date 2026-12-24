@@ -311,8 +311,8 @@ std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, 
     }
     if (!data.FaceCount() || source.Weld || !data.Edges.empty() ||
         data.FaceCount() != mesh.FaceCount() || data.Positions.size() != mesh.VertexCount() ||
-        data.FaceCorners.size() != mesh.HalfEdgeCount() || !(a.FaceCorners.Set(record.FaceCorners).Flags & 1u) ||
-        !(a.FaceTriangles.Set(record.FaceData).Flags & 1u) || record.PrimitiveMaterials.Count != std::max<size_t>(1, source.Primitives.MaterialIndices.size())) return {};
+        data.FaceCorners.size() != mesh.HalfEdgeCount() || a.FaceCorners.LiveBound(record.FaceCorners) != record.FaceCorners.Count ||
+        a.FaceTriangles.LiveBound(record.FaceData) != record.FaceData.Count || record.PrimitiveMaterials.Count != std::max<size_t>(1, source.Primitives.MaterialIndices.size())) return {};
 
     OrderFaces(data, source.Attrs, source.Primitives);
     if (!std::ranges::equal(data.FaceCorners, a.FaceCorners.Get(record.FaceCorners))) return {};
@@ -454,7 +454,7 @@ void ApplyCornerNormals(MeshStore &meshes, const Mesh &mesh, std::span<const vec
     const auto id = mesh.GetStoreId();
     if (!held.empty()) return meshes.SetCustomCornerNormals(id, held);
     const auto &record = meshes.Get(id);
-    if (authored.empty() || record.TriangleCount == 0) return;
+    if (authored.empty() || record.TriangleData.Count == 0) return;
     const auto derived = meshes.GetCornerNormalView(id);
     std::vector<vec2> offsets(mesh.HalfEdgeCount(), DerivedNormalOffset);
     bool any = false;
@@ -475,9 +475,9 @@ void UpdateMorphShadingAuthored(MeshStore &meshes, const Mesh &mesh, std::span<c
     const auto &record = meshes.Get(id);
     const auto &arenas = meshes.Arenas();
     meshes.SetMorphShadingAuthored(id, false);
-    if (!record.HasAuthoredNormals || record.TriangleCount == 0 || record.StoredTargets() == 0) return;
+    if (!record.HasAuthoredNormals || record.TriangleData.Count == 0 || record.StoredTargets() == 0) return;
     bool has_authored_delta = false;
-    arenas.Vertices.ForEach(record.Vertices, [&](ElementHandle handle, ElementAddress) {
+    arenas.Vertices.ForEach(record.Vertices, [&](ElementHandle handle, uint32_t) {
         for (uint32_t target = 0; target < record.MorphTargetCount && !has_authored_delta; ++target) {
             has_authored_delta = arenas.Morph.Get(record.Morph, handle.Value, target, record.MorphTargetCount).NormalDelta != vec3{0};
         }
@@ -489,11 +489,11 @@ void UpdateMorphShadingAuthored(MeshStore &meshes, const Mesh &mesh, std::span<c
     if (poses.empty()) return;
     const auto vertices = mesh.TriangleVertices();
     const CornerAttributeView<uint32_t> classes{arenas.CornerSectors.View(record.CornerSectors), meshes.GetTriangleCorners(id)};
-    const TriangleFaceView face_ids{meshes.GetTriangleCorners(id), arenas.HalfedgeFaces.Buffer.GetSpan<uint32_t>()};
+    const TriangleFaceView face_ids{meshes.GetTriangleCorners(id), meshes.GetHandleValues(id, MeshStore::ElementDomain::Halfedge, arenas.HalfedgeFaces)};
     const auto compose = [&](const CornerNormalSources &normals, uint32_t ci) {
-        return ComposeCornerNormal(meshes, id, classes, arenas.NormalSectors.View(record.NormalSectors), meshes.SharpFaces(id), record.Classification, ci, vertices, face_ids, normals);
+        return ComposeCornerNormal(classes, arenas.NormalSectors.View(record.NormalSectors), meshes.SharpFaces(id), record.Classification, ci, vertices, face_ids, normals);
     };
-    const CornerNormalSources rest{.VertexNormals = arenas.BaseVertexNormals.Buffer.GetSpan<vec3>(), .FaceNormals = arenas.BaseFaceNormals.Buffer.GetSpan<vec3>()};
+    const CornerNormalSources rest{.VertexNormals = meshes.GetHandleValues(id, MeshStore::ElementDomain::Vertex, arenas.BaseVertexNormals), .FaceNormals = meshes.GetHandleValues(id, MeshStore::ElementDomain::Face, arenas.BaseFaceNormals)};
     for (uint32_t ci = 0; ci < vertices.size(); ++ci) {
         const auto rest_normal = compose(rest, ci);
         if (rest_normal == vec3{0}) continue;

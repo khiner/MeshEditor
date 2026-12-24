@@ -38,7 +38,7 @@ std::optional<FaceAttributeOperationChange> EncodeFaceAttributeOperation(MeshSto
     const auto &faces = selection->Faces;
     uint32_t incidence = 0u;
     for (const auto f : faces) {
-        const auto range = a.FaceRanges.Get({a.FaceTriangles.Address(record.FaceData, ElementHandle{f}).Value(), 1u})[0];
+        const auto range = a.FaceRanges.Get({a.FaceTriangles.Base(record.FaceData) + f, 1u})[0];
         const Range corners{range.x, range.y - range.x};
         for (const auto attribute : attributes) meshes.CaptureAttributeWrite(attribute, corners);
         if (tangents != InvalidOffset) meshes.CaptureAttributeWrite(tangents, corners);
@@ -196,12 +196,12 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     // The gather pass resolves exact handle ownership from the original mask.
     std::vector<uint32_t> blocks;
     SlotOffset point_mask;
-    uint64_t selected_count = listed ? selection->Vertices.size() : vertex_arena.Count(vertex_set);
+    uint64_t selected_count = listed ? selection->Vertices.size() : vertex_set.Count;
     if (point_transform) {
         std::span<const SelectionBlock> masks;
         if (auto geometry = std::get_if<GeometryMasks>(&target.Selection)) {
             const auto m = geometry->Vertices;
-            const auto start = m.First + vertex_arena.Dense(vertex_set).Offset / MeshElementBlockSize;
+            const auto start = m.First;
             masks = m.Arena->Get({start, TileCount(shape->Controls, MeshElementBlockSize)});
             point_mask = {m.Arena->Buffer.Slot, start * MeshElementBlockWords};
         } else {
@@ -384,7 +384,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     if (pc.Shape.Count) {
         for (const auto run : runs) meshes.Arenas().Morph.Capture(meshes.Get(id).Morph, run, pc.Shape.Count);
     } else
-        for (const auto run : runs) vertex_arena.ForEachAddressRun(vertex_set, ElementHandle{run.Offset}, run.Count, [&](Range addresses) { vertex_arena.Buffer.CaptureWrite(uint64_t(addresses.Offset) * sizeof(Vertex), uint64_t(addresses.Count) * sizeof(Vertex)); });
+        for (const auto run : runs) vertex_arena.Buffer.CaptureWrite(uint64_t(vertex_arena.Base(vertex_set) + run.Offset) * sizeof(Vertex), uint64_t(run.Count) * sizeof(Vertex));
     PositionOperationChange change{std::move(vertices), std::move(runs), !listed || point_transform};
     profile::RecordCounter("PositionEditVertices", pc.Count);
     profile::RecordCounter("PositionEditPlanes", pc.PlaneCount);
@@ -418,7 +418,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
         if (program && !program->Images.empty()) called.Call.Program.Images = chain.Upload(std::as_bytes(std::span{program->Images}), alignof(OpImageTexture));
         return called;
     }();
-    const EditedVerticesJob written{.Handles = pc.Handles, .Positions = pc.Positions, .VertexTable = pc.Connectivity.Tables.Vertices, .Count = pc.Count, .VertexSlot = pc.VertexSlot, .Shape = pc.Shape};
+    const EditedVerticesJob written{.Handles = pc.Handles, .Positions = pc.Positions, .FirstVertex = pc.Connectivity.Bases.Vertices, .Count = pc.Count, .VertexSlot = pc.VertexSlot, .Shape = pc.Shape};
     for (uint32_t step = 0u; step < repeat; ++step) {
         if (program) mtl::GatherPass(chain, *program->Driver, called, pc.Count);
         else if (edge_chains) chain.Threads(pipelines[gather], pc, pc.ChainCount);

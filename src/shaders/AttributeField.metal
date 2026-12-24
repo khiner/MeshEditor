@@ -180,13 +180,13 @@ kernel void AttributeFieldGrowOutput(JOB_TABLE_ARGS(NeighborFieldJob)) {
 }
 
 struct FieldTriangles {
-    ElementValues<const packed_uint3> Triangles;
+    device const packed_uint3 * Triangles;
     uint First, Count;
     uint3 operator[](uint k) const { return uint3(Triangles[First + k]); }
 };
 inline FieldTriangles FieldFaceTriangles(device const BindlessSet &b, constant NeighborFieldJob &pc, ConnectivityView conn, uint f) {
     const uint2 range = conn.FaceHalfedges(f);
-    return {ReadElements<packed_uint3>(b, pc.TriangleSlot, pc.Connectivity.Tables.Triangles), BindlessBuffer(uint, b, pc.FaceTriangleStartSlot)[conn.FaceAddress(f)], range.y - range.x - 2u};
+    return {BindlessBuffer(packed_uint3, b, pc.TriangleSlot) + pc.Connectivity.Bases.Triangles, BindlessBuffer(uint, b, pc.FaceTriangleStartSlot)[conn.FaceAddress(f)], range.y - range.x - 2u};
 }
 inline bool FieldTriangleHas(uint3 triangle, uint corner) { return any(triangle == corner); }
 inline float3 FieldTriangleNormal(device const BindlessSet &b, constant NeighborFieldJob &pc, ConnectivityView conn, uint3 triangle) {
@@ -360,8 +360,5 @@ kernel void AttributeFieldConvertDomain(JOB_TABLE_ARGS(DomainConversionJob)) {
 kernel void AttributeSelectionMasks(JOB_TABLE_ARGS(AttributeMaskJob)) {
     JOB_THREAD(pc, i);
     if (i >= pc.Words) return;
-    const uint block = BindlessBuffer(uint, b, pc.Blocks.Slot)[pc.Blocks.Offset + i / MeshElementBlockWords], word = i % MeshElementBlockWords;
-    const MeshElementBlock membership = BindlessBuffer(MeshElementBlock, b, pc.MembershipSlot)[block];
-    const uint value = pc.Attribute.ValuesSlot != InvalidSlot ? BindlessBuffer(uint, b, pc.Attribute.ValuesSlot)[(pc.Attribute.Offset + membership.Local * MeshElementBlockSize) / 32u + word] : 0u;
-    BindlessBufferMutable(uint, b, pc.Masks.Slot)[pc.Masks.Offset + block * MeshElementBlockWords + word] = value;
+    BindlessBufferMutable(uint, b, pc.Masks.Slot)[pc.Masks.Offset + i] = pc.Attribute.ValuesSlot != InvalidSlot ? BindlessBuffer(uint, b, pc.Attribute.ValuesSlot)[pc.Attribute.Offset / 32u + i] : 0u;
 }

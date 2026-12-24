@@ -10,11 +10,11 @@ struct InstanceRecord {
     uint32_t ObjectId DEFAULT();
     uint32_t ArmatureDeformOffset DEFAULT(InvalidOffset);
     uint32_t MorphWeightsOffset DEFAULT(InvalidOffset);
-    // First blocks of the instance's pose.
-    uint32_t FirstPositionBlock DEFAULT(InvalidOffset);
-    uint32_t FirstNormalBlock DEFAULT(InvalidOffset);
-    uint32_t FirstMorphNormalBlock DEFAULT(InvalidOffset);
-    uint32_t FirstBoundsBlock DEFAULT(InvalidOffset);
+    // The first values of the instance's pose, indexed by handle. Bounds are indexed by meshlet handle.
+    uint32_t FirstPosition DEFAULT(InvalidOffset);
+    uint32_t FirstNormal DEFAULT(InvalidOffset);
+    uint32_t FirstMorphNormal DEFAULT(InvalidOffset);
+    uint32_t FirstBounds DEFAULT(InvalidOffset);
     uint32_t MaterialOffset DEFAULT(InvalidOffset);
     uint32_t MaterialLodPinned DEFAULT();
     uint32_t ExcitedVertex DEFAULT(InvalidOffset);

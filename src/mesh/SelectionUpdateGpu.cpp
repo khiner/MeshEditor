@@ -6,22 +6,26 @@
 #include "metal/Dispatch.h"
 
 namespace {
+// Seeds and marks cover the selection domains, then halfedges.
+constexpr std::array SeedDomains{MeshStore::ElementDomain::Vertex, MeshStore::ElementDomain::Edge, MeshStore::ElementDomain::Face, MeshStore::ElementDomain::Halfedge};
+std::array<std::span<const uint32_t>, 4> SeedWords(const MeshStore &meshes, uint32_t id) {
+    std::array<std::span<const uint32_t>, 4> words;
+    for (uint32_t d = 0u; d < words.size(); ++d) words[d] = WithDomain(meshes.Arenas(), SeedDomains[d], [&](const auto &arena) { return arena.LiveWords(DomainRange(meshes.Get(id), SeedDomains[d])); });
+    return words;
+}
 // A vertex fan visits at most one face and two edges per incoming corner.
 uint64_t MarkBound(const MeshStore &meshes, const MeshStore::SelectionUpdate &update) {
-    const auto &a = meshes.Arenas();
-    const std::array members{a.Vertices.Blocks.Buffer.GetSpan<MeshElementBlock>(), a.EdgeHalfedges.Blocks.Buffer.GetSpan<MeshElementBlock>(), a.FaceTriangles.Blocks.Buffer.GetSpan<MeshElementBlock>(), a.FaceCorners.Blocks.Buffer.GetSpan<MeshElementBlock>()};
-    const auto fans = a.VertexCorners.Buffer.GetSpan<uvec2>();
-    const auto faces = a.FaceRanges.Buffer.GetSpan<uvec2>();
+    const auto live = SeedWords(meshes, update.StoreId);
+    const auto fans = meshes.GetHandleValues(update.StoreId, MeshStore::ElementDomain::Vertex, meshes.Arenas().VertexCorners);
+    const auto faces = meshes.GetHandleValues(update.StoreId, MeshStore::ElementDomain::Face, meshes.Arenas().FaceRanges);
     uint64_t bound = 0u;
     for (const auto &seed : update.Seeds) {
         bound += seed.Domain != SelectionHalfedgeDomain;
-        const auto block = seed.Word / MeshElementBlockWords;
-        if (block >= members[seed.Domain].size()) continue;
-        const auto live = seed.Bits & members[seed.Domain][block].Live[seed.Word % MeshElementBlockWords];
+        const auto seeded = seed.Bits & live[seed.Domain][seed.Word];
         if (seed.Domain == 1u || seed.Domain == SelectionHalfedgeDomain) {
-            bound += uint64_t(std::popcount(live)) * (seed.Domain == 1u ? 4u : 3u);
+            bound += uint64_t(std::popcount(seeded)) * (seed.Domain == 1u ? 4u : 3u);
         } else {
-            for (auto bits = live; bits; bits &= bits - 1u) {
+            for (auto bits = seeded; bits; bits &= bits - 1u) {
                 const auto handle = seed.Word * 32u + uint32_t(std::countr_zero(bits));
                 bound += seed.Domain == 0u ? 3ull * fans[handle].y : 2ull * (faces[handle].y - faces[handle].x);
             }
@@ -29,30 +33,22 @@ uint64_t MarkBound(const MeshStore &meshes, const MeshStore::SelectionUpdate &up
     }
     return bound;
 }
-std::array<std::span<const MeshElementBlock>, 3> SelectionMembers(const MeshArenas &a) {
-    return {a.Vertices.Blocks.Buffer.GetSpan<MeshElementBlock>(), a.EdgeHalfedges.Blocks.Buffer.GetSpan<MeshElementBlock>(), a.FaceTriangles.Blocks.Buffer.GetSpan<MeshElementBlock>()};
-}
-std::array<std::span<const SelectionAggregate>, 3> SelectionLeaves(const MeshArenas &a) {
-    return {a.VertexAggregates.Buffer.GetSpan<SelectionAggregate>(), a.EdgeAggregates.Buffer.GetSpan<SelectionAggregate>(), a.FaceAggregates.Buffer.GetSpan<SelectionAggregate>()};
-}
-std::span<const uint32_t> SelectionTable(const MeshStore &meshes, uint32_t id, uint32_t d) {
-    return WithDomain(meshes.Arenas(), SelectionDomains[d], [&](const auto &arena) { return arena.Entries(DomainSet(meshes.Get(id), SelectionDomains[d])); });
-}
+std::array<Range, 3> SelectionBlocks(const MeshStore::Record &record) { return {record.Vertices.Blocks.Values, record.EdgeData.Blocks.Values, record.FaceData.Blocks.Values}; }
 } // namespace
 
 void MeshStore::UpdateSelectionTrees(uint32_t id, const std::array<std::vector<uint32_t>, 3> &changed) {
-    const auto members = SelectionMembers(Buffers);
-    const auto leaves = SelectionLeaves(Buffers);
-    for (uint32_t d = 0u; d < 3u; ++d) Buffers.SelectionTrees.Update(3u * id + d, SelectionTable(*this, id, d), changed[d], members[d], leaves[d]);
+    const auto blocks = SelectionBlocks(Records.at(id));
+    const std::array leaves{&Buffers.VertexAggregates, &Buffers.EdgeAggregates, &Buffers.FaceAggregates};
+    for (uint32_t d = 0u; d < 3u; ++d) Buffers.SelectionTrees.Update(3u * id + d, changed[d], leaves[d]->Get(blocks[d]));
 }
 
 void MeshStore::UpdateSelection(state::Registry &r, mtl::ComputeChain &chain, std::span<const SelectionUpdate> updates) {
     if (updates.empty()) return;
     static constexpr char Updates{};
-    chain.Gather(&Updates, std::vector(updates.begin(), updates.end()), 0u, [this, &r, &chain](std::vector<SelectionUpdate> gathered) { RecordSelectionUpdate(r, chain, gathered); });
+    chain.Gather(&Updates, std::vector(updates.begin(), updates.end()), 0u, [this, &r, &chain](std::vector<SelectionUpdate> gathered) { RecordSelectionUpdate(r, chain, std::move(gathered)); });
 }
 
-void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &chain, std::span<const SelectionUpdate> updates) {
+void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &chain, std::vector<SelectionUpdate> updates) {
     const profile::CpuScope scope{"UpdateSelection"};
     const auto &pipelines = GetMeshPipelines(r);
     std::vector<SelectionMeshUpdate> meshes;
@@ -60,22 +56,22 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
     meshes.reserve(updates.size());
     ids.reserve(updates.size());
     uint64_t seed_count = 0u, entry_bound = 0u;
-    for (const auto &update : updates) {
+    for (auto &update : updates) {
         const auto &record = Records.at(update.StoreId);
+        const auto held = SelectionBlocks(record);
+        // Erased elements can leave listed blocks past the mesh's blocks in use.
+        for (uint32_t d = 0u; d < 3u; ++d) std::erase_if(update.Blocks[d], [&](uint32_t block) { return block >= held[d].Count; });
+        std::erase_if(update.Seeds, [&](const SelectionSeed &seed) { return seed.Word / MeshElementBlockWords >= (seed.Domain == SelectionHalfedgeDomain ? record.FaceCorners.Blocks.Values.Count : held[seed.Domain].Count); });
         meshes.emplace_back(SelectionMeshUpdate{
             .Connectivity = GetConnectivityRef(update.StoreId),
-            .Owners = {record.Vertices.Index, record.EdgeData.Index, record.FaceData.Index},
-            .FaceCount = Buffers.FaceTriangles.Count(record.FaceData),
+            .FaceCount = record.FaceData.Count,
             .Source = update.Source == Element::None ? InvalidOffset : SelectionIndexOf(update.Source),
-            .Masks = {SlotOffset{Buffers.VertexSelection.Buffer.Slot, 0u}, SlotOffset{Buffers.EdgeSelection.Buffer.Slot, 0u}, SlotOffset{Buffers.FaceSelection.Buffer.Slot, 0u}},
+            .Masks = {MaskBinding({&Buffers.VertexSelection, held[0].Offset}), MaskBinding({&Buffers.EdgeSelection, held[1].Offset}), MaskBinding({&Buffers.FaceSelection, held[2].Offset})},
         });
         ids.emplace_back(update.StoreId);
         seed_count += update.Seeds.size();
-        const uint64_t owned = (record.Vertices ? Buffers.Vertices.Set(record.Vertices).BlockCount : 0u) +
-            uint64_t(record.EdgeData ? Buffers.EdgeHalfedges.Set(record.EdgeData).BlockCount : 0u) +
-            (record.FaceData ? Buffers.FaceTriangles.Set(record.FaceData).BlockCount : 0u);
-        // A seed block may already be outside the mesh.
-        entry_bound += std::min(owned + update.Seeds.size(), MarkBound(*this, update)) + update.Blocks[0].size() + update.Blocks[1].size() + update.Blocks[2].size();
+        const auto owned = uint64_t(held[0].Count) + held[1].Count + held[2].Count;
+        entry_bound += std::min(owned, MarkBound(*this, update)) + update.Blocks[0].size() + update.Blocks[1].size() + update.Blocks[2].size();
     }
     const auto dirty_words = std::bit_ceil(std::max(2ull, 2ull * entry_bound));
     constexpr uint32_t MeshWords = sizeof(SelectionMeshUpdate) / sizeof(uint32_t);
@@ -104,21 +100,17 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
             seeds = std::ranges::copy(std::as_bytes(std::span{updates[u].Seeds}), seeds).out;
             owners = std::fill_n(owners, updates[u].Seeds.size(), u);
         }
-        // Prefer the owning mesh's entry because kernels update only owned blocks.
-        const auto members = SelectionMembers(Buffers);
-        for (const bool owned : {true, false}) {
-            for (uint32_t u = 0u; u < updates.size(); ++u) {
-                for (uint32_t d = 0u; d < 3u; ++d) {
-                    for (const auto block : updates[u].Blocks[d]) {
-                        if ((block < members[d].size() && members[d][block].Owner == meshes[u].Owners[d]) != owned) continue;
-                        const auto key = ((d << 30u) | block) + 1u;
-                        auto slot = HashMix(key) & uint32_t(dirty_words - 1u);
-                        while (dirty[slot] && dirty[slot] != key) slot = (slot + 1u) & uint32_t(dirty_words - 1u);
-                        if (dirty[slot] == key) continue;
-                        dirty[slot] = key;
-                        list[3u + 2u * count] = (d << 30u) | block;
-                        list[4u + 2u * count++] = u;
-                    }
+        for (uint32_t u = 0u; u < updates.size(); ++u) {
+            const auto held = SelectionBlocks(Records[updates[u].StoreId]);
+            for (uint32_t d = 0u; d < 3u; ++d) {
+                for (const auto block : updates[u].Blocks[d]) {
+                    const auto entry = (d << 30u) | (held[d].Offset + block), key = entry + 1u;
+                    auto slot = HashMix(key) & uint32_t(dirty_words - 1u);
+                    while (dirty[slot] && dirty[slot] != key) slot = (slot + 1u) & uint32_t(dirty_words - 1u);
+                    if (dirty[slot] == key) continue;
+                    dirty[slot] = key;
+                    list[3u + 2u * count] = entry;
+                    list[4u + 2u * count++] = u;
                 }
             }
         }
@@ -126,7 +118,7 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
     }
     const SelectionUpdatePushConstants pc{
         .VerticesSlot = Buffers.Vertices.Buffer.Slot,
-        .Blocks = {Buffers.Vertices.Blocks.Buffer.Slot, Buffers.EdgeHalfedges.Blocks.Buffer.Slot, Buffers.FaceTriangles.Blocks.Buffer.Slot, Buffers.FaceCorners.Blocks.Buffer.Slot},
+        .Live = {Buffers.Vertices.Live.Buffer.Slot, Buffers.EdgeHalfedges.Live.Buffer.Slot, Buffers.FaceTriangles.Live.Buffer.Slot, Buffers.FaceCorners.Live.Buffer.Slot},
         .Leaves = {Buffers.VertexAggregates.Buffer.Slot, Buffers.EdgeAggregates.Buffer.Slot, Buffers.FaceAggregates.Buffer.Slot},
         .Hidden = {Buffers.VertexHidden.Buffer.Slot, Buffers.EdgeHidden.Buffer.Slot, Buffers.FaceHidden.Buffer.Slot},
         .DirtyMask = uint32_t(dirty_words - 1u),
@@ -148,23 +140,21 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
         const profile::CpuScope scope{"SelectionIndexUpdate"};
         const auto list = work->GetSpan<uint32_t>(list_range);
         profile::RecordCounter("SelectionUpdatedBlocks", list[0]);
-        const auto members = SelectionMembers(Buffers);
+        const auto staged = work->GetSpan<uint32_t>(staged_range);
         std::vector<std::array<std::vector<uint32_t>, 3>> blocks(meshes.size());
-        std::array<std::vector<std::pair<uint32_t, uint32_t>>, 3> derived;
+        std::vector<std::array<std::vector<std::pair<uint32_t, uint32_t>>, 3>> derived(meshes.size()); // (block, list entry)
         for (uint32_t i = 0u; i < list[0]; ++i) {
-            const auto entry = list[3u + 2u * i], d = entry >> 30u, block = entry & ((1u << 30u) - 1u);
-            const auto &mesh = meshes[list[4u + 2u * i]];
-            blocks[list[4u + 2u * i]][d].push_back(block);
-            if (mesh.Source != InvalidOffset && d != mesh.Source && block < members[d].size() && members[d][block].Owner == mesh.Owners[d]) derived[d].emplace_back(block, i);
+            const auto entry = list[3u + 2u * i], u = list[4u + 2u * i], d = entry >> 30u;
+            const auto block = (entry & ((1u << 30u) - 1u)) - SelectionBlocks(Records[ids[u]])[d].Offset;
+            blocks[u][d].push_back(block);
+            if (meshes[u].Source != InvalidOffset && d != meshes[u].Source) derived[u][d].emplace_back(block, i);
         }
-        if (staged_range.Count) {
-            const auto staged = work->GetSpan<uint32_t>(staged_range);
+        for (uint32_t u = 0u; u < meshes.size(); ++u) {
             for (uint32_t d = 0u; d < 3u; ++d) {
-                if (derived[d].empty()) continue;
-                std::ranges::sort(derived[d]);
-                const auto derived_blocks = derived[d] | std::views::keys | std::ranges::to<std::vector>();
-                auto next = derived[d].begin();
-                EditSelectionBlocks(SelectionElements[d], derived_blocks, [&](uint32_t, auto &words) {
+                if (derived[u][d].empty()) continue;
+                std::ranges::sort(derived[u][d]);
+                auto next = derived[u][d].begin();
+                EditSelectionBlocks(ids[u], SelectionElements[d], derived[u][d] | std::views::keys | std::ranges::to<std::vector>(), [&](uint32_t, auto &words) {
                     std::ranges::copy(staged.subspan((next++)->second * MeshElementBlockWords, MeshElementBlockWords), words.begin());
                 });
             }
@@ -183,15 +173,13 @@ void MeshStore::DeriveSelectionMasks(state::Registry &r, mtl::ComputeChain &chai
     };
     MeshEntries derived{.Mesh = {
                             .Connectivity = GetConnectivityRef(id),
-                            .Owners = {record.Vertices.Index, record.EdgeData.Index, record.FaceData.Index},
-                            .FaceCount = Buffers.FaceTriangles.Count(record.FaceData),
+                            .FaceCount = record.FaceData.Count,
                             .Source = source_index,
                             .Masks = {MaskBinding(masks.Vertices), MaskBinding(masks.Edges), MaskBinding(masks.Faces)},
                         }};
     for (uint32_t d = 0u; d < 3u; ++d) {
-        if (d != source_index) {
-            for (const auto block : GetBlockList(id, SelectionDomains[d]).Blocks) derived.Entries.push_back((d << 30u) | block);
-        }
+        const auto held = SelectionBlocks(record)[d];
+        for (uint32_t b = 0u; d != source_index && b < held.Count; ++b) derived.Entries.push_back((d << 30u) | (held.Offset + b));
     }
     if (derived.Entries.empty()) return;
     // Dispatch one threadgroup per entry across lanes.
@@ -210,7 +198,7 @@ void MeshStore::DeriveSelectionMasks(state::Registry &r, mtl::ComputeChain &chai
         const auto entries = chain.Upload(std::as_bytes(std::span{list}));
         const SelectionUpdatePushConstants pc{
             .VerticesSlot = Buffers.Vertices.Buffer.Slot,
-            .Blocks = {Buffers.Vertices.Blocks.Buffer.Slot, Buffers.EdgeHalfedges.Blocks.Buffer.Slot, Buffers.FaceTriangles.Blocks.Buffer.Slot, Buffers.FaceCorners.Blocks.Buffer.Slot},
+            .Live = {Buffers.Vertices.Live.Buffer.Slot, Buffers.EdgeHalfedges.Live.Buffer.Slot, Buffers.FaceTriangles.Live.Buffer.Slot, Buffers.FaceCorners.Live.Buffer.Slot},
             .Leaves = {InvalidSlot, InvalidSlot, InvalidSlot},
             .Hidden = {InvalidSlot, InvalidSlot, InvalidSlot},
             .WorkSlot = updates.Slot,
@@ -233,10 +221,7 @@ void MeshStore::ReconcileSelection(state::Registry &r, mtl::ComputeChain &chain,
         std::ranges::copy(std::span{change.Blocks}.first(3u), update.Blocks.begin());
         // Update restored blocks absent from the tree.
         for (uint32_t d = 0u; d < 3u; ++d) {
-            const auto held = Buffers.SelectionTrees.Read(3u * id + d).Blocks, table = SelectionTable(*this, id, d);
-            for (uint32_t i = 0u; i < table.size(); ++i) {
-                if (table[i] != InvalidOffset && (i >= held.size() || held[i] != table[i])) update.Blocks[d].push_back(table[i]);
-            }
+            for (auto block = Buffers.SelectionTrees.LeafCount(3u * id + d); block < SelectionBlocks(Records[id])[d].Count; ++block) update.Blocks[d].push_back(block);
         }
         // Update the bounds of faces whose vertices moved or whose corners changed.
         for (const auto d : {0u, SelectionHalfedgeDomain}) {
@@ -267,7 +252,7 @@ Range MeshStore::GatherSelectedElements(state::Registry &r, mtl::ComputeChain &c
         .Blocks = {chain.Scratch.Buffer.Slot, range.Offset},
         .Output = {output.Buffer.Slot, handles.Offset},
         .MaskSlot = GetSelectionSlot(element),
-        .BlocksSlot = WithDomain(Buffers, SelectionDomains[SelectionIndexOf(element)], [](const auto &arena) { return arena.Blocks.Buffer.Slot; }),
+        .Base = SelectionBlocks(Records.at(id))[SelectionIndexOf(element)].Offset * MeshElementBlockSize,
         .Count = uint32_t(blocks.size() / 2u),
     };
     chain.Groups(GetMeshPipelines(r)[MeshPass::GatherSelectedElements], pc, pc.Count);

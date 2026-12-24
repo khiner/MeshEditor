@@ -8,7 +8,7 @@ namespace {
 struct Field {
     mtl::ComputeChain &Chain;
     NeighborFieldJob Pc{};
-    uint32_t Threads{}, HandleBound{};
+    uint32_t Threads{};
 
     Field(const MeshStore &meshes, mtl::ComputeChain &chain, uint32_t id, AttributeDomain domain) : Chain{chain} {
         const auto element_domain = ElementDomainOf(domain);
@@ -20,7 +20,6 @@ struct Field {
         Pc.TriangleSlot = a.Triangles.Buffer.Slot;
         Pc.Domain = ElementOf(domain);
         Threads = Pc.Blocks.Count * MeshElementBlockSize;
-        HandleBound = WithDomain(a, element_domain, [&](const auto &arena) { return arena.HandleBound(DomainSet(meshes.Get(id), element_domain)); });
     }
     SlotOffset Words(uint32_t count) { return {Chain.Scratch.Buffer.Slot, Chain.Scratch.Allocate(count).Offset}; }
 };
@@ -81,8 +80,8 @@ void RecordAdjacent(const MeshStore &meshes, const MeshPipelines &pipelines, mtl
     pc.Adjacency = FieldAdjacency::Domain;
     pc.Complement = more ? 0u : 1u;
     pc.Seed = meshes.AttributeRef(seed);
-    pc.Labels = field.Words(field.HandleBound);
-    pc.Flags = field.Words(field.HandleBound);
+    pc.Labels = field.Words(field.Threads);
+    pc.Flags = field.Words(field.Threads);
     RecordNeighborField(pipelines, chain, MeshPass::FieldGrowInit, pc, field.Threads);
     for (uint32_t step = 0u; step < steps; ++step) {
         RecordNeighborField(pipelines, chain, MeshPass::FieldGrow, pc, field.Threads);
@@ -97,8 +96,8 @@ void RecordComponents(const MeshStore &meshes, const MeshPipelines &pipelines, m
     auto &pc = field.Pc;
     pc.Seed = meshes.AttributeRef(seed);
     pc.Adjacency = adjacency;
-    pc.Labels = field.Words(field.HandleBound);
-    pc.Flags = field.Words(field.HandleBound);
+    pc.Labels = field.Words(field.Threads);
+    pc.Flags = field.Words(field.Threads);
     pc.Changed = field.Words(1u);
     const auto id = meshes.GetAttribute(output).Record;
     chain.Lane(id, [&] { RecordNeighborField(pipelines, chain, MeshPass::FieldLabelInit, pc, field.Threads); });
@@ -136,10 +135,10 @@ void RecordComponentLabels(const MeshStore &meshes, const MeshPipelines &pipelin
     auto &pc = field.Pc;
     pc.Adjacency = adjacency;
     pc.Parity = parity ? 1u : 0u;
-    pc.Labels = field.Words(field.HandleBound);
-    pc.Flags = field.Words(field.HandleBound);
+    pc.Labels = field.Words(field.Threads);
+    pc.Flags = field.Words(field.Threads);
     pc.Changed = field.Words(1u);
-    pc.Restrict = field.Words(field.HandleBound);
+    pc.Restrict = field.Words(field.Threads);
     pc.List = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(handles).Offset};
     pc.ListCount = uint32_t(handles.size());
     chain.Lane(id, [&] {
@@ -147,7 +146,7 @@ void RecordComponentLabels(const MeshStore &meshes, const MeshPipelines &pipelin
         RecordNeighborField(pipelines, chain, MeshPass::FieldMarkList, pc, pc.ListCount);
     });
     // Compute distance parity after label convergence.
-    const auto read = [&chain, pc, bound = field.HandleBound, handles = std::vector<uint32_t>{handles.begin(), handles.end()}, then = std::move(then)] {
+    const auto read = [&chain, pc, bound = field.Threads, handles = std::vector<uint32_t>{handles.begin(), handles.end()}, then = std::move(then)] {
         const auto labels = chain.Scratch.Get({pc.Labels.Offset, bound}), distances = chain.Scratch.Get({pc.Flags.Offset, bound});
         then(handles | std::views::transform([&](uint32_t handle) { return pc.Parity ? labels[handle] << 1u | (distances[handle] & 1u) : labels[handle]; }) | std::ranges::to<std::vector>());
     };

@@ -4,13 +4,13 @@
 #include "mesh/PageFootprint.h"
 #include "state/Registry.h"
 
-void CaptureConnectivityPrepareWrites(state::Registry &r, const MeshConnectivityJob &job, std::span<const uint32_t> vertex_blocks, std::span<const uint32_t> halfedge_blocks, std::span<const uint32_t> face_blocks) {
-    const auto &a = r.Resources.get<MeshStore>().Arenas();
+void CaptureConnectivityPrepareWrites(state::Registry &r, uint32_t id, const MeshConnectivityJob &job, std::span<const uint32_t> vertex_blocks, std::span<const uint32_t> halfedge_blocks, std::span<const uint32_t> face_blocks) {
+    const auto &meshes = r.Resources.get<MeshStore>();
+    const auto &a = meshes.Arenas();
+    const auto &record = meshes.Get(id);
     PageFootprint pages;
-    pages.Add(a.OutgoingHalfedges.Buffer, vertex_blocks, BlockBytes<uint32_t>);
-    for (const auto *buffer : {&a.HalfedgeFaces.Buffer, &a.OppositeHalfedges.Buffer, &a.HalfedgeEdges.Buffer}) {
-        pages.Add(*buffer, halfedge_blocks, BlockBytes<uint32_t>);
-    }
-    if (!job.FaceStarts) pages.Add(a.FaceRanges.Buffer, face_blocks, BlockBytes<uvec2>);
+    pages.Add(a.OutgoingHalfedges, record.Vertices, vertex_blocks);
+    for (const auto *values : {&a.HalfedgeFaces, &a.OppositeHalfedges, &a.HalfedgeEdges}) pages.Add(*values, record.FaceCorners, halfedge_blocks);
+    if (!job.FaceStarts) pages.Add(a.FaceRanges, record.FaceData, face_blocks);
     pages.CaptureWrites();
 }

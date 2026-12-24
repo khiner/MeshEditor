@@ -86,9 +86,8 @@ void TransformPositions(const Affine &transform, std::span<float> positions) {
 }
 ml::FacedMesh FacedMeshOf(const Mesh &mesh, bool uvs) {
     const auto &connectivity = mesh.GetConnectivity();
-    const auto &arenas = mesh.GetStore().Arenas();
-    const auto corners = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
     const auto &store = mesh.GetStore();
+    const auto corners = store.GetHandleValues(mesh.GetStoreId(), MeshStore::ElementDomain::Halfedge, store.Arenas().FaceCorners);
     const auto attribute = uvs ? store.FindTexcoords(mesh.GetStoreId(), UvSetName(0)) : InvalidOffset;
     const auto coordinates = attribute != InvalidOffset ? store.AttributeView<vec2>(attribute) : NamedAttributeView<vec2>{};
     ml::FacedMesh faced{.Positions = PositionsOf(mesh)};
@@ -96,7 +95,7 @@ ml::FacedMesh FacedMeshOf(const Mesh &mesh, bool uvs) {
         const auto range = connectivity.FaceRange(*f);
         faced.Sizes.push_back(range.y - range.x);
         for (uint32_t h = range.x; h < range.y; ++h) {
-            faced.Corners.push_back(mesh.VertexOrdinal(Mesh::VH{corners[connectivity.HalfedgeAddress(h).Value()]}));
+            faced.Corners.push_back(mesh.VertexOrdinal(Mesh::VH{corners[h]}));
             if (attribute == InvalidOffset) continue;
             const auto uv = coordinates[h];
             faced.Uvs.insert(faced.Uvs.end(), {uv.x, 1.f - uv.y});

@@ -18,7 +18,7 @@ struct TopologyOutputHandles {
     TopologyOutputHandles(state::Registry &, mtl::ComputeChain &, uint32_t source_id, const MeshTopologyJob &, uint32_t job_word, MeshStore::TopologyCounts bounds, SlotOffset scratch, const MeshTopologyArenas &source, TopologyIdentityPolicy = TopologyIdentityPolicy::Preserve);
     void Finish(const mtl::ComputeChain &);
     // Write new vertex and face handles in compact ordinal order.
-    void Assign(state::Registry &, mtl::ComputeChain &, std::array<ElementHandleRange, 2> inserted) const;
+    void Assign(state::Registry &, mtl::ComputeChain &, std::array<Range, 2> inserted) const;
 
     Range Vertices, Faces; // Compact output ordinal -> handle, in the chain's scratch
     std::array<ElementWork, 2> New{}; // Compact output ordinals without a retained source identity

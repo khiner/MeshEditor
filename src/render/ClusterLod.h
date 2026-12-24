@@ -43,7 +43,6 @@ struct ClusterLodMesh {
     const float *Positions{};
     size_t PositionStride{};
     // Resolves vertex handles to their positions' indices, and an empty table indexes positions by handle.
-    std::span<const uint32_t> VertexTable;
     Range DenseVertices{}; // The vertex handles of a dense owner, and sparse owners derive primitive bounds.
     CornerNormalView Normals;
 

@@ -23,8 +23,8 @@ struct GeometrySelection {
 using SelectionBlock = std::array<uint32_t, MeshElementBlockWords>;
 template<typename T> struct BufferArena;
 
-// Allocate and initialize mask block First + b for each owned block b.
-// Ignore bits outside owned elements.
+// Mask block First + b covers block b of a mesh.
+// Ignore bits outside live elements.
 struct SelectionMasks {
     const BufferArena<SelectionBlock> *Arena;
     uint32_t First{};

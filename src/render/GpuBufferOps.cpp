@@ -126,7 +126,6 @@ void Reset(GpuBuffers &b, state::Registry &) {
     b.PosedPositions.Reset();
     b.PosedNormals.Reset();
     b.PosedBounds.Reset();
-    for (auto *places : {&b.VertexPlaces, &b.FacePlaces, &b.CornerPlaces, &b.MeshletPlaces}) places->SetUsedSize(0u);
     b.GeometryWork.Reset();
     b.BoundsReduceEntries.Reset();
     b.NormalDeriveEntries.Reset();

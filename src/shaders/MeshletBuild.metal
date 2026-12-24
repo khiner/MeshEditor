@@ -107,8 +107,8 @@ inline uint SpatialKeyCoordinate(float value, float lo, float hi, uint mask) {
 // Line and point builds skip edges and vertices that a face already draws.
 kernel void MeshletBuildElements(uint lane [[thread_index_in_threadgroup]], BUILD_ARGS) {
     BUILD_CONTEXT;
-    const ElementWorkSeedJob source{.Work=j.Elements,.BlockIds=j.ElementBlockIds,.BlockCount=j.ElementBlockCount,
-        .BlocksSlot=j.ElementBlocksSlot,.Owner=j.ElementOwner,.SelectionSlot=InvalidSlot,.First=0u,.End=InvalidOffset};
+    const ElementWorkSeedJob source{.Work=j.Elements,.BlockIds={InvalidSlot,0u},.BlockCount=j.ElementBlockCount,
+        .Base=j.ElementBase,.LiveSlot=j.ElementLiveSlot,.SelectionSlot=InvalidSlot,.First=0u,.End=InvalidOffset};
     const uint element=MembershipElement(bindless,source,tile_entry.y,lane);
     if (element==InvalidOffset) return;
     if (j.Topology==1u && b.Conn().HalfedgeFace(b.Conn().EdgeHalfedge(element))!=InvalidOffset) return;
@@ -122,7 +122,7 @@ kernel void MeshletBuildMaterials(uint lane [[thread_index_in_threadgroup]], BUI
     if (i >= j.ElementCount) return;
     if (j.Elements.Storage.Slot != InvalidSlot) {
         const uint count = BindlessBuffer(uint,bindless,j.Elements.Storage.Slot)[j.Elements.Storage.Offset+5u];
-        if ((count > j.ElementCount || (j.ElementBlockIds.Slot == InvalidSlot && count != j.ElementCount)) && i == 0u) {
+        if ((count > j.ElementCount || (j.ElementLiveSlot == InvalidSlot && count != j.ElementCount)) && i == 0u) {
             atomic_store_explicit(BindlessBufferMutable(atomic_uint,bindless,j.Materials.Storage.Slot)+j.Materials.Storage.Offset+1u,1u,memory_order_relaxed);
         }
         if (i >= count) return;

@@ -20,7 +20,7 @@ inline float3 CornerNormal(
 ) {
     const bool authored = draw.MorphShadingAuthored != 0u || (draw.SkinGroups && draw.Skin.Slot != InvalidSlot && draw.SkinShadingAuthored);
     if (authored) {
-        draw.FirstNormalBlock = draw.FirstPositionBlock = InvalidOffset;
+        draw.FirstNormal = draw.FirstPosition = InvalidOffset;
     }
     const bool mixed = draw.CornerClassMode == uint(CornerClassMode::Mixed);
     const uint source_face = mixed ? scene.CornerFace(draw, vertex_id) : InvalidOffset;
@@ -34,8 +34,8 @@ inline float3 CornerNormal(
     } else if (root == InvalidOffset) {
         normal = scene.GetVertexNormal(draw, idx);
     } else {
-        normal = draw.FirstNormalBlock != InvalidOffset ?
-            scene.PosedNormal(scene.View.CornerPlacesSlot, draw.FirstNormalBlock, scene.CornerAddress(draw, root)) :
+        normal = draw.FirstNormal != InvalidOffset ?
+            scene.PosedNormal(draw.FirstNormal + draw.PosedCorners + root) :
             float3(BindlessBuffer(NormalSector, scene.B, draw.NormalSectors.Slot)[draw.NormalSectors.Offset + root].Normal);
     }
     if (draw.CustomNormals.Slot != InvalidSlot) {
@@ -44,7 +44,7 @@ inline float3 CornerNormal(
     }
     // The glTF morphed normal is normalize(N0 + sum(w_t * NormalDelta_t)).
     if (draw.MorphShadingAuthored != 0u) {
-        normal = NormalizeOrZero(normal + scene.PosedNormal(scene.View.VertexPlacesSlot, draw.FirstMorphNormalBlock, scene.VertexAddress(draw, idx)));
+        normal = NormalizeOrZero(normal + scene.PosedNormal(draw.FirstMorphNormal + idx));
     }
     return authored ? NormalizeOrZero(ApplyArmatureDeform<SkinVector::Normal>(scene, draw, normal, idx)) : normal;
 }

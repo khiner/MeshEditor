@@ -399,7 +399,7 @@ void DuplicateDrawsAsItsSource(Fixture &f) {
 
     // Use 128-face polar fans and enough triangles for a cluster hierarchy.
     const auto source = f.Add(action::object::AddMeshPrimitive{primitive::UVSphere{.Slices = 128u, .Stacks = 64u}, std::make_unique<MeshObjectCreateInfo>()});
-    expect(meshes.ClusterGroupCount(render_owner(source)) > 0u);
+    expect(render_owner(source).GroupData.Count > 0u);
     f.EnterEdit(Element::Face);
     SelectOrdinals(f, r.get<const ObjectGeometry>(source).Entity, std::array{2000u, 3000u}, Element::Face);
     f.Do(action::mesh::Subdivide{2u});
@@ -647,11 +647,9 @@ def SkelRoot "Rig" (prepend apiSchemas = ["SkelBindingAPI"]) {
         expect(f.R.get<const ArmatureModifier>(object).DualQuaternion == dual);
         if (!Render) return;
         f.Image();
-        const auto &record = RecordOf(f.R, mesh);
         const auto &buffers = f.R.Resources.get<const GpuBuffers>();
-        const auto root = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(object).BufferIndex].FirstPositionBlock;
-        const auto address = f.Store().Arenas().Vertices.Address(record.Vertices, ElementHandle{2}).Value();
-        const auto actual = buffers.PosedPositions.Buffer.GetSpan<vec3>()[PosedIndex(buffers.VertexPlaces.GetSpan<uint32_t>(), root, address)];
+        const auto root = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(object).BufferIndex].FirstPosition;
+        const auto actual = buffers.PosedPositions.Buffer.GetSpan<vec3>()[root + 2u];
         expect(numeric::Length(actual - expected) < 1e-5f) << actual.x << actual.y;
     };
     check(true, {-.35355338f, 1.767767f, 0});

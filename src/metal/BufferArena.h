@@ -3,6 +3,12 @@
 #include "SlottedRange.h"
 #include "metal/Buffer.h"
 
+// An allocation of `Capacity` values with the first Values.Count in use.
+struct ArenaRange {
+    Range Values{};
+    uint32_t Capacity{};
+};
+
 template<typename T>
 struct BufferArena {
     explicit BufferArena(mtl::BufferContext &ctx, mtl::BufferLifetime lifetime = mtl::BufferLifetime::Canonical) : Buffer(ctx, 0, lifetime) {}
@@ -71,6 +77,19 @@ struct BufferArena {
         range.Count += count;
         Buffer.SetUsedSize(std::max(Buffer.UsedSize, uint64_t(range.Offset + range.Count) * sizeof(T)));
         transaction.Commit();
+        return true;
+    }
+    // Hold at least `count` values by extending in place, or by moving the first `used` values of the range to an allocation of at least twice their size.
+    // Submit GPU writes to the range first. Return whether the allocation changed.
+    bool Grow(Range &range, uint32_t used, uint32_t count) {
+        if (count <= range.Count) return false;
+        if (range.Count && Extend(range, count - range.Count)) return true;
+        // Coalescing with adjacent free ranges guarantees that an overlapping fit starts at or before the released range.
+        if (range.Count) Release(range);
+        const auto moved = std::min(used, range.Count);
+        const auto grown = Allocate(std::max(2u * moved, count));
+        Buffer.Move(uint64_t(range.Offset) * sizeof(T), uint64_t(grown.Offset) * sizeof(T), uint64_t(moved) * sizeof(T));
+        range = grown;
         return true;
     }
     // Return true if the exact range was available and allocated.

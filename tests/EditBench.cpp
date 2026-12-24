@@ -665,15 +665,13 @@ Result BenchEdit(Session &s) {
         if (const char *fraction_text = std::getenv("MESHEDITOR_SPATIAL_NEAR_MAX")) {
             const float fraction = std::strtof(fraction_text, nullptr);
             if (!(std::isfinite(fraction) && fraction > 0.f && fraction < 1.f)) return std::unexpected{"invalid near-max fraction"};
-            const auto &arena = meshes.Arenas().Vertices;
-            const auto vertices_data = arena.Buffer.GetSpan<Vertex>();
-            const auto set = meshes.Get(drawn()).Vertices;
+            const Mesh current{meshes, drawn()};
             float lo = INFINITY, hi = -INFINITY;
-            arena.ForEach(set, [&](ElementHandle, ElementAddress address) {
-                const float coordinate = Dot(normal, vertices_data[address.Value()].Position);
+            for (const auto v : current.vertices()) {
+                const float coordinate = Dot(normal, test::Position(current, v));
                 lo = std::min(lo, coordinate);
                 hi = std::max(hi, coordinate);
-            });
+            }
             offset = hi - fraction * (hi - lo);
             std::println("spatial_cut_setup,{:.9g},{:.9g},{:.9g}", lo, hi, offset);
             const MeshTopologyTask probe{.SourceId = drawn(), .Op = MeshTopologyOp::Subdivide, .Flags = TopologyFlagPlaneCuts | TopologyFlagSelectAll, .PlaneNormal = normal, .PlaneOffset = offset};

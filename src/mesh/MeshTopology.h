@@ -67,7 +67,7 @@ struct MeshTopologyTask {
     // Empty masks select nothing unless TopologyFlagSelectAll selects all live elements.
     Element SelectionElement{Element::None};
     SelectionSource Selection{};
-    std::optional<GeometryMasks> SelectionOutput{};
+    bool StoresSelection{}; // Write the emitted selection to the output's stored selection
     // Recompute the other two domains from this domain over edited blocks unless None.
     Element StoreSelectionSource{Element::None};
     TopologyOutputs NodeOutputs{};
@@ -90,8 +90,8 @@ MeshTopologyPushConstants TopologyPushConstants(const MeshStore &);
 // Return two displacement vectors per unit parameter and an affected flag per vertex.
 std::array<uint32_t, 3> PlacementAttributes(const MeshStore &, uint32_t id);
 std::vector<uint32_t> PlacedVertices(const MeshStore &, uint32_t id);
-// Publish emitted selection to the record's store masks as in editor operations.
-void PublishStoreSelection(const MeshStore &, MeshTopologyTask &);
+// Store the emitted selection as in editor operations.
+void PublishStoreSelection(MeshTopologyTask &);
 
 namespace state {
 struct Registry;

@@ -18,8 +18,7 @@ enum class PrimitiveForm : uint32_t { Plane,
                                       Cylinder,
                                       Capsule };
 struct PrimitivePointsJob {
-    SlotOffset Table;
-    uint32_t Slot, Count;
+    uint32_t Slot, First, Count;
     PrimitiveForm Form;
     vec3 Size;
     uint32_t Slices, Rows;
@@ -29,7 +28,7 @@ struct PrimitivePointsJob {
 // Populate outputs after the count scan and exact allocation on the host.
 // Arena offsets index the arenas the push constants identify by slot.
 struct RefinePointsJob {
-    SlotOffset Weights, Input, Output, Table, InputTable;
+    SlotOffset Weights, Input, Output;
     uint32_t Count;
     ShapeDestination Shape DEFAULT();
 };

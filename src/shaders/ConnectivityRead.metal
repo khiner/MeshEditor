@@ -18,12 +18,16 @@ struct ConnectivityFan {
 
 // Return InvalidOffset for an empty element slot.
 inline uint BlockHandle(uint i, device const BindlessSet &b, DomainBlocks blocks) {
-    const uint k = i / MeshElementBlockSize, lane = i % MeshElementBlockSize;
-    if (k >= blocks.Count) return InvalidOffset;
-    const uint block = BindlessBuffer(uint, b, blocks.Blocks.Slot)[blocks.Blocks.Offset + k];
-    device const MeshElementBlock &membership = BindlessBuffer(MeshElementBlock, b, blocks.MembershipSlot)[block];
-    if (!SlotLive(membership, lane)) return InvalidOffset;
-    return membership.Local * MeshElementBlockSize + lane;
+    return i / MeshElementBlockSize < blocks.Count && MaskBit(BindlessBuffer(uint, b, blocks.LiveSlot), blocks.First * MeshElementBlockSize + i) ? i : InvalidOffset;
+}
+
+// Count the domain's live elements below a handle.
+inline uint LiveOrdinal(device const BindlessSet &b, DomainBlocks blocks, uint handle) {
+    const uint block = blocks.First + handle / MeshElementBlockSize, word = handle % MeshElementBlockSize / 32u;
+    device const uint *live = BindlessBuffer(uint, b, blocks.LiveSlot) + block * MeshElementBlockWords;
+    uint ordinal = BindlessBuffer(uint, b, blocks.BeforeSlot)[block] + popcount(live[word] & ((1u << (handle % 32u)) - 1u));
+    for (uint w = 0u; w < word; ++w) ordinal += popcount(live[w]);
+    return ordinal;
 }
 
 inline uint LowerBound(device const uint *values, uint count, uint value) {
@@ -34,28 +38,23 @@ inline bool SortedContains(device const uint *values, uint count, uint value) {
     return k < count && values[k] == value;
 }
 
-// All arguments and stored references are record-relative handles, which the record's tables resolve to arena addresses.
+// All arguments and stored references are record-relative handles, which index each pointer.
 struct ConnectivityView {
     device const BindlessSet &B;
     ConnectivityRef At;
-    device const uint *VertexTable, *HalfedgeTable, *EdgeTable, *FaceTable;
     device const uint *Corners, *Opposites, *HalfedgeEdges, *HalfedgeFaces, *EdgeHalfedges;
     device const packed_uint2 *FaceRanges;
 
     ConnectivityView(device const BindlessSet &b, ConnectivityRef at)
-        : B(b), At(at), VertexTable(TableRun(b, at.Tables.Vertices)), HalfedgeTable(TableRun(b, at.Tables.Halfedges)),
-          EdgeTable(TableRun(b, at.Tables.Edges)), FaceTable(TableRun(b, at.Tables.Faces)),
-          Corners(at.CornersSlot == InvalidSlot ? nullptr : BindlessBuffer(uint, b, at.CornersSlot)), Opposites(Stream<uint>(b, at.OppositesSlot)),
-          HalfedgeEdges(Stream<uint>(b, at.HalfedgeEdgesSlot)), HalfedgeFaces(Stream<uint>(b, at.HalfedgeFacesSlot)), EdgeHalfedges(Stream<uint>(b, at.EdgesSlot)),
-          FaceRanges(Stream<packed_uint2>(b, at.FaceRangesSlot)) {}
-    static device const uint *TableRun(device const BindlessSet &b, SlotOffset table) { return table.Slot == InvalidSlot ? nullptr : BindlessBuffer(uint, b, table.Slot) + table.Offset; }
-    template<typename T> static device const T *Stream(device const BindlessSet &b, uint slot) { return slot == InvalidSlot ? nullptr : BindlessBuffer(T, b, slot); }
+        : B(b), At(at), Corners(Stream<uint>(b, at.CornersSlot, at.Bases.Halfedges)), Opposites(Stream<uint>(b, at.OppositesSlot, at.Bases.Halfedges)),
+          HalfedgeEdges(Stream<uint>(b, at.HalfedgeEdgesSlot, at.Bases.Halfedges)), HalfedgeFaces(Stream<uint>(b, at.HalfedgeFacesSlot, at.Bases.Halfedges)),
+          EdgeHalfedges(Stream<uint>(b, at.EdgesSlot, at.Bases.Edges)), FaceRanges(Stream<packed_uint2>(b, at.FaceRangesSlot, at.Bases.Faces)) {}
+    template<typename T> static device const T *Stream(device const BindlessSet &b, uint slot, uint base) { return slot == InvalidSlot ? nullptr : BindlessBuffer(T, b, slot) + base; }
 
-    uint VertexAddress(uint v) const { return Resolve<MeshElementBlockSize>(VertexTable, v); }
-    uint HalfedgeAddress(uint h) const { return Resolve<MeshElementBlockSize>(HalfedgeTable, h); }
-    uint EdgeAddress(uint e) const { return Resolve<MeshElementBlockSize>(EdgeTable, e); }
-    uint FaceAddress(uint f) const { return Resolve<MeshElementBlockSize>(FaceTable, f); }
-    uint VertexOf(uint h) const { return Corners[HalfedgeAddress(h)]; }
+    uint VertexAddress(uint v) const { return At.Bases.Vertices + v; }
+    uint EdgeAddress(uint e) const { return At.Bases.Edges + e; }
+    uint FaceAddress(uint f) const { return At.Bases.Faces + f; }
+    uint VertexOf(uint h) const { return Corners[h]; }
     uint From(uint h) const { return VertexOf(Previous(h)); }
 
     uint2 Incoming(uint v) const { if (At.VertexCornersSlot == InvalidSlot) return uint2(InvalidOffset, 0u); return uint2(BindlessBuffer(packed_uint2,B,At.VertexCornersSlot)[VertexAddress(v)]); }
@@ -164,12 +163,12 @@ struct ConnectivityView {
     device const uint *Words(uint slot) const { return BindlessBuffer(uint,B,slot); }
 
     uint Outgoing(uint v) const { return Words(At.OutgoingSlot)[VertexAddress(v)]; }
-    uint Opposite(uint h) const { return Opposites[HalfedgeAddress(h)]; }
-    uint Edge(uint h) const { return HalfedgeEdges[HalfedgeAddress(h)]; }
-    uint EdgeHalfedge(uint e) const { return EdgeHalfedges[EdgeAddress(e)]; }
+    uint Opposite(uint h) const { return Opposites[h]; }
+    uint Edge(uint h) const { return HalfedgeEdges[h]; }
+    uint EdgeHalfedge(uint e) const { return EdgeHalfedges[e]; }
     bool EdgeFirst(uint h) const { return EdgeHalfedge(Edge(h)) == h; }
-    uint2 FaceHalfedges(uint f) const { return uint2(FaceRanges[FaceAddress(f)]); }
-    uint HalfedgeFace(uint h) const { return HalfedgeFaces[HalfedgeAddress(h)]; }
+    uint2 FaceHalfedges(uint f) const { return uint2(FaceRanges[f]); }
+    uint HalfedgeFace(uint h) const { return HalfedgeFaces[h]; }
     // A line corner's previous corner is its pair, the corner at the line's other end.
     uint Previous(uint h) const {
         const uint face = HalfedgeFace(h);

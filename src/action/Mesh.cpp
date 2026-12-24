@@ -42,7 +42,7 @@ void SeparateSelected(state::Registry &r, const ::selection::PrimaryEditObjectMa
         removals.emplace_back(entity, std::move(planned.back()));
         planned.pop_back();
         for (auto &task : planned) {
-            PublishStoreSelection(meshes, task);
+            PublishStoreSelection(task);
             copies.push_back(std::move(task));
             copied.push_back(entity);
         }

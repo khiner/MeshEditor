@@ -29,11 +29,10 @@ inline void ExpectSelectionIndex(const MeshStore &meshes, uint32_t id) {
         float magnitude = 0.f;
         AABB bounds;
         WithDomain(meshes.Arenas(), domains[d], [&](const auto &arena) {
-            const auto set = DomainSet(meshes.Get(id), domains[d]);
-            arena.ForEach(set, [&](ElementHandle handle, ElementAddress at) {
-                const auto v = handle.Value, address = at.Value();
+            arena.ForEach(DomainRange(meshes.Get(id), domains[d]), [&](ElementHandle handle, uint32_t) {
+                const auto v = handle.Value;
                 ++live_count;
-                const bool selected = selection.Bits[address / 32u] & (1u << (address % 32u));
+                const bool selected = selection.Contains(v);
                 if (selected) expected.push_back(v);
                 if (hidden.Contains(v)) {
                     expected_hidden.push_back(v);
@@ -78,21 +77,28 @@ inline void ExpectRenderedGeometry(const MeshStore &meshes, const Mesh &mesh) {
     for (const auto edge : mesh.edges()) expected[1] += !mesh.GetConnectivity().FaceOf(test::Halfedge(mesh, edge));
     for (const auto vertex : mesh.vertices()) expected[2] += mesh.GetConnectivity().Incoming(vertex).y == 0u;
     std::array<uint32_t, 3> actual{};
-    meshes.Render().Meshlets.ForEach(meshes.Get(mesh.GetStoreId()).MeshletData, [&](ElementHandle, ElementAddress address) {
-        const auto &cluster = meshes.Render().Meshlets.Get({address.Value(), 1u})[0];
+    const auto &render = meshes.Render();
+    const auto &record = meshes.Get(mesh.GetStoreId());
+    const auto elements = render.MeshletTriangleIds.Get(record.MeshletTriangles.Values), corners = render.MeshletVertexCorners.Get(record.MeshletVertices.Values);
+    uint32_t misplaced = 0u;
+    render.Meshlets.ForEach(record.MeshletData, [&](ElementHandle, uint32_t address) {
+        const auto &cluster = render.Meshlets.Get({address, 1u})[0];
         actual[cluster.Topology] += cluster.TriangleCount;
+        for (uint32_t i = 0u; cluster.Topology == 1u && i < cluster.TriangleCount; ++i) {
+            const auto [from, to] = test::EdgeVertices(mesh, he::EH{elements[cluster.TriangleOffset + i]});
+            misplaced += std::minmax(corners[cluster.VertexOffset + 2u * i], corners[cluster.VertexOffset + 2u * i + 1u]) != std::minmax(*from, *to);
+        }
     });
-    if (meshes.ClusterGroupCount(meshes.Get(mesh.GetStoreId())) > 0u) actual[0] = expected[0];
+    boost::ut::expect(misplaced == 0u) << misplaced << "lines drawn away from their edges";
+    if (meshes.Get(mesh.GetStoreId()).GroupData.Count) actual[0] = expected[0];
     boost::ut::expect(actual == expected) << "rendered" << actual[0] << actual[1] << actual[2] << "elements" << expected[0] << expected[1] << expected[2];
 }
 
 // Triangle corners are halfedge handles.
 inline std::vector<uvec3> RenderTriangles(const MeshStore &meshes, const Mesh &mesh, he::FH face, uint32_t count) {
     const auto &a = meshes.Arenas();
-    const auto first = a.FaceTriangles.Get({test::Address(mesh, face), 1u})[0];
-    std::vector<uvec3> triangles;
-    a.Triangles.ForEachAddressRun(meshes.Get(mesh.GetStoreId()).TriangleData, ElementHandle{first}, count, [&](Range run) { triangles.append_range(a.Triangles.Get(run)); });
-    return triangles;
+    const auto first = meshes.GetHandleValues(mesh.GetStoreId(), MeshStore::ElementDomain::Face, a.FaceTriangles)[*face];
+    return meshes.GetHandleValues(mesh.GetStoreId(), MeshStore::ElementDomain::Triangle, a.Triangles).subspan(first, count) | std::ranges::to<std::vector>();
 }
 inline bool Simple(std::span<const vec3> points, vec3 normal, float extent) {
     const auto n = points.size();

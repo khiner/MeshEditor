@@ -3,17 +3,6 @@
 #include "mesh/ElementAttributeView.h"
 #include "metal/BufferArena.h"
 
-// Preserve range-relative offsets and report whether the range changed.
-template<typename Block> bool CoverRange(BufferArena<Block> &arena, Range &range, uint32_t blocks) {
-    if (blocks <= range.Count) return false;
-    if (range.Count && arena.Extend(range, blocks - range.Count)) return true;
-    // Coalescing with adjacent free ranges guarantees that an overlapping fit starts at or before the released range.
-    if (range.Count) arena.Release(range);
-    const auto grown = arena.Allocate(std::max(2u * range.Count, blocks));
-    arena.Buffer.Move(uint64_t(range.Offset) * sizeof(Block), uint64_t(grown.Offset) * sizeof(Block), uint64_t(range.Count) * sizeof(Block));
-    range = grown;
-    return true;
-}
 template<typename Block> void FillRange(BufferArena<Block> &arena, Range range, Range blocks, const Block &value) {
     if (blocks.Count) std::ranges::fill(arena.GetMutable({range.Offset + blocks.Offset, blocks.Count}), value);
 }
@@ -42,7 +31,6 @@ struct ElementAttribute {
         const auto first = handles.Offset / MeshElementBlockSize, last = (handles.Offset + handles.Count - 1u) / MeshElementBlockSize;
         Values.CaptureWrite({range.Offset + first * entries, (last + 1u - first) * entries});
     }
-    bool Cover(Range &range, uint32_t blocks, uint32_t entries = 1u) { return CoverRange(Values, range, blocks * entries); }
     void Clear(Range range, Range locals, uint32_t entries = 1u) {
         Block absent;
         absent.fill(Absent);
@@ -51,7 +39,7 @@ struct ElementAttribute {
     // Initialize dense handles starting at zero from entry-major data or the absent value.
     void Initialize(Range &range, uint32_t count, std::span<const T> source = {}, uint32_t entries = 1u) {
         const auto blocks = (count + MeshElementBlockSize - 1u) / MeshElementBlockSize;
-        Cover(range, blocks, entries);
+        Values.Grow(range, 0u, blocks * entries);
         Clear(range, {0u, blocks}, entries);
         if (source.empty()) return;
         const auto values = Values.Buffer.template GetMutableSpan<T>({range.Offset * MeshElementBlockSize, blocks * entries * MeshElementBlockSize});

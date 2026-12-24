@@ -15,8 +15,8 @@ kernel void BoundsCombineKernel(
     const Scene scene{bindless, view, theme, workspace};
     const BoundsEntry entry=scene.BoundsEntries(pc.BoundsEntrySlot)[VertexBoundsTile(bindless,pc,group_id).x];
     float3 lo=AabbEmptyMin, hi=AabbEmptyMax;
-    if (entry.FirstBoundsBlock!=InvalidOffset) {
-        device const AABB *boxes=BindlessBuffer(AABB,bindless,view.PosedBoundsSlot)+entry.FirstBoundsBlock*RenderBlockSize;
+    if (entry.FirstBounds!=InvalidOffset) {
+        device const AABB *boxes=BindlessBuffer(AABB,bindless,view.PosedBoundsSlot)+entry.FirstBounds;
         for (uint k=tid;k<entry.VertexBlockCount;k+=BoundsFoldLanes) {
             lo=min(lo,float3(boxes[k].Min));
             hi=max(hi,float3(boxes[k].Max));

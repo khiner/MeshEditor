@@ -1,13 +1,11 @@
 #include "ConnectivityRead.metal"
 #include "gpu/NeighborhoodPushConstants.h"
 
-inline ElementTables TablesOf(device const BindlessSet &b, constant NeighborhoodPushConstants &pc, uint i) {
-    if (pc.Records == InvalidOffset) return pc.Connectivity.Tables;
+inline ConnectivityRef RecordConnectivity(device const BindlessSet &b, constant NeighborhoodPushConstants &pc, uint i) {
+    ConnectivityRef at = pc.Connectivity;
+    if (pc.Records == InvalidOffset) return at;
     device const uint *scratch = BindlessBuffer(uint, b, pc.ScratchSlot);
-    return reinterpret_cast<device const ElementTables *>(scratch + pc.RecordTable)[scratch[pc.Records + i]];
-}
-inline ConnectivityRef WithTables(ConnectivityRef at, ElementTables tables) {
-    at.Tables = tables;
+    at.Bases = reinterpret_cast<device const ElementBases *>(scratch + pc.RecordBases)[scratch[pc.Records + i]];
     return at;
 }
 
@@ -18,7 +16,7 @@ struct GatherContext {
 
     // The context of listed element i, or of the listing's one record for a pass over no single element.
     GatherContext(device const BindlessSet &b, constant NeighborhoodPushConstants &pc, uint i = 0u)
-        : B(b), Pc(pc), View{b, WithTables(pc.Connectivity, TablesOf(b, pc, i))} {}
+        : B(b), Pc(pc), View{b, RecordConnectivity(b, pc, i)} {}
     device uint *Run(uint offset) const { return BindlessBufferMutable(uint, B, Pc.ScratchSlot) + offset; }
     uint Element(uint i) const { return Run(Pc.Elements)[i]; }
 };
@@ -142,19 +140,18 @@ kernel void NeighborhoodPositions(uint i [[thread_position_in_grid]], device con
 
 // Find the nearest live vertex per query in one threadgroup and break ties by lowest handle.
 kernel void NeighborhoodNearest(uint point [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
-    const GatherContext ctx{b, pc};
+    const GatherContext ctx{b, pc, point};
     device const Vertex *vertices = BindlessBuffer(Vertex, b, pc.VertexSlot);
-    device const MeshElementBlock *blocks = BindlessBuffer(MeshElementBlock, b, pc.VertexBlocksSlot);
+    device const uint *live = BindlessBuffer(uint, b, pc.VertexLiveSlot);
     const float3 query = float3(reinterpret_cast<device const packed_float3 *>(ctx.Run(pc.Positions))[point]);
     device const uint *first = ctx.Run(pc.Counts) + point;
     float nearest = INFINITY;
     uint handle = InvalidOffset;
     for (uint at = first[0]; at < first[1]; ++at) {
-        const uint block = ctx.Element(at);
-        if (!SlotLive(blocks[block], lane)) continue;
-        const float3 d = float3(vertices[block * MeshElementBlockSize + lane].Position) - query;
+        const uint candidate = ctx.Element(at) * MeshElementBlockSize + lane, address = ctx.View.VertexAddress(candidate);
+        if (!MaskBit(live, address)) continue;
+        const float3 d = float3(vertices[address].Position) - query;
         const float distance = dot(d, d);
-        const uint candidate = blocks[block].Local * MeshElementBlockSize + lane;
         if (distance < nearest || (distance == nearest && candidate < handle)) {
             nearest = distance;
             handle = candidate;

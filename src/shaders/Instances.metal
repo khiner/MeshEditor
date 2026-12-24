@@ -1,23 +1,18 @@
-#include "Bindless.metal"
+#include "ConnectivityRead.metal"
 #include "gpu/InstanceJob.h"
 #include "gpu/PointGeometry.h"
 
 kernel void InstanceTransforms(JOB_TABLE_ARGS(InstanceTransformsJob)) {
     JOB_TILE(pc);
-    device const uint *list = BindlessBuffer(uint, b, pc.Blocks.Slot) + pc.Blocks.Offset;
-    const uint block = list[tile];
-    const MeshElementBlock members = BindlessBuffer(MeshElementBlock, b, pc.MembershipSlot)[block];
-    if (!SlotLive(members, lane)) return;
-    uint rank = tile ? list[pc.BlockCount + tile - 1u] : 0u;
-    for (uint w = 0u; w < lane / 32u; ++w) rank += popcount(members.Live[w]);
-    rank += popcount(members.Live[lane / 32u] & ((1u << (lane % 32u)) - 1u));
-    const uint handle = members.Local * MeshElementBlockSize + lane;
+    const uint handle = tile * MeshElementBlockSize + lane, address = pc.Blocks.First * MeshElementBlockSize + handle;
+    if (BlockHandle(handle, b, pc.Blocks) == InvalidOffset) return;
+    const uint rank = LiveOrdinal(b, pc.Blocks, handle);
     if (pc.Handles.Slot != InvalidSlot) BindlessBufferMutable(uint, b, pc.Handles.Slot)[pc.Handles.Offset + rank] = handle;
     const float4 q = BindlessBuffer(packed_float4, b, pc.Rotations.ValuesSlot)[pc.Rotations.Offset + handle];
     const float length = precise::sqrt(fma(q.x, q.x, q.y * q.y) + fma(q.z, q.z, q.w * q.w));
     const float4 rotation = length <= 0.f ? float4(0.f, 0.f, 0.f, 1.f) : float4(precise::divide(q.x, length), precise::divide(q.y, length), precise::divide(q.z, length), precise::divide(q.w, length));
     reinterpret_cast<device Transform *>(BindlessBufferMutable(uint, b, pc.Transforms.Slot) + pc.Transforms.Offset)[rank] = {
-        BindlessBuffer(Vertex, b, pc.VertexSlot)[block * MeshElementBlockSize + lane].Position,
+        BindlessBuffer(Vertex, b, pc.VertexSlot)[address].Position,
         packed_float4(rotation),
         BindlessBuffer(packed_float3, b, pc.Scales.ValuesSlot)[pc.Scales.Offset + handle],
     };
@@ -40,7 +35,7 @@ kernel void PlaceCopies(JOB_TABLE_ARGS(PlaceCopiesJob)) {
     JOB_THREAD(pc, i);
     if (i >= pc.Count) return;
     const uint address = pc.First + i;
-    if (!SlotLive(BindlessBuffer(MeshElementBlock, b, pc.MembershipSlot)[address / MeshElementBlockSize], address % MeshElementBlockSize)) return;
+    if (!MaskBit(BindlessBuffer(uint, b, pc.LiveSlot), address)) return;
     const Transform transform = reinterpret_cast<device const Transform *>(BindlessBuffer(uint, b, pc.Transforms.Slot) + pc.Transforms.Offset)[i / pc.Bound];
     device Vertex &placed = BindlessBufferMutable(Vertex, b, pc.VertexSlot)[address];
     placed.Position = packed_float3(TransformPoint(transform, float3(placed.Position)));

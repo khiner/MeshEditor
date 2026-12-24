@@ -145,13 +145,13 @@ void WeldMeshesNow(state::Registry &r, std::span<const WeldTarget> targets) {
     auto &meshes = r.Resources.get<MeshStore>();
     std::vector<WeldTarget> work;
     for (const auto &target : targets) {
-        if (meshes.Arenas().Vertices.Count(meshes.Get(target.StoreId).Vertices) == 0 || target.Data->FaceCount() == 0) continue;
+        if (meshes.Get(target.StoreId).Vertices.Count == 0 || target.Data->FaceCount() == 0) continue;
         work.emplace_back(target);
     }
     if (work.empty()) return;
 
     const auto split = ChunkByScratch(uint32_t(work.size()), ScratchWordBudget, [&](uint32_t i) {
-        return ScratchWords(meshes.Arenas().Vertices.Count(meshes.Get(work[i].StoreId).Vertices), Channels(meshes, work[i]));
+        return ScratchWords(meshes.Get(work[i].StoreId).Vertices.Count, Channels(meshes, work[i]));
     });
     // Reuse scratch across chunks to avoid allocation per submission.
     mtl::ComputeChain chain{meshes.BufferContext()};

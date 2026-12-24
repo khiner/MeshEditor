@@ -2,7 +2,7 @@
 
 #include "gpu/SlotOffset.h"
 
-// A compact output domain, either a canonical run or GPU-produced handle list.
+// Handles by compact output ordinal, either a run or a list written on the GPU.
 struct ElementHandleRange {
     SlotOffset Handles DEFAULT();
     uint32_t First DEFAULT(), Count DEFAULT();

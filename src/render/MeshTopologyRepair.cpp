@@ -56,7 +56,7 @@ std::vector<std::vector<Range>> BuildFragments(state::Registry &r, mtl::ComputeC
         for (uint32_t o = 0u; o < owners.size(); ++o) {
             auto &owner = *owners[o].Owner;
             const auto topology = owners[o].Topology;
-            const auto domain = meshes.WithRenderDomain(owner, topology, [](const auto &arena, ElementSetRef set) { return arena.HandleBound(set); });
+            const auto domain = meshes.WithRenderDomain(owner, topology, [](const auto &arena, const MeshElements &elements) { return arena.HandleBound(elements); });
             auto &owner_blocks = blocks[o];
             for (const auto &partition : owners[o].Partitions) {
                 const auto first = owner_blocks.size();
@@ -86,10 +86,9 @@ std::vector<std::vector<Range>> BuildFragments(state::Registry &r, mtl::ComputeC
         RecordMeshletOwners(r, chain, owner_jobs);
         return added;
     } catch (...) {
-        std::vector<MeshStore::Record *> released;
-        released.reserve(fragments.size());
-        for (auto &fragment : fragments) released.push_back(&fragment);
-        meshes.ReleaseRender(released);
+        for (const auto &fragment : fragments) {
+            if (const auto added = fragment.Meshlets; added.Count) meshes.ReleaseMeshletStorage(meshes.WriteRecord(fragment.StoreId), std::views::iota(added.Offset, added.Offset + added.Count) | std::ranges::to<std::vector>());
+        }
         throw;
     }
 }
@@ -101,14 +100,14 @@ std::vector<uint32_t> RepairElementMeshletDeletion(state::Registry &r, BufferAre
     auto &meshes = r.Resources.get<MeshStore>();
     auto &render = meshes.Render();
     const auto endpoints = topology == 1u ? 2u : 1u;
-    const auto entries = meshes.WithRenderDomain(owner, topology, [](const auto &arena, ElementSetRef set) { return arena.Entries(set); });
+    const auto bound = meshes.WithRenderDomain(owner, topology, [](const auto &arena, const MeshElements &elements) { return arena.HandleBound(elements); });
     const auto owners = render.ElementMeshlets[topology].View(owner.ElementMeshlets[topology]);
     std::vector<uint32_t> clusters;
     for (const auto element : elements) clusters.push_back(owners[element]);
     SortUnique(clusters);
-    const auto address = [&](uint32_t cluster) { return render.Meshlets.Address(owner.MeshletData, ElementHandle{cluster}).Value(); };
+    const auto address = [&](uint32_t cluster) { return render.Meshlets.Base(owner.MeshletData) + cluster; };
     RetireMeshletOwners(r, owner, clusters, elements);
-    std::vector<uint32_t> kept_addresses, empty, kept_blocks;
+    std::vector<uint32_t> survivors, empty, kept_blocks;
     std::vector<Range> kept, id_tails, corner_tails;
     for (const auto cluster : clusters) {
         auto record = render.Meshlets.Get({address(cluster), 1u})[0];
@@ -116,15 +115,15 @@ std::vector<uint32_t> RepairElementMeshletDeletion(state::Registry &r, BufferAre
         const auto references = render.MeshletVertexCorners.GetMutable({owner.MeshletVertices.Values.Offset + record.VertexOffset, record.VertexCount});
         uint32_t count = 0u;
         for (uint32_t n = 0u; n < record.TriangleCount; ++n) {
-            // An id whose block left the record's table identifies an erased element.
-            const auto id = ids[n], local = id / MeshElementBlockSize;
-            if (local >= entries.size() || entries[local] == InvalidOffset || std::ranges::binary_search(elements, id)) continue;
+            // An id past the blocks in use identifies an erased element.
+            const auto id = ids[n];
+            if (id >= bound || std::ranges::binary_search(elements, id)) continue;
             ids[count] = id;
             for (uint32_t c = 0u; c < endpoints; ++c) references[count * endpoints + c] = references[n * endpoints + c];
-            kept_blocks.push_back(local);
+            kept_blocks.push_back(id / MeshElementBlockSize);
             ++count;
         }
-        render.Primitives.GetMutable({render.Primitives.Address(owner.PrimitiveData, ElementHandle{record.Primitive}).Value(), 1u})[0].TriangleCount -= record.TriangleCount - count;
+        render.Primitives.GetMutable({render.Primitives.Base(owner.PrimitiveData) + record.Primitive, 1u})[0].TriangleCount -= record.TriangleCount - count;
         if (!count) {
             empty.push_back(cluster);
             continue;
@@ -135,14 +134,13 @@ std::vector<uint32_t> RepairElementMeshletDeletion(state::Registry &r, BufferAre
         record.VertexCount = count * endpoints;
         render.Meshlets.GetMutable({address(cluster), 1u})[0] = record;
         AppendRange(kept, {cluster, 1u});
-        kept_addresses.push_back(address(cluster));
+        survivors.push_back(cluster);
     }
     meshes.ReleasePayloadRuns(owner, RenderPayload::TriangleIds, std::move(id_tails));
     meshes.ReleasePayloadRuns(owner, RenderPayload::VertexCorners, std::move(corner_tails));
     SortUnique(kept_blocks);
-    std::ranges::sort(kept_addresses);
     PrepareMeshletOwners(r, owner, topology, kept, kept_blocks, owner_jobs);
-    if (!kept.empty()) bounds.push_back({&owner, &scratch, SeedElementWorkHandles(scratch, render.Meshlets.Capacity(), kept_addresses)});
+    if (!kept.empty()) bounds.push_back({&owner, &scratch, SeedElementWorkHandles(scratch, render.Meshlets.HandleBound(owner.MeshletData), survivors)});
     RetireMeshletStorage(r, owner, empty);
     if (empty.empty()) ++owner.MeshletRevision;
     return empty;
@@ -161,15 +159,15 @@ void RepairElementMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::sp
         auto &owner = meshes.WriteRecord(repairs[i].StoreId);
         const auto store_id = owner.StoreId, topology = repairs[i].Topology;
         const bool lines = topology == 1u;
-        const auto domain = lines ? MeshStore::ElementDomain::Edge : MeshStore::ElementDomain::Vertex;
-        const auto halfedge = [&](uint32_t h) { return meshes.HandleAddress(store_id, MeshStore::ElementDomain::Halfedge, ElementHandle{h}).Value(); };
+        const auto corners = meshes.GetHandleValues(store_id, MeshStore::ElementDomain::Halfedge, a.FaceCorners), opposites = meshes.GetHandleValues(store_id, MeshStore::ElementDomain::Halfedge, a.OppositeHalfedges);
+        const auto edges = meshes.GetHandleValues(store_id, MeshStore::ElementDomain::Edge, a.EdgeHalfedges);
         const auto &added = repairs[i].Added, &removed = repairs[i].Removed;
         if (!removed.empty()) changes.push_back({store_id, RepairElementMeshletDeletion(r, chain.Scratch, owner, topology, removed, owner_jobs, bounds)});
         if (added.empty()) continue;
         // A line draws with the primitive of its first endpoint, where its first halfedge starts.
         const auto primitives = meshes.VertexPrimitives(store_id);
         const auto material_of = [&](uint32_t element) {
-            const auto vertex = lines ? a.FaceCorners.Get({halfedge(a.OppositeHalfedges.Get({halfedge(a.EdgeHalfedges.Get({meshes.HandleAddress(store_id, domain, ElementHandle{element}).Value(), 1u})[0]), 1u})[0]), 1u})[0] : element;
+            const auto vertex = lines ? corners[opposites[edges[element]]] : element;
             return primitives.GetOr(vertex);
         };
         std::map<uint32_t, std::vector<uint32_t>> by_material;
@@ -185,6 +183,8 @@ void RepairElementMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::sp
     RecordMeshletOwners(r, chain, owner_jobs);
     RefitCanonicalMeshletBounds(r, chain, bounds);
     if (!additions.empty()) {
+        // Building appends triangle ids, which can move the ranges that the recorded owner writes read.
+        if (!owner_jobs.empty()) chain.Submit();
         const auto added = BuildFragments(r, chain, additions);
         for (uint32_t o = 0u; o < additions.size(); ++o) AppendHandles(changes.emplace_back(LodNodeChange{.StoreId = additions[o].Owner->StoreId}).Meshlets, added[o]);
     }

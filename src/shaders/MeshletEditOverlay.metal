@@ -15,7 +15,7 @@ inline uint EditFacePickId(const thread Scene &scene, const thread MeshletWork &
     const SlotOffset parents = mesh.CageFaces;
     if (parents.Slot == InvalidSlot || face == InvalidOffset) return scene.FacePickId(work.Draw, face);
     const uint source = BindlessBuffer(uint, scene.B, parents.Slot)[parents.Offset + face];
-    return HandleAddress<MeshElementBlockSize>(scene.B, mesh.CageTable, source) + 1u;
+    return scene.MeshRecords(scene.View.MeshRecordSlot)[mesh.CageMesh].Connectivity.Bases.Faces + source + 1u;
 }
 
 [[mesh]] void MeshletSelectFaceMesh(

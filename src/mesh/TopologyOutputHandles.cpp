@@ -49,11 +49,11 @@ void TopologyOutputHandles::Finish(const mtl::ComputeChain &chain) {
     }
 }
 
-void TopologyOutputHandles::Assign(state::Registry &r, mtl::ComputeChain &chain, std::array<ElementHandleRange, 2> inserted) const {
+void TopologyOutputHandles::Assign(state::Registry &r, mtl::ComputeChain &chain, std::array<Range, 2> inserted) const {
     for (uint32_t d = 0u; d < 2u; ++d) {
         if (inserted[d].Count != NewCounts[d]) throw std::invalid_argument("Topology identity allocation count differs from its plan.");
     }
     const auto slot = chain.Scratch.Buffer.Slot;
-    const TopologyIdentityJob job{.ErrorSlot = slot, .Outputs = {SlotOffset{slot, Vertices.Offset}, SlotOffset{slot, Faces.Offset}}, .NewElements = {New[0], New[1]}, .Inserted = {inserted[0], inserted[1]}};
+    const TopologyIdentityJob job{.ErrorSlot = slot, .Outputs = {SlotOffset{slot, Vertices.Offset}, SlotOffset{slot, Faces.Offset}}, .NewElements = {New[0], New[1]}, .FirstInserted = {inserted[0].Offset, inserted[1].Offset}, .InsertedCount = {inserted[0].Count, inserted[1].Count}};
     mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::TopologyIdentityAssign], job, std::max(NewCounts[0], NewCounts[1]), TileElements, 2u);
 }

@@ -202,7 +202,7 @@ SlotStateWrites WriteSlotStates(state::Registry &r, std::span<const state::Entit
 
 bool IsSilhouetteEligible(const state::Registry &r, state::Entity mesh_entity) {
     if (!r.valid(mesh_entity) || r.any_of<ObjectExtrasTag, ArmatureObject, BoneJoint>(mesh_entity) || !DrawsMesh(r, mesh_entity)) return false;
-    return r.Resources.get<const MeshStore>().Arenas().FaceTriangles.Count(RecordOf(r, mesh_entity).FaceData) > 0u;
+    return RecordOf(r, mesh_entity).FaceData.Count > 0u;
 }
 
 void RetallyMesh(state::Registry &r, state::Entity mesh_entity) {
@@ -241,7 +241,7 @@ void RetallyMesh(state::Registry &r, state::Entity mesh_entity) {
                              .Instances = uint32_t(std::ranges::count_if(std::views::iota(0u, range.Count), drawn)),
                              .Outlined = outlined(),
                              .Nodes = (render.Meshlets.HandleBound(mb->MeshletData) + TreeWidth - 1u) / TreeWidth,
-                             .Meshlets = meshes.MeshletCount(*mb),
+                             .Meshlets = mb->MeshletData.Count,
                              .Depth = TreeDepth(mb->LodNodes.Count),
                              .Topologies = mb->RenderTopologies,
                              .SharpEdges = (flags & uint32_t(MeshletInstanceFlag::EditOverlay)) != 0u && meshes.HasSharpEdges(*id),
@@ -350,7 +350,7 @@ void SyncDisplacement(state::Registry &r, bool bindings_changed, bool patterns_c
         const auto *mesh = enabled && models.InstanceCount ? TryRecordOf(r, e) : nullptr;
         MeshDisplacement use;
         bool displaced = false;
-        if (mesh && mesh->TriangleCount) {
+        if (mesh && mesh->TriangleData.Count) {
             bool defaults = false;
             const auto count = buffers.InstanceMaterials.Buffer.UsedSize ? models.InstanceCount : 1u;
             for (const auto &in : instances.subspan(models.InstanceRange.Offset, count)) {
@@ -533,7 +533,7 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
         if (!owner) continue;
         if (!ClusterLodApplies((owner->RenderTopologies & 1u) != 0u, owner->Level0Count)) continue;
         const auto assignments = meshes.Arenas().PrimitiveMaterials.Get(owner->PrimitiveMaterials);
-        const bool coarse = meshes.ClusterGroupCount(*owner) != 0u;
+        const bool coarse = owner->GroupData.Count != 0u;
         const auto placement = placement_attributes.find(entity);
         changed.clear();
         meshes.ForEachPrimitive(*owner, [&](ElementHandle id, const PrimitiveRecord &primitive) {
@@ -545,16 +545,16 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
             }
             if (required == primitive.LodAttributes) return;
             if (coarse) changed.push_back(id.Value);
-            render.Primitives.GetMutable({render.Primitives.Address(owner->PrimitiveData, id).Value(), 1u})[0].LodAttributes = required;
+            render.Primitives.GetMutable({render.Primitives.Base(owner->PrimitiveData) + id.Value, 1u})[0].LodAttributes = required;
         });
         if (changed.empty()) continue;
         std::ranges::sort(changed);
         auto &groups = seeds.emplace_back(ClusterGroupSeeds{.Entity = entity}).Groups;
-        render.ClusterGroups.ForEach(owner->GroupData, [&](ElementHandle group, ElementAddress address) {
-            const auto &links = render.GroupLinks.Get({address.Value(), 1u})[0];
+        render.ClusterGroups.ForEach(owner->GroupData, [&](ElementHandle group, uint32_t address) {
+            const auto &links = render.GroupLinks.Get({address, 1u})[0];
             if (!links.MemberCount) return;
             const auto member = render.GroupClusterIds.Get(owner->GroupClusters.Values)[links.MemberOffset];
-            const auto primitive = render.Meshlets.Get({render.Meshlets.Address(owner->MeshletData, ElementHandle{member}).Value(), 1u})[0].Primitive;
+            const auto primitive = render.Meshlets.Get({render.Meshlets.Base(owner->MeshletData) + member, 1u})[0].Primitive;
             if (std::ranges::binary_search(changed, primitive)) groups.push_back(group.Value);
         });
     }
@@ -599,7 +599,7 @@ bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
     std::vector<state::Entity> demanded;
     for (const auto entity : r.view<const ClusterLodDemand>() | std::ranges::to<std::vector>()) {
         const auto *mb = DrawsMesh(r, entity) ? TryRecordOf(r, entity) : nullptr;
-        if (!mb || meshes.ClusterGroupCount(*mb) != 0u || !ClusterLodApplies(Mesh{meshes, mb->StoreId}.FaceCount() > 0u, meshes.MeshletCount(*mb))) r.remove<ClusterLodDemand>(entity);
+        if (!mb || mb->GroupData.Count != 0u || !ClusterLodApplies(Mesh{meshes, mb->StoreId}.FaceCount() > 0u, mb->MeshletData.Count)) r.remove<ClusterLodDemand>(entity);
         else demanded.push_back(entity);
     }
     if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit && !demanded.empty()) {
@@ -626,7 +626,7 @@ bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
         if (mb.MeshletRevision > 1u || mb.RenderTopologies != 1u) {
             for (const auto &primitive : primitives[i]) {
                 for (const auto meshlet : primitive.Meshlets) {
-                    const auto &record = render.Meshlets.Get({render.Meshlets.Address(mb.MeshletData, ElementHandle{meshlet}).Value(), 1u})[0];
+                    const auto &record = render.Meshlets.Get({render.Meshlets.Base(mb.MeshletData) + meshlet, 1u})[0];
                     live_triangles[i].append_range(triangle_ids.subspan(record.TriangleOffset, record.TriangleCount));
                 }
             }

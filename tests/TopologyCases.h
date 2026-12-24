@@ -100,7 +100,8 @@ inline const std::array<TopologyCase, 42> TopologyCases = [] {
         // Headless edits include hidden vertices and remove all loose elements.
         {"DeleteLoose", KindOf<m::Delete>, {.Op = DeleteLoose}, [](state::Registry &r, const Mesh &mesh, const GeometrySelection &selection) {
              auto &meshes = r.Resources.get<MeshStore>();
-             meshes.EditHiddenBlocks(Element::Vertex, meshes.Arenas().Vertices.Entries(meshes.Get(mesh.GetStoreId()).Vertices), [](uint32_t, auto &words) { std::ranges::fill(words, ~0u); });
+             const auto id = mesh.GetStoreId();
+             meshes.EditHiddenBlocks(id, Element::Vertex, std::views::iota(0u, meshes.Get(id).Vertices.Blocks.Values.Count) | std::ranges::to<std::vector>(), [live = meshes.Arenas().Vertices.LiveWords(meshes.Get(id).Vertices)](uint32_t block, auto &words) { std::ranges::copy(live.subspan(block * MeshElementBlockWords, MeshElementBlockWords), words.begin()); });
              return std::optional{MeshTopologyTask{.Op = DeleteLoose, .Selection = selection}}; }, [](const Mesh &mesh) {
              const auto &c = mesh.GetConnectivity();
              for (const auto e : mesh.edges())

@@ -14,7 +14,7 @@ Mesh::HH NextOutgoing(const Mesh &mesh, Mesh::HH h) {
 }
 test::Circulation OutgoingHalfedges(const Mesh &mesh, Mesh::VH v) {
     const auto &c = mesh.GetConnectivity();
-    return {&mesh, NextOutgoing, v && c.HasVertexBlock(*v) ? c.Outgoing(v) : Mesh::HH{}};
+    return {&mesh, NextOutgoing, v ? c.Outgoing(v) : Mesh::HH{}};
 }
 
 Kernel SourceReference(GraphFixture &f, state::Entity mesh_entity, auto &&edit) {

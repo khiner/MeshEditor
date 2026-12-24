@@ -213,11 +213,11 @@ uint64_t CacheDomainHash(const MeshStore &store, uint32_t id, Element domain) {
     }
     if (domain != Element::Vertex) {
         const auto &connectivity = mesh.GetConnectivity();
-        const auto corners = store.Arenas().FaceCorners.Buffer.GetSpan<uint32_t>();
+        const auto corners = store.GetHandleValues(id, MeshStore::ElementDomain::Halfedge, store.Arenas().FaceCorners);
         for (auto f : mesh.faces()) {
             const auto range = connectivity.FaceRange(*f);
             hash = store::Mix64(hash ^ (range.y - range.x));
-            for (uint32_t h = range.x; h < range.y; ++h) hash = store::Mix64(hash ^ corners[connectivity.HalfedgeAddress(h).Value()]);
+            for (uint32_t h = range.x; h < range.y; ++h) hash = store::Mix64(hash ^ corners[h]);
         }
     }
     return hash;
@@ -253,7 +253,7 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
     }
     if (live != InvalidOffset) {
         const auto set = store.Get(live).Vertices;
-        if (!set || !(arena.Set(set).Flags & 1u)) live = InvalidOffset;
+        if (!set.Count || arena.LiveBound(set) != set.Count) live = InvalidOffset;
         else if (link.WidthsOnly && store.Get(live).PointData.Count) {
             const auto &data = store.Arenas().PointData;
             const auto range = store.Get(live).PointData;

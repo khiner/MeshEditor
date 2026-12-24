@@ -7,15 +7,18 @@
 #include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "mesh/NormalDeriveGpu.h"
+#include "mesh/PageFootprint.h"
 #include "metal/Dispatch.h"
 #include "render/ElementWorkOps.h"
 #include "state/Registry.h"
+
+using Domain = MeshStore::ElementDomain;
 
 namespace {
 RetessellateFacesJob RecordJob(const MeshStore &meshes, uint32_t id) {
     const auto &a = meshes.Arenas();
     return {
-        .Tables = meshes.GetElementTables(id),
+        .Bases = meshes.GetElementBases(id),
         .VertexSlot = meshes.Slots().Vertices,
         .CornerSlot = a.FaceCorners.Buffer.Slot,
         .FaceRangesSlot = a.FaceRanges.Buffer.Slot,
@@ -67,40 +70,38 @@ std::vector<ElementWork> EncodeRetessellation(state::Registry &r, mtl::ComputeCh
         const auto tangents = meshes.FindTangents(input.StoreId);
         const bool has_tangents = tangents != InvalidOffset;
         Job job{.Index = i, .Gpu = RecordJob(meshes, input.StoreId)};
-        const auto face_table = a.FaceTriangles.Entries(record.FaceData), triangle_table = a.Triangles.Entries(record.TriangleData);
-        const auto loops = a.FaceRanges.Buffer.GetSpan<uvec2>();
-        const auto firsts = a.FaceTriangles.Buffer.GetSpan<uint32_t>();
+        const auto loops = meshes.GetHandleValues(input.StoreId, Domain::Face, a.FaceRanges);
+        const auto firsts = meshes.GetHandleValues(input.StoreId, Domain::Face, a.FaceTriangles);
+        const auto first_triangle = a.Triangles.Base(record.TriangleData);
         job.Gpu.ChangedVertices = input.ChangedVertices;
         if (has_tangents) job.Gpu.Tangents = meshes.AttributeRef(tangents);
         auto &list = job.List;
-        const auto add = [&](FaceList &to, uint32_t face, uint32_t address) {
-            const auto loop = loops[address];
+        const auto add = [&](FaceList &to, uint32_t face) {
+            const auto loop = loops[face];
             const uint32_t n = loop.y - loop.x;
             if (n <= 3u && !has_tangents) return;
             if (has_tangents) AppendRun(to.Tangents, {loop.x, n});
             to.Faces.emplace_back(face, uint32_t(to.Corners));
-            const uint32_t first = firsts[address];
-            if (n > 3u) a.Triangles.ForEachAddressRun(triangle_table, ElementHandle{first}, n - 2u, [&](Range run) { AppendRun(to.Triangles, run); });
+            const uint32_t first = firsts[face];
+            if (n > 3u) AppendRun(to.Triangles, {first_triangle + first, n - 2u});
             // Polygons beyond PolygonThreadCorners corners triangulate in scratch.
             if (n > PolygonThreadCorners) to.Corners += n;
             to.TriangleBlocks += (uint64_t(first % MeshElementBlockSize) + n - 2u + MeshElementBlockSize - 1u) / MeshElementBlockSize;
         };
-        if (input.Work) ForEachWorkElement(*input.Work, input.Faces, [&](uint32_t face) { add(list, face, Resolve<MeshElementBlockSize>(face_table, ElementHandle{face}).Value()); });
+        if (input.Work) ForEachWorkElement(*input.Work, input.Faces, [&](uint32_t face) { add(list, face); });
         else {
             // List block runs concurrently and join them in handle order.
-            constexpr uint32_t RunBlocks = 64u;
-            std::vector<uint32_t> blocks;
-            a.FaceTriangles.ForEachBlock(record.FaceData, [&](uint32_t b, const auto &) { blocks.push_back(b); });
-            std::vector<FaceList> runs(TileCount(uint32_t(blocks.size()), RunBlocks));
+            constexpr uint32_t RunWords = 64u * MeshElementBlockWords;
+            const auto live = a.FaceTriangles.LiveWords(record.FaceData);
+            std::vector<FaceList> runs(TileCount(uint32_t(live.size()), RunWords));
             ParallelFor(uint32_t(runs.size()), [&](uint32_t i) {
-                const auto run = std::span{blocks}.subspan(i * RunBlocks, std::min<size_t>(RunBlocks, blocks.size() - i * RunBlocks));
-                runs[i].Faces.reserve(run.size() * MeshElementBlockSize);
-                for (const auto b : run) {
-                    const auto first = a.FaceTriangles.Blocks.Get({b, 1u})[0].Local * MeshElementBlockSize;
-                    a.FaceTriangles.ForEachSlot(b, [&](uint32_t slot) { add(runs[i], first + slot, b * MeshElementBlockSize + slot); });
+                const auto first = i * RunWords, end = std::min(first + RunWords, uint32_t(live.size()));
+                runs[i].Faces.reserve((end - first) * 32u);
+                for (auto w = first; w < end; ++w) {
+                    for (auto bits = live[w]; bits; bits &= bits - 1u) add(runs[i], w * 32u + uint32_t(std::countr_zero(bits)));
                 }
             });
-            list.Faces.reserve(a.FaceTriangles.Count(record.FaceData));
+            list.Faces.reserve(record.FaceData.Count);
             for (const auto &run : runs) list.Append(run);
         }
         if (list.Corners > UINT32_MAX / (2u * PolygonTriangulationWords)) throw std::length_error("Polygon tessellation scratch exceeds its address space.");
@@ -157,7 +158,7 @@ void EncodeNewTriangles(state::Registry &r, mtl::ComputeChain &chain, std::span<
     uint64_t words = 0u;
     for (const auto &plan : plans) {
         auto job = RecordJob(meshes, plan.StoreId);
-        job.Count = meshes.Arenas().FaceTriangles.Count(meshes.Get(plan.StoreId).FaceData);
+        job.Count = meshes.Get(plan.StoreId).FaceData.Count;
         if (job.Count) faces.push_back(job);
         words += plan.Words;
     }
@@ -176,7 +177,6 @@ void EncodeNewTriangles(state::Registry &r, mtl::ComputeChain &chain, std::span<
 }
 
 std::vector<ElementWork> EncodeRecordRefresh(state::Registry &r, mtl::ComputeChain &chain, std::span<const uint32_t> ids) {
-    using Domain = MeshStore::ElementDomain;
     auto &meshes = r.Resources.get<MeshStore>();
     std::vector<MeshRetessellation> tessellations;
     std::vector<MeshStore::SelectionUpdate> bounds;
@@ -184,8 +184,8 @@ std::vector<ElementWork> EncodeRecordRefresh(state::Registry &r, mtl::ComputeCha
         // Absent storage covers all vertex handles.
         tessellations.push_back({.StoreId = id, .ChangedVertices = {.Count = meshes.Arenas().Vertices.HandleBound(meshes.Get(id).Vertices)}});
         auto &update = bounds.emplace_back(MeshStore::SelectionUpdate{.StoreId = id});
-        update.Blocks[0].assign_range(meshes.GetBlockList(id, Domain::Vertex).Blocks);
-        update.Blocks[2].assign_range(meshes.GetBlockList(id, Domain::Face).Blocks);
+        update.Blocks[0] = RunBlocks(0u, meshes.Arenas().Vertices.HandleBound(meshes.Get(id).Vertices));
+        update.Blocks[2] = RunBlocks(0u, meshes.Arenas().FaceTriangles.HandleBound(meshes.Get(id).FaceData));
     }
     auto retessellated = EncodeRetessellation(r, chain, tessellations);
     EncodeDeriveRecordNormals(r, chain, ids);
@@ -194,7 +194,6 @@ std::vector<ElementWork> EncodeRecordRefresh(state::Registry &r, mtl::ComputeCha
 }
 
 std::vector<ElementWork> EncodePositionRefresh(state::Registry &r, mtl::ComputeChain &chain, std::span<const PositionRefresh> refreshes) {
-    using Domain = MeshStore::ElementDomain;
     auto &meshes = r.Resources.get<MeshStore>();
     std::vector<ElementWork> results(refreshes.size());
     std::vector<uint32_t> every;
@@ -214,8 +213,8 @@ std::vector<ElementWork> EncodePositionRefresh(state::Registry &r, mtl::ComputeC
         const auto marks = MarkVertexNeighborhood(r, id, change->Vertices);
         const auto listed = SeedElementWorkWords(chain.Scratch, marks.Listed), vertices = SeedElementWorkWords(chain.Scratch, marks.Vertices), faces = SeedElementWorkWords(chain.Scratch, marks.Faces);
         auto &update = bounds.emplace_back(MeshStore::SelectionUpdate{.StoreId = id});
-        update.Blocks[0] = meshes.ArenaBlocks(id, Domain::Vertex, chain.Scratch, listed);
-        update.Blocks[2] = meshes.ArenaBlocks(id, Domain::Face, chain.Scratch, faces);
+        update.Blocks[0] = WorkBlocks(chain.Scratch, listed, 0u);
+        update.Blocks[2] = WorkBlocks(chain.Scratch, faces, 0u);
         tessellations.push_back({.StoreId = id, .Work = &chain.Scratch, .Faces = faces, .ChangedVertices = listed});
         normals.push_back({id, vertices, count(marks.Vertices), faces, count(marks.Faces)});
         listed_at.push_back(i);

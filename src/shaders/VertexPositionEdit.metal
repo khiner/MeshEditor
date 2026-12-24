@@ -4,12 +4,12 @@
 #include "gpu/PointGeometry.h"
 #include "gpu/VertexPositionEditPushConstants.h"
 
-inline uint EditVertexAddress(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return HandleAddress<MeshElementBlockSize>(b, pc.Connectivity.Tables.Vertices, v); }
+inline uint EditVertexAddress(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return pc.Connectivity.Bases.Vertices + v; }
 inline float3 EditPosition(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) {
     const float3 p = BindlessBuffer(Vertex, b, pc.VertexSlot)[EditVertexAddress(b, pc, v)].Position;
     return ShapePosition(b, pc.Shape, v, p);
 }
-inline float3 EditFaceNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint f) { return float3(BindlessBuffer(packed_float3, b, pc.FaceNormalSlot)[HandleAddress<MeshElementBlockSize>(b, pc.Connectivity.Tables.Faces, f)]); }
+inline float3 EditFaceNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint f) { return float3(BindlessBuffer(packed_float3, b, pc.FaceNormalSlot)[pc.Connectivity.Bases.Faces + f]); }
 inline float3 EditVertexNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(packed_float3, b, pc.VertexNormalSlot)[EditVertexAddress(b, pc, v)]); }
 // Read the per-vertex Input attribute or use the constant factor when absent.
 inline float4 EditInput(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) {
@@ -403,7 +403,7 @@ kernel void OpPositionsDriver(JOB_TABLE_ARGS(OpPositionsJob), OpPrograms program
     JOB_THREAD(job, i);
     GatherPosition(i, b, job.Edit, [&](uint v) {
         const uint address = EditVertexAddress(b, job.Edit, v);
-        const OpPoint p = OpPointAt(b, job.Call, {true, address, v, job.Call.Program.Needs & OpNeedsIndex ? AddressOrdinal(b, job.Call.Blocks, address) : 0u});
+        const OpPoint p = OpPointAt(b, job.Call, {true, address, v, job.Call.Program.Needs & OpNeedsIndex ? LiveOrdinal(b, job.Call.Blocks, v) : 0u});
         uint out[OpMaxOutputWords];
         OpRun(programs, b, job.Call.Program, p, out);
         return job.Edit.Operation == PositionEditOp::Attribute ? float4(as_type<float>(out[0]), as_type<float>(out[1]), as_type<float>(out[2]), 0.f) : float4(as_type<float>(out[0]));
@@ -415,7 +415,7 @@ kernel void ListEditedVertices(JOB_TABLE_ARGS(EditedVerticesJob)) {
     JOB_TILE_THREAD(job, slot, MeshElementBlockSize);
     const uint v = BlockHandle(slot, b, job.Blocks);
     if (v == InvalidOffset) return;
-    BindlessBufferMutable(uint, b, job.Handles.Slot)[job.Handles.Offset + ElementOrdinal(b, job.Blocks, tile, lane)] = v;
+    BindlessBufferMutable(uint, b, job.Handles.Slot)[job.Handles.Offset + LiveOrdinal(b, job.Blocks, v)] = v;
 }
 
 kernel void WriteEditedPositions(JOB_TABLE_ARGS(EditedVerticesJob)) {
@@ -423,7 +423,7 @@ kernel void WriteEditedPositions(JOB_TABLE_ARGS(EditedVerticesJob)) {
     if (i >= job.Count) return;
     const uint v = BindlessBuffer(uint, b, job.Handles.Slot)[job.Handles.Offset + i];
     const auto positions = reinterpret_cast<device const packed_float3 *>(BindlessBuffer(uint, b, job.Positions.Slot) + job.Positions.Offset);
-    device auto &base = BindlessBufferMutable(Vertex, b, job.VertexSlot)[HandleAddress<MeshElementBlockSize>(b, job.VertexTable, v)];
+    device auto &base = BindlessBufferMutable(Vertex, b, job.VertexSlot)[job.FirstVertex + v];
     if (job.Shape.Count) {
         const uint index = LayerEntryIndex(job.Shape.Morph, v, job.Shape.Layer, job.Shape.Count);
         BindlessBufferMutable(MorphTargetVertex, b, job.Shape.Morph.Slot)[index].PositionDelta = float3(positions[i]) - float3(base.Position);

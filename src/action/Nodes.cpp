@@ -46,7 +46,7 @@ InlineSelection MeshSelection(const state::Registry &r, state::Entity mesh_entit
         selected.ForEachBlock([&](uint32_t block, uint32_t) {
             SelectionBlock words;
             std::ranges::copy(selected.Bits.subspan(block * MeshElementBlockWords, MeshElementBlockWords), words.begin());
-            blocks.push_back({selected.Membership[block].Local, words});
+            blocks.push_back({block, words});
         });
         *captured = CompactSelection(std::move(blocks));
     }
@@ -848,11 +848,11 @@ state::Entity CopyGraph(state::Registry &r, state::Entity from, uint32_t drawn) 
     };
     for (const auto node : originals) {
         const auto copy = copies(node);
-        if (const auto *result = r.try_get<const NodeResult>(node)) r.emplace<NodeResult>(copy, NodeResult{copied(result->Input), result->State, result->StoreId, result->Outputs});
+        if (const auto *result = r.try_get<const NodeResult>(node)) r.emplace<NodeResult>(copy, NodeResult{copied(result->Input), result->State, result->StoreId, result->Outputs, result->Room});
         if (const auto *placement = r.try_get<const BooleanPlacement>(node)) r.emplace<BooleanPlacement>(copy, BooleanPlacement{*placement});
         if (const auto *results = r.try_get<const NodeResults>(node)) {
             NodeResults kept;
-            for (const auto &[path, result] : results->Values) kept.Values.emplace(path, NodeResult{copied(result.Input), result.State, result.StoreId, result.Outputs});
+            for (const auto &[path, result] : results->Values) kept.Values.emplace(path, NodeResult{copied(result.Input), result.State, result.StoreId, result.Outputs, result.Room});
             r.emplace<NodeResults>(copy, std::move(kept));
         }
         if (const auto *placements = r.try_get<const BooleanPlacements>(node)) r.emplace<BooleanPlacements>(copy, BooleanPlacements{*placements});

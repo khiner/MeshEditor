@@ -38,14 +38,10 @@ inline CornerClassificationContext ClassificationLane(device const BindlessSet &
     device const uint *storage = BindlessBuffer(uint,b,pc.StorageSlot);
     const uint2 tile = reinterpret_cast<device const uint2 *>(storage+pc.TileMapOffset)[pc.FirstTile+group];
     const CornerClassificationJob job = reinterpret_cast<device const CornerClassificationJob *>(storage+pc.JobsOffset)[tile.x];
-    uint v;
-    if (job.Vertices.Storage.Slot != InvalidSlot) {
-        const uint i = tile.y*256u+lane;
-        v = i < job.VertexCount ? WorkGroupElement(b,job.Vertices,i) : InvalidOffset;
-    } else {
-        const MeshElementBlock block = BindlessBuffer(MeshElementBlock,b,pc.VertexBlocksSlot)[tile.y];
-        v = SlotLive(block, lane) ? block.Local*MeshElementBlockSize+lane : InvalidOffset;
-    }
+    const uint i = tile.y*256u+lane;
+    uint v = i;
+    if (job.Vertices.Storage.Slot != InvalidSlot) v = i < job.VertexCount ? WorkGroupElement(b,job.Vertices,i) : InvalidOffset;
+    else if (!MaskBit(BindlessBuffer(uint,b,pc.VertexLiveSlot), job.Connectivity.Bases.Vertices+i)) v = InvalidOffset;
     return {b,pc,job,{b,job.Connectivity},v};
 }
 
@@ -72,7 +68,7 @@ kernel void CornerClassificationPlan(
     const bool touched = (ctx.Flags(fan)&5u) != 0u;
     for (uint n = 0u; n < fan.y; ++n) {
         const uint h = ctx.Conn.FanCorner(fan.x+n);
-        const uint block = ctx.Conn.HalfedgeAddress(h)/256u;
+        const uint block = h/256u;
         const bool needed = touched && ctx.Conn.HalfedgeFace(h)!=InvalidOffset && !ctx.Flat(h);
         if (needed) MarkWork(b,ctx.Job.NeededBlocks,block);
         if (needed || ctx.HasRoots()) MarkWork(b,ctx.Job.DirtyBlocks,block);

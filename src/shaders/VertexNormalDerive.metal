@@ -10,16 +10,11 @@ struct DeriveContext {
     device const BindlessSet &B;
     constant NormalDerivePushConstants &Pc;
 
-    // Base normals use arena addresses, and a pose stores the normals of all its domains in one run.
-    device packed_float3 &Normal(NormalDeriveEntry entry, uint slot, uint places_slot, uint address) const {
-        return BindlessBufferMutable(packed_float3, B, slot)[entry.FirstNormalBlock == InvalidOffset ? address : PosedIndex(BindlessBuffer(uint, B, places_slot), entry.FirstNormalBlock, address)];
-    }
+    device packed_float3 &FaceNormal(NormalDeriveEntry entry, uint f) const { return BindlessBufferMutable(packed_float3, B, Pc.FaceNormalSlot)[entry.FirstFaceNormal + f]; }
 
     float3 Position(NormalDeriveEntry entry, uint v) const {
-        const uint address = HandleAddress<MeshElementBlockSize>(B, entry.Connectivity.Tables.Vertices, v);
-        if (entry.FirstPositionBlock != InvalidOffset)
-            return float3(BindlessBuffer(packed_float3, B, Pc.PositionSlot)[PosedIndex(BindlessBuffer(uint, B, Pc.VertexPlacesSlot), entry.FirstPositionBlock, address)]);
-        float3 position = float3(BindlessBuffer(Vertex, B, entry.VerticesSlot)[address].Position);
+        if (entry.FirstPosition != InvalidOffset) return float3(BindlessBuffer(packed_float3, B, Pc.PositionSlot)[entry.FirstPosition + v]);
+        float3 position = float3(BindlessBuffer(Vertex, B, entry.VerticesSlot)[entry.Connectivity.Bases.Vertices + v].Position);
         if (entry.Morph.Slot != InvalidSlot) position += float3(BindlessBuffer(MorphTargetVertex, B, entry.Morph.Slot)[LayerEntryIndex(entry.Morph, v, entry.MorphTargetIndex, entry.MorphTargetCount)].PositionDelta);
         return position;
     }
@@ -29,7 +24,7 @@ struct DeriveContext {
     // Returns the corner-angle-weighted face normal, or zero for a degenerate face or corner.
     float3 FanContribution(NormalDeriveEntry entry, thread const ConnectivityView &conn, uint h, float3 position, uint face) const {
         if (face==InvalidOffset) return float3(0);
-        const float3 fn = float3(Normal(entry, Pc.FaceNormalSlot, Pc.FacePlacesSlot, conn.FaceAddress(face)));
+        const float3 fn = float3(FaceNormal(entry, face));
         if (all(fn == float3(0))) return float3(0);
         const uint2 loop = conn.FaceHalfedges(face);
         const float3 e_prev = CornerPosition(entry, conn, h == loop.x ? loop.y-1u : h-1u) - position;
@@ -40,8 +35,7 @@ struct DeriveContext {
     }
 
     float3 Control(LimitSamples samples, uint v) const {
-        if (samples.Table.Slot != InvalidSlot)
-            return float3(BindlessBuffer(Vertex,B,samples.Positions.Slot)[HandleAddress<MeshElementBlockSize>(B,samples.Table,v)].Position);
+        if (samples.Vertices) return float3(BindlessBuffer(Vertex,B,samples.Positions.Slot)[samples.Positions.Offset+v].Position);
         return float3(reinterpret_cast<device const packed_float3 *>(BindlessBuffer(uint,B,samples.Positions.Slot)+samples.Positions.Offset)[v]);
     }
 
@@ -111,7 +105,7 @@ struct DeriveContext {
         return entry.Limit.Positions.Slot == InvalidSlot ? n : LimitNormal(entry,conn,root,limit,n);
     }
 
-    float3 FaceNormal(NormalDeriveEntry entry, thread const ConnectivityView &conn, uint f) const {
+    float3 ComputeFaceNormal(NormalDeriveEntry entry, thread const ConnectivityView &conn, uint f) const {
         const uint2 range = conn.FaceHalfedges(f);
         const float3 origin = CornerPosition(entry, conn, range.x);
         float3 n = float3(0);
@@ -125,20 +119,13 @@ struct DeriveContext {
     }
 };
 
-// The handle a lane derives and its arena address, from the entry's work or a tile of one of its blocks.
-// Both are InvalidOffset when the lane has no element.
-inline uint2 DeriveElement(const DeriveContext ctx, NormalDeriveEntry entry, uint2 tile, uint ordinal, bool faces) {
-    device const BindlessSet &b = ctx.B;
+// The handle a lane derives from the entry's work or a tile of one of its blocks, or InvalidOffset.
+inline uint DeriveElement(const DeriveContext ctx, NormalDeriveEntry entry, uint2 tile, uint ordinal, bool faces) {
     const ElementWork work = faces ? entry.FacesWork : entry.VerticesWork;
-    if (work.Storage.Slot == InvalidSlot) {
-        const MeshElementBlock block = BindlessBuffer(MeshElementBlock, b, faces ? entry.FaceBlocksSlot : entry.VertexBlocksSlot)[tile.y];
-        if (!SlotLive(block, ordinal)) return uint2(InvalidOffset);
-        return uint2(block.Local * MeshElementBlockSize + ordinal, tile.y * MeshElementBlockSize + ordinal);
-    }
     const uint i = tile.y * 256u + ordinal;
-    const uint handle = i < (faces ? entry.FaceWorkCount : entry.VertexWorkCount) ? WorkGroupElement(b, work, i) : InvalidOffset;
-    const SlotOffset table = faces ? entry.Connectivity.Tables.Faces : entry.Connectivity.Tables.Vertices;
-    return handle == InvalidOffset ? uint2(InvalidOffset) : uint2(handle, HandleAddress<MeshElementBlockSize>(b, table, handle));
+    if (work.Storage.Slot != InvalidSlot) return i < (faces ? entry.FaceWorkCount : entry.VertexWorkCount) ? WorkGroupElement(ctx.B, work, i) : InvalidOffset;
+    const uint base = faces ? entry.Connectivity.Bases.Faces : entry.Connectivity.Bases.Vertices;
+    return MaskBit(BindlessBuffer(uint, ctx.B, faces ? entry.FaceLiveSlot : entry.VertexLiveSlot), base + i) ? i : InvalidOffset;
 }
 
 kernel void VertexNormalDeriveKernel(
@@ -152,18 +139,17 @@ kernel void VertexNormalDeriveKernel(
     const NormalDeriveEntry entry = BindlessBuffer(NormalDeriveEntry, bindless, pc.EntriesSlot)[tile.x];
     const ConnectivityView conn{bindless, entry.Connectivity};
     if (pc.Phase == 0u) {
-        const uint2 face = DeriveElement(ctx, entry, tile, local_id, true);
-        if (face.x == InvalidOffset) return;
-        ctx.Normal(entry, pc.FaceNormalSlot, pc.FacePlacesSlot, face.y) = packed_float3(ctx.FaceNormal(entry, conn, face.x));
+        const uint face = DeriveElement(ctx, entry, tile, local_id, true);
+        if (face != InvalidOffset) ctx.FaceNormal(entry, face) = packed_float3(ctx.ComputeFaceNormal(entry, conn, face));
         return;
     }
     const uint pair_lane = local_id & 1u;
     for (uint segment = 0u; segment < 2u; ++segment) {
         const uint ordinal = segment * 128u + local_id / 2u;
-        const uint2 element = DeriveElement(ctx, entry, tile, ordinal, false);
-        const bool active = element.x != InvalidOffset;
-        const uint2 fan = active ? conn.Incoming(element.x) : uint2(0);
-        const float3 position = active ? ctx.Position(entry,element.x) : float3(0);
+        const uint element = DeriveElement(ctx, entry, tile, ordinal, false);
+        const bool active = element != InvalidOffset;
+        const uint2 fan = active ? conn.Incoming(element) : uint2(0);
+        const float3 position = active ? ctx.Position(entry,element) : float3(0);
         const uint rounds = simd_max((fan.y + 1u) / 2u);
         float3 normal = float3(0);
         for (uint round = 0u; round < rounds; ++round) {
@@ -175,7 +161,7 @@ kernel void VertexNormalDeriveKernel(
                 contribution = ctx.FanContribution(entry,conn,h,position,item.y);
                 if (item.y!=InvalidOffset && CornerSectorRoot(bindless, entry.CornerSectors, h) == h) {
                     const packed_float3 sector = packed_float3(ctx.GatherSectorNormal(entry,conn,h,position));
-                    if (entry.FirstNormalBlock != InvalidOffset) ctx.Normal(entry, pc.VertexNormalSlot, pc.CornerPlacesSlot, conn.HalfedgeAddress(h)) = sector;
+                    if (entry.FirstCornerNormal != InvalidOffset) BindlessBufferMutable(packed_float3, bindless, pc.VertexNormalSlot)[entry.FirstCornerNormal + h] = sector;
                     else BindlessBufferMutable(NormalSector, bindless, entry.NormalSectors.Slot)[entry.NormalSectors.Offset + h].Normal = sector;
                 }
             }
@@ -188,7 +174,7 @@ kernel void VertexNormalDeriveKernel(
                 const uint2 first = conn.FanItem(fan.x);
                 if (first.y != InvalidOffset) normal = ctx.LimitNormal(entry,conn,first.x,fan.y,normal);
             }
-            ctx.Normal(entry, pc.VertexNormalSlot, pc.VertexPlacesSlot, element.y) = packed_float3(normal);
+            BindlessBufferMutable(packed_float3, bindless, pc.VertexNormalSlot)[entry.FirstVertexNormal + element] = packed_float3(normal);
         }
     }
 }

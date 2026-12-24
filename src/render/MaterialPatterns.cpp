@@ -44,7 +44,7 @@ MaterialUsage DrawnMaterials(const MaterialPatterns &patterns, const MeshStore &
         if (!mesh) continue;
         const auto kind = casters.Get(instance, [&]() -> uint8_t {
             const bool trace = Traceable(meshes, *mesh);
-            if (!trace && !mesh->TriangleCount) return 0;
+            if (!trace && !mesh->TriangleData.Count) return 0;
             usage.Traceable |= trace;
             uint8_t sides = trace && mesh->PointData.Count ? Complex : 0;
             ForEachTriangleMaterial(meshes, buffers, *mesh, instance.MaterialOffset, [&](uint32_t i) {

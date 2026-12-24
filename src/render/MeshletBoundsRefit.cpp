@@ -18,40 +18,40 @@ void RefitCanonicalMeshletBounds(state::Registry &r, mtl::ComputeChain &chain, s
     std::vector<uint32_t> tiles, addresses;
     std::vector<LodNodeChange> changes;
     for (const auto &job : jobs) {
-        Range range{};
+        const auto first_meshlet = render.Meshlets.Base(job.Owner->MeshletData);
         std::vector<uint32_t> meshlets;
         if (!job.Storage) {
             // Canonical point meshlets are built as one dense run with no triangle LOD.
-            range = render.Meshlets.Dense(job.Owner->MeshletData);
+            const auto range = render.Meshlets.Dense(job.Owner->MeshletData);
             if (!range.Count) continue;
             dense.push_back(range);
             meshlets.assign_range(std::views::iota(0u, range.Count));
         } else {
             if (ElementWorkEmpty(*job.Storage, job.Meshlets)) continue;
             CheckElementWork(*job.Storage, job.Meshlets);
-            ForEachWorkElement(*job.Storage, job.Meshlets, [&](uint32_t address) {
-                addresses.push_back(address);
-                meshlets.push_back(render.Meshlets.Handle(ElementAddress::Stored(address)).Value);
+            ForEachWorkElement(*job.Storage, job.Meshlets, [&](uint32_t meshlet) {
+                addresses.push_back(first_meshlet + meshlet);
+                meshlets.push_back(meshlet);
             });
-            range.Count = uint32_t(meshlets.size());
         }
+        const auto count = uint32_t(meshlets.size());
         changes.push_back({job.Owner->StoreId, std::move(meshlets)});
         refits.push_back({
-            .MeshletAddresses = job.Meshlets,
-            .Count = range.Count,
-            .First = range.Offset,
+            .Meshlets = job.Meshlets,
+            .Count = count,
+            .FirstMeshlet = first_meshlet,
             .VertexBase = job.Owner->MeshletVertices.Values.Offset,
             .LocalTriangleBase = job.Owner->MeshletLocalTriangles.Values.Offset,
             .PointData = meshes.PointBinding(*job.Owner),
-            .VertexTable = meshes.Arenas().Vertices.TableRef(job.Owner->Vertices),
-            .CornerTable = meshes.Arenas().FaceCorners.TableRef(job.Owner->FaceCorners),
+            .FirstVertex = meshes.Arenas().Vertices.Base(job.Owner->Vertices),
+            .FirstCorner = meshes.Arenas().FaceCorners.Base(job.Owner->FaceCorners),
             .MeshletSlot = render.Meshlets.Buffer.Slot,
             .MeshletVertexSlot = render.MeshletVertexCorners.Buffer.Slot,
             .LocalTrianglesSlot = render.MeshletLocalTriangles.Buffer.Slot,
             .CornerSlot = meshes.Arenas().FaceCorners.Buffer.Slot,
             .VertexSlot = meshes.Slots().Vertices,
         });
-        tiles.push_back((range.Count + MeshletBoundsTile - 1u) / MeshletBoundsTile);
+        tiles.push_back(TileCount(count, MeshletBoundsTile));
     }
     if (refits.empty()) return;
     render.Meshlets.Buffer.CaptureWriteRanges(dense, sizeof(MeshletRecord));
@@ -68,13 +68,13 @@ void StageDirtyPositionMeshlets(state::Registry &r, mtl::ComputeChain &chain, st
     for (const auto entity : entities) {
         const auto &owner = EditRecordOf(r, entity);
         if (!meshes.HasDirtyPositions(owner)) continue;
-        const bool coarse = meshes.ClusterGroupCount(owner) != 0u;
+        const bool coarse = owner.GroupData.Count != 0u;
         auto &groups = seeds.emplace_back(ClusterGroupSeeds{.Entity = entity}).Groups;
-        const auto entries = render.Meshlets.Entries(owner.MeshletData);
-        for (const auto block : entries) {
-            if (block == InvalidOffset) continue;
-            const auto &members = render.Meshlets.Blocks.Get({block, 1u})[0];
-            const auto dirty = render.PositionDirty.Get({block, 1u})[0] & members.Live[0];
+        const auto blocks = owner.MeshletData.Blocks.Values;
+        const auto live = render.Meshlets.LiveWords(owner.MeshletData);
+        for (uint32_t b = 0u; b < blocks.Count; ++b) {
+            const auto block = blocks.Offset + b;
+            const auto dirty = render.PositionDirty.Get({block, 1u})[0] & live[b];
             if (!dirty) continue;
             render.PositionDirty.GetMutable({block, 1u})[0] = 0u;
             if (!coarse) continue;

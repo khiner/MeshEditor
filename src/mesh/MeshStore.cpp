@@ -24,7 +24,7 @@ using Domain = MeshStore::ElementDomain;
 // Payload offsets are record-relative and fields without either target locate the primitive material table.
 struct RenderField {
     uint32_t Offset;
-    std::optional<RenderSet> Target{};
+    Domain Target{Domain::None};
     uint32_t RunCount{InvalidOffset};
     std::optional<RenderPayload> Payload{};
 };
@@ -32,32 +32,32 @@ constexpr std::array MeshletFields{
     RenderField{.Offset = offsetof(MeshletRecord, TriangleOffset), .RunCount = offsetof(MeshletRecord, TriangleCount), .Payload = RenderPayload::TriangleIds},
     RenderField{.Offset = offsetof(MeshletRecord, VertexOffset), .RunCount = offsetof(MeshletRecord, VertexCount), .Payload = RenderPayload::VertexCorners},
     RenderField{.Offset = offsetof(MeshletRecord, LocalTriangleOffset), .RunCount = offsetof(MeshletRecord, TriangleCount), .Payload = RenderPayload::LocalTriangles},
-    RenderField{offsetof(MeshletRecord, Primitive), RenderSet::Primitives},
-    RenderField{offsetof(MeshletRecord, GroupIndex), RenderSet::Groups},
-    RenderField{offsetof(MeshletRecord, RefinedGroup), RenderSet::Groups},
+    RenderField{offsetof(MeshletRecord, Primitive), Domain::Primitive},
+    RenderField{offsetof(MeshletRecord, GroupIndex), Domain::Group},
+    RenderField{offsetof(MeshletRecord, RefinedGroup), Domain::Group},
 };
 constexpr std::array GroupLinkFields{
     RenderField{.Offset = offsetof(ClusterGroupLinks, MemberOffset), .RunCount = offsetof(ClusterGroupLinks, MemberCount), .Payload = RenderPayload::GroupClusters},
     RenderField{.Offset = offsetof(ClusterGroupLinks, ProxyOffset), .RunCount = offsetof(ClusterGroupLinks, ProxyCount), .Payload = RenderPayload::GroupClusters},
 };
 constexpr std::array PrimitiveFields{RenderField{offsetof(PrimitiveRecord, PrimitiveMaterialOffset)}};
-constexpr std::array PrimitiveHandle{RenderField{0u, RenderSet::Primitives}};
+constexpr std::array PrimitiveHandle{RenderField{0u, Domain::Primitive}};
 
-// Mirrors share allocations with earlier masters.
+// Mirrors share the allocations of another arena.
 // Store record-relative References handles or InvalidOffset and use half-open handle ranges for spans.
 struct ArenaInfo {
     uint32_t Bits{};
     const char *Name{};
     bool Mirror{false};
-    Domain Elements{Domain::None};
+    Domain Elements{Domain::None}; // Indexed by the domain's range, by block for BlockIndexed
     bool BlockIndexed{false};
     Domain Layer{Domain::None}; // Record ranges indexed by this domain
     std::optional<AttributeType> Named{}; // Attribute table range type
     Domain References{Domain::None};
     bool ReferenceSpan{false};
-    std::optional<RenderSet> Render{}; // Key by render collection or its blocks for BlockIndexed
     std::span<const RenderField> Fields{};
     bool RenderRange{false}; // Copy only with render records
+    bool Membership{false}; // Live bits or counts, which the CPU reads before queued copies run
     bool Tracked() const { return Name != nullptr; }
 };
 
@@ -81,12 +81,29 @@ void ForEachLayer(auto &b, auto &&f) {
     }
 }
 
+constexpr std::array DomainNames{"none", "vertex", "halfedge", "edge", "face", "triangle", "meshlet", "primitive", "group"};
+constexpr std::array LiveNames{"", "VertexLive", "FaceCornerLive", "EdgeLive", "FaceLive", "TriangleLive", "MeshletLive", "PrimitiveLive", "GroupLive"};
+constexpr std::array BeforeNames{"", "VertexBefore", "FaceCornerBefore", "EdgeBefore", "FaceBefore", "TriangleBefore", "MeshletBefore", "PrimitiveBefore", "GroupBefore"};
+
+void ForEachDomain(auto &&visit) {
+    for (const auto domain : MeshStore::ElementDomains) visit(domain);
+    for (const auto domain : MeshStore::RenderDomains) visit(domain);
+}
+
 // Visit tracked arenas in history order before derived arenas and mirrors after their masters.
-// Pass the borrowed allocation or null.
+// Pass the record range that owns the arena's values, or null for arrays indexed by a domain and unowned arenas.
 void ForEachArena(auto &b, auto &&f) {
     using enum MeshStore::ChangeBits;
-    f(b.Vertices, ArenaInfo{GeometryChanged, "Vertices", false, Domain::Vertex}, [](auto &e) { return &e.Vertices; });
-    f(b.FaceTriangles, ArenaInfo{.Bits = TopologyChanged, .Name = "FaceTriangleStart", .Elements = Domain::Face, .References = Domain::Triangle}, [](auto &e) { return &e.FaceData; });
+    ForEachDomain([&](Domain domain) {
+        const uint32_t bits = IsRenderDomain(domain) ? 0u : uint32_t(TopologyChanged);
+        WithDomain(b, domain, [&](auto &arena) {
+            f(arena.Live, ArenaInfo{.Bits = bits, .Name = LiveNames[uint32_t(domain)], .Elements = domain, .BlockIndexed = true, .Membership = true}, NoAllocation);
+            // Changed live bits list the changed blocks. Counts also change in later blocks.
+            f(arena.Before, ArenaInfo{.Name = BeforeNames[uint32_t(domain)], .Mirror = true, .Elements = domain, .BlockIndexed = true, .Membership = true}, NoAllocation);
+        });
+    });
+    f(b.Vertices, ArenaInfo{GeometryChanged, "Vertices", true, Domain::Vertex}, NoAllocation);
+    f(b.FaceTriangles, ArenaInfo{.Bits = TopologyChanged, .Name = "FaceTriangleStart", .Mirror = true, .Elements = Domain::Face, .References = Domain::Triangle}, NoAllocation);
     ForEachLayer(b, [&](auto &layer, const LayerInfo &info, auto &&, auto &&range) {
         f(layer.Values, ArenaInfo{.Bits = info.Bits, .Name = info.Name, .Layer = info.Elements, .RenderRange = info.Render}, range);
     });
@@ -98,15 +115,15 @@ void ForEachArena(auto &b, auto &&f) {
     f(b.EdgeHidden, ArenaInfo{SelectionChanged, "EdgeHidden", true, Domain::Edge, true}, NoAllocation);
     f(b.FaceHidden, ArenaInfo{SelectionChanged, "FaceHidden", true, Domain::Face, true}, NoAllocation);
     f(b.SelectionSummary, ArenaInfo{SelectionChanged, "SelectionSummary"}, [](auto &e) { return &e.SelectionSummary; });
-    f(b.Triangles, ArenaInfo{.Bits = TopologyChanged, .Name = "Triangle", .Elements = Domain::Triangle, .References = Domain::Halfedge}, [](auto &e) { return &e.TriangleData; });
-    f(b.FaceCorners, ArenaInfo{.Bits = TopologyChanged, .Name = "FaceCorner", .Elements = Domain::Halfedge, .References = Domain::Vertex}, [](auto &e) { return &e.FaceCorners; });
-    f(b.EdgeHalfedges, ArenaInfo{.Bits = TopologyChanged, .Name = "EdgeHalfedge", .Elements = Domain::Edge, .References = Domain::Halfedge}, [](auto &e) { return &e.EdgeData; });
-    f(b.OutgoingHalfedges, ArenaInfo{.Bits = TopologyChanged, .Name = "OutgoingHalfedge", .Mirror = true, .Elements = Domain::Vertex, .References = Domain::Halfedge}, [](auto &e) { return &e.Vertices; });
-    f(b.VertexCorners, ArenaInfo{TopologyChanged, "VertexCorner", true, Domain::Vertex}, [](auto &e) { return &e.Vertices; });
-    f(b.OppositeHalfedges, ArenaInfo{.Bits = TopologyChanged, .Name = "OppositeHalfedge", .Mirror = true, .Elements = Domain::Halfedge, .References = Domain::Halfedge}, [](auto &e) { return &e.FaceCorners; });
-    f(b.HalfedgeEdges, ArenaInfo{.Bits = TopologyChanged, .Name = "HalfedgeEdge", .Mirror = true, .Elements = Domain::Halfedge, .References = Domain::Edge}, [](auto &e) { return &e.FaceCorners; });
-    f(b.HalfedgeFaces, ArenaInfo{.Bits = TopologyChanged, .Name = "HalfedgeFace", .Mirror = true, .Elements = Domain::Halfedge, .References = Domain::Face}, [](auto &e) { return &e.FaceCorners; });
-    f(b.FaceRanges, ArenaInfo{.Bits = TopologyChanged, .Name = "FaceRange", .Mirror = true, .Elements = Domain::Face, .References = Domain::Halfedge, .ReferenceSpan = true}, [](auto &e) { return &e.FaceData; });
+    f(b.Triangles, ArenaInfo{.Bits = TopologyChanged, .Name = "Triangle", .Mirror = true, .Elements = Domain::Triangle, .References = Domain::Halfedge}, NoAllocation);
+    f(b.FaceCorners, ArenaInfo{.Bits = TopologyChanged, .Name = "FaceCorner", .Mirror = true, .Elements = Domain::Halfedge, .References = Domain::Vertex}, NoAllocation);
+    f(b.EdgeHalfedges, ArenaInfo{.Bits = TopologyChanged, .Name = "EdgeHalfedge", .Mirror = true, .Elements = Domain::Edge, .References = Domain::Halfedge}, NoAllocation);
+    f(b.OutgoingHalfedges, ArenaInfo{.Bits = TopologyChanged, .Name = "OutgoingHalfedge", .Mirror = true, .Elements = Domain::Vertex, .References = Domain::Halfedge}, NoAllocation);
+    f(b.VertexCorners, ArenaInfo{TopologyChanged, "VertexCorner", true, Domain::Vertex}, NoAllocation);
+    f(b.OppositeHalfedges, ArenaInfo{.Bits = TopologyChanged, .Name = "OppositeHalfedge", .Mirror = true, .Elements = Domain::Halfedge, .References = Domain::Halfedge}, NoAllocation);
+    f(b.HalfedgeEdges, ArenaInfo{.Bits = TopologyChanged, .Name = "HalfedgeEdge", .Mirror = true, .Elements = Domain::Halfedge, .References = Domain::Edge}, NoAllocation);
+    f(b.HalfedgeFaces, ArenaInfo{.Bits = TopologyChanged, .Name = "HalfedgeFace", .Mirror = true, .Elements = Domain::Halfedge, .References = Domain::Face}, NoAllocation);
+    f(b.FaceRanges, ArenaInfo{.Bits = TopologyChanged, .Name = "FaceRange", .Mirror = true, .Elements = Domain::Face, .References = Domain::Halfedge, .ReferenceSpan = true}, NoAllocation);
     f(b.PointData, ArenaInfo{TopologyChanged, "PointData"}, [](auto &e) { return &e.PointData; });
     f(b.TetPositions, ArenaInfo{0, "TetPosition"}, NoAllocation);
     f(b.TetEdgeIndices, ArenaInfo{0, "TetEdgeIndex"}, NoAllocation);
@@ -114,29 +131,28 @@ void ForEachArena(auto &b, auto &&f) {
     f(b.VertexAggregates, ArenaInfo{0, nullptr, true, Domain::Vertex, true}, NoAllocation);
     f(b.EdgeAggregates, ArenaInfo{0, nullptr, true, Domain::Edge, true}, NoAllocation);
     f(b.FaceAggregates, ArenaInfo{0, nullptr, true, Domain::Face, true}, NoAllocation);
-    f(b.BaseVertexNormals, ArenaInfo{0, "BaseVertexNormal", true, Domain::Vertex}, [](auto &e) { return &e.Vertices; });
-    f(b.BaseFaceNormals, ArenaInfo{0, "BaseFaceNormal", true, Domain::Face}, [](auto &e) { return &e.FaceData; });
+    f(b.BaseVertexNormals, ArenaInfo{0, "BaseVertexNormal", true, Domain::Vertex}, NoAllocation);
+    f(b.BaseFaceNormals, ArenaInfo{0, "BaseFaceNormal", true, Domain::Face}, NoAllocation);
     constexpr std::array ValueNames{"AttributeFloats", "AttributeVec2s", "AttributeVec3s", "AttributeVec4s", "AttributeInts", "AttributeBools"};
     for (uint32_t i = 0u; i < AttributeTypes.size(); ++i) {
         WithAttributeValues(b.Named, AttributeTypes[i], [&](auto &values) {
             f(values, ArenaInfo{.Bits = AttributesChanged, .Name = ValueNames[i], .Named = AttributeTypes[i]}, NoAllocation);
         });
     }
-    // Size mirror bytes by render collection blocks.
     auto &render = b.Render;
     f(render.ExtrasFaces, ArenaInfo{0, "ExtrasFaces"}, NoAllocation);
     f(render.ExtrasEdges, ArenaInfo{0, "ExtrasEdges"}, NoAllocation);
-    f(render.Meshlets, ArenaInfo{.Name = "Meshlets", .Render = RenderSet::Meshlets, .Fields = MeshletFields}, NoAllocation);
-    f(render.PositionDirty, ArenaInfo{.Name = "PositionDirty", .Mirror = true, .BlockIndexed = true, .Render = RenderSet::Meshlets}, NoAllocation);
+    f(render.Meshlets, ArenaInfo{.Name = "Meshlets", .Mirror = true, .Elements = Domain::Meshlet, .Fields = MeshletFields}, NoAllocation);
+    f(render.PositionDirty, ArenaInfo{.Name = "PositionDirty", .Mirror = true, .Elements = Domain::Meshlet, .BlockIndexed = true}, NoAllocation);
     f(render.MeshletTriangleIds, ArenaInfo{.Name = "MeshletTriangleIds", .RenderRange = true}, [](auto &e) { return &e.MeshletTriangles.Values; });
     f(render.MeshletVertexCorners, ArenaInfo{.Name = "MeshletVertexCorners", .RenderRange = true}, [](auto &e) { return &e.MeshletVertices.Values; });
     f(render.MeshletLocalTriangles, ArenaInfo{.Name = "MeshletLocalTriangles", .RenderRange = true}, [](auto &e) { return &e.MeshletLocalTriangles.Values; });
-    f(render.ClusterGroups, ArenaInfo{.Name = "ClusterGroups", .Render = RenderSet::Groups}, NoAllocation);
-    f(render.GroupLinks, ArenaInfo{.Name = "GroupLinks", .Mirror = true, .Render = RenderSet::Groups, .Fields = GroupLinkFields}, NoAllocation);
-    f(render.DirtyGroups, ArenaInfo{.Name = "DirtyGroups", .Mirror = true, .BlockIndexed = true, .Render = RenderSet::Groups}, NoAllocation);
+    f(render.ClusterGroups, ArenaInfo{.Name = "ClusterGroups", .Mirror = true, .Elements = Domain::Group}, NoAllocation);
+    f(render.GroupLinks, ArenaInfo{.Name = "GroupLinks", .Mirror = true, .Elements = Domain::Group, .Fields = GroupLinkFields}, NoAllocation);
+    f(render.DirtyGroups, ArenaInfo{.Name = "DirtyGroups", .Mirror = true, .Elements = Domain::Group, .BlockIndexed = true}, NoAllocation);
     f(render.GroupClusterIds, ArenaInfo{.Name = "GroupClusterIds", .RenderRange = true}, [](auto &e) { return &e.GroupClusters.Values; });
     f(render.LodNodes, ArenaInfo{.Name = "LodNodes", .RenderRange = true}, [](auto &e) { return &e.LodNodes; });
-    f(render.Primitives, ArenaInfo{.Name = "Primitives", .Render = RenderSet::Primitives, .Fields = PrimitiveFields}, NoAllocation);
+    f(render.Primitives, ArenaInfo{.Name = "Primitives", .Mirror = true, .Elements = Domain::Primitive, .Fields = PrimitiveFields}, NoAllocation);
     f(render.PrimitiveRoutes, ArenaInfo{.Name = "PrimitiveRoutes", .Fields = PrimitiveHandle, .RenderRange = true}, [](auto &e) { return &e.PrimitiveRoutes; });
     // Rebuild GPU runtime slots on restore and exclude them from history.
     f(render.MeshRecords, ArenaInfo{}, NoAllocation);
@@ -144,7 +160,21 @@ void ForEachArena(auto &b, auto &&f) {
 
 template<typename Arena> using ArenaValue = decltype(std::declval<const Arena &>().Get(Range{}))::value_type;
 
+constexpr uint32_t BlockSizeOf(Domain domain) { return IsRenderDomain(domain) ? RenderBlockSize : MeshElementBlockSize; }
+// Visit (arena, info, bytes per block) for each array indexed by the domain's range, starting with its live bits.
+void ForEachDomainArray(auto &b, Domain domain, auto &&f) {
+    ForEachArena(b, [&](auto &arena, const ArenaInfo &info, auto &&) {
+        if (info.Elements == domain) f(arena, info, sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>) * (info.BlockIndexed ? 1u : BlockSizeOf(domain)));
+    });
+}
+
+constexpr uvec2 NoFan{InvalidOffset, 0u};
 constexpr bool SelectableDomain(Domain domain) { return domain == Domain::Vertex || domain == Domain::Edge || domain == Domain::Face; }
+// The domain's index in Change::Blocks, or InvalidOffset for an unlisted domain.
+constexpr uint32_t ChangeIndex(Domain domain) { return domain == Domain::Vertex ? 0u : domain == Domain::Edge ? 1u :
+                                                    domain == Domain::Face                                    ? 2u :
+                                                    domain == Domain::Halfedge                                ? 3u :
+                                                                                                                InvalidOffset; }
 
 template<typename Block> Block FilledBlock(AttributeValue value) {
     Block block;
@@ -159,39 +189,28 @@ template<typename Block> Block FilledBlock(AttributeValue value) {
 }
 
 void CaptureCopy(CloneCopies &copies, mtl::Buffer &buffer, uint64_t stride, uint64_t from, uint64_t to, uint64_t count = 1u) {
+    if (!count) return;
     buffer.CaptureWrite(to * stride, count * stride);
     copies.Copy(buffer, {.Source = from * stride, .Destination = to * stride, .Bytes = count * stride});
 }
-using BlockPairs = std::array<std::vector<uvec2>, 6>;
-void PairBlocks(BlockPairs &pairs, const MeshArenas &buffers, const MeshStore::Record &dst, auto source) {
-    for (const auto domain : MeshStore::ElementDomains) {
-        auto &blocks = pairs[uint32_t(domain)];
-        blocks.clear();
-        WithDomain(buffers, domain, [&](const auto &arena) {
-            const std::span<const uint32_t> from = source(arena, domain);
-            const auto to = arena.Entries(DomainSet(dst, domain));
-            const auto count = std::min(from.size(), to.size());
-            blocks.reserve(count);
-            for (size_t i = 0; i < count; ++i) {
-                if (from[i] != InvalidOffset && to[i] != InvalidOffset) blocks.emplace_back(from[i], to[i]);
-            }
-        });
-    }
+
+// Grow an allocation to at least `count` values and return whether it changed.
+bool GrowRange(auto &pool, ArenaRange &range, uint32_t count) {
+    Range allocated{range.Values.Offset, range.Capacity};
+    if (!pool.Grow(allocated, range.Values.Count, count)) return false;
+    range = {{allocated.Offset, range.Values.Count}, allocated.Count};
+    return true;
+}
+Range AllocationOf(const ArenaRange &range) { return {range.Values.Offset, range.Capacity}; }
+// Cover at least `blocks` blocks with meshlet owners and return whether the range changed.
+// Added elements have no owners, and erased elements keep theirs until render repair reads them.
+bool GrowOwners(auto &owners, Range &range, uint32_t blocks) {
+    const auto held = range.Count;
+    if (!owners.Values.Grow(range, held, blocks)) return false;
+    owners.Clear(range, {held, range.Count - held});
+    return true;
 }
 
-void ForEachPairRun(std::span<const uvec2> pairs, auto &&fn) {
-    for (size_t first = 0u; first < pairs.size();) {
-        auto end = first + 1u;
-        while (end < pairs.size() && pairs[end].x == pairs[end - 1u].x + 1u && pairs[end].y == pairs[end - 1u].y + 1u) ++end;
-        fn(pairs[first].x, pairs[first].y, uint32_t(end - first));
-        first = end;
-    }
-}
-
-// Addresses of the same elements in two records.
-struct CopyRun {
-    uint32_t From, To, Count;
-};
 // Visit parts of `count` handles that each stay within one block when they start at `first` and at zero.
 void ForEachBlockPart(uint32_t first, uint32_t count, auto &&visit) {
     for (uint32_t h = 0u; h < count;) {
@@ -199,17 +218,6 @@ void ForEachBlockPart(uint32_t first, uint32_t count, auto &&visit) {
         visit(h, part);
         h += part;
     }
-}
-// Map handles below `bound` in blocks `from` to handles from `first` on in blocks `to`, without absent source blocks.
-std::vector<CopyRun> CopyRuns(std::span<const uint32_t> from, std::span<const uint32_t> to, uint32_t first, uint32_t bound) {
-    std::vector<CopyRun> runs;
-    ForEachBlockPart(first, bound, [&](uint32_t h, uint32_t count) {
-        if (from[h / MeshElementBlockSize] == InvalidOffset) return;
-        const CopyRun run{Resolve<MeshElementBlockSize>(from, ElementHandle{h}).Value(), Resolve<MeshElementBlockSize>(to, ElementHandle{first + h}).Value(), count};
-        if (!runs.empty() && runs.back().From + runs.back().Count == run.From && runs.back().To + runs.back().Count == run.To) runs.back().Count += count;
-        else runs.push_back(run);
-    });
-    return runs;
 }
 
 Domain SelectionDomain(Element element) {
@@ -245,16 +253,10 @@ auto &AggregateArena(auto &arenas, Domain domain) {
     throw std::invalid_argument("Missing selection domain.");
 }
 
-void ClearVertexRoots(MeshArenas &a, ElementSetRef vertices) {
-    a.Vertices.ForEachBlock(vertices, [&](uint32_t block, const auto &) {
-        const Range range{block * MeshElementBlockSize, MeshElementBlockSize};
-        a.VertexCorners.CaptureWrite(range);
-        std::ranges::fill(a.VertexCorners.GetMutable(range), uvec2{InvalidOffset, 0u});
-    });
-}
+std::span<const uint32_t> WordsOf(const BufferArena<SelectionBlock> &masks, Range blocks) { return masks.Buffer.GetSpan<uint32_t>({blocks.Offset * MeshElementBlockWords, blocks.Count * MeshElementBlockWords}); }
 
 void CopyRender(MeshStore::Record &to, const MeshStore::Record &from) {
-    for (const auto set : RenderSets) RenderSetOf(to, set) = RenderSetOf(from, set);
+    for (const auto domain : MeshStore::RenderDomains) DomainRange(to, domain) = DomainRange(from, domain);
     to.Meshlets = from.Meshlets;
     to.PrimitiveRoutes = from.PrimitiveRoutes;
     to.LodNodes = from.LodNodes;
@@ -271,13 +273,31 @@ void CopyRender(MeshStore::Record &to, const MeshStore::Record &from) {
 void ResetRender(MeshStore::Record &r) { CopyRender(r, {}); }
 
 bool HasRender(const MeshStore::Record &r) {
-    return std::ranges::any_of(RenderSets, [&](RenderSet set) { return bool(RenderSetOf(r, set)); });
+    return std::ranges::any_of(MeshStore::RenderDomains, [&](Domain domain) { return bool(DomainRange(r, domain)); });
 }
 
-bool MaskAny(const BufferArena<uint32_t> &masks, const auto &arena, ElementSetRef set) {
-    bool any = false;
-    arena.ForEachBlock(set, [&](uint32_t b, const auto &block) { any |= b < masks.Buffer.Count<uint32_t>() && (masks.Get({b, 1u})[0] & block.Live[0]) != 0u; });
-    return any;
+bool MaskAny(const BufferArena<uint32_t> &masks, const MeshElements &range) { return std::ranges::any_of(masks.Get(range.Blocks.Values), std::identity{}); }
+
+// The addresses of the blocks in use of a 256-element domain.
+Range AddressesOf(const MeshElements &range) { return {range.Blocks.Values.Offset * MeshElementBlockSize, range.Blocks.Values.Count * MeshElementBlockSize}; }
+std::vector<uint32_t> Consecutive(Range range) { return std::views::iota(range.Offset, range.Offset + range.Count) | std::ranges::to<std::vector>(); }
+
+void CaptureRange(const auto &arena, Range range) {
+    using Value = ArenaValue<std::remove_cvref_t<decltype(arena)>>;
+    arena.Buffer.CaptureWrite(uint64_t(range.Offset) * sizeof(Value), uint64_t(range.Count) * sizeof(Value));
+}
+void ZeroRange(auto &arena, Range range) {
+    if (!range.Count) return;
+    const auto values = arena.GetMutable(range);
+    std::memset(static_cast<void *>(values.data()), 0, values.size_bytes());
+}
+void ZeroDomainBlocks(MeshArenas &buffers, Domain domain, Range blocks) {
+    if (!blocks.Count) return;
+    ForEachDomainArray(buffers, domain, [&](auto &arena, const ArenaInfo &info, uint64_t bytes) {
+        if (!info.Tracked()) return;
+        const auto values = arena.Buffer.GetMutableRange(blocks.Offset * bytes, blocks.Count * bytes);
+        std::memset(values.data(), 0, values.size());
+    });
 }
 } // namespace
 
@@ -299,54 +319,15 @@ RenderArenas::RenderArenas(mtl::BufferContext &ctx)
       MeshRecords{ctx},
       ElementMeshlets{{{ctx, InvalidOffset}, {ctx, InvalidOffset}, {ctx, InvalidOffset}}} {}
 
-void RenderArenas::SyncMirrors() {
-    PositionDirty.Mirror({0, Meshlets.Capacity() / RenderBlockSize});
-    GroupLinks.Mirror({0, ClusterGroups.Capacity()});
-    DirtyGroups.Mirror({0, ClusterGroups.Capacity() / RenderBlockSize});
+bool MaskHas(const BufferArena<uint32_t> &masks, uint32_t address) { return masks.Get({address / RenderBlockSize, 1u})[0] >> address % RenderBlockSize & 1u; }
+void MaskSet(BufferArena<uint32_t> &masks, uint32_t address) {
+    if (!MaskHas(masks, address)) masks.GetMutable({address / RenderBlockSize, 1u})[0] |= 1u << address % RenderBlockSize;
 }
-
-bool MaskHas(const BufferArena<uint32_t> &masks, ElementAddress address) {
-    const auto block = address.Value() / RenderBlockSize;
-    return block < masks.Buffer.Count<uint32_t>() && (masks.Get({block, 1u})[0] >> address.Value() % RenderBlockSize & 1u);
+void MaskClear(BufferArena<uint32_t> &masks, uint32_t address) {
+    if (MaskHas(masks, address)) masks.GetMutable({address / RenderBlockSize, 1u})[0] &= ~(1u << address % RenderBlockSize);
 }
-void MaskSet(BufferArena<uint32_t> &masks, ElementAddress address) {
-    if (!MaskHas(masks, address)) masks.GetMutable({address.Value() / RenderBlockSize, 1u})[0] |= 1u << address.Value() % RenderBlockSize;
-}
-void MaskClear(BufferArena<uint32_t> &masks, ElementAddress address) {
-    if (MaskHas(masks, address)) masks.GetMutable({address.Value() / RenderBlockSize, 1u})[0] &= ~(1u << address.Value() % RenderBlockSize);
-}
-bool MeshStore::HasDirtyPositions(const Record &r) const { return MaskAny(Buffers.Render.PositionDirty, Buffers.Render.Meshlets, r.MeshletData); }
-bool MeshStore::HasDirtyGroups(const Record &r) const { return MaskAny(Buffers.Render.DirtyGroups, Buffers.Render.ClusterGroups, r.GroupData); }
-
-namespace {
-// Return free handles for a run of meshlets: in the tree node of `near`, then in the last node, then in a gap of at least one node, then past the end.
-// Filling smaller gaps would put distant meshlets under one node.
-ElementHandle MeshletPlace(const auto &meshlets, ElementSetRef set, uint32_t count, uint32_t near) {
-    constexpr auto NodeBlocks = TreeWidth / RenderBlockSize;
-    const auto entries = meshlets.Entries(set);
-    const auto end = uint32_t(entries.size()), last = (end - 1u) / NodeBlocks;
-    for (const auto node : {near == InvalidOffset ? last : near / TreeWidth, last}) {
-        if (const auto handle = meshlets.FindFreeRun(set, {node * NodeBlocks, NodeBlocks}, count); handle != InvalidOffset) return {handle};
-    }
-    const auto gap = std::ranges::search_n(entries, std::max(meshlets.BlockCount(count), NodeBlocks), InvalidOffset);
-    return {uint32_t(gap.empty() ? end : gap.begin() - entries.begin()) * RenderBlockSize};
-}
-} // namespace
-
-RenderRun RenderArenas::Insert(RenderSet which, ElementSetRef &set, uint32_t count, uint32_t near) {
-    if (!count) return {};
-    const auto run = WithRenderSet(*this, which, [&](auto &arena) {
-        const bool placed = which == RenderSet::Meshlets && set;
-        const auto first = placed ? MeshletPlace(arena, set, count, near) : ElementHandle{arena.Insert(set, count, nullptr).Handles.First};
-        if (placed) arena.InsertAt(set, first, count);
-        return RenderRun{first, arena.Address(set, first), count};
-    });
-    SyncMirrors();
-    if (which == RenderSet::Meshlets || which == RenderSet::Groups) {
-        for (uint32_t i = 0u; i < count; ++i) MaskClear(which == RenderSet::Meshlets ? PositionDirty : DirtyGroups, run.Address + i);
-    }
-    return run;
-}
+bool MeshStore::HasDirtyPositions(const Record &r) const { return MaskAny(Buffers.Render.PositionDirty, r.MeshletData); }
+bool MeshStore::HasDirtyGroups(const Record &r) const { return MaskAny(Buffers.Render.DirtyGroups, r.GroupData); }
 
 MeshletPayloadSlots RenderArenas::PayloadSlots() const {
     return {MeshletTriangleIds.Buffer.Slot, MeshletVertexCorners.Buffer.Slot, MeshletLocalTriangles.Buffer.Slot};
@@ -397,14 +378,11 @@ struct MeshStore::HistoryState {
         uint64_t End;
         uint32_t Id, Bits;
     };
-    enum class StreamKind { Values,
-                            Blocks,
-                            Sets };
     struct DomainStream {
         mtl::Buffer *Buffer;
         Domain Elements;
-        uint32_t Stride, Bits;
-        StreamKind Kind;
+        uint64_t BlockBytes;
+        uint32_t Bits;
     };
     struct AttributeStream {
         mtl::Buffer *Buffer;
@@ -412,13 +390,14 @@ struct MeshStore::HistoryState {
         AttributeType Type;
     };
     struct IndexedRecord {
-        std::vector<std::pair<uint32_t, uint32_t>> Sets;
+        std::array<uint32_t, ElementDomains.size()> FirstBlocks;
         std::vector<std::pair<mtl::Buffer *, uint64_t>> Extents;
+        IndexedRecord() { FirstBlocks.fill(InvalidOffset); }
     };
     store::Records Entries, Free, Attributes;
-    // Index non-domain allocations by their disjoint starting byte offsets.
+    // Index allocations by their disjoint starting byte offsets, and each domain's ranges by their first blocks.
     std::unordered_map<mtl::Buffer *, std::map<uint64_t, Extent>> Ranges;
-    std::array<std::unordered_map<uint32_t, uint32_t>, uint32_t(Domain::Triangle) + 1u> Owners;
+    std::array<std::map<uint64_t, Extent>, ElementDomains.size()> Blocks;
     std::vector<DomainStream> Streams;
     std::vector<AttributeStream> AttributeStreams;
     std::vector<IndexedRecord> Indexed;
@@ -433,51 +412,62 @@ struct MeshStore::HistoryState {
         history.Track(Attributes, "mesh.attributes", 0);
     }
 
+    // Visit the extents that overlap [begin, end).
+    static void ForEachOverlap(const std::map<uint64_t, Extent> &extents, uint64_t begin, uint64_t end, auto &&visit) {
+        auto it = extents.upper_bound(begin);
+        if (it != extents.begin() && std::prev(it)->second.End > begin) --it;
+        for (; it != extents.end() && it->first < end; ++it) visit(it->first, it->second);
+    }
     void Unindex(uint32_t id) {
-        if (id >= Indexed.size()) return;
+        const auto erase = [&](std::map<uint64_t, Extent> &extents, uint64_t begin) {
+            if (const auto it = extents.find(begin); it != extents.end() && it->second.Id == id) extents.erase(it);
+        };
         auto &indexed = Indexed[id];
-        for (const auto [domain, set] : indexed.Sets) {
-            if (const auto it = Owners[domain].find(set); it != Owners[domain].end() && it->second == id) Owners[domain].erase(it);
-        }
-        for (const auto [buffer, begin] : indexed.Extents) {
-            auto &ranges = Ranges[buffer];
-            if (const auto it = ranges.find(begin); it != ranges.end() && it->second.Id == id) ranges.erase(it);
-        }
+        for (uint32_t d = 0u; d < Blocks.size(); ++d) erase(Blocks[d], indexed.FirstBlocks[d]);
+        for (const auto [buffer, begin] : indexed.Extents) erase(Ranges[buffer], begin);
         indexed = {};
     }
-    void IndexRecord(MeshStore &mesh, uint32_t id) {
+    void IndexRecord(MeshStore &mesh, uint32_t id, std::vector<std::pair<uint32_t, Domain>> &placed) {
+        if (Indexed.size() <= id) Indexed.resize(id + 1u);
+        const auto held = Indexed[id].FirstBlocks;
         Unindex(id);
         if (id >= mesh.Records.size() || !mesh.Records[id].Alive) return;
-        if (Indexed.size() <= id) Indexed.resize(id + 1u);
         auto &indexed = Indexed[id];
+        for (uint32_t d = 0u; d < Blocks.size(); ++d) {
+            const auto blocks = DomainRange(mesh.Records[id], ElementDomains[d]).Blocks.Values;
+            if (!blocks.Count) continue;
+            indexed.FirstBlocks[d] = blocks.Offset;
+            Blocks[d][blocks.Offset] = {uint64_t(blocks.Offset) + blocks.Count, id, 0u};
+            if (blocks.Offset != held[d]) placed.emplace_back(id, ElementDomains[d]);
+        }
         ForEachArena(mesh.Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
-            if (!info.Tracked() || info.Mirror || info.RenderRange) return;
+            if (!info.Tracked() || info.RenderRange) return;
             constexpr auto Stride = sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>);
-            if (const auto *allocation = ranges(mesh.Records[id])) {
-                if constexpr (std::same_as<std::remove_cvref_t<decltype(*allocation)>, ElementSetRef>) {
-                    if (!*allocation) return;
-                    Owners[uint32_t(info.Elements)][allocation->Index] = id;
-                    indexed.Sets.emplace_back(uint32_t(info.Elements), allocation->Index);
-                } else if (const auto range = *allocation; range.Count) {
-                    const auto begin = uint64_t(range.Offset) * Stride;
-                    Ranges[&arena.Buffer][begin] = {uint64_t(range.Offset + range.Count) * Stride, id, info.Bits};
-                    indexed.Extents.emplace_back(&arena.Buffer, begin);
-                }
+            if (const auto *range = ranges(mesh.Records[id]); range && range->Count) {
+                const auto begin = uint64_t(range->Offset) * Stride;
+                Ranges[&arena.Buffer][begin] = {uint64_t(range->Offset + range->Count) * Stride, id, info.Bits};
+                indexed.Extents.emplace_back(&arena.Buffer, begin);
             }
         });
     }
-    void Index(MeshStore &mesh) {
+    // Return record domains that start at another block than when last indexed.
+    // Their contents can differ without a page change, so index before a restore moves them.
+    std::vector<std::pair<uint32_t, Domain>> Index(MeshStore &mesh) {
+        std::vector<std::pair<uint32_t, Domain>> placed;
+        if (!AllDirty && Dirty.empty()) return placed;
+        const profile::CpuScope scope{"MeshStoreIndexHistory"};
         if (AllDirty) {
             for (auto &[buffer, ranges] : Ranges) ranges.clear();
-            for (auto &owners : Owners) owners.clear();
+            for (auto &blocks : Blocks) blocks.clear();
             Indexed.clear();
-            for (uint32_t id = 0; id < mesh.Records.size(); ++id) IndexRecord(mesh, id);
+            for (uint32_t id = 0; id < mesh.Records.size(); ++id) IndexRecord(mesh, id, placed);
         } else {
             SortUnique(Dirty);
-            for (const auto id : Dirty) IndexRecord(mesh, id);
+            for (const auto id : Dirty) IndexRecord(mesh, id, placed);
         }
         Dirty.clear();
         AllDirty = false;
+        return placed;
     }
 };
 
@@ -492,8 +482,7 @@ MeshStore::MeshStore(mtl::BufferContext &ctx)
           .SoundVertex = Buffers.SoundVertices.Buffer.Slot,
           .BaseVertexNormal = Buffers.BaseVertexNormals.Buffer.Slot,
           .BaseFaceNormal = Buffers.BaseFaceNormals.Buffer.Slot,
-      },
-      BlockLists{ctx} {}
+      } {}
 MeshStore::~MeshStore() {
     for (auto &kept : Kept) Release(kept.Pinned);
 }
@@ -511,23 +500,14 @@ void MeshStore::Track(store::History &history) {
         if (info.Mirror) arena.Buffer.Track(history, std::string{"mesh."} + info.Name, mtl::HistoryPageBytes);
         else arena.Track(history, std::string{"mesh."} + info.Name, mtl::HistoryPageBytes);
         arena.Buffer.History()->Trie.CollectChanged = false;
-        if constexpr (requires { arena.Blocks; }) {
-            arena.Blocks.Buffer.History()->Trie.CollectChanged = false;
-            arena.Sets.Buffer.History()->Trie.CollectChanged = false;
-            arena.Table.Buffer.History()->Trie.CollectChanged = false;
-        }
     });
     Tracked = std::make_unique<HistoryState>(*this, history);
     ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
         if (!info.Tracked()) return;
-        if (info.Named) Tracked->AttributeStreams.push_back({&arena.Buffer, uint32_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>)), *info.Named});
-        else if (info.Elements == Domain::None) Tracked->Ranges.try_emplace(&arena.Buffer);
-        else Tracked->Streams.push_back({&arena.Buffer, info.Elements, sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>), info.Bits, info.BlockIndexed ? HistoryState::StreamKind::Blocks : HistoryState::StreamKind::Values});
-        if constexpr (requires { arena.Blocks; }) {
-            if (info.Render) return;
-            Tracked->Streams.push_back({&arena.Blocks.Buffer, info.Elements, sizeof(MeshElementBlock), TopologyChanged, HistoryState::StreamKind::Blocks});
-            Tracked->Streams.push_back({&arena.Sets.Buffer, info.Elements, sizeof(MeshElementSet), TopologyChanged, HistoryState::StreamKind::Sets});
-        }
+        const auto stride = uint32_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
+        if (info.Named) Tracked->AttributeStreams.push_back({&arena.Buffer, stride, *info.Named});
+        else if (info.Elements == Domain::None || IsRenderDomain(info.Elements) || (info.Membership && !info.Bits)) Tracked->Ranges.try_emplace(&arena.Buffer);
+        else Tracked->Streams.push_back({&arena.Buffer, info.Elements, info.BlockIndexed ? stride : uint64_t(stride) * MeshElementBlockSize, info.Bits});
     });
     Hist = &history;
     for (auto i = first; i < history.Tracks.size(); ++i) {
@@ -603,6 +583,7 @@ MeshStore::Version MeshStore::Pin() {
 
 void MeshStore::Restore(const Version &version) {
     const profile::CpuScope scope{"MeshStoreRestore"};
+    IndexHistory();
     for (auto &owner : Owners) WithOwner(owner, [](auto &track) { track.Trie.ExternalWritesForbidden = true; });
     for (size_t k = 0; k < Owners.size(); ++k) WithOwner(Owners[k], [&](auto &track) { (void)track.Restore(version.Tracks[k]); });
     for (auto &owner : Owners) WithOwner(owner, [](auto &track) { track.Trie.ExternalWritesForbidden = false; });
@@ -616,7 +597,8 @@ MeshStore::KeptState *MeshStore::UseKept(store::Hash128 state) {
     return &Kept.back();
 }
 
-store::Hash128 MeshStore::KeepState() {
+store::Hash128 MeshStore::KeepState(std::span<const uint32_t> growing) {
+    for (const auto id : growing) LeaveRoom(id);
     ++Step;
     const auto state = StateHash();
     if (UseKept(state)) return state;
@@ -775,11 +757,6 @@ struct MeshStore::StoredState {
             at += take;
         }
     }
-    template<typename T> T ReadAs(const mtl::Buffer &buffer, uint64_t index) {
-        T value;
-        Read(buffer, index * sizeof(T), std::as_writable_bytes(std::span{&value, 1u}));
-        return value;
-    }
     void Copy(const mtl::Buffer &buffer, uint64_t from, uint64_t to, uint64_t size) {
         if (size) Read(buffer, from, buffer.GetMutableRange(to, size));
     }
@@ -846,18 +823,6 @@ MeshStore::StoredState &ReaderOf(MeshStore &meshes, MeshStore::StateReaders &rea
     held->Failed = false;
     return *held;
 }
-// Clear block masks before reusing released render storage.
-void ClearRenderMasks(MeshArenas &buffers, RenderSet set, std::span<const uint32_t> blocks) {
-    ForEachArena(buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
-        if constexpr (std::same_as<std::remove_cvref_t<decltype(arena)>, BufferArena<uint32_t>>) {
-            if (info.Render != set || !info.BlockIndexed) return;
-            const auto words = arena.Buffer.template GetSpan<uint32_t>();
-            for (const auto block : blocks) {
-                if (words[block]) arena.GetMutable({block, 1u})[0] = 0u;
-            }
-        }
-    });
-}
 } // namespace
 
 std::optional<uint32_t> MeshStore::CloneStored(store::Hash128 state, uint32_t source, StateReaders &readers) {
@@ -898,250 +863,135 @@ std::optional<MeshStore::Change> MeshStore::RestoreStored(StoredState &reader, c
     const auto holds_selection = [&](const mtl::Buffer &buffer) {
         return &buffer == &Buffers.SelectionSummary.Buffer || std::ranges::any_of(SelectionDomains, [&](Domain domain) { return &buffer == &SelectionArena(Buffers, domain).Buffer; });
     };
-    const auto changed_block = [&](Domain domain, uint32_t block) {
-        const auto index = domain == Domain::Halfedge ? 3u : SelectableDomain(domain) ? SelectableIndex(domain) :
-                                                                                        InvalidOffset;
-        if (index != InvalidOffset) change.Blocks[index].push_back(block);
+    const auto changed_blocks = [&](Domain domain, Range blocks) {
+        if (const auto index = ChangeIndex(domain); index != InvalidOffset) change.Blocks[index].append_range(Consecutive(blocks));
     };
     const auto stored_differs = [&](const mtl::Buffer &buffer, uint64_t first, uint64_t end) {
         const auto k = reader.OwnerOf(buffer);
         const auto page = reader.PageBytes(k);
         const auto &bytes = reader.Slot(k, first / page);
         const auto at = first % page, size = end - first;
-        const auto live = buffer.GetSpan<std::byte>({uint32_t(first), uint32_t(size)});
-        if (bytes.size() < at + size) return std::ranges::any_of(live, [](std::byte b) { return b != std::byte{}; });
-        return std::memcmp(bytes.data() + at, live.data(), size) != 0;
+        const auto held = std::span<const std::byte>{buffer.Contents()}.subspan(first, size);
+        if (bytes.size() < at + size) return std::ranges::any_of(held, [](std::byte b) { return b != std::byte{}; });
+        return std::memcmp(bytes.data() + at, held.data(), size) != 0;
     };
-    const auto changed_vertices = [&](uint64_t first, uint64_t end, uint32_t block, uint32_t local) {
+    // Append the changed handles between two byte offsets of a vertex range that starts at byte `base`.
+    const auto changed_vertices = [&](uint64_t first, uint64_t end, uint64_t base) {
         constexpr auto Stride = uint64_t(sizeof(Vertex));
         const auto &vertices = Buffers.Vertices.Buffer;
         auto lo = first, hi = end;
         while (lo < hi && !stored_differs(vertices, lo, lo + Stride)) lo += Stride;
         if (lo >= hi) return false;
         while (hi > lo && !stored_differs(vertices, hi - Stride, hi)) hi -= Stride;
-        const auto base = uint64_t(block) * MeshElementBlockSize * Stride;
-        change.VertexRanges.push_back({uint32_t(local * MeshElementBlockSize + (lo - base) / Stride), uint32_t((hi - lo) / Stride)});
+        change.VertexRanges.push_back({uint32_t((lo - base) / Stride), uint32_t((hi - lo) / Stride)});
         return true;
     };
-    const auto for_each_stream = [&](Domain domain, std::optional<RenderSet> render, auto &&fn) {
-        ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
-            if (!info.Tracked() || info.RenderRange || info.Named || &arena.Buffer == &Buffers.VertexCorners.Buffer) return;
-            if (render ? info.Render != render : info.Elements != domain || info.Render) return;
-            if (clone && holds_selection(arena.Buffer)) return;
-            constexpr auto Stride = uint64_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
-            const uint64_t block_bytes = info.BlockIndexed ? Stride : Stride * (render ? RenderBlockSize : MeshElementBlockSize);
-            fn(arena.Buffer, info.Bits, block_bytes);
-        });
+    // Give `to` the size of `from` where it is, at the stored place or at a new one, and return whether it stayed.
+    const auto place_range = [&](auto &arena, Range from, Range &to) {
+        if (from.Count && to.Count && to.Offset == from.Offset) {
+            arena.Shrink(to, from.Count);
+            if (to.Count == from.Count || arena.Extend(to, from.Count - to.Count)) return true;
+        }
+        if (to.Count) arena.Release(to);
+        if (!from.Count) to = {};
+        else to = !clone && arena.Reserve(from) ? from : arena.Allocate(from.Count);
+        return false;
     };
     // Coalesce fan copies when source and destination runs both continue.
     const auto append_items = [](std::vector<uvec3> &runs, uint32_t from, uint32_t to, uint32_t count) {
         if (!runs.empty() && runs.back().x + runs.back().z == from && runs.back().y + runs.back().z == to) runs.back().z += count;
         else runs.push_back({from, to, count});
     };
-    const auto copy_items = [&](std::span<const uvec3> runs) {
-        for (const auto run : runs) reader.Copy(Buffers.VertexFans.Items.Buffer, uint64_t(run.x) * sizeof(uvec2), uint64_t(run.y) * sizeof(uvec2), uint64_t(run.z) * sizeof(uvec2));
-    };
-    const auto restore_set = [&](auto &arena, Domain domain, std::optional<RenderSet> render, ElementSetRef sp, ElementSetRef &sc) {
-        const auto membership_of = [&](uint32_t block) { return reader.ReadAs<MeshElementBlock>(arena.Blocks.Buffer, block); };
-        const auto clear_blocks = [&](std::span<const uint32_t> blocks) {
-            if (domain == Domain::Vertex) {
-                std::vector<uvec2> released;
-                for (const auto b : blocks) {
-                    const auto roots = Buffers.VertexCorners.GetMutable({b * MeshElementBlockSize, MeshElementBlockSize});
-                    for (auto &root : roots) {
-                        if (root.y) released.push_back(root);
-                        root = {InvalidOffset, 0u};
-                    }
-                }
-                Buffers.VertexFans.Release(released);
-            }
-            if (SelectableDomain(domain)) {
-                EditSelectionBlocks(SelectionElements[SelectableIndex(domain)], blocks, [](uint32_t, auto &words) { words = {}; });
-                EditHiddenBlocks(SelectionElements[SelectableIndex(domain)], blocks, [](uint32_t, auto &words) { words = {}; });
-            }
-            if (render) ClearRenderMasks(Buffers, *render, blocks);
-        };
-        if (!sp) {
-            if (!sc) return;
-            std::vector<uint32_t> blocks;
-            arena.ForEachBlock(sc, [&](uint32_t b, const auto &) { blocks.push_back(b); });
-            std::ranges::sort(blocks);
-            for (const auto b : blocks) changed_block(domain, b);
-            clear_blocks(blocks);
-            arena.Release(sc);
-            sc = {};
-            change.Bits |= TopologyChanged;
-            return;
-        }
-        const auto header = reader.ReadAs<MeshElementSet>(arena.Sets.Buffer, sp.Index);
-        std::vector<uint32_t> stored_table(header.BlockCount);
-        reader.Read(arena.Table.Buffer, uint64_t(header.First) * sizeof(uint32_t), std::as_writable_bytes(std::span{stored_table}));
-        std::vector<uvec2> moved;
-        std::vector<bool> receives(stored_table.size());
-        const auto move = [&](uint32_t local, uint32_t to) {
-            moved.push_back({stored_table[local], to});
-            receives[local] = true;
-        };
-        if (!sc) {
-            sc = arena.CloneMembership(header, stored_table, membership_of);
-            SyncMirrors();
-            const auto entries = arena.Entries(sc);
-            for (uint32_t local = 0u; local < stored_table.size(); ++local) {
-                if (stored_table[local] != InvalidOffset) move(local, entries[local]);
-            }
-        } else {
-            const std::vector<uint32_t> live_table{arena.Entries(sc).begin(), arena.Entries(sc).end()};
-            std::vector<uint32_t> cleared, locals;
-            for (uint32_t local = 0u; local < std::max(stored_table.size(), live_table.size()); ++local) {
-                const auto bp = local < stored_table.size() ? stored_table[local] : InvalidOffset;
-                const auto bc = local < live_table.size() ? live_table[local] : InvalidOffset;
-                if (bp == InvalidOffset && bc != InvalidOffset) cleared.push_back(bc);
-                else if (bp != InvalidOffset && bc == InvalidOffset) locals.push_back(local);
-            }
-            if (!cleared.empty()) {
-                std::ranges::sort(cleared);
-                clear_blocks(cleared);
-                for (const auto b : arena.Clear(sc, cleared)) changed_block(domain, b);
-                change.Bits |= TopologyChanged;
-            }
-            const auto added = arena.Place(sc, locals);
-            if (!added.empty()) SyncMirrors();
-            for (uint32_t i = 0u; i < added.size(); ++i) move(locals[i], added[i]);
-            const auto entries = arena.Entries(sc);
-            for (uint32_t local = 0u; local < stored_table.size(); ++local) {
-                const auto bp = stored_table[local], bc = entries[local];
-                if (bp != InvalidOffset && bc != bp && !receives[local]) move(local, bc);
-            }
-        }
-        // Copy metadata and each stream once per consecutive run of moved blocks.
-        ForEachPairRun(moved, [&](uint32_t from, uint32_t to, uint32_t count) {
-            for_each_stream(domain, render, [&](const mtl::Buffer &buffer, uint32_t bits, uint64_t block_bytes) {
-                reader.Copy(buffer, from * block_bytes, to * block_bytes, count * block_bytes);
-                change.Bits |= bits;
-            });
-            const auto blocks = arena.Blocks.GetMutable({to, count});
-            reader.Read(arena.Blocks.Buffer, uint64_t(from) * sizeof(MeshElementBlock), std::as_writable_bytes(blocks));
-            for (auto &block : blocks) block.Owner = sc.Index;
-            arena.Reindex({to, count});
-        });
-        if (!moved.empty()) change.Bits |= TopologyChanged;
-        for (const auto [_, to] : moved) changed_block(domain, to);
-        if (domain == Domain::Vertex && !moved.empty()) {
-            // Replace each moved block's live fans with one contiguous run of stored items in move order.
-            std::vector<uvec2> released;
-            std::vector<uvec3> item_runs;
-            for (const auto [from, to] : moved) {
-                released.clear();
-                for (const auto root : Buffers.VertexCorners.Get({to * MeshElementBlockSize, MeshElementBlockSize})) {
-                    if (root.y) released.push_back(root);
-                }
-                Buffers.VertexFans.Release(released);
-                std::array<uvec2, MeshElementBlockSize> roots;
-                reader.Read(Buffers.VertexCorners.Buffer, uint64_t(from) * MeshElementBlockSize * sizeof(uvec2), std::as_writable_bytes(std::span{roots}));
-                uint32_t items_count = 0u;
-                for (const auto root : roots) items_count += root.y;
-                auto next = items_count ? Buffers.VertexFans.Items.Allocate(items_count).Offset : 0u;
-                for (auto &root : roots) {
-                    if (!root.y) continue;
-                    append_items(item_runs, root.x, next, root.y);
-                    root.x = std::exchange(next, next + root.y);
-                }
-                std::ranges::copy(roots, Buffers.VertexCorners.GetMutable({to * MeshElementBlockSize, MeshElementBlockSize}).begin());
-                if (header.Count) change.VertexRanges.push_back({arena.Blocks.Get({to, 1u})[0].Local * MeshElementBlockSize, MeshElementBlockSize});
-            }
-            copy_items(item_runs);
-        }
-        const auto members = arena.Blocks.Buffer.template GetSpan<MeshElementBlock>();
-        const auto kept_block = [&](uint32_t b) {
-            return b < members.size() && members[b].Owner == sc.Index && members[b].Local < stored_table.size() && stored_table[members[b].Local] == b && !receives[members[b].Local];
-        };
-        // Compare retained blocks in ascending order over changed pages only.
-        std::vector<uint32_t> kept;
-        for (const auto b : arena.Entries(sc)) {
-            if (b != InvalidOffset && kept_block(b)) kept.push_back(b);
-        }
-        std::ranges::sort(kept);
-        // Call `fn(lo, hi)` for the bytes of block `b` on each changed page.
-        const auto for_each_differing = [&](const mtl::Buffer &buffer, uint32_t b, uint64_t block_bytes, auto &&fn) {
-            const auto k = reader.OwnerOf(buffer);
-            ForEachDifferingExtent(reader.Differing(k), reader.PageBytes(k), b * block_bytes, (b + 1u) * block_bytes, fn);
-        };
-        for_each_stream(domain, render, [&](const mtl::Buffer &buffer, uint32_t bits, uint64_t block_bytes) {
-            for (const auto b : kept) {
-                for_each_differing(buffer, b, block_bytes, [&](uint64_t lo, uint64_t hi) {
-                    if (&buffer == &Buffers.Vertices.Buffer ? !changed_vertices(lo, hi, b, members[b].Local) : !stored_differs(buffer, lo, hi)) return;
-                    reader.Copy(buffer, lo, lo, hi - lo);
-                    change.Bits |= bits;
-                    changed_block(domain, b);
-                });
-            }
-        });
-        for (const auto b : kept) {
-            bool differs = false;
-            for_each_differing(arena.Blocks.Buffer, b, sizeof(MeshElementBlock), [&](uint64_t, uint64_t) { differs = true; });
-            if (!differs) continue;
-            auto block = membership_of(b);
-            block.Owner = sc.Index;
-            if (block.Local == members[b].Local && block.Count == members[b].Count && block.Live == members[b].Live) continue;
-            arena.Blocks.GetMutable({b, 1u})[0] = block;
-            arena.Reindex({b, 1u});
-            change.Bits |= TopologyChanged;
-            changed_block(domain, b);
-        }
-        auto live_header = arena.Set(sc);
-        // Dense sets require consecutive live blocks in table order.
-        const auto entries = arena.Table.Get({live_header.First, header.BlockCount});
-        const auto flags = std::ranges::adjacent_find(entries, [](uint32_t a, uint32_t b) { return b != a + 1u; }) == entries.end() ? header.Flags : 0u;
-        if (live_header.Count != header.Count || live_header.BlockCount != header.BlockCount || live_header.Flags != flags || (change.Bits & TopologyChanged)) {
-            live_header.Count = header.Count;
-            live_header.BlockCount = header.BlockCount;
-            live_header.Flags = flags;
-            ++live_header.Revision;
-            arena.Sets.GetMutable({sc.Index, 1u})[0] = live_header;
-            change.Bits |= TopologyChanged;
-        }
-        if (domain != Domain::Vertex || kept.empty()) return;
+    // Compare the fans of the first `kept` blocks with the stored ones and replace all others, using one item run per block.
+    const auto restore_fans = [&](uint32_t from, uint32_t to, uint32_t count, uint32_t kept) {
         const auto corners = reader.OwnerOf(Buffers.VertexCorners.Buffer), items = reader.OwnerOf(Buffers.VertexFans.Items.Buffer);
-        if (reader.Differing(corners).empty() && reader.Differing(items).empty()) return;
-        // Restore unchanged fan items only on differing pages and replace rewritten fans in one run per block.
+        if (kept == count && reader.Differing(corners).empty() && reader.Differing(items).empty()) return;
         std::vector<Range> unchanged;
         std::vector<uvec2> released;
         std::vector<uvec3> item_runs;
-        arena.ForEachBlock(sc, [&](uint32_t b, const auto &) {
-            if (!kept_block(b)) return;
-            std::array<uvec2, MeshElementBlockSize> stored_roots;
-            reader.Read(Buffers.VertexCorners.Buffer, uint64_t(b) * MeshElementBlockSize * sizeof(uvec2), std::as_writable_bytes(std::span{stored_roots}));
-            const auto live_roots = Buffers.VertexCorners.Get({b * MeshElementBlockSize, MeshElementBlockSize});
+        for (uint32_t b = 0u; b < count; ++b) {
+            const Range block{(to + b) * MeshElementBlockSize, MeshElementBlockSize};
+            std::array<uvec2, MeshElementBlockSize> roots;
+            reader.Read(Buffers.VertexCorners.Buffer, uint64_t(from + b) * sizeof(roots), std::as_writable_bytes(std::span{roots}));
+            const auto live_roots = Buffers.VertexCorners.Get(block);
             std::bitset<MeshElementBlockSize> rewritten;
             released.clear();
-            uint32_t items_count = 0u;
+            uint32_t item_count = 0u;
             for (uint32_t i = 0u; i < MeshElementBlockSize; ++i) {
-                const auto root = stored_roots[i];
-                if (root == live_roots[i]) {
-                    AppendRange(unchanged, {root.x, root.y});
+                if (b < kept && roots[i] == live_roots[i]) {
+                    AppendRange(unchanged, {roots[i].x, roots[i].y});
                     continue;
                 }
-                if (live_roots[i].y) released.push_back(live_roots[i]);
-                items_count += root.y;
+                if (b < kept && live_roots[i].y) released.push_back(live_roots[i]);
+                item_count += roots[i].y;
                 rewritten.set(i);
             }
-            if (rewritten.none()) return;
+            if (rewritten.none()) continue;
             Buffers.VertexFans.Release(released);
-            auto next = items_count ? Buffers.VertexFans.Items.Allocate(items_count).Offset : 0u;
+            auto next = item_count ? Buffers.VertexFans.Items.Allocate(item_count).Offset : 0u;
             for (uint32_t i = 0u; i < MeshElementBlockSize; ++i) {
-                auto &root = stored_roots[i];
-                if (!rewritten[i] || !root.y) continue;
-                append_items(item_runs, root.x, next, root.y);
-                root.x = std::exchange(next, next + root.y);
+                if (!rewritten[i] || !roots[i].y) continue;
+                append_items(item_runs, roots[i].x, next, roots[i].y);
+                roots[i].x = std::exchange(next, next + roots[i].y);
             }
-            std::ranges::copy(stored_roots, Buffers.VertexCorners.GetMutable({b * MeshElementBlockSize, MeshElementBlockSize}).begin());
+            std::ranges::copy(roots, Buffers.VertexCorners.GetMutable(block).begin());
             change.Bits |= TopologyChanged;
-            changed_block(domain, b);
-        });
+            changed_blocks(Domain::Vertex, {b, 1u});
+        }
         for (const auto range : unchanged) copy_differing(Buffers.VertexFans.Items.Buffer, uint64_t(range.Offset) * sizeof(uvec2), uint64_t(range.Offset + range.Count) * sizeof(uvec2));
-        copy_items(item_runs);
+        for (const auto run : item_runs) reader.Copy(Buffers.VertexFans.Items.Buffer, uint64_t(run.x) * sizeof(uvec2), uint64_t(run.y) * sizeof(uvec2), uint64_t(run.z) * sizeof(uvec2));
     };
-    const auto restore_domain = [&](Domain domain) { WithDomain(Buffers, domain, [&](auto &arena) { restore_set(arena, domain, std::nullopt, DomainSet(stored, domain), DomainSet(live, domain)); }); };
+    const auto restore_domain = [&](Domain domain) {
+        const auto &source = DomainRange(stored, domain);
+        auto &target = DomainRange(live, domain);
+        if (!source && !target) return;
+        const auto from = source.Blocks.Values, held = target.Blocks.Values;
+        auto to = AllocationOf(target.Blocks);
+        const bool stayed = WithDomain(Buffers, domain, [&](auto &arena) { return place_range(arena.Live, AllocationOf(source.Blocks), to); });
+        const auto kept = stayed ? std::min(from.Count, held.Count) : 0u;
+        if (domain == Domain::Vertex) {
+            const auto roots = Buffers.VertexCorners.Get({(held.Offset + kept) * MeshElementBlockSize, (held.Count - kept) * MeshElementBlockSize});
+            Buffers.VertexFans.Release(roots | std::views::filter([](uvec2 root) { return root.y != 0u; }));
+        }
+        MirrorDomain(domain);
+        ForEachDomainArray(Buffers, domain, [&](auto &arena, const ArenaInfo &info, uint64_t bytes) {
+            if (!info.Tracked() || &arena.Buffer == &Buffers.VertexCorners.Buffer || !from.Count) return;
+            const auto first = to.Offset * bytes, end = first + from.Count * bytes;
+            if (clone && holds_selection(arena.Buffer)) {
+                std::ranges::fill(arena.Buffer.GetMutableRange(first, end - first), std::byte{});
+                return;
+            }
+            // Another record can have written the blocks after `kept` since the differing pages were found, so copy them in full.
+            const auto kept_end = first + kept * bytes;
+            if (kept < from.Count) {
+                reader.Copy(arena.Buffer, (from.Offset + kept) * bytes, kept_end, end - kept_end);
+                change.Bits |= info.Bits;
+            }
+            if (!kept) return;
+            const auto k = reader.OwnerOf(arena.Buffer);
+            ForEachDifferingExtent(reader.Differing(k), reader.PageBytes(k), first, kept_end, [&](uint64_t extent, uint64_t extent_end) {
+                for (auto lo = extent; lo < extent_end;) {
+                    const auto block = uint32_t((lo - first) / bytes);
+                    const auto hi = std::min(extent_end, first + (block + 1u) * bytes);
+                    const bool differs = &arena.Buffer == &Buffers.Vertices.Buffer ? changed_vertices(lo, hi, first) : stored_differs(arena.Buffer, lo, hi);
+                    if (differs) {
+                        reader.Copy(arena.Buffer, lo, lo, hi - lo);
+                        change.Bits |= info.Bits;
+                        if (!info.Membership || info.Bits) changed_blocks(domain, {block, 1u});
+                    }
+                    lo = hi;
+                }
+            });
+        });
+        const Range added{kept, from.Count - kept};
+        changed_blocks(domain, added);
+        if (domain == Domain::Vertex) {
+            if (source.Count && added.Count) change.VertexRanges.push_back({added.Offset * MeshElementBlockSize, added.Count * MeshElementBlockSize});
+            restore_fans(from.Offset, to.Offset, from.Count, kept);
+        }
+        if (!stayed || from.Count != held.Count || source.Count != target.Count) change.Bits |= TopologyChanged;
+        target = {.Blocks = {{to.Offset, from.Count}, to.Count}, .Count = source.Count, .Revision = target.Revision + uint32_t((change.Bits & TopologyChanged) != 0u)};
+    };
     for (const auto domain : ElementDomains) {
         if (domain != Domain::Triangle) restore_domain(domain);
     }
@@ -1174,51 +1024,36 @@ std::optional<MeshStore::Change> MeshStore::RestoreStored(StoredState &reader, c
     if (!live_render) restore_domain(Domain::Triangle);
     // A clone keeps its empty render data.
     const bool keeps_render = clone || live_render;
-    for (const auto set : keeps_render ? std::span<const RenderSet>{} : std::span{RenderSets}) {
-        WithRenderSet(Buffers.Render, set, [&](auto &arena) { restore_set(arena, Domain::None, set, RenderSetOf(stored, set), RenderSetOf(live, set)); });
-    }
+    for (const auto domain : keeps_render ? std::span<const Domain>{} : std::span{RenderDomains}) restore_domain(domain);
     const auto restore_range = [&](auto &arena, Range from, Range &to, uint32_t count) {
         constexpr auto Stride = uint64_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
-        if (!from.Count) {
-            if (!to.Count) return false;
-            arena.Release(to);
-            to = {};
-            return true;
-        }
-        if (to.Count && to.Offset == from.Offset) {
-            if (to.Count > from.Count) arena.Shrink(to, from.Count);
-            else if (to.Count < from.Count && !arena.Extend(to, from.Count - to.Count)) {
-                arena.Release(to);
-                to = {};
-            }
-        } else if (to.Count) {
-            arena.Release(to);
-            to = {};
-        }
-        if (!to.Count) to = !clone && arena.Reserve(from) ? from : arena.Allocate(from.Count);
-        // Copy a clone's values in full because `readers` can predate writes to its new range.
-        if (!clone && to.Offset == from.Offset) return copy_differing(arena.Buffer, uint64_t(from.Offset) * Stride, uint64_t(from.Offset + count) * Stride);
-        reader.Copy(arena.Buffer, uint64_t(from.Offset) * Stride, uint64_t(to.Offset) * Stride, uint64_t(count) * Stride);
+        const auto held = to.Count;
+        const auto kept = place_range(arena, from, to) ? std::min(held, count) : 0u;
+        if (!from.Count) return held != 0u;
+        const bool differs = kept && copy_differing(arena.Buffer, uint64_t(from.Offset) * Stride, uint64_t(from.Offset + kept) * Stride);
+        if (kept == count) return differs;
+        // Another record can have written the values after `kept` since the differing pages were found, so copy them in full.
+        reader.Copy(arena.Buffer, uint64_t(from.Offset + kept) * Stride, uint64_t(to.Offset + kept) * Stride, uint64_t(count - kept) * Stride);
         return true;
     };
     ForEachLayer(Buffers, [&](auto &layer, const LayerInfo &info, auto &&, auto &&range) {
         if (keeps_render && info.Render) return;
         if (restore_range(layer.Values, *range(stored), *range(live), range(stored)->Count)) change.Bits |= info.Bits | AttributesChanged;
     });
-    const auto record_range = [&](const ArenaInfo &info) { return info.Tracked() && info.Elements == Domain::None && !info.Render && !info.Named && info.Layer == Domain::None; };
+    const auto is_payload = [&](const mtl::Buffer &buffer) {
+        return std::ranges::any_of(RenderPayloads, [&](RenderPayload payload) { return WithPayload(Buffers.Render, stored, payload, [&](auto &pool, const ArenaRange &) { return &pool.Buffer == &buffer; }); });
+    };
     ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
-        if (!record_range(info) || (keeps_render && info.RenderRange) || (clone && holds_selection(arena.Buffer))) return;
-        if constexpr (std::same_as<std::remove_cvref_t<decltype(*ranges(stored))>, Range> && requires { arena.Reserve(Range{}); }) {
-            if (!ranges(stored) || &arena.Buffer == &Buffers.Render.MeshletTriangleIds.Buffer || &arena.Buffer == &Buffers.Render.MeshletVertexCorners.Buffer || &arena.Buffer == &Buffers.Render.MeshletLocalTriangles.Buffer || &arena.Buffer == &Buffers.Render.GroupClusterIds.Buffer) return;
-            if (restore_range(arena, *ranges(stored), *ranges(live), ranges(stored)->Count)) change.Bits |= info.Bits ? info.Bits : EntryChanged;
-        }
+        if (!info.Tracked() || info.Layer != Domain::None || !ranges(stored) || is_payload(arena.Buffer)) return;
+        if ((keeps_render && info.RenderRange) || (clone && holds_selection(arena.Buffer))) return;
+        if (restore_range(arena, *ranges(stored), *ranges(live), ranges(stored)->Count)) change.Bits |= info.Bits ? info.Bits : EntryChanged;
     });
     for (const auto payload : keeps_render ? std::span<const RenderPayload>{} : std::span{RenderPayloads}) {
-        WithPayload(Buffers.Render, stored, payload, [&](auto &pool, const PayloadRange &from) {
-            WithPayload(Buffers.Render, live, payload, [&](auto &, PayloadRange &to) {
-                Range capacity{to.Values.Offset, to.Capacity};
-                restore_range(pool, {from.Values.Offset, from.Capacity}, capacity, from.Values.Count);
-                to = {{capacity.Offset, from.Values.Count}, capacity.Count};
+        WithPayload(Buffers.Render, stored, payload, [&](auto &pool, const ArenaRange &from) {
+            WithPayload(Buffers.Render, live, payload, [&](auto &, ArenaRange &to) {
+                auto allocated = AllocationOf(to);
+                restore_range(pool, AllocationOf(from), allocated, from.Values.Count);
+                to = {{allocated.Offset, from.Values.Count}, allocated.Count};
             });
         });
     }
@@ -1256,67 +1091,28 @@ std::optional<MeshStore::Change> MeshStore::RestoreStored(StoredState &reader, c
     {
         Record merged{stored};
         merged.StoreId = id;
-        for (const auto domain : ElementDomains) DomainSet(merged, domain) = DomainSet(live, domain);
-        for (const auto set : RenderSets) RenderSetOf(merged, set) = RenderSetOf(live, set);
-        ForEachLayer(Buffers, [&](auto &, const LayerInfo &, auto &&, auto &&range) { *range(merged) = *range(live); });
+        for (const auto domain : ElementDomains) DomainRange(merged, domain) = DomainRange(live, domain);
         ForEachArena(Buffers, [&](auto &, const ArenaInfo &info, auto &&ranges) {
-            if (!record_range(info)) return;
-            if constexpr (std::same_as<std::remove_cvref_t<decltype(*ranges(stored))>, Range>) {
-                if (ranges(stored)) *ranges(merged) = *ranges(live);
-            }
+            if (info.Tracked() && ranges(stored)) *ranges(merged) = *ranges(live);
         });
-        for (const auto payload : RenderPayloads) WithPayload(Buffers.Render, merged, payload, [&](auto &, PayloadRange &range) { WithPayload(Buffers.Render, live, payload, [&](auto &, const PayloadRange &from) { range = from; }); });
+        CopyRender(merged, live);
+        if (!keeps_render) {
+            merged.Meshlets = stored.Meshlets;
+            merged.MeshletRevision = stored.MeshletRevision;
+            merged.Level0Count = stored.Level0Count;
+            merged.RenderTopologies = stored.RenderTopologies;
+            merged.ElementMeshletBlockCounts = stored.ElementMeshletBlockCounts;
+        }
         merged.ExtrasFaces = live.ExtrasFaces;
         merged.ExtrasEdges = live.ExtrasEdges;
-        if (keeps_render) CopyRender(merged, live);
         live = merged;
     }
     if (live.PrimitiveMaterials.Offset != stored.PrimitiveMaterials.Offset) RebindPrimitiveMaterials(live);
     DerivedRecords[id] = {.NormalRevision = ++NextNormalRevision, .CreatedStep = DerivedRecords[id].CreatedStep};
-    ReleaseBlockLists(id);
     for (auto &blocks : change.Blocks) SortUnique(blocks);
     std::ranges::sort(change.VertexRanges, {}, &Range::Offset);
     return change;
 }
-
-namespace {
-void CaptureRange(const auto &arena, Range range) {
-    using Value = ArenaValue<std::remove_cvref_t<decltype(arena)>>;
-    arena.Buffer.CaptureWrite(uint64_t(range.Offset) * sizeof(Value), uint64_t(range.Count) * sizeof(Value));
-}
-void ForEachBlockRun(const auto &elements, ElementSetRef set, auto &&fn) {
-    constexpr auto Size = std::remove_cvref_t<decltype(elements)>::BlockSize;
-    Range run{};
-    elements.ForEachBlock(set, [&](uint32_t block, const auto &) {
-        if (run.Count && block * Size != run.Offset + run.Count) {
-            fn(run);
-            run = {};
-        }
-        if (!run.Count) run.Offset = block * Size;
-        run.Count += Size;
-    });
-    if (run.Count) fn(run);
-}
-void CaptureElementSet(const auto &values, const auto &elements, ElementSetRef set) {
-    ForEachBlockRun(elements, set, [&](Range run) { CaptureRange(values, run); });
-}
-void CaptureRange(const auto &arena, ElementSetRef set) { CaptureElementSet(arena, arena, set); }
-void ZeroRange(auto &arena, Range range) {
-    if (!range.Count) return;
-    const auto values = arena.GetMutable(range);
-    std::memset(static_cast<void *>(values.data()), 0, values.size_bytes());
-}
-// Zero free blocks across all tracked domain arenas.
-void ZeroFreeBlocks(auto &buffers, MeshStore::ElementDomain domain, std::span<const uint32_t> blocks) {
-    const auto free = WithDomain(buffers, domain, [&](const auto &arena) {
-        return blocks | std::views::filter([&](uint32_t b) { return arena.Blocks.Get({b, 1u})[0].Owner == InvalidOffset; }) | std::ranges::to<std::vector>();
-    });
-    ForEachArena(buffers, [&](auto &values, const ArenaInfo &info, auto &&) {
-        if (info.Elements != domain || info.BlockIndexed || !info.Tracked()) return;
-        ForEachIndexRun(free, [&](size_t first, size_t count) { ZeroRange(values, {free[first] * MeshElementBlockSize, uint32_t(count) * MeshElementBlockSize}); });
-    });
-}
-} // namespace
 
 void MeshStore::CaptureSelectionSummary(uint32_t id) {
     if (Tracked) CaptureRange(Buffers.SelectionSummary, Records.at(id).SelectionSummary);
@@ -1324,23 +1120,24 @@ void MeshStore::CaptureSelectionSummary(uint32_t id) {
 
 void MeshStore::CaptureConnectivityWrite(uint32_t id) {
     const auto &record = Records.at(id);
-    CaptureRange(Buffers.OutgoingHalfedges, Buffers.Vertices.Dense(record.Vertices));
-    CaptureRange(Buffers.VertexCorners, Buffers.Vertices.Dense(record.Vertices));
-    CaptureRange(Buffers.OppositeHalfedges, Buffers.FaceCorners.Dense(record.FaceCorners));
-    CaptureRange(Buffers.HalfedgeEdges, Buffers.FaceCorners.Dense(record.FaceCorners));
-    CaptureRange(Buffers.HalfedgeFaces, Buffers.FaceCorners.Dense(record.FaceCorners));
-    CaptureRange(Buffers.FaceRanges, Buffers.FaceTriangles.Dense(record.FaceData));
-    CaptureRange(Buffers.FaceTriangles, record.FaceData);
-    CaptureRange(Buffers.Triangles, record.TriangleData);
-    CaptureRange(Buffers.EdgeHalfedges, record.EdgeData);
+    const auto vertices = AddressesOf(record.Vertices), corners = AddressesOf(record.FaceCorners), faces = AddressesOf(record.FaceData);
+    CaptureRange(Buffers.OutgoingHalfedges, vertices);
+    CaptureRange(Buffers.VertexCorners, vertices);
+    CaptureRange(Buffers.OppositeHalfedges, corners);
+    CaptureRange(Buffers.HalfedgeEdges, corners);
+    CaptureRange(Buffers.HalfedgeFaces, corners);
+    CaptureRange(Buffers.FaceRanges, faces);
+    CaptureRange(Buffers.FaceTriangles, faces);
+    CaptureRange(Buffers.Triangles, AddressesOf(record.TriangleData));
+    CaptureRange(Buffers.EdgeHalfedges, AddressesOf(record.EdgeData));
 }
 
 void MeshStore::CaptureWeldWrite(uint32_t id) {
     if (!Tracked) return;
     const auto &record = Records.at(id);
-    CaptureRange(Buffers.Vertices, record.Vertices);
-    CaptureRange(Buffers.FaceCorners, record.FaceCorners);
-    const Range vertices{0u, Buffers.Vertices.Count(record.Vertices)};
+    CaptureRange(Buffers.Vertices, AddressesOf(record.Vertices));
+    CaptureRange(Buffers.FaceCorners, AddressesOf(record.FaceCorners));
+    const Range vertices{0u, record.Vertices.Count};
     Buffers.Skin.Capture(record.Skin, vertices, record.StoredSkinGroups());
     Buffers.Morph.Capture(record.Morph, vertices, record.StoredTargets());
 }
@@ -1354,27 +1151,14 @@ MeshStore::Record &MeshStore::WriteRecord(uint32_t id) {
 }
 
 void MeshStore::IndexHistory() {
-    if (!Tracked || (!Tracked->AllDirty && Tracked->Dirty.empty())) return;
-    const profile::CpuScope scope{"MeshStoreIndexHistory"};
-    Tracked->Index(*this);
+    if (Tracked) (void)Tracked->Index(*this);
 }
 
 std::vector<MeshStore::Change> MeshStore::TakeChanges() {
     if (!Tracked) return {};
     // Map fan item changes through canonical roots and discard redundant item extents.
     Buffers.VertexFans.Items.Buffer.History()->TakeChangedExtents();
-    // Table changes always include a header change identifying the record.
-    for (const auto domain : ElementDomains) WithDomain(Buffers, domain, [](auto &arena) { arena.Table.Buffer.History()->TakeChangedExtents(); });
-    for (const auto set : RenderSets) {
-        WithRenderSet(Buffers.Render, set, [](auto &arena) {
-            arena.Table.Buffer.History()->TakeChangedExtents();
-            arena.Sets.Buffer.History()->TakeChangedExtents();
-            for (const auto [begin, end] : arena.Blocks.Buffer.History()->TakeChangedExtents()) {
-                arena.Reindex({uint32_t(begin / sizeof(MeshElementBlock)), uint32_t((end + sizeof(MeshElementBlock) - 1u) / sizeof(MeshElementBlock) - begin / sizeof(MeshElementBlock))});
-            }
-        });
-    }
-    IndexHistory();
+    const auto placed = Tracked->Index(*this);
     struct ChangedRange {
         uint32_t Id, Bits;
         Range Vertices{};
@@ -1385,39 +1169,29 @@ std::vector<MeshStore::Change> MeshStore::TakeChanges() {
     for (const auto &[buffer, ranges] : Tracked->Ranges) {
         // Use byte extents to exclude unchanged records sharing a page.
         for (const auto [begin, end] : buffer->History()->TakeChangedExtents()) {
-            auto it = ranges.upper_bound(begin);
-            if (it != ranges.begin() && std::prev(it)->second.End > begin) --it;
-            for (; it != ranges.end() && it->first < end; ++it) changed.push_back({it->second.Id, it->second.Bits, {}});
+            HistoryState::ForEachOverlap(ranges, begin, end, [&](uint64_t, const auto &extent) { changed.push_back({extent.Id, extent.Bits}); });
         }
     }
     for (const auto &stream : Tracked->Streams) {
-        const auto &owners = Tracked->Owners[uint32_t(stream.Elements)];
         for (const auto [begin, end] : stream.Buffer->History()->TakeChangedExtents()) {
-            const uint64_t first = begin / stream.Stride, last = (end + stream.Stride - 1u) / stream.Stride;
-            WithDomain(Buffers, stream.Elements, [&](auto &arena) {
-                const auto blocks = arena.Blocks.Buffer.template GetSpan<MeshElementBlock>();
-                const auto values = stream.Kind == HistoryState::StreamKind::Values;
-                const uint64_t first_block = values ? first / MeshElementBlockSize : first;
-                const uint64_t last_block = values ? (last + MeshElementBlockSize - 1u) / MeshElementBlockSize : last;
-                if (stream.Buffer == &arena.Blocks.Buffer) arena.Reindex({uint32_t(first_block), uint32_t(last_block - first_block)});
-                for (uint64_t block = first_block; block < last_block; ++block) {
-                    const auto root = stream.Kind == HistoryState::StreamKind::Sets ? uint32_t(block) : block < blocks.size() ? blocks[block].Owner :
-                                                                                                                                InvalidOffset;
-                    const auto it = owners.find(root);
-                    if (it == owners.end()) continue;
+            const auto first_block = begin / stream.BlockBytes, last_block = (end + stream.BlockBytes - 1u) / stream.BlockBytes;
+            HistoryState::ForEachOverlap(Tracked->Blocks[uint32_t(stream.Elements) - 1u], first_block, last_block, [&](uint64_t offset, const auto &extent) {
+                for (auto block = std::max(first_block, offset); block < std::min(last_block, extent.End); ++block) {
                     Range vertices{};
                     if (stream.Bits == GeometryChanged) {
-                        const auto start = std::max(first, block * MeshElementBlockSize);
-                        const auto stop = std::min(last, (block + 1u) * MeshElementBlockSize);
-                        vertices = {blocks[block].Local * MeshElementBlockSize + uint32_t(start % MeshElementBlockSize), uint32_t(stop - start)};
+                        const auto stride = stream.BlockBytes / MeshElementBlockSize;
+                        const auto start = std::max(begin / stride, block * MeshElementBlockSize), stop = std::min((end + stride - 1u) / stride, (block + 1u) * MeshElementBlockSize);
+                        vertices = {uint32_t(start - offset * MeshElementBlockSize), uint32_t(stop - start)};
                     }
-                    const auto domain = stream.Kind == HistoryState::StreamKind::Sets ? InvalidOffset :
-                        stream.Elements == Domain::Halfedge                           ? 3u :
-                        SelectableDomain(stream.Elements)                             ? SelectableIndex(stream.Elements) :
-                                                                                        InvalidOffset;
-                    changed.push_back({it->second, stream.Bits, vertices, domain, uint32_t(block)});
+                    changed.push_back({extent.Id, stream.Bits, vertices, ChangeIndex(stream.Elements), uint32_t(block - offset)});
                 }
             });
+        }
+    }
+    for (const auto [id, domain] : placed) {
+        const bool vertex = domain == Domain::Vertex;
+        for (uint32_t b = 0u; b < DomainRange(Records[id], domain).Blocks.Values.Count; ++b) {
+            changed.push_back({id, uint32_t(TopologyChanged) | (vertex ? uint32_t(GeometryChanged) : 0u), vertex ? Range{b * MeshElementBlockSize, MeshElementBlockSize} : Range{}, ChangeIndex(domain), b});
         }
     }
     for (const auto &stream : Tracked->AttributeStreams) {
@@ -1441,25 +1215,13 @@ std::vector<MeshStore::Change> MeshStore::TakeChanges() {
         for (auto &blocks : change.Blocks) SortUnique(blocks);
         CoalesceRanges(change.VertexRanges);
     }
-    // Restoring a revision can change membership, so invalidate cached lists on changed records.
-    std::vector<uint32_t> ids;
-    ids.reserve(changes.size());
-    for (const auto &change : changes) ids.push_back(change.StoreId);
-    ReleaseBlockLists(ids);
     return changes;
 }
 
-void MeshStore::SyncMirrors() {
-    const profile::CpuScope scope{"MeshStoreSyncMirrors"};
-    Buffers.Query.Reserve(std::max({Buffers.Vertices.Capacity(), Buffers.EdgeHalfedges.Capacity(), Buffers.FaceTriangles.Capacity()}));
-    ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
-        if (!info.Mirror || info.Elements == Domain::None) return;
-        WithDomain(Buffers, info.Elements, [&](const auto &owner) {
-            arena.Mirror({0, info.BlockIndexed ? owner.Capacity() / MeshElementBlockSize : owner.Capacity()});
-        });
-    });
-    Buffers.Render.MeshRecords.Mirror({0, uint32_t(Records.size())});
-    Buffers.Render.SyncMirrors();
+void MeshStore::MirrorDomain(ElementDomain domain) {
+    const auto blocks = WithDomain(Buffers, domain, [](const auto &arena) { return arena.Live.Buffer.template Count<typename std::remove_cvref_t<decltype(arena)>::LiveBlock>(); });
+    ForEachDomainArray(Buffers, domain, [&](auto &arena, const ArenaInfo &, uint64_t bytes) { arena.Buffer.SetUsedSize(std::max(arena.Buffer.UsedSize, blocks * bytes)); });
+    if (SelectableDomain(domain)) Buffers.Query.Reserve(blocks * MeshElementBlockSize);
 }
 
 void MeshStore::FinishRestore() {
@@ -1473,141 +1235,280 @@ void MeshStore::FinishRestore() {
             if (Records[id].Alive) DerivedRecords[id].NormalRevision = ++NextNormalRevision;
         }
     }
-    if (!changed.empty()) SyncMirrors();
+    if (!changed.empty()) {
+        ForEachDomain([&](Domain domain) { MirrorDomain(domain); });
+        Buffers.Render.MeshRecords.Mirror({0, uint32_t(Records.size())});
+    }
     for (const auto attribute : Tracked->Attributes.TakeChanged()) IndexAttribute(attribute);
     IndexedAttributes.resize(NamedAttributes.size());
 }
 
-void MeshStore::InitializeVertexNormals(ElementSetRef vertices, std::span<const vec3> normals) {
-    if (!normals.empty()) std::ranges::copy(normals, Buffers.BaseVertexNormals.GetMutable(Buffers.Vertices.Dense(vertices)).begin());
-    else ForEachBlockRun(Buffers.Vertices, vertices, [&](Range run) { std::ranges::fill(Buffers.BaseVertexNormals.GetMutable(run), vec3{0}); });
+void MeshStore::InitializeVertexNormals(uint32_t id, std::span<const vec3> normals) {
+    const auto &vertices = Records.at(id).Vertices;
+    if (normals.empty()) std::ranges::fill(Buffers.BaseVertexNormals.GetMutable(AddressesOf(vertices)), vec3{0});
+    else std::ranges::copy(normals, Buffers.BaseVertexNormals.GetMutable(Buffers.Vertices.Dense(vertices)).begin());
 }
 
-ElementHandleRange MeshStore::InsertElements(uint32_t id, ElementDomain domain, uint32_t count, BufferArena<uint32_t> *list) {
+void MeshStore::PublishOffsets(const Record &record) {
+    auto &gpu = Buffers.Render.MeshRecords.GetMutable({record.StoreId, 1u})[0];
+    gpu.Connectivity.Bases = GetElementBases(record.StoreId);
+    gpu.Display.Bases = RenderBasesOf(record);
+    gpu.Display.Payloads = PayloadBasesOf(record);
+}
+
+void MeshStore::ReserveElements(uint32_t id, ElementDomain domain, uint32_t capacity) {
+    const auto held = DomainRange(Records.at(id), domain).Blocks;
+    auto grown = held;
+    if (!WithDomain(Buffers, domain, [&](auto &arena) { return GrowRange(arena.Live, grown, capacity); })) return;
+    MirrorDomain(domain);
+    const auto from = held.Values.Offset, to = grown.Values.Offset;
+    if (held.Values.Count && from != to) {
+        ForEachDomainArray(Buffers, domain, [&, first = true](auto &arena, const ArenaInfo &, uint64_t bytes) mutable {
+            // Growing the range moved its live bits.
+            if (!std::exchange(first, false)) arena.Buffer.Move(from * bytes, to * bytes, held.Values.Count * bytes);
+        });
+    }
+    if (held.Capacity && from != to && CreatedInStep(id)) {
+        const auto left = to < from ? std::max(from, to + grown.Capacity) : from;
+        ZeroDomainBlocks(Buffers, domain, {left, from + held.Capacity - std::min(left, from + held.Capacity)});
+    }
+    auto &record = WriteRecord(id);
+    DomainRange(record, domain).Blocks = grown;
+    PublishOffsets(record);
+}
+
+void MeshStore::UseElementBlocks(uint32_t id, ElementDomain domain, uint32_t blocks) {
+    ReserveElements(id, domain, blocks);
+    auto &range = DomainRange(WriteRecord(id), domain);
+    auto &used = range.Blocks.Values;
+    if (blocks <= used.Count) return;
+    const Range added{used.Offset + used.Count, blocks - used.Count};
+    WithDomain(Buffers, domain, [&](auto &arena) {
+        ZeroRange(arena.Live, added);
+        std::ranges::fill(arena.Before.GetMutable(added), range.Count);
+    });
+    if (SelectableDomain(domain)) {
+        ZeroRange(SelectionArena(Buffers, domain), added);
+        ZeroRange(HiddenArena(Buffers, domain), added);
+    }
+    if (domain == Domain::Vertex) std::ranges::fill(Buffers.VertexCorners.GetMutable({added.Offset * MeshElementBlockSize, added.Count * MeshElementBlockSize}), NoFan);
+    if (domain == Domain::Meshlet) ZeroRange(Buffers.Render.PositionDirty, added);
+    if (domain == Domain::Group) ZeroRange(Buffers.Render.DirtyGroups, added);
+    used.Count = blocks;
+}
+
+void MeshStore::CreateElements(uint32_t id, ElementDomain domain, uint32_t count) {
+    if (!count) return;
+    UseElementBlocks(id, domain, WithDomain(Buffers, domain, [&](const auto &arena) { return arena.BlockCount(count); }));
+    WithDomain(Buffers, domain, [&](auto &arena) { arena.SetLive(DomainRange(Records[id], domain), {0u, count}, true); });
+}
+
+namespace {
+// Return dead handles for a run of meshlets: in the tree node of `near`, then in the last node, then in a gap of at least one node, then past the last meshlet.
+// Filling smaller gaps would put distant meshlets under one node.
+uint32_t MeshletPlace(const auto &meshlets, const MeshElements &range, uint32_t count, uint32_t near) {
+    if (!range.Count) return 0u;
+    const auto last = (meshlets.HandleBound(range) - 1u) / TreeWidth;
+    for (const auto node : {near == InvalidOffset ? last : near / TreeWidth, last}) {
+        if (const auto first = meshlets.FindFree(range, count, node * TreeWidth); first + count <= (node + 1u) * TreeWidth) return first;
+    }
+    return meshlets.FindFree(range, std::max(count, TreeWidth));
+}
+} // namespace
+
+Range MeshStore::InsertElements(uint32_t id, ElementDomain domain, uint32_t count, uint32_t near) {
     if (!Records.at(id).Alive || domain == Domain::None) throw std::invalid_argument("Invalid element insertion request.");
     if (!count) return {};
-    const auto set = DomainSet(Records[id], domain);
-    const bool first_face = domain == Domain::Face && !Buffers.FaceTriangles.Count(set);
-    auto &record = !set || first_face || domain == Domain::Triangle ? WriteRecord(id) : Records[id];
-    auto inserted = WithDomain(Buffers, domain, [&](auto &arena) {
-        return arena.Insert(DomainSet(record, domain), count, list);
-    });
-    auto &gains = inserted.Blocks;
-    std::ranges::sort(gains, {}, &ElementBlockGain::Block);
-    std::vector<uint32_t> blocks;
-    blocks.reserve(gains.size());
-    for (const auto &gain : gains) blocks.push_back(gain.Block);
-    SyncMirrors();
-    if (first_face) record.ConnectivityFaceStarts = true;
-    std::vector<uint32_t> fresh;
-    const auto bound = WithDomain(Buffers, domain, [&](const auto &arena) {
-        for (const auto &gain : gains) {
-            if (const auto &block = arena.Blocks.Get({gain.Block, 1u})[0]; block.Live == gain.Added) fresh.push_back(block.Local);
+    const auto held = DomainRange(Records[id], domain);
+    const auto prior = held.Blocks.Values.Count;
+    Range inserted{0u, count}, touched;
+    std::vector<uint32_t> fresh; // Touched blocks without live elements before
+    WithDomain(Buffers, domain, [&](const auto &arena) {
+        inserted.Offset = domain == Domain::Meshlet ? MeshletPlace(arena, held, count, near) : arena.FindFree(held, count);
+        touched.Offset = inserted.Offset / arena.BlockSize;
+        touched.Count = arena.BlockCount(inserted.Offset + count) - touched.Offset;
+        const auto live = arena.LiveBlocks(held);
+        for (auto b = touched.Offset; b < touched.Offset + touched.Count; ++b) {
+            if (b >= prior || std::ranges::none_of(live[b], std::identity{})) fresh.push_back(b);
         }
-        return arena.Set(DomainSet(record, domain)).BlockCount;
     });
-    std::ranges::sort(fresh);
-    ForEachLayer(Buffers, [&](auto &layer, const LayerInfo &info, auto &&entries, auto &&range) {
+    UseElementBlocks(id, domain, std::max(prior, touched.Offset + touched.Count));
+    auto &record = Records[id];
+    auto &range = DomainRange(record, domain);
+    WithDomain(Buffers, domain, [&](auto &arena) { arena.SetLive(range, inserted, true); });
+    if (domain == Domain::Face && !held.Count) record.ConnectivityFaceStarts = true;
+    const auto [first_block, bound] = range.Blocks.Values;
+    ForEachLayer(Buffers, [&](auto &layer, const LayerInfo &info, auto &&entries, auto &&layer_range) {
         const auto per = entries(record);
         if (info.Elements != domain || !per) return;
-        auto covered = *range(record);
-        if (layer.Cover(covered, bound, per)) *range(WriteRecord(id)) = covered;
-        ForEachIndexRun(fresh, [&](size_t first, size_t n) { layer.Clear(covered, {fresh[first], uint32_t(n)}, per); });
+        auto &values = *layer_range(record);
+        if (info.Render) {
+            GrowOwners(layer, values, bound);
+            return;
+        }
+        layer.Values.Grow(values, prior * per, bound * per);
+        ForEachIndexRun(fresh, [&](size_t first, size_t n) { layer.Clear(values, {fresh[first], uint32_t(n)}, per); });
     });
     ForEachNamedAttribute(id, [&](uint32_t attribute, const NamedAttribute &entry) {
-        if (ElementDomainOf(entry.Domain) != domain) return;
+        if (IsRenderDomain(domain) || ElementDomainOf(entry.Domain) != domain) return;
         WithAttributeValues(Buffers.Named, entry.Type, [&](auto &values) {
             auto covered = entry.Values;
-            if (CoverRange(values, covered, bound)) WriteAttribute(attribute).Values = covered;
+            if (values.Grow(covered, prior, bound)) WriteAttribute(attribute).Values = covered;
             const auto filled = FilledBlock<ArenaValue<std::remove_cvref_t<decltype(values)>>>(entry.Default);
             ForEachIndexRun(fresh, [&](size_t first, size_t n) { FillRange(values, covered, {fresh[first], uint32_t(n)}, filled); });
         });
     });
-    // Include mirror writes and holes sharing pages with live elements.
-    ForEachArena(Buffers, [&](auto &values, const ArenaInfo &info, auto &&) {
-        if (info.Elements != domain || (info.BlockIndexed && !info.Mirror)) return;
-        ForEachIndexRun(blocks, [&](size_t first, size_t count) {
-            const Range run{blocks[first], uint32_t(count)};
-            CaptureRange(values, info.BlockIndexed ? run : Range{run.Offset * MeshElementBlockSize, run.Count * MeshElementBlockSize});
-        });
+    // Include mirror writes and dead elements sharing pages with live ones.
+    ForEachDomainArray(Buffers, domain, [&](auto &arena, const ArenaInfo &info, uint64_t bytes) {
+        if (info.Tracked()) arena.Buffer.CaptureWrite((first_block + touched.Offset) * bytes, touched.Count * bytes);
     });
-    if (SelectableDomain(domain)) {
-        auto &hidden = HiddenArena(Buffers, domain);
-        for (const auto &gain : gains) {
-            auto &words = hidden.GetMutable({gain.Block, 1u})[0];
-            for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) words[w] &= ~gain.Added[w];
-        }
-    }
-    if (domain == Domain::Triangle) record.TriangleCount = Buffers.Triangles.Count(record.TriangleData);
-    return inserted.Handles;
+    return inserted;
 }
 
 std::vector<uint32_t> MeshStore::EraseElements(uint32_t id, ElementDomain domain, const BufferArena<uint32_t> &storage, ElementWork work) {
     if (!Records.at(id).Alive) throw std::invalid_argument("Retired mesh.");
-    if (domain == Domain::Triangle) WriteRecord(id);
-    const auto set = DomainSet(Records[id], domain);
-    auto blocks = WithDomain(Buffers, domain, [&](auto &arena) { return arena.Erase(set, storage.Buffer, work); });
-    if (SelectableDomain(domain) && !blocks.empty()) {
-        WithDomain(Buffers, domain, [&](const auto &arena) {
-            EditSelectionBlocks(SelectionElements[SelectableIndex(domain)], blocks, [&](uint32_t block, auto &words) {
-                const auto &live = arena.Blocks.Get({block, 1u})[0].Live;
-                for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) words[w] &= live[w];
-            });
-        });
-    }
+    std::vector<std::pair<uint32_t, SelectionBlock>> masks;
+    ForEachWorkBlock(storage, work, [&](uint32_t block, auto words) { std::ranges::copy(words, masks.emplace_back(block, SelectionBlock{}).second.begin()); });
+    if (masks.empty()) return {};
+    std::ranges::sort(masks);
+    auto &range = DomainRange(WriteRecord(id), domain);
+    if (masks.back().first >= range.Blocks.Values.Count) throw std::out_of_range("Erased elements exceed the mesh.");
+    WithDomain(Buffers, domain, [&](auto &arena) {
+        if constexpr (std::remove_cvref_t<decltype(arena)>::BlockSize == MeshElementBlockSize) arena.Erase(range, masks);
+        else throw std::invalid_argument("Render elements are erased by handle.");
+    });
+    const auto blocks = masks | std::views::keys | std::ranges::to<std::vector>();
     FinishEraseElements(id, domain, blocks);
     return blocks;
 }
 
-void MeshStore::TrimInsertedElements(uint32_t id, ElementDomain domain, ElementHandleRange &inserted, const BufferArena<uint32_t> &list, uint32_t used) {
+void MeshStore::EraseRenderElements(uint32_t id, ElementDomain domain, std::span<const uint32_t> handles) {
+    auto &range = DomainRange(WriteRecord(id), domain);
+    std::map<uint32_t, uint32_t> masks;
+    for (const auto handle : handles) masks[handle / RenderBlockSize] |= 1u << handle % RenderBlockSize;
+    WithDomain(Buffers, domain, [&](auto &arena) {
+        if constexpr (std::remove_cvref_t<decltype(arena)>::BlockSize == RenderBlockSize) {
+            const auto base = arena.Base(range);
+            if (domain != Domain::Primitive) {
+                for (const auto handle : handles) MaskClear(domain == Domain::Meshlet ? Buffers.Render.PositionDirty : Buffers.Render.DirtyGroups, base + handle);
+            }
+            std::vector<typename std::remove_cvref_t<decltype(arena)>::BlockMask> blocks;
+            for (const auto [block, mask] : masks) blocks.push_back({block, {mask}});
+            arena.Erase(range, blocks);
+        }
+    });
+}
+
+void MeshStore::TrimInsertedElements(uint32_t id, ElementDomain domain, Range &inserted, uint32_t used) {
     if (used > inserted.Count) throw std::logic_error("An insertion's elements are fewer than the ones used.");
     if (used == inserted.Count) return;
+    auto &range = DomainRange(WriteRecord(id), domain);
+    const Range erased{inserted.Offset + used, inserted.Count - used};
+    WithDomain(Buffers, domain, [&](auto &arena) { arena.SetLive(range, erased, false); });
+    inserted.Count = used;
+    const auto first = erased.Offset / MeshElementBlockSize;
+    FinishEraseElements(id, domain, Consecutive({first, TileCount(erased.Offset + erased.Count, MeshElementBlockSize) - first}));
+    if (!CreatedInStep(id)) return;
+    auto allocated = AllocationOf(range.Blocks);
+    const auto kept = range.Blocks.Values.Count;
+    ZeroDomainBlocks(Buffers, domain, {allocated.Offset + kept, allocated.Count - kept});
+    WithDomain(Buffers, domain, [&](auto &arena) { arena.Live.Shrink(allocated, kept); });
+    range.Blocks.Capacity = allocated.Count;
+}
+
+void MeshStore::PackVertices(state::Registry &r, mtl::ComputeChain &chain, uint32_t id) {
+    const auto held = Records.at(id).Vertices;
+    const auto [first, blocks] = held.Blocks.Values;
+    const auto bound = Buffers.Vertices.LiveBound(held);
+    if (bound == held.Count) return;
+    if (Records[id].FaceCorners.Count) throw std::invalid_argument("Edges reference vertices by handle.");
+    const auto runs = LiveVertexRanges(id, std::array{Range{0u, bound}});
+    const auto pack = [&](const mtl::Buffer &buffer, uint64_t stride, uint32_t block) {
+        auto *values = buffer.GetMutableRange(uint64_t(block) * MeshElementBlockSize * stride, bound * stride).data();
+        for (uint64_t to = 0u; const auto run : runs) {
+            std::memmove(values + to, values + run.Offset * stride, run.Count * stride);
+            to += run.Count * stride;
+        }
+    };
+    const auto pack_bits = [&](BufferArena<SelectionBlock> &masks, uint32_t block) {
+        const auto words = masks.Buffer.GetMutableSpan<uint32_t>({block * MeshElementBlockWords, blocks * MeshElementBlockWords});
+        uint32_t to = 0u, packed = 0u;
+        for (const auto run : runs) {
+            for (auto h = run.Offset; h < run.Offset + run.Count; ++h) {
+                packed |= (words[h / 32u] >> h % 32u & 1u) << to % 32u;
+                if (++to % 32u == 0u) words[to / 32u - 1u] = std::exchange(packed, 0u);
+            }
+        }
+        if (to % 32u) words[to / 32u] = packed;
+        std::ranges::fill(words.subspan(TileCount(to, 32u)), 0u);
+    };
+    ForEachDomainArray(Buffers, Domain::Vertex, [&](auto &arena, const ArenaInfo &info, uint64_t bytes) {
+        if (!info.BlockIndexed) pack(arena.Buffer, bytes / MeshElementBlockSize, first);
+    });
+    pack_bits(Buffers.VertexSelection, first);
+    pack_bits(Buffers.VertexHidden, first);
+    ForEachLayer(Buffers, [&](auto &layer, const LayerInfo &info, auto &&entries, auto &&range) {
+        const auto per = entries(Records[id]);
+        if (info.Elements != Domain::Vertex || info.Render || !per) return;
+        using Block = typename std::remove_cvref_t<decltype(layer)>::Block;
+        const auto values = layer.Values.Buffer.template GetMutableSpan<typename Block::value_type>({range(Records[id])->Offset * MeshElementBlockSize, blocks * per * MeshElementBlockSize});
+        for (uint32_t e = 0u; e < per; ++e) {
+            for (uint32_t to = 0u; const auto run : runs) {
+                for (auto h = run.Offset; h < run.Offset + run.Count; ++h, ++to) values[layer.Index({}, to, e, per)] = values[layer.Index({}, h, e, per)];
+            }
+        }
+    });
+    ForEachNamedAttribute(id, [&](uint32_t, const NamedAttribute &entry) {
+        if (entry.Domain != AttributeDomain::Vertex) return;
+        WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
+            auto &values = ValuesOf<T>(Buffers.Named);
+            if constexpr (std::same_as<T, bool>) pack_bits(values, entry.Values.Offset);
+            else pack(values.Buffer, sizeof(T), entry.Values.Offset);
+        });
+    });
     auto &record = WriteRecord(id);
-    const auto blocks = WithDomain(Buffers, domain, [&](auto &arena) { return arena.Shrink(DomainSet(record, domain), inserted, list.Buffer.GetSpan<uint32_t>(), used); });
-    FinishEraseElements(id, domain, blocks);
+    const bool summarized = record.SelectionSummary.Count != 0u;
+    if (summarized) {
+        if (const auto summary = GetSelectionSummary(id); summary.Mode == Element::Vertex && summary.ActiveHandle != InvalidOffset) WriteSelectionSummary(id).ActiveHandle = Buffers.Vertices.Ordinal(held, ElementHandle{summary.ActiveHandle});
+    }
+    Buffers.Vertices.SetLive(record.Vertices, {0u, held.Count}, true);
+    Buffers.Vertices.SetLive(record.Vertices, {held.Count, bound - held.Count}, false);
+    DerivedRecords[id].NormalRevision = ++NextNormalRevision;
+    if (summarized) UpdateSelection(r, chain, std::array{SelectionUpdate{.StoreId = id, .Blocks = {Consecutive({0u, blocks})}}});
 }
 
 void MeshStore::FinishEraseElements(uint32_t id, ElementDomain domain, std::span<const uint32_t> blocks) {
-    if (blocks.empty()) return;
-    const auto set = DomainSet(Records[id], domain);
-    std::vector<uint32_t> left;
-    WithDomain(Buffers, domain, [&](const auto &arena) {
-        for (const auto b : blocks) {
-            if (!set || arena.Blocks.Get({b, 1})[0].Owner != set.Index) left.push_back(b);
-        }
-        if (!SelectableDomain(domain)) return;
+    const auto range = DomainRange(Records[id], domain);
+    const auto first = range.Blocks.Values.Offset;
+    const auto live = WithDomain(Buffers, domain, [](const auto &arena) { return arena.Live.Buffer.template GetSpan<uint32_t>(); });
+    const auto live_words = [&](uint32_t block) { return live.subspan(uint64_t(first + block) * MeshElementBlockWords, MeshElementBlockWords); };
+    if (SelectableDomain(domain)) {
         const auto element = SelectionElements[SelectableIndex(domain)];
-        EditHiddenBlocks(element, blocks, [&](uint32_t block, auto &words) {
-            const auto &member = arena.Blocks.Get({block, 1u})[0];
-            for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) words[w] &= member.Owner == set.Index ? member.Live[w] : 0u;
-        });
-        if (!Records[id].SelectionSummary.Count) return;
-        const auto &summary = GetSelectionSummary(id);
-        if (summary.Mode == element && summary.ActiveHandle != InvalidOffset && !arena.Contains(set, ElementHandle{summary.ActiveHandle})) WriteSelectionSummary(id).ActiveHandle = InvalidOffset;
-    });
-    // Zero released storage created this step because no saved state references it.
-    const bool created = CreatedInStep(id);
-    if (domain == Domain::Triangle) Records[id].TriangleCount = Buffers.Triangles.Count(Records[id].TriangleData);
-    // Invalidate pose layout on corner block removal because posed sector normals use corner addresses.
-    if (domain == Domain::Halfedge && !left.empty() && Records[id].CornerSectors.Count) DerivedRecords.at(id).NormalRevision = ++NextNormalRevision;
-    if (domain == Domain::Vertex) {
-        std::vector<uvec2> released;
-        for (const auto b : blocks) {
-            const auto &block = Buffers.Vertices.Blocks.Get({b, 1u})[0];
-            const auto live = block.Owner == set.Index ? block.Live : decltype(block.Live){};
-            const auto roots = Buffers.VertexCorners.GetMutable({b * 256u, 256u});
-            for (uint32_t i = 0u; i < 256u; ++i) {
-                if (live[i / 32u] & (1u << (i % 32u))) continue;
-                if (roots[i].y) released.push_back(roots[i]);
-                roots[i] = {};
-            }
+        const auto clear_dead = [&](uint32_t block, SelectionBlock &words) {
+            for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) words[w] &= live_words(block)[w];
+        };
+        EditSelectionBlocks(id, element, blocks, clear_dead);
+        EditHiddenBlocks(id, element, blocks, clear_dead);
+        if (Records[id].SelectionSummary.Count) {
+            const auto &summary = GetSelectionSummary(id);
+            if (summary.Mode == element && summary.ActiveHandle != InvalidOffset && !IsLiveElement(id, element, ElementHandle{summary.ActiveHandle})) WriteSelectionSummary(id).ActiveHandle = InvalidOffset;
         }
-        if (created) {
-            for (const auto root : released) ZeroRange(Buffers.VertexFans.Items, {root.x, root.y});
-        }
-        Buffers.VertexFans.Release(released);
     }
-    if (created) ZeroFreeBlocks(Buffers, domain, left);
+    if (domain != Domain::Vertex) return;
+    std::vector<uvec2> released;
+    for (const auto block : blocks) {
+        const auto roots = Buffers.VertexCorners.GetMutable({(first + block) * MeshElementBlockSize, MeshElementBlockSize});
+        for (uint32_t i = 0u; i < MeshElementBlockSize; ++i) {
+            if (live_words(block)[i / 32u] >> (i % 32u) & 1u) continue;
+            if (roots[i].y) released.push_back(roots[i]);
+            roots[i] = NoFan;
+        }
+    }
+    // No saved state references storage this step created.
+    if (CreatedInStep(id)) {
+        for (const auto root : released) ZeroRange(Buffers.VertexFans.Items, {root.x, root.y});
+    }
+    Buffers.VertexFans.Release(released);
 }
 
 uint32_t MeshStore::GetCornerClassMode(uint32_t id) const {
@@ -1647,7 +1548,7 @@ void MeshStore::SetAllSharp(uint32_t id, std::string_view name, bool sharp) {
 }
 
 void MeshStore::SetCustomCornerNormals(uint32_t id, std::span<const vec2> offsets) {
-    if (offsets.size() != Buffers.FaceCorners.Count(Records.at(id).FaceCorners)) throw std::invalid_argument("Custom normal count differs from polygon corners.");
+    if (offsets.size() != Records.at(id).FaceCorners.Count) throw std::invalid_argument("Custom normal count differs from polygon corners.");
     if (std::ranges::none_of(offsets, [](vec2 offset) { return offset.x >= 0.f; })) RemoveAttribute(id, CustomNormalName);
     else SetAttribute<vec2>(EnsureAttribute(id, AttributeDomain::Corner, AttributeType::Vec2, CustomNormalName, Words(DerivedNormalOffset)), 0u, offsets);
 }
@@ -1722,9 +1623,9 @@ std::expected<uint32_t, MeshStore::AttributeError> MeshStore::AddAttribute(uint3
     if (FindAttribute(id, name) != InvalidOffset) return std::unexpected{AttributeError::Duplicate};
     NamedAttribute entry{.Record = id, .Domain = domain, .Type = type, .Name = AttributeNameOf(name), .Default = fallback, .Interpolation = interpolation};
     const auto elements = ElementDomainOf(domain);
-    const auto blocks = WithDomain(Buffers, elements, [&](const auto &arena) { return arena.HandleBound(DomainSet(Records[id], elements)) / MeshElementBlockSize; });
+    const auto blocks = DomainRange(Records[id], elements).Blocks.Values.Count;
     WithAttributeValues(Buffers.Named, type, [&](auto &values) {
-        CoverRange(values, entry.Values, blocks);
+        values.Grow(entry.Values, 0u, blocks);
         FillRange(values, entry.Values, {0u, blocks}, FilledBlock<ArenaValue<std::remove_cvref_t<decltype(values)>>>(fallback));
     });
     return AcquireAttribute(std::move(entry));
@@ -1795,11 +1696,10 @@ NamedAttributeRef MeshStore::AttributeRef(uint32_t attribute) const {
 }
 
 void MeshStore::CaptureAttributeWrites(uint32_t id, AttributeDomain domain, std::span<const uint32_t> blocks) const {
-    const auto members = WithDomain(Buffers, ElementDomainOf(domain), [](const auto &arena) { return arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(); });
     ForEachNamedAttribute(id, [&](uint32_t, const NamedAttribute &entry) {
         if (entry.Domain != domain) return;
         std::vector<uint32_t> values;
-        for (const auto block : blocks) values.push_back(entry.Values.Offset + members[block].Local);
+        for (const auto block : blocks) values.push_back(entry.Values.Offset + block);
         WithAttributeValues(Buffers.Named, entry.Type, [&](const auto &arena) { arena.Buffer.CaptureWriteElements(values, sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>)); });
     });
 }
@@ -1829,14 +1729,10 @@ void MeshStore::EnsureSelectionState(state::Registry &r, mtl::ComputeChain &chai
         if (!Records.at(id).SelectionSummary.Count) updates.push_back({.StoreId = id});
     }
     if (updates.empty()) return;
-    SyncMirrors();
     for (auto &update : updates) {
         WriteRecord(update.StoreId).SelectionSummary = Buffers.SelectionSummary.Allocate(1);
         WriteSelectionSummary(update.StoreId) = {};
-        for (uint32_t d = 0u; d < 3u; ++d) {
-            const auto list = GetBlockList(update.StoreId, SelectionDomains[d]);
-            update.Blocks[d].assign(list.Blocks.begin(), list.Blocks.end());
-        }
+        for (uint32_t d = 0u; d < 3u; ++d) update.Blocks[d] = Consecutive({0u, DomainRange(Records[update.StoreId], SelectionDomains[d]).Blocks.Values.Count});
     }
     UpdateSelection(r, chain, updates);
     chain.AfterSubmit([this, ids = updates | std::views::transform(&SelectionUpdate::StoreId) | std::ranges::to<std::vector>()] {
@@ -1846,15 +1742,14 @@ void MeshStore::EnsureSelectionState(state::Registry &r, mtl::ComputeChain &chai
 
 SelectionView MeshStore::GetSelectedElements(uint32_t id, Element element) const {
     const auto domain = SelectionDomain(element);
-    const auto leaves = AggregateArena(Buffers, domain).Buffer.GetSpan<SelectionAggregate>();
-    return WithDomain(Buffers, domain, [&](const auto &arena) -> SelectionView {
-        return {SelectionArena(Buffers, domain).Buffer.GetSpan<uint32_t>(), arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(), arena.Entries(DomainSet(Records.at(id), domain)), Buffers.SelectionTrees.Read(3u * id + SelectableIndex(domain), leaves)};
-    });
+    const auto blocks = DomainRange(Records.at(id), domain).Blocks.Values;
+    return {WordsOf(SelectionArena(Buffers, domain), blocks), Buffers.SelectionTrees.Read(3u * id + SelectableIndex(domain), AggregateArena(Buffers, domain).Get(blocks))};
 }
 
 SelectionView MeshStore::GetHiddenElements(uint32_t id, Element element) const {
     auto view = GetSelectedElements(id, element);
-    view.Bits = HiddenArena(Buffers, SelectionDomain(element)).Buffer.GetSpan<uint32_t>();
+    const auto domain = SelectionDomain(element);
+    view.Bits = WordsOf(HiddenArena(Buffers, domain), DomainRange(Records[id], domain).Blocks.Values);
     view.Marked = &SelectionAggregate::Hidden;
     return view;
 }
@@ -1888,37 +1783,25 @@ void MeshStore::SetSelectionBaseline(uint32_t id, Element element, std::vector<s
 
 bool MeshStore::IsLiveElement(uint32_t id, Element element, ElementHandle handle) const {
     const auto domain = SelectionDomain(element);
-    return WithDomain(Buffers, domain, [&](const auto &arena) { return arena.Contains(DomainSet(Records.at(id), domain), handle); });
+    return WithDomain(Buffers, domain, [&](const auto &arena) { return arena.Contains(DomainRange(Records.at(id), domain), handle); });
 }
 
 std::vector<Range> MeshStore::LiveVertexRanges(uint32_t id, std::span<const Range> ranges) const {
-    const auto entries = Buffers.Vertices.Entries(Records.at(id).Vertices);
-    const auto blocks = Buffers.Vertices.Blocks.Buffer.GetSpan<MeshElementBlock>();
+    const auto words = Buffers.Vertices.LiveWords(Records.at(id).Vertices);
     std::vector<Range> live;
     for (const auto range : ranges) {
-        const auto end = std::min(uint64_t(range.Offset) + range.Count, uint64_t(entries.size()) * MeshElementBlockSize);
+        const auto end = std::min(uint64_t(range.Offset) + range.Count, uint64_t(words.size()) * 32u);
         for (uint64_t h = range.Offset; h < end; h = (h / 32u + 1u) * 32u) {
-            const auto entry = entries[h / MeshElementBlockSize];
             const auto count = uint32_t(std::min(end - h, 32u - h % 32u));
-            if (entry != InvalidOffset) AppendBitRuns(live, blocks[entry].Live[h % MeshElementBlockSize / 32u] >> (h % 32u) & uint32_t((uint64_t{1} << count) - 1u), uint32_t(h));
+            AppendBitRuns(live, words[h / 32u] >> (h % 32u) & uint32_t((uint64_t{1} << count) - 1u), uint32_t(h));
         }
     }
     return live;
 }
-std::optional<ElementHandle> MeshStore::LiveHandleAt(uint32_t id, Element element, ElementAddress address) const {
-    const auto domain = SelectionDomain(element);
-    return WithDomain(Buffers, domain, [&](const auto &arena) -> std::optional<ElementHandle> {
-        const auto set = DomainSet(Records.at(id), domain);
-        if (address.Value() >= arena.Capacity() || arena.Blocks.Get({address.Value() / MeshElementBlockSize, 1u})[0].Owner != set.Index) return {};
-        const auto handle = arena.Handle(address);
-        return arena.Contains(set, handle) ? std::optional{handle} : std::nullopt;
-    });
-}
-ElementAddress MeshStore::HandleAddress(uint32_t id, ElementDomain domain, ElementHandle handle) const {
-    return WithDomain(Buffers, domain, [&](const auto &arena) { return arena.Address(DomainSet(Records.at(id), domain), handle); });
-}
-std::vector<uint32_t> MeshStore::ArenaBlocks(uint32_t id, ElementDomain domain, const BufferArena<uint32_t> &storage, ElementWork work) const {
-    return WithDomain(Buffers, domain, [&](const auto &arena) { return WorkBlocks(storage, work, 0u, arena.Entries(DomainSet(Records.at(id), domain))); });
+std::optional<ElementHandle> MeshStore::LiveHandleAt(uint32_t id, Element element, uint32_t address) const {
+    const auto base = DomainRange(Records.at(id), SelectionDomain(element)).Blocks.Values.Offset * MeshElementBlockSize;
+    const ElementHandle handle{address - base};
+    return address >= base && IsLiveElement(id, element, handle) ? std::optional{handle} : std::nullopt;
 }
 uint32_t MeshStore::GetSelectionSlot(Element element) const { return SelectionArena(Buffers, SelectionDomain(element)).Buffer.Slot; }
 EditSelectionStorage MeshStore::GetEditSelectionStorage(uint32_t id) const {
@@ -1932,30 +1815,22 @@ EditSelectionStorage MeshStore::GetEditSelectionStorage(uint32_t id) const {
 }
 const EditSelectionSummary &MeshStore::GetSelectionSummary(uint32_t id) const { return Buffers.SelectionSummary.Get(Records.at(id).SelectionSummary)[0]; }
 
-vec3 ComposeCornerNormal(const MeshStore &meshes, uint32_t id, CornerAttributeView<uint32_t> sectors, ElementAttributeView<NormalSector> normal_sectors, NamedAttributeView<bool> sharp_faces, uint32_t mode, uint32_t ci, TriangleVertexView vertices, TriangleFaceView face_ids, const CornerNormalSources &sources) {
-    const bool posed = sources.FirstNormalBlock != InvalidOffset;
-    const auto posed_normal = [&](std::span<const uint32_t> places, uint32_t address) { return sources.PosedNormals[PosedIndex(places, sources.FirstNormalBlock, address)]; };
-    const auto face_id = face_ids[ci / 3u];
-    if (mode == UniformFaceMode || (mode == uint32_t(CornerClassMode::Mixed) && sharp_faces.GetOr(face_id))) {
-        const auto face = meshes.HandleAddress(id, MeshStore::ElementDomain::Face, ElementHandle{face_id}).Value();
-        return posed ? posed_normal(sources.FacePlaces, face) : sources.FaceNormals[face];
-    }
+vec3 ComposeCornerNormal(CornerAttributeView<uint32_t> sectors, ElementAttributeView<NormalSector> normal_sectors, NamedAttributeView<bool> sharp_faces, uint32_t mode, uint32_t ci, TriangleVertexView vertices, TriangleFaceView face_ids, const CornerNormalSources &sources) {
+    const auto face = face_ids[ci / 3u];
+    if (mode == UniformFaceMode || (mode == uint32_t(CornerClassMode::Mixed) && sharp_faces.GetOr(face))) return sources.FaceNormals[face];
     const auto root = mode == uint32_t(CornerClassMode::Mixed) ? sectors.GetOr(ci, InvalidOffset) : InvalidOffset;
-    if (root == InvalidOffset) {
-        const auto v = meshes.HandleAddress(id, MeshStore::ElementDomain::Vertex, ElementHandle{vertices[ci]}).Value();
-        return posed ? posed_normal(sources.VertexPlaces, v) : sources.VertexNormals[v];
-    }
-    return posed ? posed_normal(sources.CornerPlaces, meshes.HandleAddress(id, MeshStore::ElementDomain::Halfedge, ElementHandle{root}).Value()) : normal_sectors[root].Normal;
+    if (root == InvalidOffset) return sources.VertexNormals[vertices[ci]];
+    return sources.PosedSectorNormals.empty() ? normal_sectors[root].Normal : sources.PosedSectorNormals[root];
 }
 
 CornerNormalView MeshStore::GetCornerNormalView(uint32_t id) const {
     const auto &record = Records.at(id);
     return {
         .ClassMode = record.Classification,
-        .CornerVertices = Buffers.FaceCorners.Buffer.GetSpan<uint32_t>(),
-        .Vertices = Buffers.Vertices.Buffer.GetSpan<Vertex>(),
-        .VertexNormals = Buffers.BaseVertexNormals.Buffer.GetSpan<vec3>(),
-        .FaceNormals = Buffers.BaseFaceNormals.Buffer.GetSpan<vec3>(),
+        .CornerVertices = GetHandleValues(id, Domain::Halfedge, Buffers.FaceCorners),
+        .Vertices = GetHandleValues(id, Domain::Vertex, Buffers.Vertices),
+        .VertexNormals = GetHandleValues(id, Domain::Vertex, Buffers.BaseVertexNormals),
+        .FaceNormals = GetHandleValues(id, Domain::Face, Buffers.BaseFaceNormals),
         .Connectivity = GetConnectivity(id),
         .SharpFaces = SharpFaces(id),
         .CornerSectors = Buffers.CornerSectors.View(record.CornerSectors),
@@ -1966,9 +1841,8 @@ CornerNormalView MeshStore::GetCornerNormalView(uint32_t id) const {
 
 std::span<const vec3> MeshStore::GetCornerNormals(const Mesh &mesh) const {
     const auto id = mesh.GetStoreId();
-    const auto &record = Records.at(id);
     static thread_local std::vector<vec3> corners;
-    corners.resize(size_t{record.TriangleCount} * 3);
+    corners.resize(size_t{Records.at(id).TriangleData.Count} * 3);
     const auto normals = GetCornerNormalView(id);
     const auto handles = GetTriangleCorners(id);
     for (uint32_t ci = 0; ci < corners.size(); ++ci) corners[ci] = normals[handles[ci]];
@@ -1984,10 +1858,9 @@ void WriteVertices(std::span<Vertex> dst, std::span<const vec3> positions) {
 void MeshStore::AllocateConnectivity(uint32_t id, uint32_t halfedge_count, uint32_t face_count, bool face_starts, std::span<const uint32_t> face_offsets, std::span<const std::array<uint32_t, 2>> wire_edges) {
     auto &record = WriteRecord(id);
     record.ConnectivityFaceStarts = face_starts;
-    if (!record.FaceCorners) record.FaceCorners = Buffers.FaceCorners.Allocate(halfedge_count);
-    if (!record.FaceData) record.FaceData = Buffers.FaceTriangles.Allocate(face_count);
-    if (!record.EdgeData) record.EdgeData = Buffers.EdgeHalfedges.Allocate(halfedge_count);
-    SyncMirrors();
+    if (!record.FaceCorners) CreateElements(id, Domain::Halfedge, halfedge_count);
+    if (!record.FaceData) CreateElements(id, Domain::Face, face_count);
+    if (!record.EdgeData) CreateElements(id, Domain::Edge, halfedge_count);
     if (!wire_edges.empty()) {
         if (uint64_t(wire_edges.size()) * 2u + 3ull * face_count > halfedge_count) throw std::invalid_argument("Wire corners exceed connectivity allocation.");
         const auto corners = Buffers.FaceCorners.GetMutable(record.FaceCorners);
@@ -2011,162 +1884,77 @@ void MeshStore::AllocateConnectivity(uint32_t id, uint32_t halfedge_count, uint3
 
 void MeshStore::FinishConnectivity(uint32_t id, uint32_t edge_count, uint32_t open_edges) {
     auto &record = WriteRecord(id);
-    auto &edges = Buffers.EdgeHalfedges;
     // Count two paired corners per closed edge plus unpaired corners.
-    record.UnpairedCorners = Buffers.FaceCorners.Count(record.FaceCorners) + 2u * open_edges - 2u * edge_count;
-    ElementHandleRange allocated{.First = 0u, .Count = edges.Count(record.EdgeData)};
-    const auto blocks = edges.Shrink(record.EdgeData, allocated, {}, edge_count);
-    if (CreatedInStep(id)) ZeroFreeBlocks(Buffers, Domain::Edge, blocks);
+    record.UnpairedCorners = record.FaceCorners.Count + 2u * open_edges - 2u * edge_count;
+    Range edges{0u, record.EdgeData.Count};
+    TrimInsertedElements(id, Domain::Edge, edges, edge_count);
 }
 
 MeshConnectivity MeshStore::GetConnectivity(uint32_t id) const {
     const auto &r = Records.at(id);
     return {
-        .VertexTable = Buffers.Vertices.Entries(r.Vertices),
-        .HalfedgeTable = Buffers.FaceCorners.Entries(r.FaceCorners),
-        .EdgeTable = Buffers.EdgeHalfedges.Entries(r.EdgeData),
-        .FaceTable = Buffers.FaceTriangles.Entries(r.FaceData),
-        .VertexBlocks = Buffers.Vertices.Blocks.Buffer.GetSpan<MeshElementBlock>(),
-        .HalfedgeBlocks = Buffers.FaceCorners.Blocks.Buffer.GetSpan<MeshElementBlock>(),
-        .EdgeBlocks = Buffers.EdgeHalfedges.Blocks.Buffer.GetSpan<MeshElementBlock>(),
-        .FaceBlocks = Buffers.FaceTriangles.Blocks.Buffer.GetSpan<MeshElementBlock>(),
-        .VertexCount = Buffers.Vertices.Count(r.Vertices),
-        .HalfedgeCount = Buffers.FaceCorners.Count(r.FaceCorners),
-        .EdgeCount = Buffers.EdgeHalfedges.Count(r.EdgeData),
-        .FaceCount = Buffers.FaceTriangles.Count(r.FaceData),
+        .VertexLive = Buffers.Vertices.LiveWords(r.Vertices),
+        .HalfedgeLive = Buffers.FaceCorners.LiveWords(r.FaceCorners),
+        .EdgeLive = Buffers.EdgeHalfedges.LiveWords(r.EdgeData),
+        .FaceLive = Buffers.FaceTriangles.LiveWords(r.FaceData),
+        .VertexCount = r.Vertices.Count,
+        .HalfedgeCount = r.FaceCorners.Count,
+        .EdgeCount = r.EdgeData.Count,
+        .FaceCount = r.FaceData.Count,
         .UnpairedCornerCount = r.UnpairedCorners,
-        .OutgoingValues = Buffers.OutgoingHalfedges.Buffer.GetSpan<uint32_t>(),
-        .OppositeValues = Buffers.OppositeHalfedges.Buffer.GetSpan<uint32_t>(),
-        .HalfedgeEdgeValues = Buffers.HalfedgeEdges.Buffer.GetSpan<uint32_t>(),
-        .HalfedgeFaceValues = Buffers.HalfedgeFaces.Buffer.GetSpan<uint32_t>(),
-        .EdgeHalfedgeValues = Buffers.EdgeHalfedges.Buffer.GetSpan<uint32_t>(),
-        .FaceRangeValues = Buffers.FaceRanges.Buffer.GetSpan<uvec2>(),
-        .VertexCornerValues = Buffers.VertexCorners.Buffer.GetSpan<uvec2>(),
+        .OutgoingValues = GetHandleValues(id, Domain::Vertex, Buffers.OutgoingHalfedges),
+        .OppositeValues = GetHandleValues(id, Domain::Halfedge, Buffers.OppositeHalfedges),
+        .HalfedgeEdgeValues = GetHandleValues(id, Domain::Halfedge, Buffers.HalfedgeEdges),
+        .HalfedgeFaceValues = GetHandleValues(id, Domain::Halfedge, Buffers.HalfedgeFaces),
+        .EdgeHalfedgeValues = GetHandleValues(id, Domain::Edge, Buffers.EdgeHalfedges),
+        .FaceRangeValues = GetHandleValues(id, Domain::Face, Buffers.FaceRanges),
+        .VertexCornerValues = GetHandleValues(id, Domain::Vertex, Buffers.VertexCorners),
         .FanItems = Buffers.VertexFans.Items.Buffer.GetSpan<uvec2>(),
     };
 }
 
-void MeshStore::ReleaseBlockLists(uint32_t id) {
-    ReleaseBlockLists(std::span{&id, 1u});
-}
-
-void MeshStore::ReleaseBlockLists(std::span<const uint32_t> ids) {
-    const std::scoped_lock lock{BlockListLock};
-    std::vector<Range> words;
-    for (const auto id : ids) {
-        if (id >= BlockListEntries.size()) continue;
-        for (auto &entry : BlockListEntries[id]) {
-            if (entry.Words.Count) words.push_back(entry.Words);
-            entry = {};
-        }
-    }
-    if (FrameReadsBlockLists) RetiredBlockLists.append_range(words);
-    else BlockLists.Release(std::move(words));
-}
-
-void MeshStore::RetireBlockListWords(Range words) const {
-    if (!words.Count) return;
-    if (FrameReadsBlockLists) RetiredBlockLists.push_back(words);
-    else BlockLists.Release(words);
-}
-
-void MeshStore::FrameSubmitted() {
-    const std::scoped_lock lock{BlockListLock};
-    FrameReadsBlockLists = true;
-}
-
-void MeshStore::FrameCompleted() {
-    const std::scoped_lock lock{BlockListLock};
-    FrameReadsBlockLists = false;
-    BlockLists.Release(std::exchange(RetiredBlockLists, {}));
-}
-
-MeshStore::BlockList MeshStore::GetBlockList(uint32_t id, ElementDomain domain) const {
-    const std::scoped_lock lock{BlockListLock};
-    const auto set = DomainSet(Records.at(id), domain);
-    if (BlockListEntries.size() < Records.size()) BlockListEntries.resize(Records.size());
-    auto &entry = BlockListEntries[id][uint32_t(domain) - 1u];
-    WithDomain(Buffers, domain, [&](const auto &arena) {
-        const auto revision = set ? arena.Set(set).Revision : 0u;
-        if (entry.Set == set && entry.Revision == revision) return;
-        const auto membership = arena.Blocks.Buffer.template GetSpan<MeshElementBlock>();
-        std::vector<uint32_t> blocks;
-        for (const auto b : arena.Entries(set)) {
-            if (b != InvalidOffset) blocks.push_back(b);
-        }
-        const auto count = uint32_t(blocks.size());
-        RetireBlockListWords(entry.Words);
-        entry.Words = BlockLists.Allocate(2u * count);
-        const auto words = BlockLists.GetMutable(entry.Words);
-        uint32_t live = 0u;
-        for (uint32_t i = 0u; i < count; ++i) {
-            words[i] = blocks[i];
-            words[count + i] = live += membership[blocks[i]].Count;
-        }
-        entry.Set = set;
-        entry.Revision = revision;
-    });
-    const auto count = entry.Words.Count / 2u;
-    return {BlockLists.Get({entry.Words.Offset, count}), BlockLists.Get({entry.Words.Offset + count, count}), {BlockLists.Buffer.Slot, entry.Words.Offset}};
-}
-
 DomainBlocks BlocksOf(const MeshStore &meshes, uint32_t id, MeshStore::ElementDomain domain) {
-    const auto list = meshes.GetBlockList(id, domain);
-    return {list.Gpu, uint32_t(list.Blocks.size()), WithDomain(meshes.Arenas(), domain, [](const auto &arena) { return arena.Blocks.Buffer.Slot; })};
+    const auto blocks = DomainRange(meshes.Get(id), domain).Blocks.Values;
+    return WithDomain(meshes.Arenas(), domain, [&](const auto &arena) -> DomainBlocks { return {blocks.Offset, blocks.Count, arena.Live.Buffer.Slot, arena.Before.Buffer.Slot}; });
 }
 
 namespace {
-template<typename T>
-ElementView<T> LiveView(const MeshStore &store, const ElementArena<T> &arena, ElementSetRef set, uint32_t id, MeshStore::ElementDomain domain) {
-    if (!set) return {};
-    const auto &header = arena.Set(set);
-    const auto values = arena.Buffer.template GetSpan<T>();
-    if (header.Flags & 1u) return {values, arena.Dense(set).Offset, header.Count};
-    const auto list = store.GetBlockList(id, domain);
-    return {values, arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(), list.Blocks, list.LivePrefix, header.Count};
+template<typename T> ElementView<T> LiveView(const ElementArena<T> &arena, const MeshElements &range) {
+    const auto values = arena.Get({arena.Base(range), arena.HandleBound(range)});
+    if (arena.LiveBound(range) == range.Count) return {values.first(range.Count)};
+    return {values, arena.LiveWords(range), arena.Before.Get(range.Blocks.Values), range.Count};
 }
 } // namespace
 
 ElementHandle MeshStore::LiveElementAt(uint32_t id, ElementDomain domain, uint32_t ordinal) const {
-    const auto set = DomainSet(Records.at(id), domain);
-    return WithDomain(Buffers, domain, [&](const auto &arena) {
-        const auto view = LiveView(*this, arena, set, id, domain);
-        if (ordinal >= view.size()) throw std::out_of_range("Live element ordinal.");
-        return ElementHandle{view.Handle(ordinal)};
+    return WithDomain(Buffers, domain, [&](const auto &arena) -> ElementHandle {
+        if constexpr (std::remove_cvref_t<decltype(arena)>::BlockSize == MeshElementBlockSize) {
+            const auto view = LiveView(arena, DomainRange(Records.at(id), domain));
+            if (ordinal >= view.size()) throw std::out_of_range("Live element ordinal.");
+            return {view.Handle(ordinal)};
+        } else throw std::invalid_argument("Render elements have no ordinals.");
     });
 }
 
 uint32_t MeshStore::LiveElementOrdinal(uint32_t id, ElementDomain domain, ElementHandle handle) const {
-    const auto set = DomainSet(Records.at(id), domain);
-    return WithDomain(Buffers, domain, [&](const auto &arena) -> uint32_t {
-        if (!arena.Contains(set, handle)) return InvalidOffset;
-        if (arena.Set(set).Flags & 1u) return handle.Value;
-        const auto entries = arena.Entries(set);
-        const auto local = handle.Value / MeshElementBlockSize, offset = handle.Value % MeshElementBlockSize;
-        const auto &live = arena.Blocks.Get({entries[local], 1u})[0].Live;
-        const auto list = GetBlockList(id, domain);
-        const auto membership = arena.Blocks.Buffer.template GetSpan<MeshElementBlock>();
-        const auto at = uint32_t(std::ranges::lower_bound(list.Blocks, local, {}, [&](uint32_t block) { return membership[block].Local; }) - list.Blocks.begin());
-        auto rank = at ? list.LivePrefix[at - 1u] : 0u;
-        for (uint32_t word = 0u; word < offset / 32u; ++word) rank += std::popcount(live[word]);
-        return rank + std::popcount(live[offset / 32u] & ((1u << (offset % 32u)) - 1u));
-    });
+    const auto &range = DomainRange(Records.at(id), domain);
+    return WithDomain(Buffers, domain, [&](const auto &arena) { return arena.Contains(range, handle) ? arena.Ordinal(range, handle) : InvalidOffset; });
 }
 
-ElementTables MeshStore::GetElementTables(uint32_t id) const {
+ElementBases MeshStore::GetElementBases(uint32_t id) const {
     const auto &r = Records.at(id);
     return {
-        .Vertices = Buffers.Vertices.TableRef(r.Vertices),
-        .Halfedges = Buffers.FaceCorners.TableRef(r.FaceCorners),
-        .Edges = Buffers.EdgeHalfedges.TableRef(r.EdgeData),
-        .Faces = Buffers.FaceTriangles.TableRef(r.FaceData),
-        .Triangles = Buffers.Triangles.TableRef(r.TriangleData),
+        .Vertices = Buffers.Vertices.Base(r.Vertices),
+        .Halfedges = Buffers.FaceCorners.Base(r.FaceCorners),
+        .Edges = Buffers.EdgeHalfedges.Base(r.EdgeData),
+        .Faces = Buffers.FaceTriangles.Base(r.FaceData),
+        .Triangles = Buffers.Triangles.Base(r.TriangleData),
     };
 }
 
 ConnectivityRef MeshStore::GetConnectivityRef(uint32_t id) const {
     return {
-        .Tables = GetElementTables(id),
+        .Bases = GetElementBases(id),
         .CornersSlot = Buffers.FaceCorners.Buffer.Slot,
         .OutgoingSlot = Buffers.OutgoingHalfedges.Buffer.Slot,
         .OppositesSlot = Buffers.OppositeHalfedges.Buffer.Slot,
@@ -2179,26 +1967,19 @@ ConnectivityRef MeshStore::GetConnectivityRef(uint32_t id) const {
     };
 }
 
-TriangleCorners MeshStore::GetTriangleCorners(uint32_t id) const {
-    const auto &record = Records.at(id);
-    return {TriangleView(id), {}, Buffers.Triangles.Entries(record.TriangleData), Buffers.FaceCorners.Entries(record.FaceCorners)};
-}
+TriangleCorners MeshStore::GetTriangleCorners(uint32_t id) const { return {TriangleView(id), {}}; }
 
-ElementView<uvec3> MeshStore::TriangleView(uint32_t id) const { return LiveView(*this, Buffers.Triangles, Records.at(id).TriangleData, id, ElementDomain::Triangle); }
+ElementView<uvec3> MeshStore::TriangleView(uint32_t id) const { return LiveView(Buffers.Triangles, Records.at(id).TriangleData); }
 
 uint32_t MeshStore::CreateMeshSource(const MeshData &data) {
-    const auto vertices = Buffers.Vertices.Allocate(data.Positions.size());
-    WriteVertices(Buffers.Vertices.GetMutable(vertices), data.Positions);
-    const auto id = AcquireId({.Vertices = vertices, .Alive = true});
-    SyncMirrors();
-    ClearVertexRoots(Buffers, vertices);
+    const auto id = AcquireId({.Alive = true});
+    CreateElements(id, Domain::Vertex, uint32_t(data.Positions.size()));
+    WriteVertices(Buffers.Vertices.GetMutable(Records[id].Vertices), data.Positions);
     // Both face corners and loose-edge endpoints must exist before GPU welding remaps them.
     AllocateConnectivity(id, data.HalfedgeCount(), data.FaceCount(), !data.FaceOffsets.empty(), data.FaceOffsets, data.Edges);
     if (data.FaceCount() > 0) {
-        std::ranges::copy(data.FaceCorners, Buffers.FaceCorners.GetMutable(Get(id).FaceCorners).begin());
-        auto &record = WriteRecord(id);
-        record.TriangleCount = uint32_t(data.FaceCorners.size()) - 2u * data.FaceCount();
-        record.TriangleData = Buffers.Triangles.Allocate(record.TriangleCount);
+        std::ranges::copy(data.FaceCorners, Buffers.FaceCorners.GetMutable(Records[id].FaceCorners).begin());
+        CreateElements(id, Domain::Triangle, uint32_t(data.FaceCorners.size()) - 2u * data.FaceCount());
     }
     return id;
 }
@@ -2254,7 +2035,7 @@ bool MeshStore::DefineShape(uint32_t id, uint32_t target, uint32_t parent, std::
         for (auto &s : shapes) s.EachLayer([&](auto &l) { l.Layer = mapping[l.Layer]; });
     }
     auto &m = Buffers.Morph;
-    const uint32_t blocks = TileCount(Buffers.Vertices.LiveBound(r.Vertices), MeshElementBlockSize);
+    const auto blocks = r.Vertices.Blocks.Values.Count;
     auto next = remove ? r.Morph : m.Values.Allocate(blocks * count);
     if (count && blocks) {
         const auto src = m.Values.Get(r.Morph);
@@ -2287,7 +2068,7 @@ bool MeshStore::DefineShape(uint32_t id, uint32_t target, uint32_t parent, std::
 
 void MeshStore::CreateDeformSource(uint32_t id, const std::optional<ArmatureDeformData> &deform, const std::optional<MorphTargetData> &morph) {
     auto &record = WriteRecord(id);
-    const auto vertex_count = Buffers.Vertices.Count(record.Vertices);
+    const auto vertex_count = record.Vertices.Count;
     if (vertex_count == 0) return;
     if (deform) {
         record.SkinGroups = HeldGroups(*deform);
@@ -2328,7 +2109,7 @@ void MeshStore::CreateDeformSource(uint32_t id, const std::optional<ArmatureDefo
 
 std::span<BoneDeformVertex> MeshStore::CreateSkin(uint32_t id) {
     auto &record = WriteRecord(id);
-    const auto handles = Buffers.Vertices.Set(record.Vertices).BlockCount * MeshElementBlockSize;
+    const auto handles = Buffers.Vertices.HandleBound(record.Vertices);
     record.SkinGroups = 1u;
     Buffers.Skin.Initialize(record.Skin, handles);
     return Buffers.Skin.Edit(record.Skin, {0u, handles});
@@ -2336,28 +2117,21 @@ std::span<BoneDeformVertex> MeshStore::CreateSkin(uint32_t id) {
 
 void MeshStore::ShrinkMeshSource(uint32_t id, uint32_t welded_vertices) {
     auto &record = WriteRecord(id);
-    const auto vertices = Buffers.Vertices.Dense(record.Vertices);
-    const auto kept_blocks = std::max(1u, ElementArena<Vertex>::BlockCount(welded_vertices));
+    const auto kept_blocks = Buffers.Vertices.BlockCount(welded_vertices);
     Buffers.Skin.Values.Shrink(record.Skin, kept_blocks * record.SkinGroups);
     Buffers.Morph.Values.Shrink(record.Morph, kept_blocks * record.MorphTargetCount);
-    ElementHandleRange allocated{.First = 0u, .Count = vertices.Count};
-    const auto blocks = Buffers.Vertices.Shrink(record.Vertices, allocated, {}, welded_vertices);
-    if (CreatedInStep(id)) ZeroFreeBlocks(Buffers, Domain::Vertex, blocks);
+    Range vertices{0u, record.Vertices.Count};
+    TrimInsertedElements(id, Domain::Vertex, vertices, welded_vertices);
 }
 
 uint32_t MeshStore::AllocateVertexBuffer(std::span<const vec3> positions, std::span<const vec3> normals) {
-    const auto vertices = Buffers.Vertices.Allocate(positions.size());
+    const auto id = AcquireId({.PointNormalCount = uint32_t(normals.size()), .HasAuthoredNormals = !normals.empty(), .Alive = true});
+    CreateElements(id, Domain::Vertex, uint32_t(positions.size()));
+    const auto &vertices = Records[id].Vertices;
     WriteVertices(Buffers.Vertices.GetMutable(vertices), positions);
-    const auto id = AcquireId({.Vertices = vertices, .PointNormalCount = uint32_t(normals.size()), .HasAuthoredNormals = !normals.empty(), .Alive = true});
-    SyncMirrors();
-    ClearVertexRoots(Buffers, vertices);
-    // Skip outgoing halfedges for vertex-only buffers without connectivity.
-    Buffers.Vertices.ForEachBlock(vertices, [&](uint32_t block, const auto &) {
-        const Range range{block * MeshElementBlockSize, MeshElementBlockSize};
-        Buffers.OutgoingHalfedges.CaptureWrite(range);
-        std::ranges::fill(Buffers.OutgoingHalfedges.GetMutable(range), InvalidOffset);
-    });
-    InitializeVertexNormals(vertices, normals);
+    // Vertex-only buffers have no connectivity.
+    std::ranges::fill(Buffers.OutgoingHalfedges.GetMutable(AddressesOf(vertices)), InvalidOffset);
+    InitializeVertexNormals(id, normals);
     return id;
 }
 
@@ -2381,9 +2155,7 @@ void MeshStore::PlanCreate(const MeshData &data, const MeshPrimitives &primitive
 void MeshStore::PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t halfedges, uint32_t triangles, uint32_t words, uint32_t materials) {
     Buffers.Vertices.PlanAdditional(vertices);
     Buffers.PointData.PlanAdditional(words);
-    Buffers.BaseVertexNormals.PlanAdditional(vertices);
     Buffers.FaceTriangles.PlanAdditional(faces);
-    Buffers.BaseFaceNormals.PlanAdditional(faces);
     Buffers.Triangles.PlanAdditional(triangles);
     Buffers.FaceCorners.PlanAdditional(halfedges);
     Buffers.EdgeHalfedges.PlanAdditional(halfedges);
@@ -2417,20 +2189,19 @@ Range MeshStore::AllocatePointData(uint32_t id, const PointLayout &layout) {
 
 // Allocate final dense ranges. The generating pass fills vertices, quad corners and layers before connectivity.
 uint32_t MeshStore::CreateGenerated(uint32_t source, const GeneratedMesh &m, std::vector<TopologyAttribute> &attributes) {
-    const auto id = AcquireId({.Vertices = Buffers.Vertices.Allocate(m.Vertices), .Alive = true});
-    SyncMirrors();
+    const auto id = AcquireId({.Alive = true});
+    CreateElements(id, Domain::Vertex, m.Vertices);
     auto &r = WriteRecord(id);
-    const auto v = Buffers.Vertices.Dense(r.Vertices);
-    Buffers.Vertices.Buffer.CaptureWrite(uint64_t(v.Offset) * sizeof(Vertex), uint64_t(v.Count) * sizeof(Vertex));
+    const auto v = AddressesOf(r.Vertices);
+    Buffers.Vertices.CaptureWrite(v);
     Buffers.VertexCorners.CaptureWrite(v);
     Buffers.BaseVertexNormals.CaptureWrite(v);
     if (m.Points.Words) AllocatePointData(id, m.Points);
     if (m.Faces) {
         AllocateConnectivity(id, 4 * m.Faces, m.Faces, true);
-        r.TriangleCount = 2 * m.Faces;
-        r.TriangleData = Buffers.Triangles.Allocate(r.TriangleCount);
-        (void)Buffers.FaceCorners.GetMutable(r.FaceCorners);
-        Buffers.FaceRanges.CaptureWrite(Buffers.FaceTriangles.Dense(r.FaceData));
+        CreateElements(id, Domain::Triangle, 2 * m.Faces);
+        Buffers.FaceCorners.CaptureWrite(AddressesOf(r.FaceCorners));
+        Buffers.FaceRanges.CaptureWrite(AddressesOf(r.FaceData));
     } else Buffers.OutgoingHalfedges.CaptureWrite(v);
     if (m.Materials) {
         r.PrimitiveMaterials = Buffers.PrimitiveMaterials.Allocate(m.Materials);
@@ -2459,40 +2230,28 @@ uint32_t MeshStore::CreateGenerated(uint32_t source, const GeneratedMesh &m, std
 
 void MeshStore::PlanClone(const Mesh &mesh) {
     const auto &record = Records.at(mesh.GetStoreId());
-    ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
-        const auto *allocation = ranges(record);
-        if (!allocation || info.Mirror) return;
-        if constexpr (std::same_as<std::remove_cvref_t<decltype(*allocation)>, Range>) arena.PlanAdditional(allocation->Count);
-        else if (*allocation) {
-            WithDomain(Buffers, info.Elements, [&](const auto &owner) {
-                arena.PlanAdditional(owner.Set(*allocation).BlockCount * MeshElementBlockSize);
-            });
-        }
+    for (const auto domain : ElementDomains) WithDomain(Buffers, domain, [&](auto &arena) { arena.PlannedBlocks += DomainRange(record, domain).Blocks.Values.Count; });
+    ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &, auto &&ranges) {
+        if (const auto *range = ranges(record)) arena.PlanAdditional(range->Count);
     });
 }
 
 uint64_t MeshStore::RecordWords(TopologyCounts counts) const {
-    uint64_t words = 0u;
-    ForEachArena(Buffers, [&](const auto &arena, const ArenaInfo &info, auto &&) {
-        const uint32_t elements = info.Elements == Domain::Vertex ? counts.Vertices :
-            info.Elements == Domain::Face                         ? counts.Faces :
-            info.Elements == Domain::None                         ? 0u :
-                                                                    counts.Halfedges;
-        const uint64_t blocks = ElementArena<uint32_t>::BlockCount(elements);
-        words += (info.BlockIndexed ? blocks : blocks * MeshElementBlockSize) * sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>) / sizeof(uint32_t);
-    });
-    return words;
+    uint64_t bytes = 0u;
+    for (const auto domain : ElementDomains) {
+        const auto elements = domain == Domain::Vertex ? counts.Vertices : domain == Domain::Face ? counts.Faces :
+                                                                                                    counts.Halfedges;
+        ForEachDomainArray(Buffers, domain, [&](const auto &, const ArenaInfo &, uint64_t block_bytes) { bytes += ElementArena<uint32_t>::BlockCount(elements) * block_bytes; });
+    }
+    return bytes / sizeof(uint32_t);
 }
 
 void MeshStore::CommitReserves() {
     ForEachArena(Buffers, [](auto &arena, const ArenaInfo &, auto &&) { arena.CommitPlanned(); });
-    // Preallocate mirrors to the owner's reserved capacity to avoid mapping pages during allocation.
-    ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
-        if (!info.Mirror || info.Elements == Domain::None) return;
-        WithDomain(Buffers, info.Elements, [&](const auto &owner) {
-            const uint64_t elements = owner.Buffer.Contents().size() / sizeof(ArenaValue<std::remove_cvref_t<decltype(owner)>>);
-            arena.Buffer.Reserve((info.BlockIndexed ? elements / MeshElementBlockSize : elements) * sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
-        });
+    ForEachDomain([&](Domain domain) {
+        const auto planned = WithDomain(Buffers, domain, [](auto &arena) { return std::exchange(arena.PlannedBlocks, 0u); });
+        if (!planned) return;
+        ForEachDomainArray(Buffers, domain, [&](auto &arena, const ArenaInfo &, uint64_t bytes) { arena.Buffer.Reserve(arena.Buffer.UsedSize + planned * bytes); });
     });
 }
 
@@ -2510,7 +2269,7 @@ MeshStore::LayerChanges MeshStore::SetMeshLayers(uint32_t id, const MeshData &da
     if (!refresh) {
         const auto normals = attrs.Normals ? std::span<const vec3>{attrs.Normals->Values} : std::span<const vec3>{};
         record.PointNormalCount = uint32_t(normals.size());
-        InitializeVertexNormals(record.Vertices, normals);
+        InitializeVertexNormals(id, normals);
     }
 
     // Keep unoccupied material slots for later animation samples.
@@ -2530,7 +2289,7 @@ MeshStore::LayerChanges MeshStore::SetMeshLayers(uint32_t id, const MeshData &da
 
 // Store the elements' primitives only if one is nonzero and return whether one changed.
 bool MeshStore::SetElementPrimitives(uint32_t id, std::span<const uint32_t> primitives) {
-    const bool faces = Buffers.FaceTriangles.Count(Records.at(id).FaceData) != 0u;
+    const bool faces = Records.at(id).FaceData.Count != 0u;
     const auto name = faces ? FacePrimitiveName : VertexPrimitiveName;
     if (std::ranges::none_of(primitives, std::identity{})) return RemoveAttribute(id, name);
     const auto held = HeldView<int32_t>(id, name);
@@ -2569,17 +2328,15 @@ uint32_t MeshStore::BeginTopologyOutput(uint32_t source, std::span<const uint32_
     return id;
 }
 
-// Pack the live fan lists of `runs` into one allocation for all copies and write the first copy's roots.
-static Range CopyFans(MeshArenas &a, CloneCopies &copies, uint32_t n, std::span<const CopyRun> runs) {
-    const auto roots = a.VertexCorners.Buffer.GetSpan<uvec2>();
-    const auto blocks = a.Vertices.Blocks.Buffer.GetSpan<MeshElementBlock>();
-    const auto items_of = [&](uint32_t address) { return blocks[address / MeshElementBlockSize].Live[address % MeshElementBlockSize / 32u] >> (address % 32u) & 1u ? roots[address].y : 0u; };
+// Pack the fan lists of `count` vertex addresses from `from` on into one allocation for all copies and write the first copy's roots from `to` on.
+static Range CopyFans(MeshArenas &a, CloneCopies &copies, uint32_t n, uint32_t from, uint32_t to, uint32_t count) {
+    const auto roots = a.VertexCorners.Get({from, count});
     std::vector<Range> lists;
-    for (const auto [from, to, count] : runs) {
-        for (auto v = from; v < from + count; ++v) AppendRange(lists, {roots[v].x, items_of(v)});
-    }
     uint64_t items = 0u;
-    for (const auto list : lists) items += list.Count;
+    for (const auto root : roots) {
+        AppendRange(lists, {root.x, root.y});
+        items += root.y;
+    }
     if (items > (InvalidOffset - 1u) / n) throw std::length_error("Copied fan items exceed their address space.");
     auto &arena = a.VertexFans.Items;
     const auto fans = arena.Allocate(uint32_t(items * n));
@@ -2590,63 +2347,66 @@ static Range CopyFans(MeshArenas &a, CloneCopies &copies, uint32_t n, std::span<
         next += list.Count;
     }
     next = fans.Offset;
-    for (const auto [from, to, count] : runs) {
-        const auto written = a.VertexCorners.GetMutable({to, count});
-        for (uint32_t i = 0u; i < count; ++i) {
-            const auto held = items_of(from + i);
-            written[i] = {held ? next : InvalidOffset, held};
-            next += held;
-        }
-    }
+    const auto written = a.VertexCorners.GetMutable({to, count});
+    for (uint32_t i = 0u; i < count; ++i) written[i] = roots[i].y ? uvec2{std::exchange(next, next + roots[i].y), roots[i].y} : NoFan;
     return fans;
 }
 
 std::vector<uint32_t> MeshStore::CloneMeshes(CloneCopies &copies, std::span<const uint32_t> source_ids, bool render) {
     const profile::CpuScope scope{"CloneMeshes"};
     std::vector<uint32_t> ids;
-    BlockPairs pairs;
     ids.reserve(source_ids.size());
     // Allocate the entire batch before encoding copies because arena growth can relocate either side.
     for (const auto src_id : source_ids) {
         Record copy{Records.at(src_id)};
-        ResetRender(copy);
+        const bool renders = render && HasRender(copy);
+        if (!renders) ResetRender(copy);
         const auto id = AcquireId(std::move(copy));
         DerivedRecords[id] = DerivedRecords.at(src_id);
         DerivedRecords[id].NormalRevision = ++NextNormalRevision;
         DerivedRecords[id].CreatedStep = Step;
         const auto &src = Records[src_id];
         auto &dst = Records[id];
-        ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
-            const auto *from = ranges(src);
-            if (!from || info.Mirror || (!render && info.RenderRange)) return;
-            auto *to = ranges(dst); // NOLINT(misc-const-correctness)
-            using Allocation = std::remove_cvref_t<decltype(*from)>;
-            if constexpr (requires { { arena.CloneMembership(*from) } -> std::same_as<Allocation>; }) *to = arena.CloneMembership(*from);
-            else if constexpr (requires { { arena.Allocate(from->Count) } -> std::same_as<Allocation>; }) *to = arena.Allocate(from->Count);
+        ForEachDomain([&](Domain domain) {
+            auto &range = DomainRange(dst, domain);
+            const auto blocks = range.Blocks.Values.Count;
+            range = {.Blocks = {WithDomain(Buffers, domain, [&](auto &arena) { return arena.Live.Allocate(blocks); }), blocks}, .Count = range.Count};
         });
+        ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
+            if (ranges(src) && (renders || !info.RenderRange)) *ranges(dst) = arena.Allocate(ranges(src)->Count);
+        });
+        for (const auto payload : RenderPayloads) WithPayload(Buffers.Render, dst, payload, [](auto &, ArenaRange &range) { range.Capacity = range.Values.Count; });
         ids.push_back(id);
     }
-    SyncMirrors();
+    ForEachDomain([&](Domain domain) { MirrorDomain(domain); });
     for (uint32_t i = 0u; i < ids.size(); ++i) {
         const auto &src = Records[source_ids[i]];
-        PairBlocks(pairs, Buffers, Records[ids[i]], [&](const auto &arena, Domain domain) { return arena.Entries(DomainSet(src, domain)); });
-        ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
-            const auto *from = ranges(src);
-            using Allocation = std::remove_cvref_t<decltype(*from)>;
-            constexpr auto stride = sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>);
-            if constexpr (std::same_as<Allocation, ElementSetRef>) {
+        const auto &dst = Records[ids[i]];
+        ForEachDomain([&](Domain domain) {
+            const auto from = DomainRange(src, domain).Blocks.Values, to = DomainRange(dst, domain).Blocks.Values;
+            if (!to.Count) return;
+            ForEachDomainArray(Buffers, domain, [&](auto &arena, const ArenaInfo &info, uint64_t bytes) {
                 if (!src.PointData.Count && &arena.Buffer == &Buffers.VertexCorners.Buffer) return;
-                ForEachPairRun(pairs[uint32_t(info.Elements)], [&](uint32_t a, uint32_t b, uint32_t n) { CaptureCopy(copies, arena.Buffer, MeshElementBlockSize * stride, a, b, n); });
-            } else if constexpr (std::same_as<Allocation, Range>) {
-                if (const auto *to = ranges(Records[ids[i]]); from && to->Count) {
-                    if (from == &src.PointData) {
-                        // The scheduler reads the header before submission. Payload readers follow the clone on the chain.
-                        constexpr uint32_t header = PointHeaderWords;
-                        std::ranges::copy(Buffers.PointData.Get({from->Offset, header}), Buffers.PointData.GetMutable({to->Offset, header}).begin());
-                        if (from->Count > header) CaptureCopy(copies, arena.Buffer, 4u, from->Offset + header, to->Offset + header, from->Count - header);
-                    } else CaptureCopy(copies, arena.Buffer, stride, from->Offset, to->Offset, from->Count);
+                if (info.Membership) {
+                    std::ranges::copy(arena.Buffer.template GetSpan<std::byte>().subspan(from.Offset * bytes, to.Count * bytes), arena.Buffer.GetMutableRange(to.Offset * bytes, to.Count * bytes).begin());
+                    return;
                 }
-            }
+                CaptureCopy(copies, arena.Buffer, bytes, from.Offset, to.Offset, to.Count);
+                for (const auto &field : info.Fields) {
+                    if (field.Target == Domain::None && !field.Payload) copies.Offset(arena.Buffer, {.ByteOffset = to.Offset * bytes + field.Offset, .Count = to.Count * RenderBlockSize, .Stride = uint32_t(bytes / RenderBlockSize / sizeof(uint32_t)), .Shift = dst.PrimitiveMaterials.Offset - src.PrimitiveMaterials.Offset});
+                }
+            });
+        });
+        ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &, auto &&ranges) {
+            constexpr auto stride = sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>);
+            const auto *from = ranges(src), *to = ranges(dst);
+            if (!from || !to->Count) return;
+            if (from == &src.PointData) {
+                // The scheduler reads the header before submission. Payload readers follow the clone on the chain.
+                constexpr uint32_t header = PointHeaderWords;
+                std::ranges::copy(Buffers.PointData.Get({from->Offset, header}), Buffers.PointData.GetMutable({to->Offset, header}).begin());
+                CaptureCopy(copies, arena.Buffer, 4u, from->Offset + header, to->Offset + header, from->Count - header);
+            } else CaptureCopy(copies, arena.Buffer, stride, from->Offset, to->Offset, from->Count);
         });
         std::vector<uint32_t> attributes;
         ForEachNamedAttribute(source_ids[i], [&](uint32_t attribute, const NamedAttribute &) { attributes.push_back(attribute); });
@@ -2654,63 +2414,30 @@ std::vector<uint32_t> MeshStore::CloneMeshes(CloneCopies &copies, std::span<cons
             const auto entry = NamedAttributes[attribute];
             const auto values = WithAttributeValues(Buffers.Named, entry.Type, [&](auto &arena) {
                 const auto range = arena.Allocate(entry.Values.Count);
-                if (range.Count) CaptureCopy(copies, arena.Buffer, sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>), entry.Values.Offset, range.Offset, range.Count);
+                CaptureCopy(copies, arena.Buffer, sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>), entry.Values.Offset, range.Offset, range.Count);
                 return range;
             });
             AcquireAttribute(entry.WithStorage(ids[i], values));
         }
-        for (const auto domain : SelectionDomains) {
-            ForEachPairRun(pairs[uint32_t(domain)], [&](uint32_t from, uint32_t to, uint32_t count) {
-                CaptureCopy(copies, SelectionArena(Buffers, domain).Buffer, sizeof(SelectionBlock), from, to, count);
-                CaptureCopy(copies, HiddenArena(Buffers, domain).Buffer, sizeof(SelectionBlock), from, to, count);
-                CaptureCopy(copies, AggregateArena(Buffers, domain).Buffer, sizeof(SelectionAggregate), from, to, count);
-            });
-        }
-        if (const auto &vertices = pairs[uint32_t(Domain::Vertex)]; !src.PointData.Count && !vertices.empty()) {
-            std::vector<uvec2> released;
-            std::vector<CopyRun> runs;
-            ForEachPairRun(vertices, [&](uint32_t from, uint32_t to, uint32_t count) {
-                runs.push_back({from * MeshElementBlockSize, to * MeshElementBlockSize, count * MeshElementBlockSize});
-                for (const auto root : Buffers.VertexCorners.Get({to * MeshElementBlockSize, count * MeshElementBlockSize}))
-                    if (root.y) released.push_back(root);
-            });
-            Buffers.VertexFans.Release(released);
-            CopyFans(Buffers, copies, 1u, runs);
-        }
-        auto &derived = DerivedRecords[ids[i]];
-        if (derived.SelectionBaselineElement != Element::None) {
-            const auto domain = SelectionDomain(derived.SelectionBaselineElement);
-            WithDomain(Buffers, domain, [&](const auto &arena) {
-                const auto owner = DomainSet(src, domain).Index;
-                const auto to = arena.Entries(DomainSet(Records[ids[i]], domain));
-                std::erase_if(derived.SelectionBaseline, [&](const auto &entry) { return arena.Blocks.Get({entry.first, 1u})[0].Owner != owner; });
-                for (auto &[block, words] : derived.SelectionBaseline) block = to[arena.Blocks.Get({block, 1u})[0].Local];
-            });
-            std::ranges::sort(derived.SelectionBaseline, {}, &std::pair<uint32_t, SelectionBlock>::first);
-        }
+        if (const auto from = AddressesOf(src.Vertices), to = AddressesOf(dst.Vertices); !src.PointData.Count && to.Count) CopyFans(Buffers, copies, 1u, from.Offset, to.Offset, to.Count);
     }
-    if (render) CloneRenderRecords(copies, source_ids, ids);
     return ids;
 }
 
 void MeshStore::ResetEditState(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, uint32_t source) {
     SelectionUpdate update{.StoreId = id};
-    BlockPairs pairs;
-    PairBlocks(pairs, Buffers, Records[id], [&](const auto &arena, Domain domain) { return arena.Entries(DomainSet(Records[source], domain)); });
     for (uint32_t s = 0u; s < SelectionDomains.size(); ++s) {
-        auto &paired = pairs[uint32_t(SelectionDomains[s])];
-        std::ranges::sort(paired, {}, &uvec2::y);
-        const auto selection = SelectionArena(Buffers, SelectionDomains[s]).Buffer.GetSpan<SelectionBlock>();
-        const auto hidden = HiddenArena(Buffers, SelectionDomains[s]).Buffer.GetSpan<SelectionBlock>();
+        const auto domain = SelectionDomains[s];
+        const auto to = DomainRange(Records[id], domain).Blocks.Values, from = DomainRange(Records[source], domain).Blocks.Values;
+        const auto paired = std::min(from.Count, to.Count);
+        const auto selection = SelectionArena(Buffers, domain).Get({to.Offset, paired}), hidden = HiddenArena(Buffers, domain).Get({to.Offset, paired}), kept = HiddenArena(Buffers, domain).Get({from.Offset, paired});
         std::vector<uint32_t> selected, shown;
-        for (const auto [from, to] : paired) {
-            if (selection[to] != SelectionBlock{}) selected.push_back(to);
-            if (hidden[to] != hidden[from]) shown.push_back(to);
+        for (uint32_t b = 0u; b < paired; ++b) {
+            if (selection[b] != SelectionBlock{}) selected.push_back(b);
+            if (hidden[b] != kept[b]) shown.push_back(b);
         }
-        EditSelectionBlocks(SelectionElements[s], selected, [](uint32_t, auto &words) { words = {}; });
-        EditHiddenBlocks(SelectionElements[s], shown, [&](uint32_t block, auto &words) {
-            words = hidden[std::ranges::lower_bound(paired, block, {}, &uvec2::y)->x];
-        });
+        EditSelectionBlocks(id, SelectionElements[s], selected, [](uint32_t, auto &words) { words = {}; });
+        EditHiddenBlocks(id, SelectionElements[s], shown, [&](uint32_t block, auto &words) { words = kept[block]; });
         std::ranges::set_union(selected, shown, std::back_inserter(update.Blocks[s]));
     }
     if (Records.at(id).SelectionSummary.Count) UpdateSelection(r, chain, std::array{update});
@@ -2719,59 +2446,40 @@ void MeshStore::ResetEditState(state::Registry &r, mtl::ComputeChain &chain, uin
 void MeshStore::SelectMasks(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, const GeometryMasks &masks) {
     SelectionUpdate update{.StoreId = id};
     for (uint32_t s = 0u; s < SelectionDomains.size(); ++s) {
+        const auto domain = SelectionDomains[s];
+        const auto blocks = DomainRange(Records.at(id), domain).Blocks.Values;
         const auto from = masks.Get(SelectionElements[s]);
-        const auto selection = SelectionArena(Buffers, SelectionDomains[s]).Buffer.GetSpan<SelectionBlock>();
-        const auto members = WithDomain(Buffers, SelectionDomains[s], [](const auto &arena) { return arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(); });
+        const auto selection = SelectionArena(Buffers, domain).Get(blocks);
+        const auto live = WithDomain(Buffers, domain, [](const auto &arena) { return arena.Live.Buffer.template GetSpan<SelectionBlock>(); }).subspan(blocks.Offset, blocks.Count);
         const auto mask = [&](uint32_t block) {
             auto words = from.Arena->Get({from.First + block, 1u})[0];
-            for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) words[w] &= members[block].Live[w];
+            for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) words[w] &= live[block][w];
             return words;
         };
-        for (const auto block : GetBlockList(id, SelectionDomains[s]).Blocks) {
-            if (selection[block] != mask(block)) update.Blocks[s].push_back(block);
+        for (uint32_t b = 0u; b < blocks.Count; ++b) {
+            if (selection[b] != mask(b)) update.Blocks[s].push_back(b);
         }
-        EditSelectionBlocks(SelectionElements[s], update.Blocks[s], [&](uint32_t block, auto &words) { words = mask(block); });
+        EditSelectionBlocks(id, SelectionElements[s], update.Blocks[s], [&](uint32_t block, auto &words) { words = mask(block); });
     }
     if (Records.at(id).SelectionSummary.Count && std::ranges::any_of(update.Blocks, [](const auto &blocks) { return !blocks.empty(); })) UpdateSelection(r, chain, std::array{update});
 }
 
 namespace {
-// Concatenate membership, selection and boolean attributes directly from their source blocks.
-void AppendBits(std::span<uint32_t> to, uint32_t first, uint32_t bound, uint32_t copies, std::span<const uint32_t> entries, auto &&read) {
-    for (uint32_t local = 0; local * MeshElementBlockSize < bound; ++local) {
-        if (entries[local] == InvalidOffset) continue;
-        const auto bits = read(local, entries[local]);
-        const uint32_t start = local * MeshElementBlockSize, n = std::min(MeshElementBlockSize, bound - start);
-        for (uint32_t c = 0; c < copies; ++c) {
-            const uint64_t at = first + uint64_t(c) * bound + start;
-            const auto shift = at % 32;
-            for (uint32_t i = 0; i * 32 < n; ++i) {
-                const uint32_t valid = std::min(32u, n - i * 32);
-                const auto value = bits[i] & (~0u >> (32 - valid));
-                to[at / 32 + i] |= value << shift;
-                if (shift && value >> (32 - shift)) to[at / 32 + i + 1] |= value >> (32 - shift);
-            }
+// Write consecutive copies of the first `bound` bits of `word_at` from handle `first` on of the mask that starts at block `base`.
+// Clear the rest of the last block and keep the earlier bits.
+void AppendMask(BufferArena<SelectionBlock> &arena, uint32_t base, uint32_t first, uint32_t bound, uint32_t copies, auto &&word_at) {
+    const auto start = first / 32u, end = TileCount(uint64_t(first) + uint64_t(bound) * copies, MeshElementBlockSize) * MeshElementBlockWords;
+    const auto to = arena.Buffer.GetMutableSpan<uint32_t>({base * MeshElementBlockWords + start, end - start});
+    std::ranges::fill(to.subspan(1u), 0u);
+    to[0] &= (1u << first % 32u) - 1u;
+    for (uint32_t c = 0u; c < copies; ++c) {
+        for (uint32_t h = 0u; h < bound; h += 32u) {
+            const auto at = first % 32u + uint64_t(c) * bound + h;
+            const auto shift = at % 32u;
+            const uint32_t value = word_at(h / 32u) & (~0u >> (32u - std::min(32u, bound - h)));
+            to[at / 32u] |= value << shift;
+            if (shift && value >> (32u - shift)) to[at / 32u + 1u] |= value >> (32u - shift);
         }
-    }
-}
-
-// Write each destination block from `first` on and keep the earlier bits of its block. `block_of` maps a local block to its arena block.
-void AppendMask(auto &arena, auto &&block_of, uint32_t first, uint32_t bound, uint32_t copies, std::span<const uint32_t> entries, auto &&read) {
-    const auto start = first / MeshElementBlockSize, slot = first % MeshElementBlockSize, end = TileCount(first + bound * copies, MeshElementBlockSize);
-    std::vector<uint32_t> bits(size_t(end - start) * MeshElementBlockWords);
-    std::vector<Range> runs;
-    for (auto local = start; local < end; ++local) AppendRange(runs, {block_of(local), 1u});
-    if (slot) {
-        const auto held = arena.Get({runs.front().Offset, 1u})[0];
-        std::copy_n(held.begin(), slot / 32u, bits.begin());
-        bits[slot / 32u] = held[slot / 32u] & ((1u << slot % 32u) - 1u);
-    }
-    AppendBits(bits, slot, bound, copies, entries, read);
-    auto next = std::as_bytes(std::span{bits});
-    for (const auto run : runs) {
-        const auto to = std::as_writable_bytes(arena.GetMutable(run));
-        std::ranges::copy(next.first(to.size()), to.begin());
-        next = next.subspan(to.size());
     }
 }
 } // namespace
@@ -2819,25 +2527,23 @@ static std::optional<PointLayout> JoinPoints(const MeshStore &store, std::span<c
 
 void MeshStore::RebindPrimitiveMaterials(const Record &record) {
     auto &primitives = Buffers.Render.Primitives;
-    primitives.ForEach(record.PrimitiveData, [&](ElementHandle, ElementAddress address) {
-        primitives.GetMutable({address.Value(), 1u})[0].PrimitiveMaterialOffset = OffsetOrInvalid(record.PrimitiveMaterials);
+    primitives.ForEach(record.PrimitiveData, [&](ElementHandle, uint32_t address) {
+        primitives.GetMutable({address, 1u})[0].PrimitiveMaterialOffset = OffsetOrInvalid(record.PrimitiveMaterials);
     });
 }
 
 std::vector<Range> MeshStore::CopyAppendedPositions(const MeshPipelines &pipelines, mtl::ComputeChain &chain, std::span<const ConcatPart> parts) {
     auto &vertices = Buffers.Vertices;
-    const auto set = [&](const ConcatPart &part) { return Records.at(part.StoreId).Vertices; };
-    auto first = vertices.LiveBound(set(parts.front()));
-    for (const auto &part : parts.subspan(1u)) first -= vertices.LiveBound(set(part));
+    const auto range = [&](const ConcatPart &part) { return Records.at(part.StoreId).Vertices; };
+    auto to = vertices.Base(range(parts.front())) + vertices.LiveBound(range(parts.front()));
+    for (const auto &part : parts.subspan(1u)) to -= vertices.LiveBound(range(part));
     std::vector<Range> written;
     CloneCopies copies;
     for (const auto &part : parts.subspan(1u)) {
-        const auto bound = vertices.LiveBound(set(part));
-        for (const auto [from, to, count] : CopyRuns(vertices.Entries(set(part)), vertices.Entries(set(parts.front())), first, bound)) {
-            CaptureCopy(copies, vertices.Buffer, sizeof(Vertex), from, to, count);
-            AppendRange(written, {to, count});
-        }
-        first += bound;
+        const auto bound = vertices.LiveBound(range(part));
+        CaptureCopy(copies, vertices.Buffer, sizeof(Vertex), vertices.Base(range(part)), to, bound);
+        AppendRange(written, {to, bound});
+        to += bound;
     }
     copies.Encode(chain, pipelines);
     return written;
@@ -2847,7 +2553,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
     const profile::CpuScope scope{"Concatenate"};
     // Track handle bounds and first destination handles by domain, plus the primitive offset and stride between copies.
     struct Placed {
-        std::array<uint32_t, 6> Bound{}, First{};
+        std::array<uint32_t, DomainCount> Bound{}, First{};
         uint32_t PrimitiveBase{}, PrimitiveStep{};
         bool Tabled{};
     };
@@ -2855,7 +2561,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         uint32_t Id;
         bool Appends{}; // The first part is the destination
         std::vector<Placed> Parts;
-        std::array<uint32_t, 6> Kept{}, Total{}; // Handle bounds of the destination before and after
+        std::array<uint32_t, DomainCount> Kept{}, Total{}; // Handle bounds of the destination before and after
         std::vector<uint32_t> Entries; // Each layer's entries per handle, in ForEachLayer order
     };
     std::vector<Output> outputs;
@@ -2879,25 +2585,20 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
             record.HasAuthoredNormals |= src.HasAuthoredNormals;
         }
         Output output{.Appends = appends};
-        std::array<bool, 6> present{};
-        record.UnpairedCorners = record.TriangleCount = 0u;
+        record.UnpairedCorners = 0u;
+        bool classified = false;
         for (const auto &part : parts) {
             const auto &src = Records[part.StoreId];
             // Parts share no elements, so each keeps its corner classes. Only triangles are classified.
-            if (src.TriangleCount && !record.TriangleCount) record.Classification = src.Classification;
-            else if (src.TriangleCount && record.Classification != src.Classification) record.Classification = uint32_t(CornerClassMode::Mixed);
-            record.TriangleCount += src.TriangleCount * part.Copies;
+            if (src.TriangleData.Count && !std::exchange(classified, true)) record.Classification = src.Classification;
+            else if (src.TriangleData.Count && record.Classification != src.Classification) record.Classification = uint32_t(CornerClassMode::Mixed);
             record.UnpairedCorners += src.UnpairedCorners * part.Copies;
             auto &placed = output.Parts.emplace_back();
             for (const auto domain : ElementDomains) {
-                WithDomain(Buffers, domain, [&](const auto &arena) {
-                    const auto d = uint32_t(domain);
-                    const auto set = DomainSet(src, domain);
-                    present[d] = present[d] || bool(set);
-                    placed.Bound[d] = arena.LiveBound(set);
-                    placed.First[d] = output.Total[d];
-                    output.Total[d] += placed.Bound[d] * part.Copies;
-                });
+                const auto d = uint32_t(domain);
+                placed.Bound[d] = WithDomain(Buffers, domain, [&](const auto &arena) { return arena.LiveBound(DomainRange(src, domain)); });
+                placed.First[d] = output.Total[d];
+                output.Total[d] += placed.Bound[d] * part.Copies;
             }
         }
         // No flag records the presence of sector layers.
@@ -2933,7 +2634,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         if (table.size() > 1u) {
             for (const auto &part : parts) {
                 const auto &src = Records[part.StoreId];
-                const bool faces = Buffers.FaceTriangles.Count(src.FaceData) != 0u;
+                const bool faces = src.FaceData.Count != 0u;
                 if (!faces && !src.PrimitiveMaterials.Count) continue;
                 const auto name = AttributeNameOf(faces ? FacePrimitiveName : VertexPrimitiveName);
                 if (!std::ranges::contains(attributes, name, &NamedAttribute::Name)) attributes.push_back({.Domain = faces ? AttributeDomain::Face : AttributeDomain::Vertex, .Type = AttributeType::Int, .Name = name});
@@ -2943,8 +2644,9 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
             output.Id = parts.front().StoreId;
             WriteRecord(output.Id) = std::move(record);
         } else {
+            for (const auto domain : ElementDomains) DomainRange(record, domain) = {};
             ForEachArena(Buffers, [&](auto &, const ArenaInfo &, auto &&ranges) {
-                if (auto *allocation = ranges(record)) *allocation = {};
+                if (auto *range = ranges(record)) *range = {};
             });
             record.ExtrasFaces = record.ExtrasEdges = {};
             const auto summary = first.SelectionSummary.Count;
@@ -2956,33 +2658,36 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         if (appends) output.Kept = output.Parts.front().Bound;
         for (const auto domain : ElementDomains) {
             const auto d = uint32_t(domain);
-            if (!present[d]) continue;
+            if (output.Total[d] == output.Kept[d]) continue;
+            const auto end = TileCount(output.Total[d], MeshElementBlockSize);
+            UseElementBlocks(id, domain, end);
             WithDomain(Buffers, domain, [&](auto &arena) {
-                if (point_data->Words && domain == Domain::Vertex && output.Total[d]) {
-                    DomainSet(WriteRecord(id), domain) = arena.Allocate(output.Total[d]);
-                    return;
+                auto &range = DomainRange(Records[id], domain);
+                if (point_data->Words && domain == Domain::Vertex) return arena.SetLive(range, {0u, output.Total[d]}, true);
+                if constexpr (std::remove_cvref_t<decltype(arena)>::BlockSize == MeshElementBlockSize) {
+                    for (uint32_t p = uint32_t(appends); p < parts.size(); ++p) {
+                        const auto &placed = output.Parts[p];
+                        const auto live = arena.LiveWords(DomainRange(Records[parts[p].StoreId], domain));
+                        if (placed.Bound[d]) AppendMask(arena.Live, range.Blocks.Values.Offset, placed.First[d], placed.Bound[d], parts[p].Copies, [&](uint32_t w) { return live[w]; });
+                    }
                 }
                 const auto local = output.Kept[d] / MeshElementBlockSize;
-                std::vector<uint32_t> live(uint64_t(std::max(1u, arena.BlockCount(output.Total[d])) - local) * MeshElementBlockWords, 0u);
-                const auto members = arena.Blocks.Buffer.template GetSpan<MeshElementBlock>();
-                for (uint32_t p = uint32_t(appends); p < parts.size(); ++p) {
-                    const auto &placed = output.Parts[p];
-                    const auto entries = arena.Entries(DomainSet(Records[parts[p].StoreId], domain));
-                    AppendBits(live, placed.First[d] - local * MeshElementBlockSize, placed.Bound[d], parts[p].Copies, entries, [&](uint32_t, uint32_t block) { return members[block].Live; });
-                }
-                if (auto &set = DomainSet(WriteRecord(id), domain)) arena.InsertLive(set, local, live);
-                else set = arena.CreateLive(live, output.Total[d]);
+                arena.Recount(range, {local, end - local});
             });
         }
-        const auto blocks_of = [&](Domain domain) { return WithDomain(Buffers, domain, [&](const auto &arena) { return arena.Entries(DomainSet(Records[id], domain)).size(); }); };
+        const auto blocks_of = [&](Domain domain) { return DomainRange(Records[id], domain).Blocks.Values.Count; };
         // Fill the destination's elements in layers that only other parts have.
         const auto kept_blocks = [&](Domain domain) { return Range{0u, TileCount(output.Kept[uint32_t(domain)], MeshElementBlockSize)}; };
         ForEachLayer(Buffers, [&, layer = 0u](auto &target, const LayerInfo &info, auto &&, auto &&range) mutable {
             const auto per = output.Entries[layer++];
             if (!per) return;
             auto &values = *range(WriteRecord(id));
+            if (info.Render) {
+                GrowOwners(target, values, blocks_of(info.Elements));
+                return;
+            }
             const bool added = !values.Count;
-            target.Cover(values, uint32_t(blocks_of(info.Elements)), per);
+            target.Values.Grow(values, kept_blocks(info.Elements).Count * per, blocks_of(info.Elements) * per);
             if (added) target.Clear(values, kept_blocks(info.Elements), per);
         });
         for (const auto &attribute : attributes) {
@@ -2990,7 +2695,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
             const auto held = FindAttribute(id, attribute.NameView());
             auto entry = held == InvalidOffset ? attribute.WithStorage(id) : attribute;
             const bool covered = WithAttributeValues(Buffers.Named, entry.Type, [&](auto &values) {
-                const bool changed = CoverRange(values, entry.Values, uint32_t(blocks_of(domain)));
+                const bool changed = values.Grow(entry.Values, kept_blocks(domain).Count, blocks_of(domain));
                 if (held == InvalidOffset) FillRange(values, entry.Values, kept_blocks(domain), FilledBlock<ArenaValue<std::remove_cvref_t<decltype(values)>>>(entry.Default));
                 return changed;
             });
@@ -3029,7 +2734,6 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         }
         outputs.push_back(std::move(output));
     }
-    SyncMirrors();
     CloneCopies copies;
     std::vector<PlaceCopiesJob> placements;
     std::vector<SelectionUpdate> updates;
@@ -3039,52 +2743,38 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         const auto id = output.Id;
         if (id == InvalidOffset) continue;
         if (const auto summary = Records[parts.front().StoreId].SelectionSummary; !output.Appends) CaptureCopy(copies, Buffers.SelectionSummary.Buffer, sizeof(EditSelectionSummary), summary.Offset, Records[id].SelectionSummary.Offset, summary.Count);
-        std::array<std::span<const uint32_t>, 6> tables;
-        for (const auto domain : ElementDomains) tables[uint32_t(domain)] = WithDomain(Buffers, domain, [&](const auto &arena) { return arena.Entries(DomainSet(Records[id], domain)); });
         for (uint32_t p = uint32_t(output.Appends); p < parts.size(); ++p) {
             const auto [source, n, transforms] = parts[p];
             if (!n) continue;
             const auto &src = Records[source];
             const auto &placed = output.Parts[p];
             const auto &bound = placed.Bound;
-            // Pair the first copy's addresses with the source. All copies share one run of written addresses unless they append.
-            std::array<std::vector<Range>, 6> written;
-            std::array<std::vector<CopyRun>, 6> paired;
+            const auto address = [&](const Record &record, Domain domain) { return DomainRange(record, domain).Blocks.Values.Offset * MeshElementBlockSize; };
             for (const auto domain : ElementDomains) {
                 const auto d = uint32_t(domain);
-                WithDomain(Buffers, domain, [&](const auto &arena) {
-                    arena.ForEachAddressRun(tables[d], ElementHandle{placed.First[d]}, bound[d] * n, [&](Range run) { AppendRange(written[d], run); });
-                    paired[d] = CopyRuns(arena.Entries(DomainSet(src, domain)), tables[d], placed.First[d], bound[d]);
-                });
-            }
-            ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
-                using Allocation = std::remove_cvref_t<decltype(*ranges(src))>;
-                if constexpr (std::same_as<Allocation, ElementSetRef>) {
-                    if (!src.PointData.Count && &arena.Buffer == &Buffers.VertexCorners.Buffer) return;
-                    const auto d = uint32_t(info.Elements);
-                    if (!bound[d]) return;
-                    constexpr auto Size = uint64_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
-                    for (const auto run : written[d]) arena.Buffer.CaptureWrite(run.Offset * Size, run.Count * Size);
-                    for (const auto [from, to, count] : paired[d]) copies.Copy(arena.Buffer, {.Source = from * Size, .Destination = to * Size, .Bytes = count * Size, .Step = bound[d] * Size, .Copies = n});
+                if (!bound[d]) continue;
+                ForEachDomainArray(Buffers, domain, [&](auto &arena, const ArenaInfo &info, uint64_t bytes) {
+                    if (info.BlockIndexed || (!src.PointData.Count && &arena.Buffer == &Buffers.VertexCorners.Buffer)) return;
+                    const auto size = bytes / MeshElementBlockSize, to = (address(Records[id], domain) + placed.First[d]) * size;
+                    arena.Buffer.CaptureWrite(to, uint64_t(bound[d]) * n * size);
+                    copies.Copy(arena.Buffer, {.Source = address(src, domain) * size, .Destination = to, .Bytes = bound[d] * size, .Step = bound[d] * size, .Copies = n});
                     if (info.References == Domain::None) return;
                     const auto reference = uint32_t(info.References);
-                    for (const auto run : written[d]) copies.Offset(arena.Buffer, {.ByteOffset = run.Offset * Size, .Count = uint32_t(run.Count / n * (Size / sizeof(uint32_t))), .Shift = placed.First[reference], .Copies = n, .Step = bound[d] * Size, .ShiftStep = bound[reference]});
+                    copies.Offset(arena.Buffer, {.ByteOffset = to, .Count = uint32_t(bound[d] * (size / sizeof(uint32_t))), .Shift = placed.First[reference], .Copies = n, .Step = bound[d] * size, .ShiftStep = bound[reference]});
+                });
+                if (!SelectableDomain(domain)) continue;
+                for (auto *marks : {&SelectionArena(Buffers, domain), &HiddenArena(Buffers, domain)}) {
+                    const auto words = WordsOf(*marks, DomainRange(src, domain).Blocks.Values);
+                    AppendMask(*marks, DomainRange(Records[id], domain).Blocks.Values.Offset, placed.First[d], bound[d], n, [&](uint32_t w) { return words[w]; });
                 }
-            });
-            for (const auto domain : SelectionDomains) {
-                const auto d = uint32_t(domain);
-                if (!bound[d]) continue;
-                const auto entries = WithDomain(Buffers, domain, [&](const auto &elements) { return elements.Entries(DomainSet(src, domain)); });
-                for (auto *arena : {&SelectionArena(Buffers, domain), &HiddenArena(Buffers, domain)})
-                    AppendMask(*arena, [&](uint32_t local) { return tables[d][local]; }, placed.First[d], bound[d], n, entries, [&](uint32_t, uint32_t block) { return arena->Get({block, 1u})[0]; });
             }
             ForEachLayer(Buffers, [&, layer = 0u](auto &target, const LayerInfo &info, auto &&entries, auto &&range) mutable {
                 const auto per = output.Entries[layer++];
                 const auto d = uint32_t(info.Elements);
-                if (!per || !bound[d]) return;
+                if (!per || !bound[d] || info.Render) return;
                 using T = typename std::remove_cvref_t<decltype(target)>::Block::value_type;
                 const auto to = *range(Records[id]), from = *range(src);
-                const auto held = from.Count && !info.Render ? entries(src) : 0u;
+                const auto held = from.Count ? entries(src) : 0u;
                 target.Capture(to, {placed.First[d], bound[d] * n}, per);
                 if (per == 1u && held == 1u) {
                     copies.Copy(target.Values.Buffer, {.Source = uint64_t(from.Offset) * MeshElementBlockSize * sizeof(T), .Destination = (uint64_t(to.Offset) * MeshElementBlockSize + placed.First[d]) * sizeof(T), .Bytes = uint64_t(bound[d]) * sizeof(T), .Step = uint64_t(bound[d]) * sizeof(T), .Copies = n});
@@ -3114,8 +2804,9 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
                 WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
                     auto &values = ValuesOf<T>(Buffers.Named);
                     if constexpr (std::same_as<T, bool>) {
-                        const auto entries = WithDomain(Buffers, Domain(d), [&](const auto &elements) { return elements.Entries(DomainSet(src, Domain(d))); });
-                        AppendMask(values, [&](uint32_t local) { return entry.Values.Offset + local; }, placed.First[d], bound[d], n, entries, [&](uint32_t local, uint32_t) { return from == InvalidOffset ? FilledBlock<SelectionBlock>(entry.Default) : values.Get({NamedAttributes[from].Values.Offset + local, 1u})[0]; });
+                        const auto words = from == InvalidOffset ? std::span<const uint32_t>{} : WordsOf(values, NamedAttributes[from].Values);
+                        AppendMask(values, entry.Values.Offset, placed.First[d], bound[d], n, [&](uint32_t w) { return from != InvalidOffset ? words[w] : entry.Default[0] ? ~0u :
+                                                                                                                                                                             0u; });
                     } else if (from != InvalidOffset) {
                         values.Buffer.CaptureWrite(at * sizeof(T), uint64_t(bound[d]) * n * sizeof(T));
                         copies.Copy(values.Buffer, {.Source = uint64_t(NamedAttributes[from].Values.Offset) * MeshElementBlockSize * sizeof(T), .Destination = at * sizeof(T), .Bytes = uint64_t(bound[d]) * sizeof(T), .Step = uint64_t(bound[d]) * sizeof(T), .Copies = n});
@@ -3134,9 +2825,9 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
             // Append fan items in vertex order and shift roots by the preceding item count.
             constexpr auto V = uint32_t(Domain::Vertex), H = uint32_t(Domain::Halfedge), F = uint32_t(Domain::Face);
             if (bound[V] && !src.PointData.Count) {
-                const auto at = written[V].front().Offset;
-                for (const auto run : written[V]) std::ranges::fill(Buffers.VertexCorners.GetMutable(run).first(run.Count / n), uvec2{InvalidOffset, 0u});
-                const auto fans = CopyFans(Buffers, copies, n, paired[V]);
+                const auto at = address(Records[id], Domain::Vertex) + placed.First[V];
+                const auto fans = CopyFans(Buffers, copies, n, address(src, Domain::Vertex), at, bound[V]);
+                Buffers.VertexCorners.CaptureWrite({at, bound[V] * n});
                 const auto items = fans.Count / n;
                 for (const auto [word, domain] : {std::pair{0u, H}, std::pair{1u, F}}) {
                     copies.Offset(Buffers.VertexFans.Items.Buffer, {.ByteOffset = uint64_t(fans.Offset) * sizeof(uvec2) + word * 4u, .Count = items, .Stride = 2u, .Shift = placed.First[domain], .Copies = n, .Step = uint64_t(items) * sizeof(uvec2), .ShiftStep = bound[domain]});
@@ -3144,21 +2835,14 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
                 copies.Copy(Buffers.VertexCorners.Buffer, {.Source = uint64_t(at) * sizeof(uvec2), .Destination = uint64_t(at + bound[V]) * sizeof(uvec2), .Bytes = uint64_t(bound[V]) * sizeof(uvec2), .Step = uint64_t(bound[V]) * sizeof(uvec2), .Copies = n - 1u});
                 copies.Offset(Buffers.VertexCorners.Buffer, {.ByteOffset = uint64_t(at + bound[V]) * sizeof(uvec2), .Count = bound[V], .Stride = 2u, .Shift = items, .Copies = n - 1u, .Step = uint64_t(bound[V]) * sizeof(uvec2), .ShiftStep = items});
             }
-            if (transforms.Slot != InvalidSlot) {
-                for (const auto run : written[V]) placements.push_back({.PointData = PointBinding(Records[id]), .Transforms = transforms, .First = run.Offset, .Bound = run.Count / n, .Count = run.Count, .VertexSlot = Buffers.Vertices.Buffer.Slot, .MembershipSlot = Buffers.Vertices.Blocks.Buffer.Slot});
-            }
-        }
-        const auto written_blocks = [&](Domain domain) {
-            const auto d = uint32_t(domain);
-            const auto end = std::min(uint32_t(tables[d].size()), std::max(1u, TileCount(output.Total[d], MeshElementBlockSize)));
-            return tables[d].first(end).subspan(std::min(output.Kept[d] / MeshElementBlockSize, end));
-        };
-        if (const auto blocks = written_blocks(Domain::Vertex); !blocks.empty()) {
-            const auto total = output.Total[uint32_t(Domain::Vertex)], tail = total ? TileCount(total, MeshElementBlockSize) * MeshElementBlockSize - total : MeshElementBlockSize;
-            std::ranges::fill(Buffers.VertexCorners.GetMutable({(blocks.back() + 1u) * MeshElementBlockSize - tail, tail}), uvec2{InvalidOffset, 0u});
+            if (transforms.Slot != InvalidSlot && bound[V]) placements.push_back({.PointData = PointBinding(Records[id]), .Transforms = transforms, .First = address(Records[id], Domain::Vertex) + placed.First[V], .Bound = bound[V], .Count = bound[V] * n, .VertexSlot = Buffers.Vertices.Buffer.Slot, .LiveSlot = Buffers.Vertices.Live.Buffer.Slot});
         }
         auto &update = updates.emplace_back(SelectionUpdate{.StoreId = id});
-        for (uint32_t s = 0u; s < SelectionDomains.size(); ++s) update.Blocks[s].assign_range(written_blocks(SelectionDomains[s]));
+        for (uint32_t s = 0u; s < SelectionDomains.size(); ++s) {
+            const auto d = uint32_t(SelectionDomains[s]);
+            const auto first = output.Kept[d] / MeshElementBlockSize;
+            if (output.Total[d] != output.Kept[d]) update.Blocks[s] = Consecutive({first, TileCount(output.Total[d], MeshElementBlockSize) - first});
+        }
     }
     const auto &pipelines = GetMeshPipelines(r);
     copies.Encode(chain, pipelines);
@@ -3177,106 +2861,29 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
     return outputs | std::views::transform(&Output::Id) | std::ranges::to<std::vector>();
 }
 
-void MeshStore::CloneRenderRecords(CloneCopies &copies, std::span<const uint32_t> source_ids, std::span<const uint32_t> clone_ids) {
-    auto &render = Buffers.Render;
-    std::vector<uint32_t> sources, clones;
-    for (uint32_t i = 0u; i < source_ids.size(); ++i) {
-        const auto &source = Records[source_ids[i]];
-        if (!HasRender(source)) continue;
-        auto &target = Records[clone_ids[i]];
-        target.RenderTopologies = source.RenderTopologies;
-        target.Level0Count = source.Level0Count;
-        target.MeshletRevision = source.MeshletRevision;
-        target.Meshlets = source.Meshlets;
-        target.ElementMeshletBlockCounts = source.ElementMeshletBlockCounts;
-        for (const auto set : RenderSets) WithRenderSet(render, set, [&](auto &arena) { RenderSetOf(target, set) = arena.CloneMembership(RenderSetOf(source, set)); });
-        for (const auto payload : RenderPayloads) WithPayload(render, target, payload, [](auto &, PayloadRange &range) { range.Capacity = range.Values.Count; });
-        sources.push_back(source_ids[i]);
-        clones.push_back(clone_ids[i]);
-    }
-    if (sources.empty()) return;
-    render.SyncMirrors();
-    for (uint32_t c = 0u; c < sources.size(); ++c) {
-        const auto &source = Records[sources[c]];
-        auto &target = Records[clones[c]];
-        std::array<std::vector<uvec2>, RenderSets.size()> pairs;
-        for (const auto set : RenderSets) {
-            WithRenderSet(render, set, [&](const auto &arena) {
-                const auto from = arena.Entries(RenderSetOf(source, set)), to = arena.Entries(RenderSetOf(target, set));
-                for (uint32_t local = 0u; local < from.size(); ++local) {
-                    if (from[local] != InvalidOffset) pairs[uint32_t(set)].push_back({from[local], to[local]});
-                }
-            });
-        }
-        ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
-            if (!info.Render) return;
-            constexpr auto Size = uint64_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
-            const auto block_size = WithRenderSet(render, *info.Render, [](const auto &keys) { return std::remove_cvref_t<decltype(keys)>::BlockSize; });
-            const auto stride = info.BlockIndexed ? Size : Size * block_size;
-            ForEachPairRun(pairs[uint32_t(*info.Render)], [&](uint32_t from, uint32_t to, uint32_t count) {
-                CaptureCopy(copies, arena.Buffer, stride, from, to, count);
-                for (const auto &field : info.Fields) {
-                    if (!field.Target && !field.Payload) copies.Offset(arena.Buffer, {.ByteOffset = uint64_t(to) * stride + field.Offset, .Count = count * block_size, .Stride = uint32_t(Size / sizeof(uint32_t)), .Shift = target.PrimitiveMaterials.Offset - source.PrimitiveMaterials.Offset});
-                }
-            });
-        });
-    }
-}
-
 namespace {
-template<uint32_t BlockSize> struct SetTable {
-    std::span<const uint32_t> Entries;
-    std::span<const MeshElementBlock> Blocks;
-    ElementAddress Address(ElementHandle handle) const { return Resolve<BlockSize>(Entries, handle); }
-    bool IsLive(uint32_t handle) const {
-        const auto local = handle / BlockSize, slot = handle % BlockSize;
-        return local < Entries.size() && Entries[local] != InvalidOffset && (Blocks[Entries[local]].Live[slot / 32u] >> (slot % 32u) & 1u);
+// Look up a record's live elements by domain.
+struct LiveElements {
+    const MeshArenas &Arenas;
+    const MeshStore::Record &Record;
+    bool IsLive(Domain domain, uint32_t handle) const {
+        return WithDomain(Arenas, domain, [&](const auto &arena) { return arena.Contains(DomainRange(Record, domain), ElementHandle{handle}); });
     }
-    void ForEachLive(auto &&fn) const {
-        for (uint32_t local = 0u; local < Entries.size(); ++local) {
-            if (Entries[local] == InvalidOffset) continue;
-            for (uint32_t w = 0u; w * 32u < BlockSize; ++w) {
-                for (auto bits = Blocks[Entries[local]].Live[w]; bits; bits &= bits - 1u) {
-                    const auto slot = w * 32u + uint32_t(std::countr_zero(bits));
-                    fn(local * BlockSize + slot, Entries[local] * BlockSize + slot);
-                }
-            }
-        }
+    // Visit (handle, address).
+    void ForEach(Domain domain, auto &&visit) const {
+        WithDomain(Arenas, domain, [&](const auto &arena) { arena.ForEach(DomainRange(Record, domain), [&](ElementHandle handle, uint32_t address) { visit(handle.Value, address); }); });
     }
-};
-template<typename Arena> SetTable<Arena::BlockSize> TableOf(const Arena &arena, ElementSetRef set) { return {arena.Entries(set), arena.Blocks.Buffer.template GetSpan<MeshElementBlock>()}; }
-using ElementTable = SetTable<MeshElementBlockSize>;
-using RenderTable = SetTable<RenderBlockSize>;
-
-struct RecordTables {
-    std::array<ElementTable, 6> Sets;
-    RecordTables(const MeshArenas &b, const MeshStore::Record &r) {
-        for (const auto domain : MeshStore::ElementDomains) WithDomain(b, domain, [&](const auto &arena) { Sets[uint32_t(domain)] = TableOf(arena, DomainSet(r, domain)); });
-    }
-    ElementAddress Address(MeshStore::ElementDomain domain, ElementHandle handle) const { return Sets[uint32_t(domain)].Address(handle); }
-    bool IsLive(MeshStore::ElementDomain domain, uint32_t handle) const { return Sets[uint32_t(domain)].IsLive(handle); }
-    void ForEachLive(MeshStore::ElementDomain domain, auto &&fn) const { Sets[uint32_t(domain)].ForEachLive(fn); }
-};
-struct RenderTables {
-    std::array<RenderTable, RenderSets.size()> Sets;
-    RenderTables(const RenderArenas &render, const MeshStore::Record &r) {
-        for (const auto set : RenderSets) WithRenderSet(render, set, [&](const auto &arena) { Sets[uint32_t(set)] = TableOf(arena, RenderSetOf(r, set)); });
-    }
-    const RenderTable &operator[](RenderSet set) const { return Sets[uint32_t(set)]; }
 };
 
-void ForEachRenderValue(const MeshArenas &b, const MeshStore::Record &r, const RenderTables &tables, auto &&fn) {
+void ForEachRenderValue(const MeshArenas &b, const MeshStore::Record &r, auto &&fn) {
     ForEachArena(b, [&](const auto &arena, const ArenaInfo &info, auto &&ranges) {
         using Value = ArenaValue<std::remove_cvref_t<decltype(arena)>>;
         const auto bytes = std::as_bytes(arena.Buffer.template GetSpan<Value>());
         const auto visit = [&](uint32_t index) { fn(info, bytes.subspan(uint64_t(index) * sizeof(Value), sizeof(Value))); };
-        if constexpr (std::same_as<std::remove_cvref_t<decltype(*ranges(r))>, Range>) {
-            if (const auto *range = ranges(r); range && info.RenderRange && info.Layer == Domain::None) {
-                for (uint32_t i = 0u; i < range->Count; ++i) visit(range->Offset + i);
-            }
+        if (const auto *range = ranges(r); range && info.RenderRange && info.Layer == Domain::None) {
+            for (uint32_t i = 0u; i < range->Count; ++i) visit(range->Offset + i);
         }
-        if (!info.Render || info.BlockIndexed) return;
-        tables[*info.Render].ForEachLive([&](uint32_t, uint32_t address) { visit(address); });
+        if (IsRenderDomain(info.Elements) && !info.BlockIndexed) LiveElements{b, r}.ForEach(info.Elements, [&](uint32_t, uint32_t address) { visit(address); });
     });
 }
 uint32_t WordAt(std::span<const std::byte> value, uint32_t offset) {
@@ -3285,47 +2892,28 @@ uint32_t WordAt(std::span<const std::byte> value, uint32_t offset) {
     return word;
 }
 
-bool TableWellFormed(const auto &arena, ElementSetRef set) {
-    if (set.Index >= arena.Sets.Buffer.template Count<MeshElementSet>()) return false;
-    const auto &header = arena.Sets.Get({set.Index, 1u})[0];
-    if (header.First == InvalidOffset || !header.BlockCount || header.BlockCount > header.Capacity || uint64_t(header.First) + header.Capacity > arena.Table.Buffer.template Count<uint32_t>()) return false;
-    const auto entries = arena.Table.Get({header.First, header.BlockCount});
-    if (entries.front() == InvalidOffset || entries.back() == InvalidOffset) return false;
-    const auto blocks = arena.Blocks.Buffer.template GetSpan<MeshElementBlock>();
+// Check that the blocks in use end with a live element and that the counts match the live bits.
+bool CountsLive(const auto &arena, const MeshElements &range) {
+    const auto used = range.Blocks.Values;
+    if (used.Count > range.Blocks.Capacity || used.Offset + range.Blocks.Capacity > arena.Live.HighWaterMark() || used.Count != arena.BlockCount(arena.LiveBound(range))) return false;
+    const auto live = arena.LiveBlocks(range);
+    const auto before = arena.Before.Get(used);
     uint32_t count = 0u;
-    for (uint32_t local = 0u; local < entries.size(); ++local) {
-        const auto b = entries[local];
-        if (b == InvalidOffset) continue;
-        if (b >= blocks.size()) return false;
-        const auto &block = blocks[b];
-        uint32_t live = 0u;
-        for (const auto word : block.Live) live += uint32_t(std::popcount(word));
-        if (block.Owner != set.Index || block.Local != local || block.Count != live) return false;
-        constexpr auto Size = std::remove_cvref_t<decltype(arena)>::BlockSize;
-        if ((header.Flags & 1u) && (b != entries[0] + local || live != std::min(Size, header.Count > local * Size ? header.Count - local * Size : 0u))) return false;
-        count += live;
+    for (uint32_t b = 0u; b < used.Count; ++b) {
+        if (before[b] != count) return false;
+        for (const auto word : live[b]) count += uint32_t(std::popcount(word));
     }
-    return count == header.Count;
-}
-bool MaskWithinLive(const BufferArena<uint32_t> &masks, const RenderTable &table) {
-    const auto words = masks.Buffer.GetSpan<uint32_t>();
-    for (const auto block : table.Entries) {
-        if (block != InvalidOffset && (block >= words.size() || words[block] & ~table.Blocks[block].Live[0])) return false;
-    }
-    return true;
+    return count == range.Count;
 }
 Domain ActiveDomain(const EditSelectionSummary &summary) {
     const bool selectable = summary.Mode == Element::Vertex || summary.Mode == Element::Edge || summary.Mode == Element::Face;
     return selectable ? SelectionDomain(summary.Mode) : Domain::None;
 }
-constexpr std::array DomainNames{"none", "vertex", "halfedge", "edge", "face", "triangle"};
-constexpr std::array RenderSetNames{"meshlet", "primitive", "group"};
 } // namespace
 
 bool MeshStore::Audit(std::string &why) const {
     const auto &render = Buffers.Render;
-    std::array<std::vector<uint32_t>, 6> set_records;
-    std::array<std::vector<uint32_t>, RenderSets.size()> render_set_records;
+    std::array<std::vector<Range>, DomainCount> allocated;
     for (uint32_t id = 0u; id < Records.size(); ++id) {
         const auto &r = Records[id];
         if (!r.Alive) continue;
@@ -3333,35 +2921,33 @@ bool MeshStore::Audit(std::string &why) const {
             why = "Mesh record " + std::to_string(id) + " " + what + ".";
             return false;
         };
-        const auto claim = [&](std::vector<uint32_t> &records, ElementSetRef set) {
-            if (set.Index >= records.size()) records.resize(set.Index + 1u, InvalidOffset);
-            return std::exchange(records[set.Index], id) == InvalidOffset;
-        };
-        for (const auto domain : ElementDomains) {
-            const auto set = DomainSet(r, domain);
-            if (!set) continue;
-            if (!claim(set_records[uint32_t(domain)], set)) return fail(std::string{"shares its "} + DomainNames[uint32_t(domain)] + " set");
-            if (!WithDomain(Buffers, domain, [&](const auto &arena) { return TableWellFormed(arena, set); })) return fail(std::string{"has a malformed "} + DomainNames[uint32_t(domain)] + " table");
-        }
-        for (const auto set : RenderSets) {
-            const auto ref = RenderSetOf(r, set);
-            if (!ref) continue;
-            if (!claim(render_set_records[uint32_t(set)], ref)) return fail(std::string{"shares its "} + RenderSetNames[uint32_t(set)] + " set");
-            if (!WithRenderSet(render, set, [&](const auto &arena) { return TableWellFormed(arena, ref); })) return fail(std::string{"has a malformed "} + RenderSetNames[uint32_t(set)] + " table");
-        }
-        const RecordTables tables{Buffers, r};
-        const auto names = [&](Domain domain, uint32_t handle) { return handle == InvalidOffset || tables.IsLive(domain, handle); };
         std::string invalid;
+        ForEachDomain([&](Domain domain) {
+            const auto &range = DomainRange(r, domain);
+            allocated[uint32_t(domain)].push_back(AllocationOf(range.Blocks));
+            WithDomain(Buffers, domain, [&](const auto &arena) {
+                if (!CountsLive(arena, range)) invalid = std::string{"miscounts its "} + DomainNames[uint32_t(domain)] + " elements";
+                const auto live = arena.LiveWords(range);
+                ForEachDomainArray(Buffers, domain, [&](const auto &marks, const ArenaInfo &info, uint64_t bytes) {
+                    if (info.Membership || !info.BlockIndexed || !info.Tracked() || !invalid.empty()) return;
+                    const auto words = marks.Buffer.template GetSpan<uint32_t>({uint32_t(range.Blocks.Values.Offset * bytes / 4u), uint32_t(live.size())});
+                    if (!std::ranges::equal(words, live, [](uint32_t marked, uint32_t held) { return !(marked & ~held); })) invalid = std::string{"marks a dead element in "} + info.Name;
+                });
+            });
+        });
+        if (!invalid.empty()) return fail(invalid);
+        const LiveElements elements{Buffers, r};
+        const auto names = [&](Domain domain, uint32_t handle) { return handle == InvalidOffset || elements.IsLive(domain, handle); };
         ForEachArena(Buffers, [&](const auto &arena, const ArenaInfo &info, auto &&) {
             if (!invalid.empty() || info.References == Domain::None) return;
             constexpr auto Words = uint32_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>) / sizeof(uint32_t));
             const auto words = arena.Buffer.template GetSpan<uint32_t>();
-            tables.ForEachLive(info.Elements, [&](uint32_t handle, uint32_t address) {
+            elements.ForEach(info.Elements, [&](uint32_t handle, uint32_t address) {
                 const auto value = words.subspan(uint64_t(address) * Words, Words);
                 bool valid = true;
                 if (info.ReferenceSpan) {
                     valid = value[0] < value[1];
-                    for (auto h = value[0]; valid && h < value[1]; ++h) valid = tables.IsLive(info.References, h);
+                    for (auto h = value[0]; valid && h < value[1]; ++h) valid = elements.IsLive(info.References, h);
                 } else {
                     for (const auto h : value) valid &= names(info.References, h);
                 }
@@ -3371,55 +2957,53 @@ bool MeshStore::Audit(std::string &why) const {
         if (!invalid.empty()) return fail("names a foreign or dead element in " + invalid);
         const auto items = Buffers.VertexFans.Items.Buffer.GetSpan<uvec2>();
         const auto roots = Buffers.VertexCorners.Buffer.GetSpan<uvec2>();
-        tables.ForEachLive(Domain::Vertex, [&](uint32_t v, uint32_t address) {
+        elements.ForEach(Domain::Vertex, [&](uint32_t v, uint32_t address) {
             const auto root = roots[address];
             if (!root.y || !invalid.empty()) return;
             if (uint64_t(root.x) + root.y > items.size()) invalid = "fan of vertex " + std::to_string(v);
             for (uint32_t i = 0u; invalid.empty() && i < root.y; ++i) {
                 const auto item = items[root.x + i];
-                if (!tables.IsLive(Domain::Halfedge, item.x) || !names(Domain::Face, item.y)) invalid = "fan item of vertex " + std::to_string(v);
+                if (!elements.IsLive(Domain::Halfedge, item.x) || !names(Domain::Face, item.y)) invalid = "fan item of vertex " + std::to_string(v);
             }
         });
         if (!invalid.empty()) return fail("names a foreign or dead element in its " + invalid);
         uint32_t unpaired = 0u;
         const auto owners = Buffers.HalfedgeFaces.Buffer.GetSpan<uint32_t>(), opposites = Buffers.OppositeHalfedges.Buffer.GetSpan<uint32_t>();
-        tables.ForEachLive(Domain::Halfedge, [&](uint32_t, uint32_t address) { unpaired += owners[address] != InvalidOffset && opposites[address] == InvalidOffset; });
+        elements.ForEach(Domain::Halfedge, [&](uint32_t, uint32_t address) { unpaired += owners[address] != InvalidOffset && opposites[address] == InvalidOffset; });
         if (unpaired != r.UnpairedCorners) return fail("counts " + std::to_string(r.UnpairedCorners) + " unpaired face corners of " + std::to_string(unpaired));
         if (const auto sectors = Buffers.CornerSectors.View(r.CornerSectors); !sectors.empty()) {
-            tables.ForEachLive(Domain::Halfedge, [&](uint32_t h, uint32_t) {
+            elements.ForEach(Domain::Halfedge, [&](uint32_t h, uint32_t) {
                 if (invalid.empty() && !names(Domain::Halfedge, sectors[h])) invalid = "sector root of corner " + std::to_string(h);
             });
         }
         if (!invalid.empty()) return fail("names a foreign or dead element in its " + invalid);
         const auto covers = [&](Range range, uint32_t blocks, uint32_t high_water) { return range.Count >= blocks && range.Offset + range.Count <= high_water; };
         ForEachLayer(Buffers, [&](const auto &layer, const LayerInfo &info, auto &&entries, auto &&range) {
-            const auto per = entries(r), blocks = uint32_t(tables.Sets[uint32_t(info.Elements)].Entries.size());
+            const auto per = entries(r), blocks = DomainRange(r, info.Elements).Blocks.Values.Count;
             if (invalid.empty() && !(per ? covers(*range(r), blocks * per, layer.Values.HighWaterMark()) : !range(r)->Count)) invalid = info.Name;
         });
         ForEachNamedAttribute(id, [&](uint32_t, const NamedAttribute &entry) {
-            const auto blocks = uint32_t(tables.Sets[uint32_t(ElementDomainOf(entry.Domain))].Entries.size());
+            const auto blocks = DomainRange(r, ElementDomainOf(entry.Domain)).Blocks.Values.Count;
             if (invalid.empty() && !WithAttributeValues(Buffers.Named, entry.Type, [&](const auto &values) { return covers(entry.Values, blocks, values.HighWaterMark()); })) invalid = entry.NameView();
         });
         if (!invalid.empty()) return fail("has a short " + invalid + " range");
         if (r.SelectionSummary.Count) {
             const auto &summary = Buffers.SelectionSummary.Get(r.SelectionSummary)[0];
             const auto domain = ActiveDomain(summary);
-            if (summary.ActiveHandle != InvalidOffset && (domain == Domain::None || !tables.IsLive(domain, summary.ActiveHandle))) return fail("has a foreign or dead active element");
+            if (summary.ActiveHandle != InvalidOffset && (domain == Domain::None || !elements.IsLive(domain, summary.ActiveHandle))) return fail("has a foreign or dead active element");
         }
         if (!HasRender(r)) continue;
-        const RenderTables members{render, r};
-        const auto used = [&](RenderPayload payload) { return WithPayload(render, r, payload, [](const auto &, const PayloadRange &range) { return range.Values.Count; }); };
-        if (std::ranges::any_of(RenderPayloads, [&](RenderPayload payload) { return WithPayload(render, r, payload, [](const auto &, const PayloadRange &range) { return range.Values.Count > range.Capacity; }); })) return fail("uses a payload range past its capacity");
-        if (!MaskWithinLive(render.PositionDirty, members[RenderSet::Meshlets]) || !MaskWithinLive(render.DirtyGroups, members[RenderSet::Groups])) return fail("marks a dead render member dirty");
-        ForEachRenderValue(Buffers, r, members, [&](const ArenaInfo &info, std::span<const std::byte> value) {
+        const auto used = [&](RenderPayload payload) { return WithPayload(render, r, payload, [](const auto &, const ArenaRange &range) { return range.Values.Count; }); };
+        if (std::ranges::any_of(RenderPayloads, [&](RenderPayload payload) { return WithPayload(render, r, payload, [](const auto &, const ArenaRange &range) { return range.Values.Count > range.Capacity; }); })) return fail("uses a payload range past its capacity");
+        ForEachRenderValue(Buffers, r, [&](const ArenaInfo &info, std::span<const std::byte> value) {
             for (const auto &field : info.Fields) {
                 const auto handle = WordAt(value, field.Offset);
                 const auto count = field.RunCount == InvalidOffset ? 1u : WordAt(value, field.RunCount);
                 bool valid = true;
                 if (field.Payload) valid = handle == InvalidOffset || uint64_t(handle) + count <= used(*field.Payload);
-                else if (!field.Target) valid = handle == OffsetOrInvalid(r.PrimitiveMaterials);
+                else if (field.Target == Domain::None) valid = handle == OffsetOrInvalid(r.PrimitiveMaterials);
                 else {
-                    for (uint32_t i = 0u; handle != InvalidOffset && i < count; ++i) valid &= members[*field.Target].IsLive(handle + i);
+                    for (uint32_t i = 0u; handle != InvalidOffset && i < count; ++i) valid &= elements.IsLive(field.Target, handle + i);
                 }
                 if (!valid && invalid.empty()) invalid = std::string{info.Name} + " field at byte " + std::to_string(field.Offset);
             }
@@ -3427,17 +3011,17 @@ bool MeshStore::Audit(std::string &why) const {
         for (uint32_t topology = 0u; topology < 3u; ++topology) {
             const auto owners = render.ElementMeshlets[topology].View(r.ElementMeshlets[topology]);
             if (!owners.empty()) {
-                tables.ForEachLive(RenderDomain(topology), [&](uint32_t handle, uint32_t) {
-                    if (owners[handle] != InvalidOffset && !members[RenderSet::Meshlets].IsLive(owners[handle]) && invalid.empty()) invalid = "element owners";
+                elements.ForEach(RenderDomain(topology), [&](uint32_t handle, uint32_t) {
+                    if (!names(Domain::Meshlet, owners[handle]) && invalid.empty()) invalid = "element owners";
                 });
             }
         }
         const auto group_ids = render.GroupClusterIds.Get(r.GroupClusters.Values);
-        members[RenderSet::Groups].ForEachLive([&](uint32_t g, uint32_t address) {
+        elements.ForEach(Domain::Group, [&](uint32_t g, uint32_t address) {
             const auto &links = render.GroupLinks.Get({address, 1u})[0];
             for (const auto [first, count] : {std::pair{links.MemberOffset, links.MemberCount}, std::pair{links.ProxyOffset, links.ProxyCount}}) {
                 for (uint32_t i = 0u; invalid.empty() && i < count; ++i) {
-                    if (!members[RenderSet::Meshlets].IsLive(group_ids[first + i])) invalid = "group " + std::to_string(g);
+                    if (!elements.IsLive(Domain::Meshlet, group_ids[first + i])) invalid = "group " + std::to_string(g);
                 }
             }
         });
@@ -3447,13 +3031,13 @@ bool MeshStore::Audit(std::string &why) const {
         if (TreeNodeCount(render.Meshlets.HandleBound(r.MeshletData)) > nodes.size()) return fail("has meshlets past its traversal tree");
         const auto child_of = [&](uint32_t child) -> LodNode {
             if (child < first_meshlet) return child < nodes.size() ? nodes[child] : LodNode{};
-            if (!members[RenderSet::Meshlets].IsLive(child - first_meshlet)) return {};
-            const auto &meshlet = render.Meshlets.Get({members[RenderSet::Meshlets].Address(ElementHandle{child - first_meshlet}).Value(), 1u})[0];
+            if (!elements.IsLive(Domain::Meshlet, child - first_meshlet)) return {};
+            const auto &meshlet = render.Meshlets.Get({render.Meshlets.Base(r.MeshletData) + child - first_meshlet, 1u})[0];
             const bool grouped = meshlet.GroupIndex != InvalidOffset;
             return {
                 .Center = meshlet.Center,
                 .Radius = meshlet.Radius,
-                .Error = grouped ? render.ClusterGroups.Get({members[RenderSet::Groups].Address(ElementHandle{meshlet.GroupIndex}).Value(), 1u})[0].Error : std::numeric_limits<float>::infinity(),
+                .Error = grouped ? render.ClusterGroups.Get({render.ClusterGroups.Base(r.GroupData) + meshlet.GroupIndex, 1u})[0].Error : std::numeric_limits<float>::infinity(),
                 .Finest = meshlet.RefinedGroup == InvalidOffset,
                 .Live = {1u, 0u},
             };
@@ -3474,7 +3058,7 @@ bool MeshStore::Audit(std::string &why) const {
         // Use extras indices for triangle vertices and their positions in the index run for corners.
         const auto extras = r.ExtrasFaces;
         const auto triangle_ids = render.MeshletTriangleIds.Get(r.MeshletTriangles.Values), vertex_corners = render.MeshletVertexCorners.Get(r.MeshletVertices.Values);
-        members[RenderSet::Meshlets].ForEachLive([&](uint32_t m, uint32_t address) {
+        elements.ForEach(Domain::Meshlet, [&](uint32_t m, uint32_t address) {
             const auto &meshlet = render.Meshlets.Get({address, 1u})[0];
             if (!invalid.empty() || meshlet.Topology >= 3u) return;
             const auto domain = RenderDomain(meshlet.Topology);
@@ -3482,20 +3066,28 @@ bool MeshStore::Audit(std::string &why) const {
             if (meshlet.RefinedGroup == InvalidOffset) {
                 for (uint32_t i = 0u; invalid.empty() && i < meshlet.TriangleCount; ++i) {
                     const auto handle = triangle_ids[meshlet.TriangleOffset + i];
-                    const bool owned = extras.Count ? uint64_t(handle) * 3u + 3u <= extras.Count : tables.IsLive(domain, handle) && owners.GetOr(handle, InvalidOffset) == m;
+                    const bool owned = extras.Count ? uint64_t(handle) * 3u + 3u <= extras.Count : elements.IsLive(domain, handle) && owners.GetOr(handle, InvalidOffset) == m;
                     if (!owned) invalid = "cluster " + std::to_string(m) + " element " + std::to_string(handle);
                 }
             }
             // Preserve original coarse cluster corners until the stale group rebuilds.
-            if (meshlet.RefinedGroup != InvalidOffset && MaskHas(render.DirtyGroups, members[RenderSet::Groups].Address(ElementHandle{meshlet.RefinedGroup}))) return;
+            if (meshlet.RefinedGroup != InvalidOffset && MaskHas(render.DirtyGroups, render.ClusterGroups.Base(r.GroupData) + meshlet.RefinedGroup)) return;
             const auto corner_domain = meshlet.Topology == 0u ? Domain::Halfedge : Domain::Vertex;
             for (uint32_t i = 0u; invalid.empty() && i < meshlet.VertexCount; ++i) {
                 const auto corner = vertex_corners[meshlet.VertexOffset + i];
-                const bool live = extras.Count ? corner >= extras.Offset && corner < extras.Offset + extras.Count : tables.IsLive(corner_domain, corner);
+                const bool live = extras.Count ? corner >= extras.Offset && corner < extras.Offset + extras.Count : elements.IsLive(corner_domain, corner);
                 if (!live) invalid = "cluster " + std::to_string(m) + " vertex " + std::to_string(corner);
             }
         });
         if (!invalid.empty()) return fail("draws a foreign, dead or unowned element in " + invalid);
+    }
+    for (uint32_t d = 0u; d < allocated.size(); ++d) {
+        auto &ranges = allocated[d];
+        std::erase_if(ranges, [](Range range) { return !range.Count; });
+        std::ranges::sort(ranges, {}, &Range::Offset);
+        if (std::ranges::adjacent_find(ranges, [](Range a, Range b) { return a.Offset + a.Count > b.Offset; }) == ranges.end()) continue;
+        why = std::string{"Mesh records share "} + DomainNames[d] + " blocks.";
+        return false;
     }
     return true;
 }
@@ -3513,7 +3105,7 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
         bytes.insert(bytes.end(), view.begin(), view.end());
     };
     put(r.ConnectivityFaceStarts);
-    put(r.SkinGroups), put(r.CageDeform), put(r.MorphTargetCount), put(r.TriangleCount), put(r.UnpairedCorners), put(r.HasAuthoredNormals), put(r.MorphShadingAuthored);
+    put(r.SkinGroups), put(r.CageDeform), put(r.MorphTargetCount), put(r.UnpairedCorners), put(r.HasAuthoredNormals), put(r.MorphShadingAuthored);
     put_all(r.DefaultMorphWeights);
     const auto put_layer = [&](const ShapeLayer &layer) {
         put(layer.Id);
@@ -3529,38 +3121,28 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
         put(shape.Inbetweens.size());
         for (const auto &layer : shape.Inbetweens) put_layer(layer);
     }
-    const RecordTables tables{Buffers, r};
-    const auto put_shape = [&](const auto &table) {
-        put(uint32_t(table.Entries.size()));
-        for (const auto block : table.Entries) put(block == InvalidOffset ? decltype(MeshElementBlock::Live){} : table.Blocks[block].Live);
+    const LiveElements elements{Buffers, r};
+    const auto put_live = [&](Domain domain) {
+        const auto live = WithDomain(Buffers, domain, [&](const auto &arena) { return arena.LiveWords(DomainRange(r, domain)); });
+        put(live.size()), put_all(live);
     };
-    for (const auto domain : ElementDomains) put_shape(tables.Sets[uint32_t(domain)]);
+    for (const auto domain : ElementDomains) put_live(domain);
     ForEachArena(Buffers, [&](const auto &arena, const ArenaInfo &info, auto &&ranges) {
-        using Value = ArenaValue<std::remove_cvref_t<decltype(arena)>>;
-        using Allocation = std::remove_cvref_t<decltype(*ranges(r))>;
-        if (!info.Bits || info.Layer != Domain::None) return;
-        const auto values = arena.Buffer.template GetSpan<Value>();
-        if constexpr (std::same_as<Allocation, ElementSetRef>) {
-            if (&arena.Buffer == &Buffers.VertexCorners.Buffer) return;
-            tables.ForEachLive(info.Elements, [&](uint32_t, uint32_t address) { put(values[address]); });
-        } else if (const auto *range = ranges(r); range && range->Count) {
-            put_all(values.subspan(range->Offset, range->Count));
-        }
+        if (!info.Bits || info.BlockIndexed || info.Layer != Domain::None || &arena.Buffer == &Buffers.VertexCorners.Buffer) return;
+        const auto values = arena.Buffer.template GetSpan<ArenaValue<std::remove_cvref_t<decltype(arena)>>>();
+        if (const auto *range = ranges(r); range && range->Count) put_all(values.subspan(range->Offset, range->Count));
+        if (info.Elements != Domain::None) elements.ForEach(info.Elements, [&](uint32_t, uint32_t address) { put(values[address]); });
     });
     const auto items = Buffers.VertexFans.Items.Buffer.GetSpan<uvec2>();
-    tables.ForEachLive(Domain::Vertex, [&](uint32_t, uint32_t address) {
+    elements.ForEach(Domain::Vertex, [&](uint32_t, uint32_t address) {
         const auto root = Buffers.VertexCorners.Get({address, 1u})[0];
         put(root.y);
         put_all(items.subspan(root.y ? root.x : 0u, root.y));
     });
     for (const auto domain : SelectionDomains) {
-        const auto selection = SelectionArena(Buffers, domain).Buffer.GetSpan<SelectionBlock>(), hidden = HiddenArena(Buffers, domain).Buffer.GetSpan<SelectionBlock>();
-        const auto &table = tables.Sets[uint32_t(domain)];
-        for (const auto block : table.Entries) {
-            if (block != InvalidOffset) {
-                for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) put(uvec2{selection[block][w] & table.Blocks[block].Live[w], hidden[block][w] & table.Blocks[block].Live[w]});
-            }
-        }
+        const auto blocks = DomainRange(r, domain).Blocks.Values;
+        put_all(WordsOf(SelectionArena(Buffers, domain), blocks));
+        put_all(WordsOf(HiddenArena(Buffers, domain), blocks));
     }
     // Hash only live handles across all layers including render data to exclude holes and spare capacity.
     const auto put_layers = [&](bool render) {
@@ -3568,7 +3150,7 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
             if (info.Render != render) return;
             const auto per = entries(r);
             put(per);
-            tables.ForEachLive(info.Elements, [&](uint32_t handle, uint32_t) {
+            elements.ForEach(info.Elements, [&](uint32_t handle, uint32_t) {
                 for (uint32_t e = 0u; e < per; ++e) put(layer.Get(*range(r), handle, e, per));
             });
         });
@@ -3582,29 +3164,24 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
         put_all(name), put(entry.Domain), put(entry.Type), put(entry.Default), put(entry.Interpolation);
         WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
             const auto view = AttributeView<T>(attribute);
-            tables.ForEachLive(ElementDomainOf(entry.Domain), [&](uint32_t handle, uint32_t) { put(view[handle]); });
+            elements.ForEach(ElementDomainOf(entry.Domain), [&](uint32_t handle, uint32_t) { put(view[handle]); });
         });
     }
     if (!HasRender(r)) return store::HashBytes(bytes);
-    const RenderTables members{render, r};
     put(r.RenderTopologies), put(r.Level0Count), put(r.MeshletRevision), put(r.Meshlets), put(r.ElementMeshletBlockCounts);
-    for (const auto set : RenderSets) put_shape(members[set]);
-    ForEachRenderValue(Buffers, r, members, [&](const ArenaInfo &info, std::span<const std::byte> value) {
+    for (const auto domain : RenderDomains) put_live(domain);
+    ForEachRenderValue(Buffers, r, [&](const ArenaInfo &info, std::span<const std::byte> value) {
         const auto first = bytes.size();
         bytes.insert(bytes.end(), value.begin(), value.end());
         for (const auto &field : info.Fields) {
-            if (field.Target || field.Payload) continue;
+            if (field.Target != Domain::None || field.Payload) continue;
             const uint32_t named = WordAt(value, field.Offset) == OffsetOrInvalid(r.PrimitiveMaterials);
             std::memcpy(bytes.data() + first + field.Offset, &named, sizeof(named));
         }
     });
     put_layers(true);
-    for (const auto [masks, set] : {std::pair{&render.PositionDirty, RenderSet::Meshlets}, std::pair{&render.DirtyGroups, RenderSet::Groups}}) {
-        const auto &table = members[set];
-        for (const auto block : table.Entries) {
-            if (block != InvalidOffset) put(masks->Get({block, 1u})[0] & table.Blocks[block].Live[0]);
-        }
-    }
+    put_all(render.PositionDirty.Get(r.MeshletData.Blocks.Values));
+    put_all(render.DirtyGroups.Get(r.GroupData.Blocks.Values));
     return store::HashBytes(bytes);
 }
 
@@ -3618,98 +3195,53 @@ void MeshStore::Release(std::span<const uint32_t> requested) {
     std::erase_if(ids, [&](uint32_t id) { return id >= Records.size() || !Records[id].Alive; });
     if (ids.empty()) return;
     const profile::CpuScope scope{"ReleaseMeshStorage"};
-    struct DomainRetirement {
-        std::vector<ElementSetRef> Sets;
-        std::vector<uint32_t> Blocks;
-        std::span<const MeshElementBlock> Membership;
-        uint32_t LiveCount{};
-    };
-    std::array<DomainRetirement, 6> closure;
-    std::vector<Range> materials, summaries, point_data;
-    for (const auto id : ids) {
-        const auto &record = Records[id];
-        for (const auto domain : ElementDomains) {
-            WithDomain(Buffers, domain, [&](const auto &arena) {
-                const auto set = DomainSet(record, domain);
-                if (!set) return;
-                auto &c = closure[uint32_t(domain)];
-                c.Membership = arena.Blocks.Buffer.template GetSpan<MeshElementBlock>();
-                c.Sets.push_back(set);
-                c.LiveCount += arena.Set(set).Count;
-                arena.ForEachBlock(set, [&](uint32_t block, const auto &) { c.Blocks.push_back(block); });
-            });
-        }
-        if (record.PrimitiveMaterials.Count) materials.push_back(record.PrimitiveMaterials);
-        if (record.SelectionSummary.Count) summaries.push_back(record.SelectionSummary);
-        if (record.PointData.Count) point_data.push_back(record.PointData);
-    }
-    for (auto &c : closure) {
-        if (!std::ranges::is_sorted(c.Blocks)) std::ranges::sort(c.Blocks);
-    }
+    std::vector<Range> materials, summaries, point_data, extras_faces, extras_edges;
     std::vector<uint32_t> temporary;
     for (const auto id : ids) {
+        const auto &record = Records[id];
+        AppendRange(materials, record.PrimitiveMaterials);
+        AppendRange(summaries, record.SelectionSummary);
+        AppendRange(point_data, record.PointData);
+        AppendRange(extras_faces, record.ExtrasFaces);
+        AppendRange(extras_edges, record.ExtrasEdges);
         if (CreatedInStep(id)) temporary.push_back(id);
     }
-    // Zero coalesced ranges by arena for records created in this step.
-    const auto zero_ranges = [](auto &arena, std::vector<Range> ranges) {
-        CoalesceRanges(ranges);
-        for (const auto range : ranges) ZeroRange(arena, range);
-    };
-    ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&allocation) {
-        if (temporary.empty() || !info.Tracked() || info.RenderRange || &arena.Buffer == &Buffers.VertexCorners.Buffer) return;
+    const auto allocations = [&](std::span<const uint32_t> records, Domain domain) {
         std::vector<Range> ranges;
-        for (const auto id : temporary) {
-            const auto *allocated = allocation(Records[id]);
-            if (!allocated) continue;
-            if constexpr (std::same_as<std::remove_cvref_t<decltype(*allocated)>, ElementSetRef>) {
-                WithDomain(Buffers, info.Elements, [&](const auto &elements) { ForEachBlockRun(elements, *allocated, [&](Range run) { ranges.push_back(run); }); });
-            } else {
-                ranges.push_back(*allocated);
-            }
+        for (const auto id : records) AppendRange(ranges, AllocationOf(DomainRange(Records[id], domain).Blocks));
+        return ranges;
+    };
+    const auto fans = [&](std::span<const uint32_t> records) {
+        std::vector<Range> ranges;
+        for (const auto id : records) {
+            for (const auto root : Buffers.VertexCorners.Get(AddressesOf(Records[id].Vertices))) AppendRange(ranges, {root.x, root.y});
         }
-        zero_ranges(arena, std::move(ranges));
+        return ranges;
+    };
+    // Zero coalesced ranges by arena for records created in this step.
+    const auto for_each_coalesced = [](std::vector<Range> ranges, auto &&visit) {
+        CoalesceRanges(ranges);
+        std::ranges::for_each(ranges, visit);
+    };
+    auto items = fans(ids);
+    for_each_coalesced(fans(temporary), [&](Range range) { ZeroRange(Buffers.VertexFans.Items, range); });
+    ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&ranges) {
+        if (temporary.empty() || !info.Tracked() || info.RenderRange) return;
+        std::vector<Range> held;
+        for (const auto id : temporary) {
+            if (const auto *range = ranges(Records[id])) held.push_back(*range);
+        }
+        for_each_coalesced(std::move(held), [&](Range range) { ZeroRange(arena, range); });
     });
-    const auto roots = Buffers.VertexCorners.Buffer.GetSpan<uvec2>();
-    std::vector<Range> items, extras_faces_zero, extras_edges_zero;
+    for (const auto domain : ElementDomains) for_each_coalesced(allocations(temporary, domain), [&](Range blocks) { ZeroDomainBlocks(Buffers, domain, blocks); });
     for (const auto id : temporary) {
-        const auto &record = Records[id];
-        Buffers.Vertices.ForEach(record.Vertices, [&](ElementHandle, ElementAddress address) { AppendRange(items, {roots[address.Value()].x, roots[address.Value()].y}); });
-        extras_faces_zero.push_back(record.ExtrasFaces);
-        extras_edges_zero.push_back(record.ExtrasEdges);
+        ZeroRange(Buffers.Render.ExtrasFaces, Records[id].ExtrasFaces);
+        ZeroRange(Buffers.Render.ExtrasEdges, Records[id].ExtrasEdges);
     }
-    zero_ranges(Buffers.VertexFans.Items, std::move(items));
-    zero_ranges(Buffers.Render.ExtrasFaces, std::move(extras_faces_zero));
-    zero_ranges(Buffers.Render.ExtrasEdges, std::move(extras_edges_zero));
-    // Release render records before element domains because owner lookup requires those domains.
-    if (Tracked) ForEachIndexRun(ids, [&](size_t first, size_t count) { Tracked->Entries.Write(ids[first], count); });
-    std::vector<Record *> records;
-    std::vector<Range> extras_faces, extras_edges;
-    for (const auto id : ids) {
-        records.push_back(&Records[id]);
-        AppendRange(extras_faces, Records[id].ExtrasFaces);
-        AppendRange(extras_edges, Records[id].ExtrasEdges);
-    }
-    ReleaseRender(records);
+    ReleaseRender(ids);
     Buffers.Render.ExtrasFaces.Release(std::move(extras_faces));
     Buffers.Render.ExtrasEdges.Release(std::move(extras_edges));
-    const auto &vertices = closure[uint32_t(Domain::Vertex)];
-    Buffers.VertexFans.Release(ElementView<uvec2>{Buffers.VertexCorners.Buffer.GetSpan<uvec2>(), vertices.Membership, vertices.Blocks, {}, vertices.LiveCount});
-    ForEachIndexRun(vertices.Blocks, [&](size_t first, size_t count) {
-        const Range range{vertices.Blocks[first] * MeshElementBlockSize, uint32_t(count) * MeshElementBlockSize};
-        std::ranges::fill(Buffers.VertexCorners.GetMutable(range), uvec2{});
-    });
-    for (uint32_t d = 0u; d < 3u; ++d) {
-        const auto masks = SelectionArena(Buffers, SelectionDomains[d]).Buffer.template GetSpan<SelectionBlock>();
-        auto selected = closure[uint32_t(SelectionDomains[d])].Blocks;
-        std::erase_if(selected, [&](uint32_t block) {
-            return block >= masks.size() || std::ranges::none_of(masks[block], [](uint32_t word) { return word != 0u; });
-        });
-        EditSelectionBlocks(SelectionElements[d], selected, [](uint32_t, auto &words) { words = {}; });
-        const auto hidden = HiddenArena(Buffers, SelectionDomains[d]).Buffer.GetSpan<SelectionBlock>();
-        auto hidden_blocks = closure[uint32_t(SelectionDomains[d])].Blocks;
-        std::erase_if(hidden_blocks, [&](uint32_t block) { return block >= hidden.size() || std::ranges::none_of(hidden[block], [](uint32_t word) { return word != 0u; }); });
-        EditHiddenBlocks(SelectionElements[d], hidden_blocks, [](uint32_t, auto &words) { words = {}; });
-    }
+    Buffers.VertexFans.Items.Release(std::move(items));
     Buffers.SelectionTrees.Release(ids);
     ForEachLayer(Buffers, [&](auto &layer, const LayerInfo &info, auto &&, auto &&range) {
         if (info.Render) return;
@@ -3727,19 +3259,12 @@ void MeshStore::Release(std::span<const uint32_t> requested) {
         ReleaseAttribute(attribute);
     }
     for (const auto domain : ElementDomains) {
-        WithDomain(Buffers, domain, [&](auto &arena) {
-            const auto &c = closure[uint32_t(domain)];
-            arena.Destroy(c.Sets, c.Blocks);
-        });
+        WithDomain(Buffers, domain, [&](auto &arena) { arena.Live.Release(allocations(ids, domain)); });
     }
     Buffers.PrimitiveMaterials.Release(std::move(materials));
     Buffers.SelectionSummary.Release(std::move(summaries));
     Buffers.PointData.Release(std::move(point_data));
-    if (Tracked) {
-        Tracked->Free.Write(FreeIds.size(), ids.size());
-        Tracked->Dirty.append_range(ids);
-    }
-    ReleaseBlockLists(ids);
+    if (Tracked) Tracked->Free.Write(FreeIds.size(), ids.size());
     for (const auto id : ids) {
         Records[id] = {};
         DerivedRecords[id] = {};
@@ -3748,23 +3273,34 @@ void MeshStore::Release(std::span<const uint32_t> requested) {
     FreeIds.append_range(ids);
 }
 
+void MeshStore::LeaveRoom(uint32_t id) {
+    const auto room = [](uint32_t used, uint32_t allocated) { return allocated >= used + used / 2u ? 0u : 2u * used; };
+    const auto bound = [&](Domain domain) { return DomainRange(Records[id], domain).Blocks.Values.Count; };
+    ForEachDomain([&](Domain domain) { ReserveElements(id, domain, room(bound(domain), DomainRange(Records[id], domain).Blocks.Capacity)); });
+    ForEachLayer(Buffers, [&](auto &layer, const LayerInfo &info, auto &&entries, auto &&range) {
+        auto values = *range(Records[id]);
+        const auto used = bound(info.Elements) * entries(Records[id]), count = room(used, values.Count);
+        if (info.Render ? GrowOwners(layer, values, count) : layer.Values.Grow(values, used, count)) *range(WriteRecord(id)) = values;
+    });
+    ForEachNamedAttribute(id, [&](uint32_t attribute, const NamedAttribute &entry) {
+        auto values = entry.Values;
+        const auto used = bound(ElementDomainOf(entry.Domain));
+        if (WithAttributeValues(Buffers.Named, entry.Type, [&](auto &arena) { return arena.Grow(values, used, room(used, values.Count)); })) WriteAttribute(attribute).Values = values;
+    });
+    for (const auto payload : RenderPayloads) {
+        WithPayload(Buffers.Render, Records[id], payload, [&](auto &pool, const ArenaRange &range) {
+            auto grown = range;
+            if (GrowRange(pool, grown, room(range.Values.Count, range.Capacity))) WithPayload(Buffers.Render, WriteRecord(id), payload, [&](auto &, ArenaRange &to) { to = grown; });
+        });
+    }
+    PublishOffsets(Records[id]);
+}
+
 uint32_t MeshStore::AppendPayload(Record &record, RenderPayload payload, uint32_t count) {
-    return WithPayload(Buffers.Render, WriteRecord(record.StoreId), payload, [&](auto &pool, PayloadRange &range) {
+    return WithPayload(Buffers.Render, WriteRecord(record.StoreId), payload, [&](auto &pool, ArenaRange &range) {
         const auto used = range.Values.Count;
         if (uint64_t(used) + count >= InvalidOffset) throw std::length_error("Payload range exceeds its pool's address space.");
-        if (used + count > range.Capacity) {
-            Range capacity{range.Values.Offset, range.Capacity};
-            if (range.Capacity && pool.Extend(capacity, used + count - range.Capacity)) {
-                range.Capacity = capacity.Count;
-            } else {
-                // Coalescing places the replacement at or before the released range, making forward copies safe.
-                if (range.Capacity) pool.Release(capacity);
-                const auto grown = pool.Allocate(std::max(2u * range.Capacity, used + count));
-                std::ranges::copy(pool.Get(range.Values), pool.GetMutable({grown.Offset, used}).begin());
-                range = {{grown.Offset, used}, grown.Count};
-                Buffers.Render.MeshRecords.GetMutable({record.StoreId, 1u})[0].Display.Payloads = PayloadBasesOf(record);
-            }
-        }
+        if (GrowRange(pool, range, used + count)) PublishOffsets(record);
         range.Values.Count += count;
         return used;
     });
@@ -3789,7 +3325,7 @@ std::vector<uint32_t> MeshStore::PlacePayload(Record &record, RenderPayload payl
 
 std::vector<Range> MeshStore::ReleasePayloadRuns(Record &record, RenderPayload payload, std::vector<Range> runs) {
     CoalesceRanges(runs);
-    WithPayload(Buffers.Render, WriteRecord(record.StoreId), payload, [&](auto &, PayloadRange &range) {
+    WithPayload(Buffers.Render, WriteRecord(record.StoreId), payload, [&](auto &, ArenaRange &range) {
         if (runs.empty() || runs.back().Offset + runs.back().Count != range.Values.Count) return;
         range.Values.Count = runs.back().Offset;
         runs.pop_back();
@@ -3800,53 +3336,35 @@ std::vector<Range> MeshStore::ReleasePayloadRuns(Record &record, RenderPayload p
 MeshStore::PayloadRuns MeshStore::ReleaseMeshletStorage(Record &owner, std::span<const uint32_t> handles) {
     auto &render = Buffers.Render;
     PayloadRuns runs;
-    const auto entries = render.Meshlets.Entries(owner.MeshletData);
-    const auto words = render.Meshlets.Buffer.GetSpan<uint32_t>();
+    const auto words = render.Meshlets.Buffer.GetSpan<uint32_t>().subspan(uint64_t(render.Meshlets.Base(owner.MeshletData)) * (sizeof(MeshletRecord) / sizeof(uint32_t)));
     for (const auto handle : handles) {
-        const auto address = Resolve<RenderBlockSize>(entries, ElementHandle{handle});
-        const auto value = words.subspan(uint64_t(address.Value()) * (sizeof(MeshletRecord) / sizeof(uint32_t)));
+        const auto value = words.subspan(uint64_t(handle) * (sizeof(MeshletRecord) / sizeof(uint32_t)));
         for (const auto &field : MeshletFields) {
             if (field.Payload && value[field.Offset / 4u] != InvalidOffset) runs[uint32_t(*field.Payload)].push_back({value[field.Offset / 4u], value[field.RunCount / 4u]});
         }
-        MaskClear(render.PositionDirty, address);
     }
     for (const auto payload : RenderPayloads) runs[uint32_t(payload)] = ReleasePayloadRuns(owner, payload, std::move(runs[uint32_t(payload)]));
-    render.Meshlets.Erase(owner.MeshletData, handles);
+    EraseRenderElements(owner.StoreId, Domain::Meshlet, handles);
     return runs;
 }
 
-void MeshStore::ReleaseRender(std::span<Record *const> records) {
+void MeshStore::ReleaseRender(std::span<const uint32_t> ids) {
     const profile::CpuScope scope{"ReleaseRenderStorage"};
     auto &render = Buffers.Render;
-    std::array<std::vector<ElementSetRef>, RenderSets.size()> sets;
-    std::array<std::vector<uint32_t>, RenderSets.size()> blocks;
-    std::vector<Range> routes, nodes;
+    std::array<std::vector<Range>, RenderDomains.size()> elements;
     std::array<std::vector<Range>, RenderPayloads.size()> payloads;
     std::array<std::vector<Range>, 3> owners;
-    for (auto *record : records) {
-        auto &b = *record;
-        if (!b.MeshletData && b.Meshlets.Count) {
-            std::vector<uint32_t> handles(b.Meshlets.Count);
-            std::ranges::iota(handles, b.Meshlets.Offset);
-            ReleaseMeshletStorage(WriteRecord(b.StoreId), handles);
-        }
-        for (const auto payload : RenderPayloads) WithPayload(render, b, payload, [&](const auto &, const PayloadRange &range) { AppendRange(payloads[uint32_t(payload)], {range.Values.Offset, range.Capacity}); });
-        for (const auto set : RenderSets) {
-            WithRenderSet(render, set, [&](const auto &arena) {
-                const auto ref = RenderSetOf(b, set);
-                if (!ref) return;
-                sets[uint32_t(set)].push_back(ref);
-                arena.ForEachBlock(ref, [&](uint32_t block, const auto &) { blocks[uint32_t(set)].push_back(block); });
-            });
-        }
-        for (uint32_t topology = 0u; topology < 3u; ++topology) AppendRange(owners[topology], b.ElementMeshlets[topology]);
-        AppendRange(routes, b.PrimitiveRoutes);
-        AppendRange(nodes, b.LodNodes);
+    std::vector<Range> routes, nodes;
+    for (const auto id : ids) {
+        auto &record = WriteRecord(id);
+        for (uint32_t i = 0u; i < RenderDomains.size(); ++i) AppendRange(elements[i], AllocationOf(DomainRange(record, RenderDomains[i]).Blocks));
+        for (const auto payload : RenderPayloads) WithPayload(render, record, payload, [&](const auto &, const ArenaRange &range) { AppendRange(payloads[uint32_t(payload)], AllocationOf(range)); });
+        for (uint32_t i = 0u; i < owners.size(); ++i) AppendRange(owners[i], record.ElementMeshlets[i]);
+        AppendRange(routes, record.PrimitiveRoutes);
+        AppendRange(nodes, record.LodNodes);
+        ResetRender(record);
     }
-    for (auto &list : blocks) std::ranges::sort(list);
-    for (const auto set : RenderSets) ClearRenderMasks(Buffers, set, blocks[uint32_t(set)]);
-    for (const auto set : RenderSets) WithRenderSet(render, set, [&](auto &arena) { arena.Destroy(sets[uint32_t(set)], blocks[uint32_t(set)]); });
-    for (auto *record : records) ResetRender(*record);
+    for (uint32_t i = 0u; i < RenderDomains.size(); ++i) WithDomain(Buffers, RenderDomains[i], [&](auto &arena) { arena.Live.Release(std::move(elements[i])); });
     for (uint32_t i = 0u; i < owners.size(); ++i) render.ElementMeshlets[i].Values.Release(std::move(owners[i]));
     render.PrimitiveRoutes.Release(std::move(routes));
     render.LodNodes.Release(std::move(nodes));
@@ -3889,12 +3407,6 @@ void Reset(MeshStore &m, state::Registry &) {
     m.RecordAttributes.clear();
     m.FreeAttributes.clear();
     m.IndexedAttributes.clear();
-    {
-        const std::scoped_lock lock{m.BlockListLock};
-        m.BlockLists.Reset();
-        m.BlockListEntries.clear();
-        m.RetiredBlockLists.clear();
-    }
     m.FreeIds.clear();
     m.Released.clear();
     m.Restructured.clear();

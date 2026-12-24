@@ -1,6 +1,5 @@
 #pragma once
 
-#include "gpu/MeshElementSet.h"
 #include "gpu/MeshletRoute.h"
 
 struct MeshletCullPushConstants {
@@ -29,7 +28,6 @@ struct MeshletCullPushConstants {
     uint32_t InstanceSlot DEFAULT();
     uint32_t PrimitiveSlot DEFAULT();
     uint32_t MeshletSlot DEFAULT();
-    SetArenaSlots Primitives DEFAULT(), Groups DEFAULT(), Meshlets DEFAULT();
     uint32_t ClusterGroupSlot DEFAULT(InvalidSlot);
     uint32_t BoundsSlot DEFAULT();
     uint32_t RouteStateSlot DEFAULT();

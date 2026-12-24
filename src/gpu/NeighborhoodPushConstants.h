@@ -13,15 +13,15 @@
 struct NeighborhoodPushConstants {
     ConnectivityRef Connectivity DEFAULT();
     uint32_t VertexSlot DEFAULT(InvalidSlot), FaceNormalSlot DEFAULT(InvalidSlot), VertexNormalSlot DEFAULT(InvalidSlot);
-    uint32_t VertexBlocksSlot DEFAULT(InvalidSlot);
+    uint32_t VertexLiveSlot DEFAULT(InvalidSlot);
     uint32_t ScratchSlot DEFAULT(InvalidSlot);
     uint32_t Elements DEFAULT(), ElementCount DEFAULT();
     uint32_t Counts DEFAULT(); // Per listed element: its item count, or its first item once the host has scanned them
     uint32_t Items DEFAULT();
     uint32_t Positions DEFAULT(); // Per listed vertex or face: its position or normal
-    // For multiple records, index ElementTables per element to override those of Connectivity.
+    // For multiple records, index ElementBases per element to override those of Connectivity.
     // Use InvalidOffset with a single record.
-    uint32_t Records DEFAULT(InvalidOffset), RecordTable DEFAULT();
+    uint32_t Records DEFAULT(InvalidOffset), RecordBases DEFAULT();
 };
 
 // Reduce absolute vertex coordinates with one thread per block slot.

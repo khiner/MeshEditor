@@ -11,7 +11,6 @@ struct ComputeChain;
 struct MeshletBuildInputs {
     TriangleVertexView Indices;
     std::span<const Vertex> Vertices;
-    std::span<const uint32_t> VertexTable;
     Range DenseVertices{};
     CornerNormalView Normals;
     CornerWeldSource Weld;
@@ -33,6 +32,6 @@ ClusterLodBuild BuildMeshletClusterLod(const MeshStore &, const MeshStore::Recor
 void CommitClusterLods(state::Registry &, mtl::ComputeChain &, std::span<MeshStore::Record *const>, std::span<const std::vector<LodPrimitive>>, std::span<const ClusterLodBuild>);
 
 // Publish coarse clusters and groups with member and proxy ranges and proxy IDs directly in unified memory.
-// Callers fill member IDs in their established order and retain the returned coarse cluster run, which is placed close to the meshlet `near`.
+// Callers fill member IDs in their established order and retain the returned coarse cluster handles, which is placed close to the meshlet `near`.
 // Payloads fill the freed runs first.
-RenderRun PublishClusterLodStorage(MeshStore &, MeshStore::Record &owner, const ClusterLodBuild &, std::span<const uint32_t> primitive_ids, uint32_t near, MeshStore::PayloadRuns &freed, RenderRun &groups);
+Range PublishClusterLodStorage(MeshStore &, MeshStore::Record &owner, const ClusterLodBuild &, std::span<const uint32_t> primitive_ids, uint32_t near, MeshStore::PayloadRuns &freed, Range &groups);

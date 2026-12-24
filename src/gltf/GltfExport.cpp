@@ -1581,11 +1581,9 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             const auto store_id = mesh.GetStoreId();
             const auto &record = meshes.Get(store_id);
             const auto total_vcount = mesh.VertexCount();
-            std::vector<uint32_t> vertex_handles, vertex_addresses;
-            arenas.Vertices.ForEach(record.Vertices, [&](ElementHandle handle, ElementAddress address) {
-                vertex_handles.push_back(handle.Value);
-                vertex_addresses.push_back(address.Value());
-            });
+            const auto vertices = mesh.VertexValues();
+            std::vector<uint32_t> vertex_handles;
+            arenas.Vertices.ForEach(record.Vertices, [&](ElementHandle handle, uint32_t) { vertex_handles.push_back(handle.Value); });
             const auto primitive_materials = arenas.PrimitiveMaterials.Get(record.PrimitiveMaterials);
             const auto corner_normals = meshes.GetCornerNormals(mesh);
             const auto triangle_corners = meshes.GetTriangleCorners(store_id);
@@ -1638,33 +1636,13 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 const auto h = triangle_corners[ref.Corner];
                 return held_offsets.empty() ? offsets[h] : held_offsets[h];
             };
-            const bool dense_triangles = (arenas.Triangles.Set(record.TriangleData).Flags & 1u) != 0u;
-            const auto triangle_table = arenas.Triangles.Entries(record.TriangleData);
-            std::vector<uint32_t> triangle_block_first;
-            if (!dense_triangles) {
-                triangle_block_first.resize(triangle_table.size(), InvalidOffset);
-                uint32_t ordinal = 0u;
-                arenas.Triangles.ForEach(record.TriangleData, [&](ElementHandle handle, ElementAddress) {
-                    auto &first = triangle_block_first[handle.Value / MeshElementBlockSize];
-                    if (first == InvalidOffset) first = ordinal;
-                    ++ordinal;
-                });
-            }
-            const auto triangle_ordinal = [&](uint32_t handle) {
-                if (dense_triangles) return handle;
-                const uint32_t block = handle / MeshElementBlockSize, offset = handle % MeshElementBlockSize;
-                const auto &bits = arenas.Triangles.Blocks.Get({triangle_table[block], 1u})[0].Live;
-                uint32_t ordinal = triangle_block_first[block];
-                for (uint32_t w = 0u; w < offset / 32u; ++w) ordinal += std::popcount(bits[w]);
-                return ordinal + std::popcount(bits[offset / 32u] & ((1u << (offset % 32u)) - 1u));
-            };
             std::vector<std::vector<CornerRef>> corners_per_prim(prim_count);
             const auto &faces = triangle_faces[read];
+            const auto first_triangles = meshes.GetHandleValues(store_id, MeshStore::ElementDomain::Face, arenas.FaceTriangles);
             const auto face_primitives = meshes.FacePrimitives(store_id);
             const auto &corner_vertices = triangle_vertices[read];
             for (uint32_t f = 0u; f < faces.size(); ++f) {
-                const auto face = meshes.HandleAddress(store_id, MeshStore::ElementDomain::Face, ElementHandle{faces[f]}).Value();
-                const auto first = triangle_ordinal(arenas.FaceTriangles.Get({face, 1u})[0]) * 3u;
+                const auto first = arenas.Triangles.Ordinal(record.TriangleData, ElementHandle{first_triangles[faces[f]]}) * 3u;
                 const auto count = (face_valences[read][f] - 2u) * 3u;
                 if (const uint32_t p = face_primitives.GetOr(faces[f]); p < prim_count) {
                     auto &out = corners_per_prim[p];
@@ -1756,7 +1734,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
 
                 std::vector<vec3> positions(export_count);
                 for (uint32_t i = 0; i < export_count; ++i) {
-                    positions[i] = arenas.Vertices.Get({vertex_addresses[export_refs[i].Vertex], 1u})[0].Position;
+                    positions[i] = vertices[vertex_handles[export_refs[i].Vertex]].Position;
                 }
                 std::vector<fastgltf::Attribute> prim_attrs;
                 prim_attrs.emplace_back(fastgltf::Attribute{"POSITION", AddPositionAccessor(positions)});

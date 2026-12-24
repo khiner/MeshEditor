@@ -2,7 +2,7 @@
 #include "mesh/MeshStore.h"
 
 // Whether the record draws triangles, which ClosestSurfacePoint requires.
-inline bool HasDrawnSurface(const MeshStore::Record &r) { return r.TriangleCount && (r.RenderTopologies & 1u) && !r.ExtrasFaces.Count; }
+inline bool HasDrawnSurface(const MeshStore::Record &r) { return r.TriangleData.Count && (r.RenderTopologies & 1u) && !r.ExtrasFaces.Count; }
 
 struct SurfacePoint {
     std::array<uint32_t, 3> Vertices{};

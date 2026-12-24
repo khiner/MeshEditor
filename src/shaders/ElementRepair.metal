@@ -10,17 +10,12 @@ kernel void ElementRepairMark(JOB_TABLE_ARGS(ElementRepairJob)) {
     const uint d = job.WorkDomain == 0u ? 0u : 1u;
     if (job.WorkDomain == 2u) handle = view.Edge(handle);
     if (handle >= max(job.Bound[d], job.OwnerBound[d])) return;
-    const uint entry = handle < job.Bound[d] ? (d == 0u ? view.VertexTable : view.EdgeTable)[handle / MeshElementBlockSize] : InvalidOffset;
-    bool live = false;
-    if (entry != InvalidOffset) {
-        const uint slot = handle % MeshElementBlockSize;
-        live = SlotLive(BindlessBuffer(MeshElementBlock, b, job.MembershipSlot[d])[entry], slot);
-    }
+    const bool live = handle < job.Bound[d] && MaskBit(BindlessBuffer(uint, b, job.LiveSlot[d]), d == 0u ? view.VertexAddress(handle) : view.EdgeAddress(handle));
     const bool draws = live && (d == 0u ? view.Incoming(handle).y == 0u : view.HalfedgeFace(view.EdgeHalfedge(handle)) == InvalidOffset);
     uint owner = InvalidOffset;
     if (job.Owners[d].Slot != InvalidSlot && handle < job.OwnerBound[d]) owner = BindlessBuffer(uint, b, job.Owners[d].Slot)[job.Owners[d].Offset + handle];
-    device uint *bits = nullptr;
-    if (draws && owner == InvalidOffset) bits = ScratchOf(b, table).Run(job.Added[d]);
-    else if (!draws && owner != InvalidOffset) bits = ScratchOf(b, table).Run(job.Removed[d]);
-    if (bits) atomic_fetch_or_explicit(AtomicWord(bits + handle / 32u), 1u << (handle % 32u), memory_order_relaxed);
+    const bool owned = owner != InvalidOffset, erased = job.Erased != 0u;
+    const auto mark = [&](uint words) { atomic_fetch_or_explicit(AtomicWord(ScratchOf(b, table).Run(words) + handle / 32u), 1u << (handle % 32u), memory_order_relaxed); };
+    if (owned && (erased || !draws)) mark(job.Removed[d]);
+    if (draws && (erased || !owned)) mark(job.Added[d]);
 }

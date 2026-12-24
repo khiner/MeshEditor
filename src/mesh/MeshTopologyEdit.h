@@ -55,7 +55,7 @@ private:
     bool OwnsSource{}; // Release the combined Boolean source during completion
     std::array<std::vector<uint32_t>, 2> RepairedBlocks; // Edges, faces
     bool Published{}, Finished{};
-    std::optional<GeometryMasks> SelectionOutput;
+    bool StoresSelection;
     Element StoreSelectionSource;
     TopologyOutputs NodeOutputs;
     uint32_t BoundaryHoleAttribute;

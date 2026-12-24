@@ -26,7 +26,6 @@ void SubmitRecordedFrame(state::Registry &r, state::Entity viewport, mtl::Comman
         resources.InFlight = ctx.Commit(std::move(command));
     }
     resources.RenderPending = true;
-    r.Resources.get<MeshStore>().FrameSubmitted();
 }
 
 void RecordAndSubmitFrame(state::Registry &r, state::Entity viewport, RenderPhase phase) {
@@ -91,7 +90,6 @@ void WaitForRender(state::Registry &r) {
         if (r.get<const Viewport>(viewport).Targets.RayTracing && r.edit<Viewport>(viewport).Targets.FitRayQueue()) r.edit<Viewport>(viewport).RenderRequested = true;
     }
     r.Resources.get<GpuBuffers>().Ctx.ReclaimRetiredBuffers();
-    r.Resources.get<MeshStore>().FrameCompleted();
     r.Resources.get<const mtl::Context>().TrimPageCache();
     resources.RenderPending = false;
 }

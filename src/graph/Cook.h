@@ -71,7 +71,7 @@ public:
 struct PlacementTransforms {
     explicit PlacementTransforms(const Mesh &);
     Transform operator[](uint32_t point) const { return {Positions[point].Position, quat{Rotations[point]}, Scales[point]}; }
-    HandleValues<Vertex> Positions;
+    std::span<const Vertex> Positions;
     NamedAttributeView<vec4> Rotations;
     NamedAttributeView<vec3> Scales;
 };

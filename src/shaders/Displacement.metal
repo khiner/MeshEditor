@@ -14,11 +14,11 @@ kernel void Displace(
     const Scene scene{bindless, view, theme, workspace};
     const uint2 tile = VertexBoundsTile(bindless, pc, group);
     const BoundsEntry entry = scene.BoundsEntries(pc.BoundsEntrySlot)[tile.x];
-    if (!BoundsVertexLive(bindless, entry, tile.y, lane)) return;
     auto draw = scene.BoundsDraw(entry);
+    const uint v = tile.y * MeshElementBlockSize + lane;
+    if (!MaskBit(BindlessBuffer(uint, bindless, entry.VertexLiveSlot), scene.VertexAddress(draw, v))) return;
     if (!draw.SkinGroups && draw.MorphWeightsOffset == InvalidOffset && entry.Surface == InvalidOffset)
-        draw.FirstPositionBlock = draw.FirstNormalBlock = InvalidOffset;
-    const uint v = BindlessBuffer(MeshElementBlock, bindless, entry.VertexBlocksSlot)[tile.y].Local * MeshElementBlockSize + lane;
+        draw.FirstPosition = draw.FirstNormal = InvalidOffset;
     const ConnectivityView conn{bindless, draw.Connectivity};
     const float3 position = scene.GetLocalPosition(draw, v);
     float3 sum = 0.f;

@@ -22,13 +22,13 @@ inline RefitChild ReadRefitChild(device const BindlessSet &b, LodNodeRefitJob jo
         const float4 sphere = float4(float3(node.Center), node.Radius);
         return {sphere, sphere, node.Error, node.Finest, any(node.Live != 0u)};
     }
-    const uint address = LiveAddress(b, job.MeshletSets, job.MeshletSet, child - first_meshlet);
-    if (address == InvalidOffset) return {};
+    const uint handle = child - first_meshlet, address = job.FirstMeshlet + handle;
+    if (handle >= job.MeshletCount || !(BindlessBuffer(uint, b, job.MeshletLiveSlot)[address / RenderBlockSize] >> (address % RenderBlockSize) & 1u)) return {};
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, b, job.MeshletSlot)[address];
     const float4 sphere = float4(float3(meshlet.Center), meshlet.Radius);
     const uint finest = meshlet.RefinedGroup == InvalidOffset;
     if (meshlet.GroupIndex == InvalidOffset) return {sphere, sphere, INFINITY, finest, true};
-    const ClusterGroup group = BindlessBuffer(ClusterGroup, b, job.GroupSlot)[Resolve<RenderBlockSize>(SetTable(b, job.GroupSets, job.GroupSet), meshlet.GroupIndex)];
+    const ClusterGroup group = BindlessBuffer(ClusterGroup, b, job.GroupSlot)[job.FirstGroup + meshlet.GroupIndex];
     return {sphere, float4(float3(group.Center), group.Radius), group.Error, finest, true};
 }
 

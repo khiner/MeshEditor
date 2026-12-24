@@ -8,7 +8,7 @@ constexpr std::array CountPasses{TiledPass{MeshPass::CornerClassificationCount, 
 constexpr std::array WritePasses{TiledPass{MeshPass::CornerClassificationWrite, 0}};
 
 CornerClassificationPushConstants ClassificationConstants(const MeshArenas &a) {
-    return {.VertexBlocksSlot = a.Vertices.Blocks.Buffer.Slot};
+    return {.VertexLiveSlot = a.Vertices.Live.Buffer.Slot};
 }
 } // namespace
 
@@ -16,12 +16,10 @@ CornerClassBatch MeshStore::EncodeCornerClassification(state::Registry &r, mtl::
     CornerClassBatch batch{.Jobs = {chain.Scratch, 2u * uint32_t(requests.size())}};
     auto &jobs = batch.Jobs;
     jobs.Begin();
-    // Index dirty and required blocks by corner arena block.
-    const auto corner_blocks = Buffers.FaceCorners.Capacity() / MeshElementBlockSize;
     for (const auto &request : requests) {
         const auto id = request.StoreId;
         const auto &record = Records.at(id);
-        if (!record.TriangleCount) {
+        if (!record.TriangleData.Count) {
             auto &written = WriteRecord(id);
             Buffers.CornerSectors.Release(written.CornerSectors);
             Buffers.NormalSectors.Release(written.NormalSectors);
@@ -30,10 +28,10 @@ CornerClassBatch MeshStore::EncodeCornerClassification(state::Registry &r, mtl::
             continue;
         }
         const bool all = request.Vertices.Storage.Slot == InvalidSlot;
-        const auto vertex_count = all ? Buffers.Vertices.Count(record.Vertices) : request.VertexCount;
+        const auto vertex_count = all ? record.Vertices.Count : request.VertexCount;
         if (!vertex_count) continue;
-        const auto incoming = all ? Buffers.FaceCorners.Count(record.FaceCorners) : request.Incoming;
-        const auto block_bound = std::min(incoming, Buffers.FaceCorners.Set(record.FaceCorners).BlockCount);
+        const auto incoming = all ? record.FaceCorners.Count : request.Incoming;
+        const auto corner_blocks = record.FaceCorners.Blocks.Values.Count, block_bound = std::min(incoming, corner_blocks);
         const auto layers = Layers(id);
         const auto job = jobs.AddJob(
             {
@@ -49,7 +47,7 @@ CornerClassBatch MeshStore::EncodeCornerClassification(state::Registry &r, mtl::
             },
             {all ? 0u : TileCount(vertex_count, TileElements)}
         );
-        if (all) Buffers.Vertices.ForEachBlock(record.Vertices, [&](uint32_t b, const auto &block) { if (block.Count) jobs.Tiles[0].emplace_back(job, b); });
+        for (uint32_t b = 0u; all && b < record.Vertices.Blocks.Values.Count; ++b) jobs.Tiles[0].emplace_back(job, b);
         batch.Targets.push_back({id, incoming, request.Complete || all});
     }
     if (jobs.Jobs.empty()) return batch;
@@ -84,14 +82,14 @@ void MeshStore::PlanCornerClassification(state::Registry &r, mtl::ComputeChain &
         }
         if (!record.CornerSectors.Count) {
             if (ElementWorkEmpty(chain.Scratch, job.NeededBlocks)) continue;
-            const auto blocks = Buffers.FaceCorners.HandleBound(record.FaceCorners) / MeshElementBlockSize;
-            Buffers.CornerSectors.Cover(record.CornerSectors, blocks);
+            const auto blocks = record.FaceCorners.Blocks.Values.Count;
+            Buffers.CornerSectors.Values.Grow(record.CornerSectors, 0u, blocks);
             Buffers.CornerSectors.Clear(record.CornerSectors, {0u, blocks});
-            Buffers.NormalSectors.Cover(record.NormalSectors, blocks);
+            Buffers.NormalSectors.Values.Grow(record.NormalSectors, 0u, blocks);
             Buffers.NormalSectors.Clear(record.NormalSectors, {0u, blocks});
         } else {
             std::vector<uint32_t> written;
-            ForEachWorkElement(chain.Scratch, job.DirtyBlocks, [&](uint32_t b) { written.push_back(record.CornerSectors.Offset + Buffers.FaceCorners.Blocks.Get({b, 1u})[0].Local); });
+            ForEachWorkElement(chain.Scratch, job.DirtyBlocks, [&](uint32_t b) { written.push_back(record.CornerSectors.Offset + b); });
             Buffers.CornerSectors.Values.Buffer.CaptureWriteElements(written, sizeof(decltype(Buffers.CornerSectors)::Block));
         }
         writes[i] = 1u;

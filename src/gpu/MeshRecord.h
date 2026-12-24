@@ -17,6 +17,7 @@ struct MeshRecord {
     ElementLayers Layers DEFAULT();
     SlotOffset PointData DEFAULT();
     // Face picks on the shaded preview resolve to the editable cage.
-    SlotOffset CageFaces DEFAULT(), CageTable DEFAULT();
+    SlotOffset CageFaces DEFAULT();
+    uint32_t CageMesh DEFAULT();
     uint32_t SkinShadingAuthored DEFAULT();
 };

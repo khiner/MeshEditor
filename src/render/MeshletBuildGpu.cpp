@@ -88,9 +88,9 @@ MeshletBuildPushConstants PushConstants(const MeshStore &meshes) {
 } // namespace
 
 uint64_t MeshletBuildScratchWords(const MeshStore &meshes, std::span<const MeshletBuildSource> sources) {
-    const auto gather = [](const auto &arena, ElementSetRef set) {
-        const uint64_t blocks = set ? arena.Set(set).BlockCount : 0u;
-        return ElementWorkWords(arena.Capacity(), blocks) + blocks + SortElementWorkWords(WorkCapacity(arena.Capacity(), blocks));
+    const auto gather = [](const auto &arena, const MeshElements &elements) {
+        const uint64_t blocks = elements.Blocks.Values.Count;
+        return ElementWorkWords(arena.HandleBound(elements), blocks) + SortElementWorkWords(WorkCapacity(arena.HandleBound(elements), blocks));
     };
     uint64_t words = 0u;
     for (const auto &source : sources) {
@@ -139,19 +139,19 @@ void ValidateSources(const MeshStore &meshes, std::span<const MeshletBuildSource
             throw std::invalid_argument("Meshlet fragment requires owned canonical element work and primitive.");
         }
         if (destinations.contains(source.Owner)) throw std::invalid_argument("Meshlet fragment owner cannot also be a build destination.");
-        const auto &primitive = render.Primitives.Get({render.Primitives.Address(owner.PrimitiveData, ElementHandle{source.Primitive}).Value(), 1u})[0];
+        const auto &primitive = render.Primitives.Get({render.Primitives.Base(owner.PrimitiveData) + source.Primitive, 1u})[0];
         if (primitive.Topology != source.Topology || meshes.PrimitiveRoute(owner, primitive.PrimitiveIndex, source.Topology) != source.Primitive) {
             throw std::invalid_argument("Meshlet fragment primitive has no matching source route.");
         }
         if (source.Group != InvalidOffset) {
             if (!render.ClusterGroups.Contains(owner.GroupData, ElementHandle{source.Group})) throw std::invalid_argument("Meshlet fragment group belongs to another owner.");
-            const auto links = render.GroupLinks.Get({render.ClusterGroups.Address(owner.GroupData, ElementHandle{source.Group}).Value(), 1u})[0];
+            const auto links = render.GroupLinks.Get({render.ClusterGroups.Base(owner.GroupData) + source.Group, 1u})[0];
             if (!links.MemberCount || uint64_t(links.MemberOffset) + links.MemberCount > owner.GroupClusters.Values.Count) {
                 throw std::invalid_argument("Meshlet fragment group has invalid membership.");
             }
             const auto first = render.GroupClusterIds.Get(owner.GroupClusters.Values)[links.MemberOffset];
             if (!render.Meshlets.Contains(owner.MeshletData, ElementHandle{first})) throw std::invalid_argument("Meshlet fragment group references a foreign meshlet.");
-            const auto &member = render.Meshlets.Get({render.Meshlets.Address(owner.MeshletData, ElementHandle{first}).Value(), 1u})[0];
+            const auto &member = render.Meshlets.Get({render.Meshlets.Base(owner.MeshletData) + first, 1u})[0];
             if (member.GroupIndex != source.Group || member.Primitive != source.Primitive) {
                 throw std::invalid_argument("Meshlet fragment group disagrees with its primitive.");
             }
@@ -187,9 +187,10 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
     const bool owned = std::ranges::all_of(sources, [](const auto &source) { return source.Owner != nullptr; });
     membership.ReserveAdditional(MeshletBuildScratchWords(meshes, sources));
     {
-        std::vector<MeshStore::Record *> released;
-        released.reserve(destinations.size());
-        for (const auto group : destinations) released.push_back(sources[group.Offset].Destination);
+        std::vector<uint32_t> released;
+        for (const auto group : destinations) {
+            if (!sources[group.Offset].Owner) released.push_back(sources[group.Offset].Destination->StoreId);
+        }
         meshes.ReleaseRender(released);
     }
     for (const auto &source : sources) {
@@ -200,12 +201,12 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
         const auto *record = work.Record;
         ElementWorkSeedJob seed{};
         if (work.Gathers) {
-            seed = meshes.WithRenderDomain(*record, source.Topology, [&](const auto &arena, ElementSetRef set) { return PrepareElementMembershipWork(membership, arena, set); });
+            seed = meshes.WithRenderDomain(*record, source.Topology, [&](const auto &arena, const MeshElements &elements) { return PrepareElementMembershipWork(membership, arena, elements); });
             element_work.push_back(seed.Work);
             elements = seed.Work;
         }
         const auto materials = source.Owner ?
-            SeedElementWorkHandles(membership, work.MaterialBound, std::array{render.Primitives.Get({render.Primitives.Address(source.Owner->PrimitiveData, ElementHandle{source.Primitive}).Value(), 1u})[0].PrimitiveIndex}) :
+            SeedElementWorkHandles(membership, work.MaterialBound, std::array{render.Primitives.Get({render.Primitives.Base(source.Owner->PrimitiveData) + source.Primitive, 1u})[0].PrimitiveIndex}) :
             AllocateElementWork(membership, work.MaterialBound, work.MaterialBlocks);
         if (!source.Owner) gathered_work.push_back(materials);
         if (uint64_t(n) * work.Endpoints > UINT32_MAX) throw std::length_error("Meshlet output exceeds arena address space.");
@@ -215,10 +216,9 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
             .ElementCount = n,
             .PrimitiveCount = source.Owner && n ? 1u : 0u,
             .BlockCount = Tiles(n),
-            .ElementBlockIds = seed.BlockIds,
             .ElementBlockCount = seed.BlockCount,
-            .ElementBlocksSlot = seed.BlocksSlot,
-            .ElementOwner = seed.Owner,
+            .ElementBase = seed.Base,
+            .ElementLiveSlot = seed.LiveSlot,
             .Elements = elements,
             .Materials = materials,
             .ExistingPrimitive = source.Primitive,
@@ -273,7 +273,7 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
     for (const auto work : element_work) CheckElementWork(membership, work);
     for (uint32_t i = 0u; i < jobs.size(); ++i) {
         auto &job = jobs[i];
-        if (job.ElementBlockIds.Slot != InvalidSlot) {
+        if (job.ElementLiveSlot != InvalidSlot) {
             job.ElementCount = ElementWorkCount(membership, job.Elements);
             if (job.ElementCount > sources[i].ElementCount) throw std::logic_error("Gathered meshlet membership exceeds its domain count.");
             job.BlockCount = Tiles(job.ElementCount);
@@ -310,7 +310,7 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
             }
             const auto &runs = payload_runs[d];
             const auto capture = [&](RenderPayload payload, Range run) {
-                WithPayload(render, owner, payload, [&](const auto &pool, const PayloadRange &range) { pool.CaptureWrite({range.Values.Offset + run.Offset, run.Count}); });
+                WithPayload(render, owner, payload, [&](const auto &pool, const ArenaRange &range) { pool.CaptureWrite({range.Values.Offset + run.Offset, run.Count}); });
             };
             if (triangles) {
                 capture(RenderPayload::TriangleIds, runs.Triangles);
@@ -405,7 +405,6 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
     render.Meshlets.ReserveAdditional(meshlets);
     render.MeshletVertexCorners.ReserveAdditional(vertices);
     render.Primitives.ReserveAdditional(primitives);
-    const auto capture = [](const mtl::Buffer &buffer, uint64_t stride, RenderRun run) { buffer.CaptureWrite(uint64_t(run.Address.Value()) * stride, uint64_t(run.Count) * stride); };
     std::vector<LodNodeChange> built;
     for (uint32_t d = 0u; d < destinations.size(); ++d) {
         const auto group = destinations[d];
@@ -421,37 +420,39 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
                 ForEachWorkElement(membership, jobs[i].Materials, [&](uint32_t key) { routes = std::max(routes, key + 1u); });
             }
         }
-        // A fragment's clusters join its owner's meshlet set, and a canonical destination takes fresh dense sets.
-        auto &meshlet_set = canonical ? mb.MeshletData : sources[group.Offset].Owner->MeshletData;
-        const auto meshlet_run = render.Insert(RenderSet::Meshlets, meshlet_set, OutputCount(clusters), sources[group.Offset].Near);
-        mb.Meshlets = {meshlet_run.Handle.Value, meshlet_run.Count};
+        // A fragment's clusters join its owner's meshlets, and a canonical destination holds none yet.
+        mb.Meshlets = meshes.InsertElements(mb.StoreId, MeshStore::ElementDomain::Meshlet, OutputCount(clusters), sources[group.Offset].Near);
         mb.Level0Count = mb.Meshlets.Count;
         auto &runs = payload_runs[d];
         runs.Vertices = {meshes.AppendPayload(payload_owner(group), RenderPayload::VertexCorners, OutputCount(corners)), OutputCount(corners)};
-        RenderRun primitive_run{};
+        Range primitive_run{};
         if (canonical) {
-            primitive_run = render.Insert(RenderSet::Primitives, mb.PrimitiveData, OutputCount(primitive_count));
-            render.MeshRecords.GetMutable({mb.StoreId, 1u})[0] = jobs[group.Offset].Mesh;
+            primitive_run = meshes.InsertElements(mb.StoreId, MeshStore::ElementDomain::Primitive, OutputCount(primitive_count));
             meshes.ReservePrimitiveRoutes(mb, routes);
             built.push_back({mb.StoreId, {}});
         }
         uint32_t cluster = 0u, vertex = runs.Vertices.Offset, primitive = 0u;
         for (uint32_t i = group.Offset; i < group.Offset + group.Count; ++i) {
             auto &job = jobs[i];
-            job.MeshletAddress = (meshlet_run.Address + cluster).Value();
-            job.MeshletHandle = meshlet_run.Handle.Value + cluster;
+            job.MeshletHandle = mb.Meshlets.Offset + cluster;
             job.VertexOffset = vertex;
-            job.PrimitiveAddress = (primitive_run.Address + primitive).Value();
-            job.PrimitiveHandle = primitive_run.Handle.Value + primitive;
+            job.PrimitiveHandle = primitive_run.Offset + primitive;
             job.PrimitiveRoutes = mb.PrimitiveRoutes.Offset;
             cluster += counts[i].x;
             vertex += counts[i].y;
             if (canonical) primitive += job.PrimitiveCount;
         }
-        capture(render.Meshlets.Buffer, sizeof(MeshletRecord), meshlet_run);
-        capture(render.Primitives.Buffer, sizeof(PrimitiveRecord), primitive_run);
     }
     place_payloads(false);
+    // Later insertions can move the records of earlier destinations.
+    for (uint32_t d = 0u; d < destinations.size(); ++d) {
+        const auto &owner = payload_owner(destinations[d]);
+        if (!sources[destinations[d].Offset].Owner) render.MeshRecords.GetMutable({owner.StoreId, 1u})[0] = BuildMeshRecord(meshes, owner.StoreId);
+        for (uint32_t i = destinations[d].Offset; i < destinations[d].Offset + destinations[d].Count; ++i) {
+            jobs[i].MeshletAddress = render.Meshlets.Base(owner.MeshletData) + jobs[i].MeshletHandle;
+            jobs[i].PrimitiveAddress = render.Primitives.Base(owner.PrimitiveData) + jobs[i].PrimitiveHandle;
+        }
+    }
     job_buffer.Update(BytesOf(jobs));
     {
         const profile::CpuScope phase{"MeshletPublish"};
@@ -528,14 +529,14 @@ uint32_t EnsureMeshletPrimitive(state::Registry &r, MeshStore::Record &owner, ui
         if (!render.Primitives.Contains(owner.PrimitiveData, ElementHandle{existing})) throw std::logic_error("Primitive route names a foreign render primitive.");
         return existing;
     }
-    const auto primitive = render.Insert(RenderSet::Primitives, owner.PrimitiveData, 1u);
-    render.Primitives.GetMutable({primitive.Address.Value(), 1u})[0] = {
+    const auto primitive = meshes.InsertElements(owner.StoreId, MeshStore::ElementDomain::Primitive, 1u).Offset;
+    render.Primitives.GetMutable({render.Primitives.Base(owner.PrimitiveData) + primitive, 1u})[0] = {
         .PrimitiveIndex = source_primitive,
         .Topology = topology,
         .PrimitiveMaterialOffset = OffsetOrInvalid(owner.PrimitiveMaterials),
     };
     meshes.ReservePrimitiveRoutes(owner, std::max(owner.PrimitiveMaterials.Count, 1u));
-    render.PrimitiveRoutes.GetMutable({owner.PrimitiveRoutes.Offset + 3u * source_primitive + topology, 1u})[0] = primitive.Handle.Value;
+    render.PrimitiveRoutes.GetMutable({owner.PrimitiveRoutes.Offset + 3u * source_primitive + topology, 1u})[0] = primitive;
     ++owner.MeshletRevision;
-    return primitive.Handle.Value;
+    return primitive;
 }

@@ -9,6 +9,10 @@
 - Treat every buffer that outlives one operation as canonical, whether its data is Persistent or Derived.
   Grow canonical buffers in place.
   Use workspace buffers only for scratch data created and discarded within one operation.
+- Store each mesh's elements of one domain in one range and find element `h` at `base + h` in every array of the domain, including its live, hidden and selected bits.
+  Number a mesh's blocks from its first element and store references between elements as handles.
+  Store the bases in the mesh's GPU record, so that moving a range updates one record.
+  Move a range only when it cannot grow in place and after submitted GPU writes to it finish.
 - Create one `mtl::Gpu` per process to own the context, queue, shader libraries, pipelines and programs for the device lifetime.
   Every registry borrows that `mtl::Gpu` and uses the same queue.
   Compile each pipeline once.

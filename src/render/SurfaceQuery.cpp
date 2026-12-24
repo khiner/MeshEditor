@@ -9,7 +9,7 @@ SurfacePoint ClosestSurfacePoint(const MeshStore &meshes, const MeshStore::Recor
     const auto vertices = mesh.VertexValues();
     const auto triangles = mesh.TriangleVertices();
     const auto triangle_ids = render.MeshletTriangleIds.Get(owner.MeshletTriangles.Values);
-    const auto meshlets = render.Meshlets.Entries(owner.MeshletData);
+    const auto meshlets = render.Meshlets.Base(owner.MeshletData);
     const auto nodes = render.LodNodes.Get(owner.LodNodes);
     const auto first_meshlet = TreeFirstItem(owner.LodNodes.Count);
 
@@ -22,7 +22,7 @@ SurfacePoint ClosestSurfacePoint(const MeshStore &meshes, const MeshStore::Recor
         const float outside = std::max(Length(center - point) - radius, 0.f);
         if (outside * outside <= best_distance2) nearest.emplace(outside * outside, position);
     };
-    const auto meshlet_at = [&](uint32_t position) -> const MeshletRecord & { return render.Meshlets.Get({Resolve<RenderBlockSize>(meshlets, ElementHandle{position - first_meshlet}).Value(), 1u})[0]; };
+    const auto meshlet_at = [&](uint32_t position) -> const MeshletRecord & { return render.Meshlets.Get({meshlets + position - first_meshlet, 1u})[0]; };
     if (!nodes.empty()) add(nodes[0].Center, nodes[0].Radius, 0u);
     while (!nearest.empty() && nearest.top().first <= best_distance2) {
         const auto position = nearest.top().second;

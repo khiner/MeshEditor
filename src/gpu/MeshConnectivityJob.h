@@ -1,6 +1,5 @@
 #pragma once
 #include "gpu/ConnectivityRef.h"
-#include "gpu/ElementHandleRange.h"
 #include "gpu/ElementWork.h"
 // Work ordinals index scratch.
 // The caller reserves enough edge handles, then publishes the resulting count.
@@ -8,7 +7,7 @@ struct MeshConnectivityJob {
     ConnectivityRef Connectivity DEFAULT();
     // Sparse work contains handles, and an implicit range is the first handles of its domain.
     ElementWork Vertices DEFAULT(), Halfedges DEFAULT(), Faces DEFAULT();
-    ElementHandleRange EdgeHandles DEFAULT(); // Handle per new-edge ordinal, from a run or a list
+    uint32_t FirstEdge DEFAULT(); // New edge i has handle FirstEdge + i
     // Read source clones for old edges after overwriting their current data.
     // Matching face endpoint pairs or explicit wire pairs keep their handles.
     ConnectivityRef SourceConnectivity DEFAULT();

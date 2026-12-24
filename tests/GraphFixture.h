@@ -173,6 +173,12 @@ struct GraphFixture : Fixture {
         for (auto &task : tasks) task.SourceId = id;
         boost::ut::expect(std::ranges::all_of(ExecuteGeometryTopologyStages(R, tasks), &GeometryTopologyResult::Changed));
     }
+    // Check every step of a gesture against a fresh cook and the elements it draws.
+    void Stage(auto... actions) {
+        Fixture::Stage(std::move(actions)...);
+        CheckFreshCooks();
+        Live::CheckRecords(*this, false);
+    }
     void CheckStep();
     void CheckFreshCooks();
     void CheckCanvas();
@@ -298,7 +304,7 @@ inline double OutputVolume(GraphFixture &f, state::Entity mesh) { return test::E
 
 inline GeometrySelection PublishedKernel(GraphFixture &f, uint32_t clone, MeshTopologyTask task) {
     task.SourceId = clone;
-    PublishStoreSelection(f.Store(), task);
+    PublishStoreSelection(task);
     f.Run(clone, {task});
     return EditorGeometrySelection(f.Store(), clone);
 }

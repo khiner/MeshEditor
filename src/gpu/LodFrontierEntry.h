@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu/RenderTableRuns.h"
+#include "gpu/RenderBases.h"
 
 enum class LodCut : uint32_t {
     Error, // Draw the coarsest meshlets within the error threshold.
@@ -14,5 +14,5 @@ struct LodFrontierEntry {
     uint32_t Node DEFAULT();
     uint32_t Nodes DEFAULT(), FirstMeshlet DEFAULT(); // The tree's first node and the position of meshlet zero in it
     LodCut Cut DEFAULT();
-    RenderTableRuns Tables DEFAULT();
+    RenderBases Bases DEFAULT();
 };

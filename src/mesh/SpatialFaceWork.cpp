@@ -67,9 +67,10 @@ SpatialFaceWork::SpatialFaceWork(state::Registry &r, mtl::ComputeChain &chain, c
         candidates = selected.Work;
         CandidateCount = selected.Count;
         CandidateBlocks = WorkBlockCount(chain.Scratch, candidates);
-    } else if (record.FaceData && a.FaceTriangles.Count(record.FaceData)) {
+    } else if (record.FaceData.Count) {
         std::vector<uint32_t> blocks;
-        VisitedNodes = a.SelectionTrees.Read(3u * task.SourceId + 2u, a.FaceAggregates.Buffer.GetSpan<SelectionAggregate>()).Visit([&](const SelectionAggregate &totals) { return Overlaps(task, totals.Bounds); }, [&](uint32_t block) { blocks.push_back(block); CandidateCount += a.FaceTriangles.Blocks.Get({block, 1u})[0].Count; });
+        const auto before = a.FaceTriangles.Before.Get(record.FaceData.Blocks.Values);
+        VisitedNodes = a.SelectionTrees.Read(3u * task.SourceId + 2u, a.FaceAggregates.Get(record.FaceData.Blocks.Values)).Visit([&](const SelectionAggregate &totals) { return Overlaps(task, totals.Bounds); }, [&](uint32_t block) { blocks.push_back(block); CandidateCount += (block + 1u < before.size() ? before[block + 1u] : record.FaceData.Count) - before[block]; });
         if (!VisitedNodes) throw std::logic_error("Spatial face query requires canonical face aggregates.");
         CandidateBlocks = uint32_t(blocks.size());
         candidates = AllocateElementWork(chain.Scratch, a.FaceTriangles.HandleBound(record.FaceData), blocks.size());
@@ -80,11 +81,11 @@ SpatialFaceWork::SpatialFaceWork(state::Registry &r, mtl::ComputeChain &chain, c
     profile::RecordCounter("SpatialFaceCandidateNodes", VisitedNodes);
     profile::RecordCounter("SpatialFaceCandidateBlocks", CandidateBlocks);
     profile::RecordCounter("SpatialFaceCandidates", CandidateCount);
-    Faces = AllocateElementWork(chain.Scratch, a.FaceTriangles.HandleBound(record.FaceData), std::min(CandidateCount, record.FaceData ? a.FaceTriangles.Set(record.FaceData).BlockCount : 0u));
+    Faces = AllocateElementWork(chain.Scratch, a.FaceTriangles.HandleBound(record.FaceData), std::min(CandidateCount, record.FaceData.Blocks.Values.Count));
     Job = {
         .Candidates = candidates,
         .Faces = Faces,
-        .Tables = meshes.GetElementTables(task.SourceId),
+        .Bases = meshes.GetElementBases(task.SourceId),
         .CandidateCount = CandidateCount,
         .FaceRangeSlot = a.FaceRanges.Buffer.Slot,
         .CornerSlot = a.FaceCorners.Buffer.Slot,

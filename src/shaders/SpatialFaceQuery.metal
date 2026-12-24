@@ -5,9 +5,9 @@
 
 inline bool SpatialFaceAffected(device const BindlessSet &b, constant SpatialFaceQueryJob &pc, uint face) {
     device const uint *ranges = BindlessBuffer(uint, b, pc.FaceRangeSlot);
-    const ElementValues<const uint> corners{BindlessBuffer(uint, b, pc.CornerSlot), BindlessBuffer(uint, b, pc.Tables.Halfedges.Slot) + pc.Tables.Halfedges.Offset};
-    const ElementValues<const Vertex> vertices{BindlessBuffer(Vertex, b, pc.VertexSlot), BindlessBuffer(uint, b, pc.Tables.Vertices.Slot) + pc.Tables.Vertices.Offset};
-    const uint address = HandleAddress<MeshElementBlockSize>(b, pc.Tables.Faces, face);
+    const device const uint * corners = BindlessBuffer(uint, b, pc.CornerSlot) + pc.Bases.Halfedges;
+    const device const Vertex * vertices = BindlessBuffer(Vertex, b, pc.VertexSlot) + pc.Bases.Vertices;
+    const uint address = pc.Bases.Faces + face;
     const uint first = ranges[2u * address], last = ranges[2u * address + 1u];
     if (pc.Mode == 0u) {
         bool negative = false, positive = false, snapped = false;

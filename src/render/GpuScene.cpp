@@ -2,26 +2,31 @@
 #include "render/MeshletBuild.h"
 #include "state/Registry.h"
 
-// Draw bone and joint faces of extras records with instance transforms and resolve handles through the vertex table.
+using Domain = MeshStore::ElementDomain;
+
+// Draw bone and joint faces of extras records with instance transforms.
 MeshRecord BuildMeshRecord(const MeshStore &meshes, uint32_t store_id) {
     const auto &record = meshes.Get(store_id);
     const auto &arenas = meshes.Arenas();
     const auto &render = meshes.Render();
+    const MeshDisplay display{.Bases = RenderBasesOf(record), .Payloads = PayloadBasesOf(record)};
     if (record.ExtrasFaces.Count) {
         return {
+            .Display = display,
             .VertexSlot = arenas.Vertices.Buffer.Slot,
             .IndexSlotOffset = {render.ExtrasFaces.Buffer.Slot, record.ExtrasFaces.Offset},
             .AuxIndices = {render.ExtrasEdges.Buffer.Slot, record.ExtrasEdges.Offset},
-            .Connectivity = {.Tables = meshes.GetElementTables(store_id)},
+            .Connectivity = {.Bases = meshes.GetElementBases(store_id)},
         };
     }
     return {
+        .Display = display,
         .VertexSlot = arenas.Vertices.Buffer.Slot,
         .IndexSlotOffset = {arenas.FaceCorners.Buffer.Slot, 0u},
-        .TriangleSlot = arenas.FaceTriangles.Count(record.FaceData) ? arenas.Triangles.Buffer.Slot : InvalidSlot,
+        .TriangleSlot = record.FaceData.Count ? arenas.Triangles.Buffer.Slot : InvalidSlot,
         .CornerClassMode = meshes.GetCornerClassMode(store_id),
         .Connectivity = meshes.GetConnectivityRef(store_id),
-        .FaceCount = arenas.FaceTriangles.Count(record.FaceData),
+        .FaceCount = record.FaceData.Count,
         .MorphShadingAuthored = record.MorphShadingAuthored ? 1u : 0u,
         .PrimitiveMaterialOffset = OffsetOrInvalid(record.PrimitiveMaterials),
         .Layers = meshes.Layers(store_id),
@@ -44,16 +49,15 @@ MeshletBuildInputs CaptureMeshletInputs(const Mesh &mesh, const MeshStore &meshe
     const auto &record = meshes.Get(store_id);
     const auto &arenas = meshes.Arenas();
     MeshletBuildInputs inputs{
-        .Indices = {triangle_corners, arenas.FaceCorners.Buffer.GetSpan<uint32_t>()},
-        .Vertices = arenas.Vertices.Buffer.GetSpan<Vertex>(),
-        .VertexTable = arenas.Vertices.Entries(record.Vertices),
-        .DenseVertices = record.Vertices && (arenas.Vertices.Set(record.Vertices).Flags & 1u) ? Range{0u, arenas.Vertices.Count(record.Vertices)} : Range{},
+        .Indices = {triangle_corners, meshes.GetHandleValues(store_id, Domain::Halfedge, arenas.FaceCorners)},
+        .Vertices = meshes.GetHandleValues(store_id, Domain::Vertex, arenas.Vertices),
+        .DenseVertices = arenas.Vertices.LiveBound(record.Vertices) == record.Vertices.Count ? Range{0u, record.Vertices.Count} : Range{},
         .Normals = meshes.GetCornerNormalView(store_id),
         .Weld = {
             .CornerClassMode = meshes.GetCornerClassMode(store_id),
             .CornerSectors = arenas.CornerSectors.View(record.CornerSectors),
             .SharpFaces = meshes.SharpFaces(store_id),
-            .TriangleFaces = {triangle_corners, arenas.HalfedgeFaces.Buffer.GetSpan<uint32_t>()},
+            .TriangleFaces = {triangle_corners, meshes.GetHandleValues(store_id, Domain::Halfedge, arenas.HalfedgeFaces)},
             .CustomNormals = meshes.CustomNormals(store_id),
             .MorphShadingAuthored = meshes.Get(store_id).MorphShadingAuthored,
         },
@@ -78,8 +82,8 @@ std::vector<LodPrimitive> LodPrimitives(const MeshStore &meshes, const MeshStore
         ranks[id.Value] = uint32_t(primitives.size());
         primitives.push_back({id.Value, {}});
     });
-    meshlets.ForEach(mb.MeshletData, [&](ElementHandle id, ElementAddress address) {
-        const auto &record = meshlets.Get({address.Value(), 1u})[0];
+    meshlets.ForEach(mb.MeshletData, [&](ElementHandle id, uint32_t address) {
+        const auto &record = meshlets.Get({address, 1u})[0];
         if (record.Topology == 0u && record.RefinedGroup == InvalidOffset) primitives[ranks[record.Primitive]].Meshlets.push_back(id.Value);
     });
     return primitives;
@@ -87,22 +91,22 @@ std::vector<LodPrimitive> LodPrimitives(const MeshStore &meshes, const MeshStore
 
 ClusterLodBuild BuildMeshletClusterLod(const MeshStore &meshes, const MeshStore::Record &mb, const MeshletBuildInputs &in, std::span<const LodPrimitive> lod_primitives) {
     if (!ClusterLodApplies(in.FaceTopology, mb.Level0Count)) return {};
-    assert(meshes.ClusterGroupCount(mb) == 0u);
+    assert(!mb.GroupData.Count);
     const auto &render = meshes.Render();
     std::vector<ClusterLodPrimitive> primitives;
     std::vector<ClusterLodSourceCluster> clusters;
     clusters.reserve(mb.Level0Count);
-    const auto meshlets = render.Meshlets.Entries(mb.MeshletData);
+    const auto first_meshlet = render.Meshlets.Base(mb.MeshletData);
     uint32_t first_triangle = 0u;
     for (const auto &[id, finest] : lod_primitives) {
         auto &primitive = primitives.emplace_back(ClusterLodPrimitive{
             .FirstTriangle = first_triangle,
             .FirstCluster = uint32_t(clusters.size()),
             .ClusterCount = uint32_t(finest.size()),
-            .Attributes = render.Primitives.Get({render.Primitives.Address(mb.PrimitiveData, ElementHandle{id}).Value(), 1u})[0].LodAttributes,
+            .Attributes = render.Primitives.Get({render.Primitives.Base(mb.PrimitiveData) + id, 1u})[0].LodAttributes,
         });
         for (const auto meshlet : finest) {
-            const auto &record = render.Meshlets.Get({Resolve<RenderBlockSize>(meshlets, ElementHandle{meshlet}).Value(), 1u})[0];
+            const auto &record = render.Meshlets.Get({first_meshlet + meshlet, 1u})[0];
             clusters.push_back({
                 .FirstLocalTriangle = record.LocalTriangleOffset,
                 .TriangleCount = record.TriangleCount,
@@ -119,7 +123,6 @@ ClusterLodBuild BuildMeshletClusterLod(const MeshStore &meshes, const MeshStore:
         .CornerVertices = in.Indices,
         .Positions = &in.Vertices.front().Position.x,
         .PositionStride = sizeof(Vertex),
-        .VertexTable = in.VertexTable,
         .DenseVertices = in.DenseVertices,
         .Normals = in.Normals,
         .Weld = in.Weld,
@@ -134,7 +137,7 @@ namespace {
 // Runs adjacent in storage join in `placed`, whose ranges are pool addresses in the runs' order.
 std::vector<uint32_t> PlaceRuns(MeshStore &meshes, MeshStore::Record &owner, RenderPayload payload, MeshStore::PayloadRuns &freed, std::span<const uint32_t> counts, std::vector<Range> &placed) {
     auto offsets = meshes.PlacePayload(owner, payload, freed[uint32_t(payload)], counts);
-    const auto base = WithPayload(meshes.Render(), owner, payload, [](const auto &, const PayloadRange &range) { return range.Values.Offset; });
+    const auto base = WithPayload(meshes.Render(), owner, payload, [](const auto &, const ArenaRange &range) { return range.Values.Offset; });
     for (uint32_t i = 0u; i < counts.size(); ++i) AppendRange(placed, {base + offsets[i], counts[i]});
     return offsets;
 }
@@ -146,23 +149,24 @@ void WriteRuns(auto &pool, std::span<const Range> placed, const auto *values) {
 }
 } // namespace
 
-RenderRun PublishClusterLodStorage(MeshStore &meshes, MeshStore::Record &owner, const ClusterLodBuild &build, std::span<const uint32_t> primitive_ids, uint32_t near, MeshStore::PayloadRuns &freed, RenderRun &groups) {
+Range PublishClusterLodStorage(MeshStore &meshes, MeshStore::Record &owner, const ClusterLodBuild &build, std::span<const uint32_t> primitive_ids, uint32_t near, MeshStore::PayloadRuns &freed, Range &groups) {
     auto &buffers = meshes.Render();
-    groups = buffers.Insert(RenderSet::Groups, owner.GroupData, uint32_t(build.Groups.size()));
-    const auto values = buffers.ClusterGroups.GetMutable({groups.Address.Value(), groups.Count});
+    groups = meshes.InsertElements(owner.StoreId, Domain::Group, uint32_t(build.Groups.size()));
+    const auto first_group = buffers.ClusterGroups.Base(owner.GroupData) + groups.Offset;
+    const auto values = buffers.ClusterGroups.GetMutable({first_group, groups.Count});
     for (uint32_t g = 0u; g < build.Groups.size(); ++g) {
         const auto &group = build.Groups[g];
         values[g] = {.Center = group.Center, .Radius = group.Radius, .Error = group.Error};
     }
-    const auto group_id = [&](uint32_t id) { return id == ClusterLodInvalid ? InvalidOffset : groups.Handle.Value + id; };
+    const auto group_id = [&](uint32_t id) { return id == ClusterLodInvalid ? InvalidOffset : groups.Offset + id; };
     // The build stores its clusters' corners and triangles in cluster order.
     std::vector<Range> corner_runs, triangle_runs;
     const auto corners = PlaceRuns(meshes, owner, RenderPayload::VertexCorners, freed, build.Clusters | std::views::transform(&ClusterLodCluster::VertexCount) | std::ranges::to<std::vector>(), corner_runs);
     const auto triangles = PlaceRuns(meshes, owner, RenderPayload::LocalTriangles, freed, build.Clusters | std::views::transform(&ClusterLodCluster::TriangleCount) | std::ranges::to<std::vector>(), triangle_runs);
     WriteRuns(buffers.MeshletVertexCorners, corner_runs, build.VertexCorners.data());
     WriteRuns(buffers.MeshletLocalTriangles, triangle_runs, reinterpret_cast<const MeshletTriangle *>(build.LocalTriangles.data()));
-    const auto allocation = buffers.Insert(RenderSet::Meshlets, owner.MeshletData, uint32_t(build.Clusters.size()), near);
-    const auto records = buffers.Meshlets.GetMutable({allocation.Address.Value(), allocation.Count});
+    const auto added = meshes.InsertElements(owner.StoreId, Domain::Meshlet, uint32_t(build.Clusters.size()), near);
+    const auto records = buffers.Meshlets.GetMutable({buffers.Meshlets.Base(owner.MeshletData) + added.Offset, added.Count});
     for (uint32_t c = 0u; c < build.Clusters.size(); ++c) {
         const auto &cluster = build.Clusters[c];
         records[c] = {
@@ -179,7 +183,7 @@ RenderRun PublishClusterLodStorage(MeshStore &meshes, MeshStore::Record &owner, 
             .Radius = cluster.Radius,
         };
     }
-    const auto links = buffers.GroupLinks.GetMutable({groups.Address.Value(), groups.Count});
+    const auto links = buffers.GroupLinks.GetMutable({first_group, groups.Count});
     std::ranges::fill(links, ClusterGroupLinks{});
     for (const auto &cluster : build.Clusters) {
         if (cluster.RefinedGroup != ClusterLodInvalid) ++links[cluster.RefinedGroup].ProxyCount;
@@ -202,9 +206,9 @@ RenderRun PublishClusterLodStorage(MeshStore &meshes, MeshStore::Record &owner, 
         const auto group = build.Clusters[c].RefinedGroup;
         if (group == ClusterLodInvalid) continue;
         auto &link = links[group];
-        ids[link.ProxyOffset + link.ProxyCount++] = allocation.Handle.Value + c;
+        ids[link.ProxyOffset + link.ProxyCount++] = added.Offset + c;
     }
-    return allocation;
+    return added;
 }
 
 void CommitClusterLods(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshStore::Record *const> owners, std::span<const std::vector<LodPrimitive>> primitives, std::span<const ClusterLodBuild> builds) {
@@ -232,33 +236,33 @@ void CommitClusterLods(state::Registry &r, mtl::ComputeChain &chain, std::span<M
         auto &mb = *owners[i];
         const auto &build = builds[i];
         if (build.Groups.empty()) continue;
-        assert(meshes.ClusterGroupCount(mb) == 0u && build.PrimitiveRanges.size() == primitives[i].size());
-        RenderRun group_run;
+        assert(!mb.GroupData.Count && build.PrimitiveRanges.size() == primitives[i].size());
+        Range group_run;
         MeshStore::PayloadRuns freed;
         const auto primitive_ids = primitives[i] | std::views::transform(&LodPrimitive::Primitive) | std::ranges::to<std::vector>();
-        const auto allocation = PublishClusterLodStorage(meshes, mb, build, primitive_ids, InvalidOffset, freed, group_run);
-        const auto group_links = buffers.GroupLinks.GetMutable({group_run.Address.Value(), group_run.Count});
+        const auto added = PublishClusterLodStorage(meshes, mb, build, primitive_ids, InvalidOffset, freed, group_run);
+        const auto group_links = buffers.GroupLinks.GetMutable({buffers.ClusterGroups.Base(mb.GroupData) + group_run.Offset, group_run.Count});
         auto *cluster_ids = reinterpret_cast<uint32_t *>(buffers.GroupClusterIds.Buffer.Contents().data()) + mb.GroupClusters.Values.Offset;
         const auto join = [&](uint32_t group, uint32_t cluster) {
             auto &links = group_links[group];
             cluster_ids[links.MemberOffset + links.MemberCount++] = cluster;
         };
         // Initial members retain canonical cluster order, and repair retains build order.
-        for (uint32_t c = 0u; c < build.Clusters.size(); ++c) join(build.Clusters[c].GroupIndex, allocation.Handle.Value + c);
+        for (uint32_t c = 0u; c < build.Clusters.size(); ++c) join(build.Clusters[c].GroupIndex, added.Offset + c);
         // The finest records are captured once and written in place.
-        const auto meshlets = buffers.Meshlets.Entries(mb.MeshletData);
+        const auto first_meshlet = buffers.Meshlets.Base(mb.MeshletData);
         std::vector<uint32_t> finest;
         for (const auto &primitive : primitives[i]) {
-            for (const auto id : primitive.Meshlets) finest.push_back(Resolve<RenderBlockSize>(meshlets, ElementHandle{id}).Value());
+            for (const auto id : primitive.Meshlets) finest.push_back(first_meshlet + id);
         }
         buffers.Meshlets.Buffer.CaptureWriteElements(finest, sizeof(MeshletRecord));
         auto *records = reinterpret_cast<MeshletRecord *>(buffers.Meshlets.Buffer.Contents().data());
         for (uint32_t p = 0u, next = 0u; p < primitives[i].size(); ++p) {
             const auto &[id, members] = primitives[i][p];
-            buffers.Primitives.GetMutable({buffers.Primitives.Address(mb.PrimitiveData, ElementHandle{id}).Value(), 1u})[0].SimplifyScale = build.PrimitiveRanges[p].SimplifyScale;
+            buffers.Primitives.GetMutable({buffers.Primitives.Base(mb.PrimitiveData) + id, 1u})[0].SimplifyScale = build.PrimitiveRanges[p].SimplifyScale;
             for (const auto member : members) {
                 const auto group = build.Level0Groups[next];
-                records[finest[next++]].GroupIndex = group_run.Handle.Value + group;
+                records[finest[next++]].GroupIndex = group_run.Offset + group;
                 join(group, member);
             }
         }

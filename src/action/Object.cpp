@@ -167,7 +167,7 @@ void FinishClones(state::Registry &r, CloneCopies &copies, std::span<const uint3
         if (entity == state::Null || record.RenderTopologies == 0u) continue;
         if (meshes.HasDirtyPositions(record)) r.emplace_or_replace<MeshletPositionsDirty>(entity);
         if (meshes.HasDirtyGroups(record)) r.emplace_or_replace<ClusterLodDirty>(entity);
-        if (!meshes.ClusterGroupCount(record)) r.emplace_or_replace<ClusterLodDemand>(entity);
+        if (!record.GroupData.Count) r.emplace_or_replace<ClusterLodDemand>(entity);
     }
 }
 

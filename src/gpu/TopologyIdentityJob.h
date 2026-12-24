@@ -1,6 +1,5 @@
 #pragma once
 
-#include "gpu/ElementHandleRange.h"
 #include "gpu/ElementWork.h"
 
 // Job indexes MeshTopologyJob in the scratch storage slot.
@@ -14,5 +13,5 @@ struct TopologyIdentityJob {
     GpuArray<ElementWork, 2> NewElements DEFAULT(); // Compact output ordinals
     GpuArray<ElementWork, 2> RetiredElements DEFAULT(); // Source handles
     GpuArray<ElementWork, 2> ReplacedElements DEFAULT(); // Old corners and triangles
-    GpuArray<ElementHandleRange, 2> Inserted DEFAULT(); // The inserted handles of the new outputs, in compact order
+    GpuArray<uint32_t, 2> FirstInserted DEFAULT(), InsertedCount DEFAULT(); // The inserted handles of the new outputs, in compact order
 };

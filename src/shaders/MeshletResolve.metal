@@ -68,7 +68,7 @@ inline uint3 MeshletCornerIds(
     device const BindlessSet &bindless, MeshletPayloads payloads,
     MeshletRecord meshlet, DrawData draw, uint triangle, uint local_triangle
 ) {
-    if (!MeshletCoarse(meshlet)) return uint3(BindlessBuffer(packed_uint3, bindless, draw.TriangleSlot)[HandleAddress<MeshElementBlockSize>(bindless, draw.Connectivity.Tables.Triangles, triangle)]);
+    if (!MeshletCoarse(meshlet)) return uint3(BindlessBuffer(packed_uint3, bindless, draw.TriangleSlot)[draw.Connectivity.Bases.Triangles + triangle]);
     const MeshletTriangle local = payloads.LocalTriangles[meshlet.LocalTriangleOffset + local_triangle];
     uint3 corners;
     for (uint c = 0u; c < 3u; ++c) corners[c] = MeshletSourceVertex(payloads, meshlet, uint(local[c] & uint(MeshletGeometryEncoding::LocalIndexMask)));

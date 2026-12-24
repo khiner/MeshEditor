@@ -48,7 +48,7 @@ struct SceneViewUBO {
     vec2 ViewportSize DEFAULT();
     // Cluster LOD error threshold in pixels, with zero for original geometry
     float LodErrorPixels DEFAULT();
-    // Derived base normals indexed by draw vertex and face offsets.
+    // Derived base normals indexed by base plus handle.
     uint32_t BaseVertexNormalSlot DEFAULT();
     uint32_t BaseFaceNormalSlot DEFAULT();
     uint32_t FaceTriangleStartSlot DEFAULT();
@@ -57,8 +57,6 @@ struct SceneViewUBO {
     uint32_t PosedPositionSlot DEFAULT();
     uint32_t PosedNormalSlot DEFAULT();
     uint32_t PosedBoundsSlot DEFAULT();
-    // Places of arena blocks in the poses of their mesh.
-    uint32_t VertexPlacesSlot DEFAULT(), FacePlacesSlot DEFAULT(), CornerPlacesSlot DEFAULT(), MeshletPlacesSlot DEFAULT();
     uint32_t ModelSlot DEFAULT(InvalidSlot);
     uint32_t MaterialSlot DEFAULT();
     uint32_t InstanceMaterialSlot DEFAULT(InvalidSlot);

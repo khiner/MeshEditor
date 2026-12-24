@@ -3,11 +3,11 @@
 #include "gpu/ElementWork.h"
 
 struct MeshletBoundsJob {
-    ElementWork MeshletAddresses DEFAULT();
-    uint32_t Count DEFAULT(), First DEFAULT();
+    ElementWork Meshlets DEFAULT(); // Meshlet handles, or the first Count handles without storage
+    uint32_t Count DEFAULT(), FirstMeshlet DEFAULT();
     uint32_t VertexBase DEFAULT(), LocalTriangleBase DEFAULT(); // The owner's payload range bases
     SlotOffset PointData DEFAULT();
-    SlotOffset VertexTable DEFAULT(), CornerTable DEFAULT(); // Table ranges for resolving cluster vertex references
+    uint32_t FirstVertex DEFAULT(), FirstCorner DEFAULT(); // The mesh's first vertex and corner
     uint32_t MeshletSlot DEFAULT(InvalidSlot), MeshletVertexSlot DEFAULT(InvalidSlot), LocalTrianglesSlot DEFAULT(InvalidSlot);
     uint32_t CornerSlot DEFAULT(InvalidSlot), VertexSlot DEFAULT(InvalidSlot);
 };

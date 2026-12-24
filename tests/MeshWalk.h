@@ -4,7 +4,7 @@
 
 namespace test {
 inline Mesh::VH ToVertex(const Mesh &mesh, Mesh::HH h) {
-    return Mesh::VH{mesh.GetStore().Arenas().FaceCorners.Buffer.GetSpan<uint32_t>()[mesh.GetConnectivity().HalfedgeAddress(*h).Value()]};
+    return Mesh::VH{mesh.GetStore().GetHandleValues(mesh.GetStoreId(), MeshStore::ElementDomain::Halfedge, mesh.GetStore().Arenas().FaceCorners)[*h]};
 }
 // Use the preceding halfedge to locate the origin on boundaries without an opposite.
 inline Mesh::VH FromVertex(const Mesh &mesh, Mesh::HH h) {
@@ -20,8 +20,6 @@ inline std::array<Mesh::VH, 2> EdgeVertices(const Mesh &mesh, Mesh::EH e) {
 }
 inline Mesh::HH Opposite(const Mesh &mesh, Mesh::HH h) { return mesh.GetConnectivity().Opposite(h); }
 inline Mesh::FH Face(const Mesh &mesh, Mesh::HH h) { return mesh.GetConnectivity().FaceOf(h); }
-inline uint32_t Address(const Mesh &mesh, Mesh::EH e) { return mesh.GetConnectivity().EdgeAddress(*e).Value(); }
-inline uint32_t Address(const Mesh &mesh, Mesh::FH f) { return mesh.GetConnectivity().FaceAddress(*f).Value(); }
 // Zero-fill words beyond the attribute width.
 inline AttributeValue AttributeWords(const MeshStore &meshes, uint32_t attribute, uint32_t handle) {
     return WithAttributeScalar(meshes.GetAttribute(attribute).Type, [&]<AttributeScalar T>() { return Words(meshes.AttributeView<T>(attribute)[handle]); });
@@ -33,8 +31,8 @@ inline void SetAttributeWords(MeshStore &meshes, uint32_t attribute, uint32_t ha
         meshes.SetAttribute<T>(attribute, handle, std::span{&value, 1u});
     });
 }
-inline const vec3 &Position(const Mesh &mesh, Mesh::VH v) { return mesh.GetStore().Arenas().Vertices.Get({mesh.GetConnectivity().VertexAddress(*v).Value(), 1})[0].Position; }
-inline vec3 Normal(const Mesh &mesh, Mesh::FH f) { return mesh.GetStore().Arenas().BaseFaceNormals.Get({mesh.GetConnectivity().FaceAddress(*f).Value(), 1})[0]; }
+inline const vec3 &Position(const Mesh &mesh, Mesh::VH v) { return mesh.VertexValues()[*v].Position; }
+inline vec3 Normal(const Mesh &mesh, Mesh::FH f) { return mesh.GetStore().GetHandleValues(mesh.GetStoreId(), MeshStore::ElementDomain::Face, mesh.GetStore().Arenas().BaseFaceNormals)[*f]; }
 inline vec3 EdgeCenter(const Mesh &mesh, Mesh::EH e) {
     const auto [from, to] = EdgeVertices(mesh, e);
     return .5f * (Position(mesh, from) + Position(mesh, to));

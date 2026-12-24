@@ -6,7 +6,7 @@
 kernel void MeshletOwners(JOB_TABLE_ARGS(MeshletOwnersJob)) {
     JOB_TILE(job);
     const uint cluster = job.First+tile;
-    const auto record = BindlessBuffer(MeshletRecord,b,job.MeshletSlot)[Resolve<RenderBlockSize>(SetTable(b,job.Meshlets,job.MeshletSet),cluster)];
+    const auto record = BindlessBuffer(MeshletRecord,b,job.MeshletSlot)[job.FirstMeshlet+cluster];
     if (lane >= record.TriangleCount) return;
     const uint element = BindlessBuffer(uint,b,job.TriangleIdsSlot)[job.TriangleIdBase+record.TriangleOffset+lane];
     if (record.Topology != job.Topology || record.RefinedGroup != InvalidOffset || element >= job.HandleBound) {

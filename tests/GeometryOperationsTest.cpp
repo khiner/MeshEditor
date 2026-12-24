@@ -8,6 +8,7 @@
 #include "mesh/SharpnessOperations.h"
 #include "mesh/Simplify.h"
 #include "mesh/Unwrap.h"
+#include "project/store/History.h"
 
 #include <numbers>
 #include <random>
@@ -18,27 +19,19 @@ using namespace boost::ut;
 namespace {
 using ::test::Patchwork, ::test::PlanCase, ::test::Region, ::test::TopologyCase, ::test::TopologyCases;
 
-// Reserve extra mask blocks per domain for elements inserted by the edit.
 struct MaskWriter {
     BufferArena<SelectionBlock> Blocks;
     explicit MaskWriter(mtl::BufferContext &buffers) : Blocks{buffers} {}
-    SelectionMasks Write(std::span<const uint32_t> handles, uint32_t capacity) {
-        const auto range = Blocks.Allocate((capacity + MeshElementBlockSize - 1u) / MeshElementBlockSize + 64u);
+    SelectionMasks Write(std::span<const uint32_t> handles, const MeshElements &elements) {
+        const auto range = Blocks.Allocate(elements.Blocks.Values.Count);
         auto blocks = Blocks.GetMutable(range);
         std::ranges::fill(blocks, SelectionBlock{});
         for (const auto h : handles) blocks[h / MeshElementBlockSize][(h % MeshElementBlockSize) / 32u] |= 1u << (h % 32u);
         return {&Blocks, range.Offset};
     }
-    // Index selection bits by arena address.
     GeometryMasks Write(const MeshStore &meshes, uint32_t id, const GeometrySelection &selection) {
-        const auto &a = meshes.Arenas();
-        const auto addresses = [&](MeshStore::ElementDomain domain, std::span<const uint32_t> handles) {
-            std::vector<uint32_t> result;
-            for (const auto h : handles) result.push_back(meshes.HandleAddress(id, domain, ElementHandle{h}).Value());
-            return result;
-        };
-        using Domain = MeshStore::ElementDomain;
-        return {Write(addresses(Domain::Vertex, selection.Vertices), a.Vertices.Capacity()), Write(addresses(Domain::Edge, selection.Edges), a.EdgeHalfedges.Capacity()), Write(addresses(Domain::Face, selection.Faces), a.FaceTriangles.Capacity())};
+        const auto &record = meshes.Get(id);
+        return {Write(selection.Vertices, record.Vertices), Write(selection.Edges, record.EdgeData), Write(selection.Faces, record.FaceData)};
     }
 };
 
@@ -118,22 +111,20 @@ ExactShape ExactShapeOf(const MeshStore &meshes, uint32_t id) {
     const Mesh mesh{meshes, id};
     const auto handles = AllHandles(mesh);
     const auto &a = meshes.Arenas();
-    const auto firsts = a.FaceTriangles.Buffer.GetSpan<uint32_t>();
-    const auto ranges = a.FaceRanges.Buffer.GetSpan<uvec2>();
-    const auto triangles = a.Triangles.Buffer.GetSpan<uvec3>();
+    using Domain = MeshStore::ElementDomain;
+    const auto firsts = meshes.GetHandleValues(id, Domain::Face, a.FaceTriangles);
+    const auto ranges = meshes.GetHandleValues(id, Domain::Face, a.FaceRanges);
+    const auto triangles = meshes.GetHandleValues(id, Domain::Triangle, a.Triangles);
     ExactShape shape{.Vertices = handles.Vertices, .Faces = handles.Faces, .VertexNormals = VertexNormals(meshes, id, handles.Vertices), .FaceNormals = FaceNormals(meshes, id, handles.Faces)};
     for (const auto v : mesh.vertices()) shape.Positions.push_back(test::Position(mesh, v));
     for (const auto face : handles.Faces) {
-        const auto address = mesh.GetConnectivity().FaceAddress(face).Value();
-        for (uint32_t k = 0u; k + 2u < ranges[address].y - ranges[address].x; ++k) shape.Triangles.push_back(triangles[firsts[address] + k]);
+        for (uint32_t k = 0u; k + 2u < ranges[face].y - ranges[face].x; ++k) shape.Triangles.push_back(triangles[firsts[face] + k]);
         if (const auto tangents = meshes.FindTangents(id); tangents != InvalidOffset) {
-            for (uint32_t h = ranges[address].x; h < ranges[address].y; ++h) shape.Tangents.push_back(meshes.AttributeView<vec4>(tangents)[h]);
+            for (uint32_t h = ranges[face].x; h < ranges[face].y; ++h) shape.Tangents.push_back(meshes.AttributeView<vec4>(tangents)[h]);
         }
     }
-    using Domain = MeshStore::ElementDomain;
     for (const auto &[domain, arena] : {std::pair{Domain::Vertex, &a.VertexAggregates}, std::pair{Domain::Face, &a.FaceAggregates}}) {
-        const auto aggregates = arena->Buffer.GetSpan<SelectionAggregate>();
-        for (const auto block : meshes.GetBlockList(id, domain).Blocks) shape.Aggregates.push_back(aggregates[block]);
+        shape.Aggregates.append_range(arena->Get(DomainRange(meshes.Get(id), domain).Blocks.Values));
     }
     return shape;
 }
@@ -310,7 +301,7 @@ void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_
         return std::tuple{meshes.AttributeView<float>(find(0u)), meshes.AttributeView<vec3>(find(1u)), meshes.AttributeView<int32_t>(find(2u)), meshes.AttributeView<bool>(find(3u))};
     };
     const auto [vf, vv, vi, vb] = views(0u);
-    a.Vertices.ForEach(record.Vertices, [&](ElementHandle handle, ElementAddress) {
+    a.Vertices.ForEach(record.Vertices, [&](ElementHandle handle, uint32_t) {
         const auto v = handle.Value;
         const auto morph = a.Morph.Get(record.Morph, v, 0u, record.MorphTargetCount);
         const auto skin = a.Skin.Get(record.Skin, v);
@@ -320,7 +311,7 @@ void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_
         expect(vb[v] == (skin.Joints.y != 0u));
     });
     const auto [ef, ev, ei, eb] = views(1u);
-    a.EdgeHalfedges.ForEach(record.EdgeData, [&](ElementHandle handle, ElementAddress) {
+    a.EdgeHalfedges.ForEach(record.EdgeData, [&](ElementHandle handle, uint32_t) {
         const auto e = handle.Value;
         const auto value = ei[e];
         const bool sharp = meshes.SharpEdges(id).GetOr(e);
@@ -332,7 +323,7 @@ void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_
     });
     const auto primitives = meshes.FacePrimitives(id);
     const auto [ff, fv, fi, fb] = views(2u);
-    a.FaceTriangles.ForEach(record.FaceData, [&](ElementHandle handle, ElementAddress) {
+    a.FaceTriangles.ForEach(record.FaceData, [&](ElementHandle handle, uint32_t) {
         const auto face = handle.Value;
         const auto value = fi[face];
         if (copied) expect(value >= 0 && uint32_t(value) < face_count);
@@ -344,7 +335,7 @@ void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_
     const auto [cf, cv, ci, cb] = views(3u);
     const auto uvs = test::Texcoords(meshes, id);
     const auto blue = [](float value) { return std::ranges::contains(Blues, value); };
-    a.FaceCorners.ForEach(record.FaceCorners, [&](ElementHandle handle, ElementAddress) {
+    a.FaceCorners.ForEach(record.FaceCorners, [&](ElementHandle handle, uint32_t) {
         const auto h = handle.Value;
         const auto uv = uvs[h];
         const auto color = test::ColorAt(meshes, id, h);
@@ -426,9 +417,9 @@ void RegisterGeometryOperationsTests() {
                 auto listed = PlanCase(c, f.Scene, source);
                 auto masked = PlanCase(c, f.Scene, f.Get(masked_id));
                 expect(fatal(listed.has_value() && masked.has_value()));
-                PublishStoreSelection(f.Store(), *listed);
+                PublishStoreSelection(*listed);
+                PublishStoreSelection(*masked);
                 masked->Selection = masks.Write(f.Store(), masked_id, std::get<GeometrySelection>(masked->Selection));
-                masked->SelectionOutput = masks.Write(f.Store(), masked_id, {});
                 const auto listed_run = RunDiff(f, *listed);
                 const auto masked_run = RunDiff(f, *masked);
                 const auto by_list = Describe(f.Store(), listed_id, listed_run);
@@ -437,10 +428,14 @@ void RegisterGeometryOperationsTests() {
                 expect(by_list == by_masks);
                 const auto listed_result = f.Get(listed_run.first.GeometryId), masked_result = f.Get(masked_run.first.GeometryId);
                 for (const auto element : {Element::Vertex, Element::Edge, Element::Face}) {
-                    const auto into_store = ReadMasks(f.Store(), listed_result.GetStoreId(), element, listed->SelectionOutput->Get(element));
-                    const auto into_masks = ReadMasks(f.Store(), masked_result.GetStoreId(), element, masked->SelectionOutput->Get(element));
-                    expect(std::ranges::equal(Shapes(listed_result, element, into_store), Shapes(masked_result, element, into_masks))) << "element" << uint32_t(element);
-                    expect(f.Store().GetSelectedElements(masked_result.GetStoreId(), element).Count() == 0u);
+                    const auto stored = [&](const Mesh &result) {
+                        std::vector<uint32_t> handles;
+                        const auto bits = f.Store().GetSelectedElements(result.GetStoreId(), element).Bits;
+                        for (uint32_t h = 0u; h < bits.size() * 32u; ++h)
+                            if (bits[h / 32u] >> (h % 32u) & 1u) handles.push_back(h);
+                        return Shapes(result, element, handles);
+                    };
+                    expect(std::ranges::equal(stored(listed_result), stored(masked_result))) << "element" << uint32_t(element);
                 }
                 if (listed->Op != MeshTopologyOp::KeepSelectedFaces)
                     expect(std::ranges::all_of(positions, [&](const auto &point) { return std::ranges::contains(by_list.Elements[6], point); }));
@@ -548,13 +543,13 @@ void RegisterGeometryOperationsTests() {
         f.Audit();
         const auto &record = meshes.Get(id);
         expect(fatal(record.MorphTargetCount == 2u));
-        const auto position = [&](uint32_t store, uint32_t handle) { return a.Vertices.Get({meshes.HandleAddress(store, MeshStore::ElementDomain::Vertex, ElementHandle{handle}).Value(), 1u})[0].Position; };
+        const auto position = [&](uint32_t store, uint32_t handle) { return f.Get(store).VertexValues()[handle].Position; };
         uint32_t first = 0u, total = 0u;
         for (const auto &part : parts) {
             const auto &source = meshes.Get(part.StoreId);
             const auto bound = a.Vertices.LiveBound(source.Vertices);
             for (uint32_t c = 0u; c < part.Copies; ++c) {
-                a.Vertices.ForEach(source.Vertices, [&](ElementHandle handle, ElementAddress) {
+                a.Vertices.ForEach(source.Vertices, [&](ElementHandle handle, uint32_t) {
                     const auto h = handle.Value, copy = first + c * bound + h;
                     expect(fatal(a.Vertices.Contains(record.Vertices, ElementHandle{copy})));
                     const auto p = position(part.StoreId, h);
@@ -571,7 +566,7 @@ void RegisterGeometryOperationsTests() {
             }
             first += bound * part.Copies;
         }
-        expect(a.Vertices.Count(record.Vertices) == total);
+        expect(record.Vertices.Count == total);
         expect(total == 762u * 3u + 101u * 3u);
     };
     "appending in place gives the same record as joining into a new one"_test = [] {
@@ -620,7 +615,7 @@ void RegisterGeometryOperationsTests() {
                     for (const auto part : {destination, second, third}) {
                         const auto &to = meshes.Get(joined), &from = meshes.Get(part);
                         if (from.CornerSectors.Count) {
-                            a.FaceCorners.ForEach(from.FaceCorners, [&](ElementHandle h, ElementAddress) {
+                            a.FaceCorners.ForEach(from.FaceCorners, [&](ElementHandle h, uint32_t) {
                                 const auto root = a.CornerSectors.Get(from.CornerSectors, h.Value);
                                 if (root == InvalidOffset) return;
                                 expect(fatal(a.CornerSectors.Get(to.CornerSectors, first + h.Value) == first + root));
@@ -1066,11 +1061,11 @@ void RegisterGeometryOperationsTests() {
             const auto tangents = meshes.FindTangents(result);
             if (tangents == InvalidOffset) return;
             const auto &a = meshes.Arenas();
-            const auto ranges = a.FaceRanges.Buffer.GetSpan<uvec2>();
+            const auto ranges = meshes.GetHandleValues(result, MeshStore::ElementDomain::Face, a.FaceRanges);
             const auto uvs = test::Texcoords(meshes, result);
             uint32_t carried = 0u, stray = 0u;
             for (const auto face : mesh.faces()) {
-                const auto range = ranges[mesh.GetConnectivity().FaceAddress(*face).Value()];
+                const auto range = ranges[*face];
                 const auto vertices = test::FaceVertices(mesh, face) | std::ranges::to<std::vector>();
                 // Derive the U direction from the first corner triple with nonzero spatial and UV area.
                 // Expect no tangent on zero-area faces.
@@ -1204,19 +1199,23 @@ void RegisterGeometryOperationsTests() {
             };
         }
     };
-    "a selection over vertex blocks in descending arena order derives and deletes the right elements"_test = [] {
+    "a mesh that grows past the mesh behind it keeps its selection, leaves the other mesh unchanged, and restores to its old place"_test = [] {
+        store::History history;
         GeometryFixture f;
         MaskWriter masks{f.Buffers};
         auto &meshes = f.Store();
-        // Poke reuses blocks released below the second sphere's blocks.
-        const auto released = f.Create(primitive::CreateMesh(primitive::UVSphere{.Slices = 64, .Stacks = 32}).Data);
+        meshes.Track(history);
         const auto id = f.Create(primitive::CreateMesh(primitive::UVSphere{.Slices = 40, .Stacks = 20}).Data);
-        meshes.Release(released);
-        f.Audit();
+        const auto behind = f.Create(primitive::CreateMesh(primitive::UVSphere{.Radius = 2.f, .Slices = 40, .Stacks = 20}).Data);
+        const auto first = meshes.Get(id).Vertices.Blocks.Values.Offset, unmoved = meshes.Get(behind).Vertices.Blocks.Values.Offset;
+        const auto hash = meshes.CanonicalHash(behind);
+        expect(fatal(first < unmoved));
+        const auto state = meshes.KeepState();
+        const auto original = meshes.CanonicalHash(id);
         expect(fatal(f.Run({.SourceId = id, .Op = MeshTopologyOp::Poke, .Param0 = .1f, .Flags = TopologyFlagSelectAll}).Changed));
-        const auto entries = meshes.Arenas().Vertices.Entries(meshes.Get(id).Vertices);
-        expect(fatal(entries.size() > 3u));
-        expect(fatal(entries[3] < entries[2] && entries.back() < entries.front()));
+        f.Audit();
+        expect(fatal(meshes.Get(id).Vertices.Blocks.Values.Offset > unmoved));
+        expect(meshes.Get(behind).Vertices.Blocks.Values.Offset == unmoved && meshes.CanonicalHash(behind) == hash);
         const auto mesh = f.Get(id);
         GeometrySelection above;
         for (const auto v : mesh.vertices())
@@ -1252,6 +1251,20 @@ void RegisterGeometryOperationsTests() {
         std::ranges::sort(kept);
         std::ranges::sort(survivors);
         expect(std::ranges::equal(survivors, kept));
+        // Growth after a deletion fills the dead handles first.
+        const auto faces = f.Get(id).FaceCount();
+        expect(fatal(f.Run({.SourceId = id, .Op = MeshTopologyOp::Poke, .Param0 = .1f, .Flags = TopologyFlagSelectAll}).Changed));
+        f.Audit();
+        expect(f.Get(id).FaceCount() > faces);
+        expect(meshes.Get(behind).Vertices.Blocks.Values.Offset == unmoved && meshes.CanonicalHash(behind) == hash);
+        // Another mesh uses the old place between two restores that share their readers.
+        MeshStore::StateReaders readers;
+        expect(meshes.RestoreRecord(state, behind, readers, false).has_value());
+        const auto other = CloneRecord(f.Scene, behind);
+        expect(meshes.Get(other).Vertices.Blocks.Values.Offset == first);
+        meshes.Release(other);
+        expect(meshes.RestoreRecord(state, id, readers, false).has_value());
+        expect(meshes.Get(id).Vertices.Blocks.Values.Offset == first && meshes.CanonicalHash(id) == original);
     };
     "mixed sources weld wire endpoints onto a surface and keep their corner attributes"_test = [] {
         GeometryFixture f;

@@ -17,10 +17,7 @@ std::optional<NodeFault> Prepare(const MeshStore &store, const PointTask &task, 
     j.Curves = g.Curves;
     j.Src = store.PointBinding(r);
     j.First = store.Arenas().Vertices.Dense(r.Vertices).Offset;
-    if (task.Mask) {
-        auto m = task.Mask->Vertices;
-        j.Mask = {m.Arena->Buffer.Slot, m.First * MeshElementBlockWords + j.First / 32};
-    }
+    if (task.Mask) j.Mask = MaskBinding(task.Mask->Vertices);
     if (j.Op == PointOp::Radius) {
         if (!std::isfinite(j.Factor) || j.Factor < 0) return NodeFault::Parameter;
     } else if (j.Op == PointOp::Tangent) {

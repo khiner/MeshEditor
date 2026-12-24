@@ -356,7 +356,7 @@ struct ShutterGeometry {
                 if (samples[i] == InvalidOffset) return;
                 if (const auto *live = r.try_get<const graph::GraphPlacements>(meshes[i])) {
                     if (shutter.Ids[meshes[i]] != live->SourceIds) return;
-                    if (arena.Count(store.Get(samples[i]).Vertices) != live->Transforms.size()) return;
+                    if (store.Get(samples[i]).Vertices.Count != live->Transforms.size()) return;
                     placed.emplace(live, ReadPlacements(Mesh{store, samples[i]}));
                     continue;
                 }
@@ -365,9 +365,8 @@ struct ShutterGeometry {
                 const auto id = live->StoreId;
                 const auto target = store.Get(id).Vertices, source = store.Get(samples[i]).Vertices;
                 // Empty on both sides of the shutter means no visible surface needs a vector.
-                if ((!target || !arena.Count(target)) && (!source || !arena.Count(source))) continue;
-                if (id >= captured.size() || !target || !source || !(arena.Set(target).Flags & 1u) || !(arena.Set(source).Flags & 1u) ||
-                    arena.Set(target).Count != arena.Set(source).Count ||
+                if (!target.Count && !source.Count) continue;
+                if (id >= captured.size() || target.Count != source.Count || arena.LiveBound(target) != target.Count || arena.LiveBound(source) != source.Count ||
                     graph::CacheDomainHash(store, id, Element::Face) != graph::CacheDomainHash(store, samples[i], Element::Face)) return;
                 const auto dst = arena.Dense(target);
                 if (dst.Offset + dst.Count > vertices.size()) return;

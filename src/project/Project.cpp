@@ -100,6 +100,7 @@ void Project::TrackStores() {
                 if (!GestureBase) ClearInteraction();
             }
             ReleasePlaybackBase(*this);
+            R.Resources.get<MeshStore>().IndexHistory();
             Entities.BeginRestore(); },
         .AfterTracks = [this] {
             const profile::CpuScope scope{"RestoreAfterTracks"};

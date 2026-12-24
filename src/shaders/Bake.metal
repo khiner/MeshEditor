@@ -1,16 +1,13 @@
 // The triangles' bounds span fewer than 2^32 rows of texels in all.
 #include "BakeTexels.metal"
+#include "ConnectivityRead.metal"
 #include "gpu/BakeJob.h"
 
 // The address of the live triangle in slot i of the record's triangle blocks, or InvalidOffset.
 inline uint BakeTriangleAddress(device const BindlessSet &b, thread const BakeJob &job, uint i) {
     if (i >= job.Slots) return InvalidOffset;
     if (job.Addresses.Slot != InvalidSlot) return BindlessBuffer(uint, b, job.Addresses.Slot)[job.Addresses.Offset + i];
-    const DomainBlocks blocks = job.Triangles;
-    const uint k = i / MeshElementBlockSize, lane = i % MeshElementBlockSize;
-    const uint block = BindlessBuffer(uint, b, blocks.Blocks.Slot)[blocks.Blocks.Offset + k];
-    device const MeshElementBlock &membership = BindlessBuffer(MeshElementBlock, b, blocks.MembershipSlot)[block];
-    return SlotLive(membership, lane) ? block * MeshElementBlockSize + lane : InvalidOffset;
+    return BlockHandle(i, b, job.Triangles) == InvalidOffset ? InvalidOffset : job.Triangles.First * MeshElementBlockSize + i;
 }
 inline BakeTriangle BakeTriangleAt(device const BindlessSet &b, thread const BakeJob &job, uint address) {
     return BakeTriangleOf(b, job.Texcoords, uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[address]), job.Width, job.Height, job.Tile);

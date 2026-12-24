@@ -12,11 +12,11 @@ kernel void FinalizeElementWorkKernel(
     FinishWork(bindless, work[group], tid, totals);
 }
 
-inline void MarkOwnedMeshlet(device const BindlessSet &b, constant GeometryEditJob &job, device const uint *meshlets, uint topology, uint handle) {
+inline void MarkOwnedMeshlet(device const BindlessSet &b, constant GeometryEditJob &job, uint topology, uint handle) {
     const auto map=job.ElementMeshlets[topology];
     if (map.Slot == InvalidSlot) return;
     const uint owner = BindlessBuffer(uint,b,map.Slot)[map.Offset+handle];
-    if (owner != InvalidOffset) MarkWork(b,job.MeshletAddresses,Resolve<RenderBlockSize>(meshlets,owner));
+    if (owner != InvalidOffset) MarkWork(b,job.Meshlets,owner);
 }
 
 // Map tile k to occupied block k of the current phase and skip excess tiles.
@@ -32,10 +32,9 @@ kernel void GeometryEditKernel(JOB_TABLE_ARGS(GeometryEditJob)) {
         if (i == InvalidOffset) return;
         const ConnectivityView conn{b, job.Connectivity};
         const auto fan=conn.Fan(i);
-        device const uint *meshlets = SetTable(b, job.MeshletSets, job.MeshletSet);
-        if (!fan.Count) MarkOwnedMeshlet(b,job,meshlets,2u,i);
+        if (!fan.Count) MarkOwnedMeshlet(b,job,2u,i);
         for (const auto item : fan) {
-            if (item.y==InvalidOffset) MarkOwnedMeshlet(b,job,meshlets,1u,conn.Edge(item.x));
+            if (item.y==InvalidOffset) MarkOwnedMeshlet(b,job,1u,conn.Edge(item.x));
             else MarkWork(b, job.Faces, item.y);
         }
     } else {
@@ -45,8 +44,7 @@ kernel void GeometryEditKernel(JOB_TABLE_ARGS(GeometryEditJob)) {
         const ConnectivityView conn{b, job.Connectivity};
         const uint2 loop = conn.FaceHalfedges(f);
         const uint first = triangles[conn.FaceAddress(f)], end = first + loop.y - loop.x - 2u;
-        device const uint *meshlets = SetTable(b, job.MeshletSets, job.MeshletSet);
-        for (uint t = first; t < end; ++t) MarkOwnedMeshlet(b,job,meshlets,0u,t);
+        for (uint t = first; t < end; ++t) MarkOwnedMeshlet(b,job,0u,t);
         for (uint h = loop.x; h < loop.y; ++h) MarkWork(b, job.Normals, conn.VertexOf(h));
     }
 }

@@ -65,35 +65,30 @@ std::optional<Mesh> TryGetMesh(const state::Registry &r, state::Entity e) {
 
 ElementView<uvec3> Mesh::DerivedTriangles() const { return Store->TriangleView(StoreId); }
 
-HandleValues<Vertex> Mesh::VertexValues() const { return {Store->Arenas().Vertices.Buffer.GetSpan<Vertex>(), C.VertexTable}; }
+std::span<const Vertex> Mesh::VertexValues() const { return Store->GetHandleValues(StoreId, MeshStore::ElementDomain::Vertex, Store->Arenas().Vertices); }
 
 TriangleVertexView Mesh::TriangleVertices() const {
     if (!TriangleIndexCount()) return {};
-    return {Store->GetTriangleCorners(StoreId), Store->Arenas().FaceCorners.Buffer.GetSpan<uint32_t>()};
+    return {Store->GetTriangleCorners(StoreId), Store->GetHandleValues(StoreId, MeshStore::ElementDomain::Halfedge, Store->Arenas().FaceCorners)};
 }
 
-uint32_t Mesh::TriangleIndexCount() const { return Store->Get(StoreId).TriangleCount * 3; }
+uint32_t Mesh::TriangleIndexCount() const { return Store->Get(StoreId).TriangleData.Count * 3; }
 
 GeometrySelection AllHandles(const Mesh &mesh) { return {HandleList(mesh.vertices()), HandleList(mesh.edges()), HandleList(mesh.faces())}; }
 
 SlotOffset MaskBinding(SelectionMasks masks) { return {masks.Arena->Buffer.Slot, masks.First * MeshElementBlockWords}; }
 
 std::vector<uint32_t> ReadMasks(const MeshStore &meshes, uint32_t id, Element element, SelectionMasks masks) {
-    const auto &a = meshes.Arenas();
-    const auto &record = meshes.Get(id);
-    const auto words = masks.Arena->Buffer.GetSpan<uint32_t>();
+    const auto domain = element == Element::Vertex ? MeshStore::ElementDomain::Vertex : element == Element::Edge ? MeshStore::ElementDomain::Edge :
+                                                                                                                   MeshStore::ElementDomain::Face;
     std::vector<uint32_t> handles;
-    const auto read = [&](const auto &arena, ElementSetRef set) {
-        arena.ForEachBlock(set, [&](uint32_t b, const auto &block) {
-            const auto mask = words.subspan(uint64_t(masks.First + b) * MeshElementBlockWords, MeshElementBlockWords);
-            for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) {
-                for (auto bits = block.Live[w] & mask[w]; bits; bits &= bits - 1u) handles.push_back(block.Local * MeshElementBlockSize + w * 32u + uint32_t(std::countr_zero(bits)));
-            }
-        });
-    };
-    if (element == Element::Vertex) read(a.Vertices, record.Vertices);
-    else if (element == Element::Edge) read(a.EdgeHalfedges, record.EdgeData);
-    else read(a.FaceTriangles, record.FaceData);
+    WithDomain(meshes.Arenas(), domain, [&](const auto &arena) {
+        const auto live = arena.LiveWords(DomainRange(meshes.Get(id), domain));
+        const auto mask = masks.Arena->Buffer.template GetSpan<uint32_t>({masks.First * MeshElementBlockWords, uint32_t(live.size())});
+        for (uint32_t w = 0u; w < live.size(); ++w) {
+            for (auto bits = live[w] & mask[w]; bits; bits &= bits - 1u) handles.push_back(w * 32u + uint32_t(std::countr_zero(bits)));
+        }
+    });
     return handles;
 }
 

@@ -3,6 +3,7 @@
 #include "gpu/NeighborhoodPushConstants.h"
 #include "mesh/EdgeKey.h"
 #include "mesh/MeshStore.h"
+#include "mesh/PageFootprint.h"
 #include "mesh/ScratchPasses.h"
 
 namespace {
@@ -13,7 +14,7 @@ NeighborhoodPushConstants Constants(const MeshStore &meshes, mtl::ComputeChain &
         .VertexSlot = a.Vertices.Buffer.Slot,
         .FaceNormalSlot = a.BaseFaceNormals.Buffer.Slot,
         .VertexNormalSlot = a.BaseVertexNormals.Buffer.Slot,
-        .VertexBlocksSlot = a.Vertices.Blocks.Buffer.Slot,
+        .VertexLiveSlot = a.Vertices.Live.Buffer.Slot,
         .ScratchSlot = chain.Scratch.Buffer.Slot,
         .Elements = chain.Scratch.Allocate(elements).Offset,
         .ElementCount = uint32_t(elements.size()),
@@ -59,12 +60,16 @@ struct Listing {
     uint32_t First(uint32_t record) const { return Starts[record]; }
     std::span<const uint32_t> Of(uint32_t record) const { return std::span{Elements}.subspan(Starts[record], Starts[record + 1u] - Starts[record]); }
 };
-uint64_t ListingWords(uint64_t elements, uint32_t words) { return (2u + words) * elements + sizeof(ElementTables) / sizeof(uint32_t); }
+uint64_t ListingWords(uint64_t elements, uint32_t words) { return (2u + words) * elements + sizeof(ElementBases) / sizeof(uint32_t); }
+// Read the connectivity of record records[i] of `ids` for thread i.
+void BindRecords(const MeshStore &meshes, mtl::ComputeChain &chain, NeighborhoodPushConstants &pc, std::span<const uint32_t> ids, std::span<const uint32_t> records) {
+    const auto bases = ids | std::views::transform([&](uint32_t id) { return meshes.GetElementBases(id); }) | std::ranges::to<std::vector>();
+    pc.Records = chain.Scratch.Allocate(records).Offset;
+    pc.RecordBases = chain.Upload(std::as_bytes(std::span{bases})).Offset;
+}
 NeighborhoodPushConstants Constants(const MeshStore &meshes, mtl::ComputeChain &chain, std::span<const uint32_t> ids, const Listing &listing) {
-    const auto tables = ids | std::views::transform([&](uint32_t id) { return meshes.GetElementTables(id); }) | std::ranges::to<std::vector>();
     auto pc = Constants(meshes, chain, ids.front(), listing.Elements);
-    pc.Records = chain.Scratch.Allocate(listing.Records).Offset;
-    pc.RecordTable = chain.Upload(std::as_bytes(std::span{tables})).Offset;
+    BindRecords(meshes, chain, pc, ids, listing.Records);
     return pc;
 }
 // Index each lane's elements in the shared list and their first items after the host scan.
@@ -158,19 +163,16 @@ void RecordVertexEdges(const MeshStore &meshes, const MeshPipelines &pipelines, 
     RecordGather<VertexEdge>(meshes, pipelines, chain, id, vertices, MeshPass::NeighborhoodVertexEdgeCount, MeshPass::NeighborhoodVertexEdgeFill, std::move(then));
 }
 std::vector<vec3> VertexPositions(const MeshStore &meshes, uint32_t id, std::span<const uint32_t> vertices) {
-    const Mesh mesh{meshes, id};
-    const auto &arena = meshes.Arenas().Vertices;
-    return vertices | std::views::transform([&](uint32_t vertex) { return arena.Get({mesh.GetConnectivity().VertexAddress(vertex).Value(), 1u})[0].Position; }) | std::ranges::to<std::vector>();
+    const auto values = meshes.GetHandleValues(id, MeshStore::ElementDomain::Vertex, meshes.Arenas().Vertices);
+    return vertices | std::views::transform([&](uint32_t vertex) { return values[vertex].Position; }) | std::ranges::to<std::vector>();
 }
 std::vector<vec3> FaceNormals(const MeshStore &meshes, uint32_t id, std::span<const uint32_t> faces) {
-    const Mesh mesh{meshes, id};
-    const auto normals = meshes.Arenas().BaseFaceNormals.Buffer.GetSpan<vec3>();
-    return faces | std::views::transform([&](uint32_t face) { return normals[mesh.GetConnectivity().FaceAddress(face).Value()]; }) | std::ranges::to<std::vector>();
+    const auto normals = meshes.GetHandleValues(id, MeshStore::ElementDomain::Face, meshes.Arenas().BaseFaceNormals);
+    return faces | std::views::transform([&](uint32_t face) { return normals[face]; }) | std::ranges::to<std::vector>();
 }
 std::vector<vec3> VertexNormals(const MeshStore &meshes, uint32_t id, std::span<const uint32_t> vertices) {
-    const Mesh mesh{meshes, id};
-    const auto normals = meshes.Arenas().BaseVertexNormals.Buffer.GetSpan<vec3>();
-    return vertices | std::views::transform([&](uint32_t vertex) { return normals[mesh.GetConnectivity().VertexAddress(vertex).Value()]; }) | std::ranges::to<std::vector>();
+    const auto normals = meshes.GetHandleValues(id, MeshStore::ElementDomain::Vertex, meshes.Arenas().BaseVertexNormals);
+    return vertices | std::views::transform([&](uint32_t vertex) { return normals[vertex]; }) | std::ranges::to<std::vector>();
 }
 
 std::vector<std::vector<vec3>> VertexPositions(const MeshStore &meshes, const MeshPipelines &pipelines, std::span<const RecordElements> vertices) {
@@ -214,9 +216,7 @@ namespace {
 void RecordNearest(const MeshStore &meshes, const MeshPipelines &pipelines, mtl::ComputeChain &chain, std::span<const RecordPoints> queries, std::span<const float> radii, std::function<void(std::vector<std::vector<uint32_t>>)> then) {
     std::vector<std::vector<uint32_t>> nearest(queries.size());
     const auto &a = meshes.Arenas();
-    const auto leaves = a.VertexAggregates.Buffer.GetSpan<SelectionAggregate>();
-    // Use arena addresses to batch candidate blocks across records.
-    std::vector<uint32_t> first{0u}, blocks;
+    std::vector<uint32_t> ids, records, first{0u}, blocks;
     std::vector<vec3> points;
     std::vector<float> squared;
     for (uint32_t q = 0u; q < queries.size(); ++q) {
@@ -224,20 +224,25 @@ void RecordNearest(const MeshStore &meshes, const MeshPipelines &pipelines, mtl:
         const float radius_squared = radii[q] * radii[q];
         nearest[q].assign(query_points.size(), InvalidOffset);
         if (query_points.empty()) continue;
-        const auto all = meshes.GetBlockList(id, MeshStore::ElementDomain::Vertex).Blocks;
+        const auto &vertices = meshes.Get(id).Vertices;
+        const auto all = RunBlocks(0u, a.Vertices.HandleBound(vertices));
+        const auto tree = a.SelectionTrees.Read(3u * id, a.VertexAggregates.Get(vertices.Blocks.Values));
+        records.insert(records.end(), query_points.size(), uint32_t(ids.size()));
+        ids.push_back(id);
         for (const auto &point : query_points) {
             const auto within = [&](const SelectionAggregate &totals) {
                 const auto delta = Max(Max(totals.Bounds.Min - point, point - totals.Bounds.Max), vec3{});
                 return Dot(delta, delta) <= radius_squared;
             };
-            if (!a.SelectionTrees.Read(3u * id, leaves).Visit(within, [&](uint32_t block) { blocks.push_back(block); })) blocks.insert(blocks.end(), all.begin(), all.end());
+            if (!tree.Visit(within, [&](uint32_t block) { blocks.push_back(block); })) blocks.insert(blocks.end(), all.begin(), all.end());
             first.push_back(uint32_t(blocks.size()));
             squared.push_back(radius_squared);
         }
         points.insert(points.end(), query_points.begin(), query_points.end());
     }
     if (blocks.empty()) return then(std::move(nearest));
-    auto pc = Constants(meshes, chain, queries.front().Id, blocks);
+    auto pc = Constants(meshes, chain, ids.front(), blocks);
+    BindRecords(meshes, chain, pc, ids, records);
     pc.ElementCount = uint32_t(points.size());
     pc.Counts = chain.Scratch.Allocate(first).Offset;
     pc.Positions = chain.Upload(std::as_bytes(std::span{points})).Offset;
@@ -326,10 +331,9 @@ std::vector<std::vector<vec3>> OrdinalPositions(const MeshStore &meshes, const M
 
 void VisitFaceLoops(const MeshStore &meshes, const MeshPipelines &pipelines, std::span<const uint32_t> ids, const std::function<void(uint32_t, FaceLoops &&)> &visit) {
     constexpr uint32_t CornerWords = sizeof(FaceCorner) / sizeof(uint32_t), PositionWords = sizeof(vec3) / sizeof(uint32_t);
-    const auto &a = meshes.Arenas();
     const auto words = [&](uint32_t i) {
         const auto &record = meshes.Get(ids[i]);
-        return ListingWords(a.FaceTriangles.Count(record.FaceData), 1u) + uint64_t(CornerWords) * a.FaceCorners.Count(record.FaceCorners) + ListingWords(a.Vertices.Count(record.Vertices), PositionWords);
+        return ListingWords(record.FaceData.Count, 1u) + uint64_t(CornerWords) * record.FaceCorners.Count + ListingWords(record.Vertices.Count, PositionWords);
     };
     ForEachChunk(meshes, uint32_t(ids.size()), words, [&](mtl::ComputeChain &chain, uint32_t first, uint32_t count) {
         const auto chunk_ids = ids.subspan(first, count);

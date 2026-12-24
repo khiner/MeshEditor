@@ -89,8 +89,7 @@ Bounds MergeBounds(std::span<const Bounds> bounds) {
     return result;
 }
 
-uint32_t SourceVertexIndex(const ClusterLodMesh &mesh, uint32_t vertex) { return mesh.VertexTable.empty() ? vertex : Resolve<MeshElementBlockSize>(mesh.VertexTable, ElementHandle{vertex}).Value(); }
-const float *SourcePosition(const ClusterLodMesh &mesh, uint32_t vertex) { return mesh.Positions + (mesh.PositionStride / sizeof(float)) * SourceVertexIndex(mesh, vertex); }
+const float *SourcePosition(const ClusterLodMesh &mesh, uint32_t vertex) { return mesh.Positions + (mesh.PositionStride / sizeof(float)) * vertex; }
 
 struct PrimitiveWeld {
     std::vector<uint32_t> CornerVertices; // weld vertex per primitive corner
@@ -301,7 +300,7 @@ void BuildWeld(const ClusterLodMesh &mesh, const ClusterLodPrimitive &primitive,
             const uint32_t handle = key.Handle(weld.Representative[v]), vertex = mesh.CornerVertices[first_index + weld.Representative[v]];
             float *attribute = &weld.Attributes[size_t(v) * weld.AttributeCount]; // NOLINT(misc-const-correctness)
             const auto normal = key.FlatFaceTriangle(weld.Representative[v] / 3u) ?
-                mesh.Normals.VertexNormals[SourceVertexIndex(mesh, vertex)] / ShadingAttributeScale :
+                mesh.Normals.VertexNormals[vertex] / ShadingAttributeScale :
                 mesh.Normals[handle];
             *attribute++ = normal.x;
             *attribute++ = normal.y;

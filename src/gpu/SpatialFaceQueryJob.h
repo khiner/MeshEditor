@@ -1,12 +1,12 @@
 #pragma once
 
-#include "gpu/ElementTables.h"
+#include "gpu/ElementBases.h"
 #include "gpu/ElementWork.h"
 
-// Use one thread per candidate face and resolve handles below each domain bound through the record tables.
+// Use one thread per candidate face.
 struct SpatialFaceQueryJob {
     ElementWork Candidates DEFAULT(), Faces DEFAULT();
-    ElementTables Tables DEFAULT();
+    ElementBases Bases DEFAULT();
     uint32_t CandidateCount DEFAULT();
     uint32_t FaceRangeSlot DEFAULT(InvalidSlot), CornerSlot DEFAULT(InvalidSlot), VertexSlot DEFAULT(InvalidSlot);
     uint32_t Mode DEFAULT(); // 0 cuts by the plane, and 1 selects by screen stroke

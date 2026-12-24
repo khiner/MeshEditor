@@ -71,7 +71,7 @@ struct VertexPositionEditPushConstants {
 struct EditedVerticesJob {
     DomainBlocks Blocks DEFAULT();
     SlotOffset Handles DEFAULT(), Positions DEFAULT();
-    SlotOffset VertexTable DEFAULT();
+    uint32_t FirstVertex DEFAULT();
     uint32_t Count DEFAULT();
     uint32_t VertexSlot DEFAULT(InvalidSlot);
     ShapeDestination Shape DEFAULT();

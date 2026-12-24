@@ -25,7 +25,7 @@ kernel void OpMasksDriver(JOB_TABLE_ARGS(OpMasksJob), OpPrograms programs [[buff
     const OpPoint p = OpPointAt(b, job.Call, e);
     uint out[OpMaxOutputWords];
     OpRun(programs, b, job.Call.Program, p, out);
-    if (out[0] != 0u) WriteMaskBit(BindlessBufferMutable(uint, b, job.Masks.Slot) + job.Masks.Offset, e.Address, true);
+    if (out[0] != 0u) WriteMaskBit(BindlessBufferMutable(uint, b, job.Masks.Slot) + job.Masks.Offset, e.Handle, true);
 }
 
 kernel void OpPointDriver(

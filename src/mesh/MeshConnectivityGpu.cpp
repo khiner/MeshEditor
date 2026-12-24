@@ -57,7 +57,7 @@ void AddConnectivityJob(ConnectivityBatch &batch, MeshConnectivityJob job) {
 namespace {
 uint32_t ScratchWords(const MeshStore &meshes, uint32_t id) {
     const auto &record = meshes.Get(id);
-    MeshConnectivityJob job{.HalfedgeCount = meshes.Arenas().FaceCorners.Count(record.FaceCorners)};
+    MeshConnectivityJob job{.HalfedgeCount = record.FaceCorners.Count};
     return LayoutConnectivityScratch(job);
 }
 } // namespace
@@ -66,7 +66,6 @@ void BuildConnectivityNow(state::Registry &r, std::span<const uint32_t> store_id
     if (store_ids.empty()) return;
     const profile::CpuScope scope{"ConnectivityGpu"};
     auto &meshes = r.Resources.get<MeshStore>();
-    const auto &arenas = meshes.Arenas();
     const auto plans = store_ids | std::views::transform([&](uint32_t id) { return PlanNewTriangles(meshes, id); }) | std::ranges::to<std::vector>();
     const auto split = ChunkByScratch(uint32_t(store_ids.size()), ScratchWordBudget, [&](uint32_t i) { return uint32_t(std::min<uint64_t>(ScratchWords(meshes, store_ids[i]) + plans[i].Words, UINT32_MAX)); });
     for (const auto range : split.Chunks) {
@@ -76,24 +75,21 @@ void BuildConnectivityNow(state::Registry &r, std::span<const uint32_t> store_id
         mtl::ComputeChain chain{meshes.BufferContext()};
         ConnectivityBatch batch{chain.Scratch, words};
         batch.Begin();
-        std::vector<uint32_t> vertex_blocks;
+        std::vector<std::vector<uint32_t>> vertex_blocks;
         for (const auto id : chunk) {
             meshes.CaptureConnectivityWrite(id);
             const auto &record = meshes.Get(id);
-            const auto blocks = RunBlocks(arenas.Vertices.Entries(record.Vertices), 0u, arenas.Vertices.Count(record.Vertices));
-            vertex_blocks.insert(vertex_blocks.end(), blocks.begin(), blocks.end());
+            vertex_blocks.push_back(RunBlocks(0u, record.Vertices.Count));
             AddConnectivityJob(batch, MeshConnectivityJob{
                                           .Connectivity = meshes.GetConnectivityRef(id),
-                                          .EdgeHandles = {.First = 0u},
-                                          .VertexCount = arenas.Vertices.Count(record.Vertices),
-                                          .HalfedgeCount = arenas.FaceCorners.Count(record.FaceCorners),
-                                          .FaceCount = arenas.FaceTriangles.Count(record.FaceData),
+                                          .VertexCount = record.Vertices.Count,
+                                          .HalfedgeCount = record.FaceCorners.Count,
+                                          .FaceCount = record.FaceData.Count,
                                           .FaceStarts = record.ConnectivityFaceStarts ? 1u : 0u,
                                       });
         }
         // Full output allocations already reserve their edge capacity.
         batch.Encode(chain, GetMeshPipelines(r), TiledJobPushConstants{}, ConnectivityPasses);
-        std::ranges::sort(vertex_blocks);
         EncodeVertexFans(r, chain, batch.Jobs, chunk, vertex_blocks, true);
         EncodeNewTriangles(r, chain, std::span{plans}.subspan(range.Offset, range.Count));
         chain.Submit();

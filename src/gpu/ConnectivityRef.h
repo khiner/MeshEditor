@@ -1,10 +1,11 @@
 #pragma once
 
-#include "gpu/ElementTables.h"
+#include "gpu/ElementBases.h"
+#include "gpu/SlotOffset.h"
 
-// Store domain values at arena addresses and references as record-relative handles.
+// Values are indexed by base plus handle, and references are record-relative handles.
 struct ConnectivityRef {
-    ElementTables Tables DEFAULT();
+    ElementBases Bases DEFAULT();
     uint32_t CornersSlot DEFAULT(InvalidSlot); // Each corner's vertex handle, in the index buffers
     uint32_t OutgoingSlot DEFAULT(InvalidSlot);
     uint32_t OppositesSlot DEFAULT(InvalidSlot);
