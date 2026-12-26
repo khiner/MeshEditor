@@ -11,6 +11,8 @@
 #include "snapshot/SnapshotRegistration.h"
 #include "timeline/Timeline.h"
 #include "timeline/TimelineTheme.h"
+#include "volume/FogVoxels.h"
+#include "volume/MeshVolume.h"
 
 namespace snapshot::detail {
 void RegisterScene(Tables &tables) {
@@ -19,12 +21,12 @@ void RegisterScene(Tables &tables) {
         TypeList<
             Instance, Transform, SceneLight, LightAssets, LightLinks, Name, Selected, Active, ObjectKind, Scene, SceneMembership, SubElementOf,
             ScaleLocked, ObjectGeometry, Hidden, SceneParent, SceneChildren, ObjectExtrasTag, Path, CameraOptics, CameraPlanes, RenderOutputs, TimelineRange,
-            TimelinePlayback, TimelineNavigation, TimelineView, TimelineTheme, AnimationClips, Animations, MorphWeightRange, ImageLight, Visibility, UnkeyedPose, TransformStack, ResetTransform>{},
+            TimelinePlayback, TimelineNavigation, TimelineView, TimelineTheme, AnimationClips, Animations, MorphWeightRange, ImageLight, Visibility, UnkeyedPose, TransformStack, ResetTransform, FogVoxels>{},
         TypeList<>{},
         TypeList<
             StackPose, PlacedEntities, RenderInstance, WorldTransform, ModelsBuffer, LastEvaluatedFrame, PlaybackFrame,
             PosedLayout, MeshDisplacement, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord,
-            MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, SceneBuffers>{}
+            MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, SceneBuffers, MeshVolume>{}
     );
 }
 } // namespace snapshot::detail

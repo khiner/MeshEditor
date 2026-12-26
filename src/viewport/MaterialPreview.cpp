@@ -240,7 +240,7 @@ void SubmitMaterialPreview(state::Registry &r) {
     }
     const auto &shown = preview->Shown->Subject;
     const auto *program = r.try_get<const graph::MaterialProgram>(shown.Material);
-    if (!shown.Path.empty() || (program && ((program->Needs | (program->Displacement ? program->Displacement->Needs : 0u)) & OpNeedsTime))) {
+    if (!shown.Path.empty() || (program && ((program->Needs | (program->Displacement ? program->Displacement->Needs : 0u) | (program->Volume ? program->Volume->Needs : 0u)) & OpNeedsTime))) {
         b.edit<TimelinePlayback>(state::Document).CurrentFrame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
         const auto fps = r.get<const TimelineRange>(state::Document).Fps;
         if (b.get<const TimelineRange>(state::Document).Fps != fps) b.patch<TimelineRange>(state::Document, [&](auto &range) { range.Fps = fps; });

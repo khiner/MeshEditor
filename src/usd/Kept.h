@@ -106,6 +106,8 @@ struct PrimPath {
 };
 // Substitute underscores for invalid prim-name characters.
 std::string PrimName(std::string_view);
+// Substitute underscores in a name that a property can't have.
+std::string PropertyName(std::string_view);
 
 inline constexpr std::string_view MeshEditorNamespace{"mesheditor:"};
 // Mark a transform-free child gprim as parent geometry or, for guides, a parent collider.

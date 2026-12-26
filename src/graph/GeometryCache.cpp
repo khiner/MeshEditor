@@ -1,4 +1,5 @@
 #include "graph/GeometryCache.h"
+#include "File.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
 #include "animation/Clips.h"
@@ -7,13 +8,27 @@
 #include "state/Registry.h"
 #include "timeline/Timeline.h"
 #include "usd/AnimationImport.h"
+#include "usd/Package.h"
 #include "usd/SceneImport.h"
 #include "usd/ValueClips.h"
+#include "volume/VolumeEdit.h"
 
 #include <numeric>
+#include <sstream>
 #include <sys/stat.h>
 
 namespace graph {
+namespace {
+using usd::PackageOf;
+
+constexpr size_t VolumeIdentityBytes = 1u << 16;
+
+bool IsVolumeFile(std::string_view file) { return file.ends_with(".vdb"); }
+std::unexpected<std::string> Changed(std::string_view asset) { return std::unexpected{std::format("{} has changed. Reload to use this revision.", asset)}; }
+} // namespace
+
+// Volume files are identified by their size and both ends, which hold the writer's identifier and the last grid's values.
+// Importing a sequence therefore doesn't read every frame.
 std::optional<store::Hash128> FileIdentity(state::Registry &r, const std::filesystem::path &path) {
     struct stat s{};
     if (stat(path.c_str(), &s) || !S_ISREG(s.st_mode) || s.st_size <= 0) return {};
@@ -21,13 +36,14 @@ std::optional<store::Hash128> FileIdentity(state::Registry &r, const std::filesy
     auto &f = r.Resources.get<CacheReaders>().Files[path.string()];
     const auto size = size_t(s.st_size);
     if (s.st_ino != f.Inode || size != f.Size || stamp(s.st_mtimespec) != f.Modified || stamp(s.st_ctimespec) != f.Changed) {
-        const int fd = open(path.c_str(), O_RDONLY);
-        if (fd < 0) return {};
-        auto *ptr = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-        close(fd);
-        if (ptr == MAP_FAILED) return {};
-        f = {s.st_ino, size, stamp(s.st_mtimespec), stamp(s.st_ctimespec), store::HashBytes({static_cast<const std::byte *>(ptr), size})};
-        munmap(ptr, size);
+        const auto mapped = File::Map(path);
+        if (!mapped) return {};
+        const auto bytes = mapped->Bytes;
+        const auto identity = [&] {
+            if (!IsVolumeFile(path.native()) || size <= 2 * VolumeIdentityBytes) return store::HashBytes(bytes);
+            return HashOf(std::array{HashOf(size), store::HashBytes(bytes.first(VolumeIdentityBytes)), store::HashBytes(bytes.last(VolumeIdentityBytes))});
+        };
+        f = {s.st_ino, size, stamp(s.st_mtimespec), stamp(s.st_ctimespec), identity()};
     }
     return f.Hash;
 }
@@ -36,7 +52,9 @@ std::map<std::string, store::Hash128> CacheRevision(state::Registry &r, const us
     // The reader already expanded the schedules. Include unopened files as well as sampled layers.
     for (const auto &[_, clips] : scene.Clips)
         for (const auto &set : clips.Sets)
-            set.ForEachAsset([&](const auto &file) { files.insert(file.substr(0, file.find('['))); });
+            set.ForEachAsset([&](const auto &file) { files.insert(PackageOf(file)); });
+    for (const auto &mesh : scene.Meshes)
+        for (const auto &file : mesh.FieldFiles) files.insert(PackageOf(file));
     std::map<std::string, store::Hash128> result;
     for (const auto &file : files) {
         const auto asset = project::AssetReference(r, file);
@@ -105,18 +123,19 @@ std::expected<void, std::string> CheckCache(state::Registry &r, const CacheLink 
     const auto check = [&](const std::string &asset, store::Hash128 hash) -> std::expected<void, std::string> {
         const auto current = FileIdentity(r, project::ResolveAsset(r, asset));
         if (!current) return std::unexpected{std::format("Missing cache {}", asset)};
-        if (*current != hash) return std::unexpected{std::format("{} has changed. Reload to use this revision.", asset)};
+        if (*current != hash) return Changed(asset);
         return {};
     };
     // Check the full revision at open, reload and export. During playback only the
     // current clip and its neighbors contribute to interpolation across a switch.
     if (!time || link.ClipOwners.empty()) {
+        // A read checks only its own volume files.
         for (const auto &[asset, hash] : link.Revision)
-            if (auto status = check(asset, hash); !status) return status;
+            if (auto status = time && IsVolumeFile(asset) ? std::expected<void, std::string>{} : check(asset, hash); !status) return status;
         return {};
     }
     const auto verify = [&](const std::string &file) -> std::expected<void, std::string> {
-        auto it = link.Revision.find(file.ends_with(']') ? file.substr(0, file.find('[')) : file);
+        auto it = link.Revision.find(PackageOf(file));
         if (it == link.Revision.end()) return {};
         return check(it->first, it->second);
     };
@@ -222,6 +241,166 @@ uint64_t CacheDomainHash(const MeshStore &store, uint32_t id, Element domain) {
     }
     return hash;
 }
+namespace {
+// The field with its content and project file reference, or none for a missing file.
+std::optional<VoxelGrid> Identified(state::Registry &r, VoxelGrid field) {
+    const auto package = PackageOf(field.File);
+    const auto member = field.File.substr(package.size());
+    const auto identity = FileIdentity(r, project::ResolveAsset(r, package));
+    if (!identity) return {};
+    field.Content = HashOf(std::array{*identity, HashOf(std::span{member}), HashOf(std::span{field.Grid}), HashOf(field.Index)});
+    field.File = project::AssetReference(r, package).string() + member;
+    return field;
+}
+std::expected<std::shared_ptr<const VolumeStore::Source>, std::string> OpenVolume(const std::string &file) {
+    auto mapping = usd::MapAsset(file);
+    if (!mapping) return std::unexpected{mapping.error()};
+    auto contents = vdb::Read(mapping->Bytes);
+    if (!contents) return std::unexpected{contents.error()};
+    return std::make_shared<const VolumeStore::Source>(std::move(*mapping), std::move(*contents));
+}
+// Open the file on a worker, allocate its grids on this thread and decode them on a worker.
+// Return whether the read finished. The storage then has an error for each grid that isn't stored, without words for a file of no grids.
+bool Advance(VolumeStore &store, VolumeStore::Read &read, bool wait) {
+    const auto ready = [wait](const auto &future) {
+        if (wait) future.wait();
+        return future.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+    };
+    if (!read.Decoded.valid()) {
+        if (!read.Opened.valid()) read.Opened = std::async(std::launch::async, OpenVolume, read.File);
+        if (!ready(read.Opened)) return false;
+        const auto source = read.Opened.get();
+        if (!source) {
+            read.Storage.assign(read.Grids.size(), std::unexpected{source.error()});
+            return true;
+        }
+        const auto &contents = (*source)->Contents;
+        for (const auto &grid : read.Grids) {
+            if (const auto g = vdb::FindGrid(contents, grid.Grid, grid.Index)) {
+                read.Storage.push_back(PlaceGrid(store, grid.Content, contents, *g));
+                continue;
+            }
+            std::string reasons;
+            for (const auto &reason : contents.Unread) reasons += " " + reason;
+            read.Storage.push_back(std::unexpected{contents.Grids.empty() && reasons.empty() ? std::string{} : std::format("'{}' has no readable grid '{}'.{}", read.File, grid.Grid, reasons)});
+        }
+        read.Decoded = std::async(std::launch::async, [source = *source, storage = read.Storage] {
+            return storage | std::views::transform([&](const auto &placed) { return placed && DecodeValues(*placed, source->Mapping.Bytes, source->Contents); }) | std::ranges::to<std::vector<bool>>();
+        });
+    }
+    if (!ready(read.Decoded)) return false;
+    const auto decoded = read.Decoded.get();
+    for (size_t i = 0; i < decoded.size(); ++i) {
+        auto &placed = read.Storage[i];
+        if (!placed) continue;
+        PublishGrid(store, std::move(*placed), decoded[i]);
+        if (!decoded[i]) placed = std::unexpected{"has damaged values"};
+    }
+    return true;
+}
+// Queue a grid that the store doesn't hold with the others of its file.
+void Queue(const state::Registry &r, VolumeStore &store, const VoxelGrid &grid) {
+    const auto reads = [&](const auto &read) { return std::ranges::contains(read.Grids, grid.Content, &VoxelGrid::Content); };
+    if (FindGrid(store, grid.Content) || std::ranges::any_of(store.Reads, reads)) return;
+    const auto file = project::ResolveAsset(r, grid.File).string();
+    const auto queued = std::ranges::find_if(store.Reads, [&](const auto &read) { return !read.Started() && read.File == file; });
+    if (queued != store.Reads.end()) queued->Grids.push_back(grid);
+    else store.Reads.push_back({.File = file, .Grids = {grid}});
+}
+} // namespace
+
+std::expected<std::vector<VoxelGrid>, std::string> FieldsAt(state::Registry &r, state::Entity node, double frame) {
+    const auto &link = r.get<const CacheLink>(node);
+    const auto mode = r.get<const GeometryCache>(node).Interpolation;
+    const auto time = CodeAt(r, node, link, frame);
+    return OpenReader(r, link, mode, time).and_then([&](auto *reader) { return usd::SampleMesh(reader->Stage, link.Prim, time, mode == CacheInterpolation::Source); }).transform([](auto &&mesh) { return std::move(mesh.Fields); });
+}
+
+void ReadVolumesAhead(state::Registry &r) {
+    constexpr uint64_t FramesAhead = 8;
+    constexpr size_t ConcurrentReads = 2;
+    auto &store = r.Resources.get<VolumeStore>();
+    if (store.Contents.empty()) return;
+    const auto &playback = r.get<const TimelinePlayback>(state::Document);
+    const auto &range = r.get<const TimelineRange>(state::Document);
+    const auto frame = int64_t(std::floor(playback.CurrentFrame));
+    if (const auto period = int64_t(range.EndFrame) - range.StartFrame + 1; std::exchange(store.ReadFrame, frame) != frame && period > 1) {
+        std::erase_if(store.Reads, [](const auto &read) { return !read.Started(); });
+        for (const auto [mesh, reads, plan] : r.view<const TimeReads, const CookPlan>().each()) {
+            const auto *record = TryRecordOf(r, mesh);
+            if (!record || record->Grids.empty()) continue;
+            // Upcoming frames take up to half of the budget, so that reading them doesn't release them.
+            uint64_t bytes = 1;
+            for (const auto &grid : record->Grids)
+                if (const auto *stored = FindGrid(std::as_const(store), grid.Content)) bytes += uint64_t{stored->Values.Count} * sizeof(uint32_t);
+            const auto ahead = int64_t(std::min(FramesAhead, store.Budget / 2 / bytes));
+            for (const auto node : CacheNodes(reads, plan)) {
+                if (!CacheReadsTime(r, node)) continue;
+                for (int64_t k = 1; k <= ahead; ++k) {
+                    const auto offset = (frame - range.StartFrame + (playback.Reverse ? -k : k)) % period;
+                    const auto fields = FieldsAt(r, node, double(range.StartFrame + (offset + period) % period));
+                    if (!fields) break;
+                    for (const auto &field : *fields)
+                        if (const auto grid = Identified(r, field)) Queue(r, store, *grid);
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < std::min(store.Reads.size(), ConcurrentReads);) {
+        if (Advance(store, store.Reads[i], false)) store.Reads.erase(store.Reads.begin() + long(i));
+        else ++i;
+    }
+}
+
+std::vector<VoxelGrid> ReadFields(state::Registry &r, std::span<const VoxelGrid> fields, std::vector<std::string> &problems) {
+    auto &store = r.Resources.get<VolumeStore>();
+    std::vector<VoxelGrid> grids;
+    for (const auto &field : fields) {
+        if (auto grid = Identified(r, field)) grids.push_back(std::move(*grid));
+        else problems.push_back(std::format("{}: cannot read '{}'", field.Name, field.File));
+    }
+    for (const auto &grid : grids) Queue(r, store, grid);
+    const auto wanted = [&](const auto &grid) { return std::ranges::contains(grids, grid.Content, &VoxelGrid::Content); };
+    // Start every file before waiting for the first.
+    for (const bool wait : {false, true}) {
+        std::erase_if(store.Reads, [&](auto &read) {
+            if (std::ranges::none_of(read.Grids, wanted) || !Advance(store, read, wait)) return false;
+            for (const auto &[grid, placed] : std::views::zip(read.Grids, read.Storage))
+                if (!placed && !placed.error().empty() && wanted(grid)) problems.push_back(std::format("{}: {}", grid.Name, placed.error()));
+            return true;
+        });
+    }
+    std::erase_if(grids, [&](const auto &grid) { return !FindGrid(store, grid.Content); });
+    return grids;
+}
+
+std::expected<void, std::string> LoadVoxels(state::Registry &r, std::span<const VoxelGrid> grids) {
+    if (std::ranges::all_of(grids, [&store = r.Resources.get<VolumeStore>()](const auto &grid) { return FindGrid(store, grid.Content); })) return {};
+    std::vector<std::string> problems;
+    const auto loaded = ReadFields(r, grids, problems);
+    if (!problems.empty()) return std::unexpected{problems.front()};
+    for (const auto &[grid, current] : std::views::zip(grids, loaded))
+        if (grid.Content != current.Content) return Changed(grid.File);
+    return {};
+}
+
+std::expected<void, std::string> StoreVoxels(state::Registry &r, std::span<VoxelGrid> grids) {
+    if (std::ranges::all_of(grids, [](const auto &grid) { return grid.File.starts_with("asset:/"); })) return {};
+    if (const auto held = LoadVoxels(r, grids); !held) return held;
+    for (const auto &grid : grids)
+        if (!HoldsTransform(r.Resources.get<const VolumeStore>(), grid)) return std::unexpected{std::format("The scale of grid '{}' is too small for a volume file", grid.Name)};
+    const auto written = WriteVolume(r, {std::from_range, grids});
+    if (!written) return std::unexpected{"Cannot write the volume's grids"};
+    const auto stored = r.Resources.get<project::Assets>().Store("volume.vdb", *written);
+    if (!stored) return std::unexpected{stored.error()};
+    const auto fields = grids | std::views::transform([&](const auto &grid) { return VoxelGrid{.Name = grid.Name, .File = stored->string(), .Grid = grid.Name}; }) | std::ranges::to<std::vector>();
+    std::vector<std::string> problems;
+    auto held = ReadFields(r, fields, problems);
+    if (!problems.empty()) return std::unexpected{problems.front()};
+    std::ranges::move(held, grids.begin());
+    return {};
+}
+
 std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Entity node, double frame, std::optional<double> baseFrame, uint32_t live, std::span<Vertex> cage) {
     CacheSample sample;
     const auto &link = r.get<const CacheLink>(node);
@@ -251,7 +430,7 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
         sample.Refreshed = SourceRefresh{true, false};
         return sample;
     }
-    if (live != InvalidOffset) {
+    if (live != InvalidOffset && store.Get(live).Grids.empty()) {
         const auto set = store.Get(live).Vertices;
         if (!set.Count || arena.LiveBound(set) != set.Count) live = InvalidOffset;
         else if (link.WidthsOnly && store.Get(live).PointData.Count) {
@@ -277,6 +456,16 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
     if (!mesh) return std::unexpected{mesh.error()};
     auto &source = sample.Source;
     source = usd::TakeMeshSource(*mesh);
+    if (mesh->Kind == usd::MeshKind::Volume) {
+        for (const auto &field : mesh->Fields) {
+            const auto file = project::AssetReference(r, PackageOf(field.File)).string();
+            const auto recorded = link.Revision.find(file);
+            const auto current = FileIdentity(r, PackageOf(field.File));
+            if (recorded != link.Revision.end() && current && *current != recorded->second) return Changed(file);
+        }
+        source.Grids = ReadFields(r, mesh->Fields, sample.Problems);
+        if (source.Grids.empty() && !sample.Problems.empty()) return std::unexpected{sample.Problems.front()};
+    }
     // Keep one slot per binding even if the current subset is empty.
     // Publishing the sample copies assignments from the live record.
     source.Primitives.MaterialIndices.resize(mesh->Slots.size());
@@ -320,6 +509,7 @@ std::expected<void, std::string> MakeCachesStatic(state::Registry &r, std::span<
     for (auto e : group) {
         auto sample = ReadCache(r, e, frame);
         if (!sample) return std::unexpected{sample.error()};
+        if (const auto stored = StoreVoxels(r, sample->Source.Grids); !stored) return stored;
         sources.push_back(std::move(sample->Source));
     }
     // Bake the sampled rules along with the control points before disconnecting the cache.
@@ -361,7 +551,7 @@ void Apply(state::Registry &r, const EditCache &action) {
     CacheReadBatch batch{r.Resources.get<CacheReaders>()};
     const auto node = CacheController(r, action.Node);
     const auto *old = r.try_get<const CacheLink>(node);
-    if (!old && edit.Op != Op::Link) return Fail(r, "Link a USD mesh first");
+    if (!old && edit.Op != Op::Link) return Fail(r, "Link a file first");
     const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     if (edit.Op == Op::Freeze) {
         const auto offset = CodeAt(r, node, *old, frame) - old->Origin;
@@ -398,7 +588,7 @@ void Apply(state::Registry &r, const EditCache &action) {
         return;
     }
     const auto path = project::ResolveAsset(r, edit.Op == Op::Reload ? old->File : edit.File);
-    if (path.empty()) return Fail(r, "Choose a USD file");
+    if (path.empty()) return Fail(r, "Choose a USD or OpenVDB file");
     std::erase_if(r.Resources.get<CacheReaders>().Open, [&](const auto &item) { return item.Path == path; });
     std::vector<CacheLink> links;
     std::optional<usd::Scene> scene;

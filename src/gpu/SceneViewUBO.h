@@ -5,6 +5,7 @@
 #include "gpu/Element.h"
 #include "gpu/IblSamplers.h"
 #include "gpu/InteractionMode.h"
+#include "gpu/VolumeDraw.h"
 
 struct SceneViewUBO {
     mat4 ViewProj DEFAULT();
@@ -76,6 +77,7 @@ struct SceneViewUBO {
     uint32_t ShowExtras DEFAULT();
     uint32_t ShowBoundingBoxes DEFAULT();
     uint32_t ShowTetWireframe DEFAULT();
+    uint32_t ShowVolumeBounds DEFAULT();
     // The stored depth of the view target's plane in an orthographic view.
     float TargetDepth DEFAULT();
     // Bias stored depth by a fixed number of pixel footprints toward the camera for overlays with shader depth tests.
@@ -93,8 +95,8 @@ struct SceneViewUBO {
     uint32_t LightTileSlot DEFAULT(InvalidSlot);
     vec2 LightTileViewport DEFAULT();
     uint32_t RayShadowSamples DEFAULT(1u);
-    // Raster refinement sample weight for shadowed and transparent light means, zero after the final sample
-    float ShadowSampleWeight DEFAULT();
+    // Weight of this frame in the means of filtered shadows, transparent light and volumes, zero after the final sample
+    float SampleWeight DEFAULT();
     uint32_t RayAreaLightSlot DEFAULT(InvalidSlot);
     // Pixel stride for pattern words and fragment lists
     uint32_t PixelWidth DEFAULT();
@@ -109,4 +111,6 @@ struct SceneViewUBO {
     // See FragmentListHeader for the buffer layout.
     uint32_t FragmentListSlot DEFAULT(InvalidSlot);
     uint32_t FragmentEntries DEFAULT(), FragmentCapacity DEFAULT();
+    VolumeSlots Volumes DEFAULT();
+    vec3 VolumeShutter DEFAULT(); // When the shutter opens and closes and when volumes cast the shadows of surfaces, in seconds after the time of the grids
 };

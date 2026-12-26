@@ -48,10 +48,6 @@ struct MeshTopologyTask {
     // Use mesh-to-clip coordinates with pixel extent and segment endpoints.
     mat4 ScreenTransform{};
     vec2 Extent{}, KnifeStart{}, KnifeEnd{};
-    // Order lattice vertices with grid points before body centers.
-    std::array<uint32_t, 3> LatticeSize{};
-    // Measured counts override operator bounds.
-    std::optional<uvec3> Outputs{};
     // Store vertex count, boundary length, span, attribute source, boundary handles and primitive count before loops.
     // Each loop pairs vertices with source halfedges, with InvalidOffset for new edges and length two for wires.
     // Grid interiors derive from boundary positions on the GPU and other lists append no vertices.

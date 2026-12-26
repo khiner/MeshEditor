@@ -40,13 +40,16 @@ FunctionRef PbrFunction(const char *name, PbrFeatureMask mask, const char *libra
 
 PassFormats SceneFormats() { return {{Format::HdrColor}, Format::Depth}; }
 PassFormats OverlayFormats() { return {{Format::Color}, Format::Depth}; }
+} // namespace
 
-RenderPipeline StrokePipeline(mtl::LibraryCache &libraries, FunctionRef mesh, bool include_outer = false, bool scene_occluded = true) {
+RenderPipeline StrokePipeline(mtl::LibraryCache &libraries, FunctionRef mesh, bool include_outer, bool scene_occluded) {
     return CreateMeshPipeline(
         libraries, FunctionRef{"EdgeQuad.metal", "EdgeQuadFragment", {BoolConstant(EditOverlayConstant::IncludeOuter, include_outer), BoolConstant(EditOverlayConstant::SceneOccluded, scene_occluded)}}, OverlayFormats(), {PremultipliedBlend}, DepthTestNoWriteGreaterEqual,
         std::move(mesh)
     );
 }
+
+namespace {
 
 // `transmission_prepass` skips exposure, which the main pass applies after sampling.
 RenderPipeline CreateBackgroundPipeline(mtl::LibraryCache &libraries, const PassFormats &formats, const std::vector<mtl::BlendState> &blends, bool transmission_prepass) {
@@ -88,6 +91,13 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
         .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass, false)} : std::nullopt,
     };
     if (!HasFeature(mask, PbrFeature::RayTracing)) variant.TransparentShade.emplace(libraries, raster_function("PbrTransparentShade", raster));
+    if (HasFeature(mask, PbrFeature::Volumes)) {
+        const bool traced = HasFeature(mask, PbrFeature::RayTracing);
+        const auto kernel = [&](const char *name) { return mtl::ComputePipeline{libraries, PbrFunction(name, mask, "VolumeLight.metal", traced || HasFeature(mask, PbrFeature::Shadows), coverage)}; };
+        variant.VolumeCells = kernel("VolumeCells");
+        variant.VolumeDirect = kernel("VolumeDirect");
+        if (traced) variant.VolumeHits = kernel("VolumeHits");
+    }
     if (filtered) {
         variant.FilteredBackground = CreateBackgroundPipeline(libraries, filtered_formats, {Blend, NoWrite, NoWrite}, false);
         variant.TransparencyResolveMean = CreateQuadPipeline(libraries, formats, "Transparency.metal", "TransparencyResolveMeanFragment", NoBlend);

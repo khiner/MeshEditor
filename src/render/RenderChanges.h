@@ -13,4 +13,5 @@ struct RenderChanges {
     state::DirtySet MorphWeights;
     state::DirtySet SceneLighting;
     state::DirtySet CameraLens;
+    state::DirtySet FogVoxels;
 };

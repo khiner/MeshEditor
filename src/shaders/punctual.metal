@@ -11,7 +11,7 @@ inline float3 safeNormalize(float3 v, float3 fallback) {
 }
 
 inline LightRecord LightAt(device const BindlessSet &b, constant SceneViewUBO &view, uint i) {
-    const auto binding = BindlessBuffer(LightBinding, b, view.LightSlot)[view.LightOffset + i];
+    device const LightBinding &binding = BindlessBuffer(LightBinding, b, view.LightSlot)[view.LightOffset + i];
     return {binding, BindlessBuffer(LightSource, b, view.LightSourceSlot)[binding.Source]};
 }
 

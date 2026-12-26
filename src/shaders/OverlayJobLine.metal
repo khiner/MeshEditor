@@ -223,7 +223,7 @@ inline float4 OverlayJobClipVertex(
     }
     const Affine world = scene.Model(job.InstanceIndex);
     float3 local;
-    if (job.Kind == OverlayJobKind::Bounds) {
+    if (job.Kind == OverlayJobKind::Bounds || job.Kind == OverlayJobKind::VolumeBounds) {
         const AABB bounds = BindlessBuffer(AABB, bindless, pc.BoundsSlot)[job.InstanceIndex];
         if (any(float3(bounds.Min) > float3(bounds.Max))) return float4(2, 2, 2, 1);
         const uint corner = BoxEdgeCorners[element * 2u + end];

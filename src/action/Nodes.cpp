@@ -10,6 +10,7 @@
 #include "graph/NodeView.h"
 #include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
+#include "mesh/MeshStore.h"
 #include "object/ObjectOps.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
@@ -237,11 +238,6 @@ std::optional<std::pair<NodePath, SocketLink>> ExtendedDisplay(const state::Regi
     return std::pair{path, output};
 }
 
-template<typename K> bool Rename(state::Registry &r, state::Entity node, std::string_view name) {
-    if (!r.valid(node) || !r.all_of<K>(node)) return false;
-    r.patch<K>(node, [&](K &p) { p.Name = AttributeNameOf(name); });
-    return true;
-}
 SetDisplay DisplayOf(state::Entity mesh_entity, const NodePath &path, SocketLink link, const state::Registry &at) {
     return {mesh_entity, link.FromNode, link.FromNode != state::Null && at.all_of<SubgraphNode>(link.FromNode) ? std::optional{link.FromSocket} : std::nullopt, path};
 }
@@ -540,10 +536,6 @@ void Apply(state::Registry &r, const Action &action) {
                 }
             },
             [&](const EditCache &a) { Apply(r, a); },
-            [&](const SetAttributeName &a) {
-                if (a.Name.empty() || a.Name.size() >= AttributeName{}.size() || a.Name.front() == '.') return Fail(r, "An attribute name needs 1 to 63 characters and no leading '.'");
-                if (!Rename<StoreNamedAttribute>(r, a.Node, a.Name) && !Rename<StoreSelection>(r, a.Node, a.Name)) Fail(r, "Only attribute name nodes take a name");
-            },
             [&](const SetInlineSelection &a) {
                 const auto *node = r.try_get<const GraphNode>(a.Node);
                 if (!node || !std::ranges::contains(SocketsOf(r, a.Node), true, &Socket::Selection)) return Fail(r, "Only a node with a selection input takes an inline selection");
@@ -554,6 +546,11 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!evaluated) return;
                 // Capture the displayed record as the new Source state at step end.
                 if (!MaterializeSurface(r, a.MeshEntity)) return Fail(r, "Could not freeze the displayed surface with its skin and blend shapes");
+                const auto *own = r.try_get<const GraphOwnedMesh>(a.MeshEntity);
+                for (const auto mesh : {a.MeshEntity, own ? own->MeshEntity : state::Null}) {
+                    if (mesh == state::Null) continue;
+                    if (const auto stored = StoreDrawnVoxels(r, mesh); !stored) return Fail(r, stored.error());
+                }
                 const auto record = r.get<const EvaluatedMesh>(a.MeshEntity).StoreId;
                 const auto nodes = NodesOf(r, a.MeshEntity);
                 // Convert placements to child instances or mesh objects under every drawing object.
@@ -769,6 +766,14 @@ void Apply(state::Registry &r, const Action &action) {
                 AddToGraph(r, a.Material, {surface, KindOf<Surface>}, std::vector<SocketLink>(InputCount[KindOf<Surface>]));
                 Select(r, a.Material, std::array{surface}, surface);
             },
+            [&](const AddMaterialVolume &a) {
+                if (!r.valid(a.Material) || !r.all_of<Material>(a.Material)) return Fail(r, "The material does not exist");
+                if (!r.all_of<MaterialGraph>(a.Material)) Apply(r, Action{AddMaterialGraph{a.Material}});
+                const auto surface = SurfaceNodeOf(r, a.Material);
+                Apply(r, Action{AddNode{a.Material, OpNode{"standard_volume"}}});
+                const auto node = ActiveNodeOf(r, a.Material);
+                SetInput(r, surface, graph::detail::VolumeSocket, {node, InputCountOf(r, node)});
+            },
             [&](const AddAudioGraph &) {
                 if (AudioGraphOf(r) != state::Null) return Fail(r, "The document already has an audio graph");
                 const auto graph = r.create();
@@ -784,7 +789,14 @@ void Apply(state::Registry &r, const Action &action) {
                     VisitKind(held->Kind, [&]<typename K> {
                         if constexpr (Parameterized<K>) field::ForEachIndex<K>([&]<size_t I> {
                             using F = field::At<K, I>::Field;
-                            if constexpr (TextParameter<F>) {
+                            if constexpr (std::same_as<F, AttributeName>) {
+                                const auto *name = I == a.Field ? std::get_if<std::string>(&a.Value) : nullptr;
+                                if (!name) return;
+                                set = true;
+                                // Names with a leading period are internal, and nodes on volumes choose a grid themselves without a name.
+                                if ((name->empty() && KindSpecs[held->Kind].Group != KindGroup::Volumes) || name->size() >= F{}.size() || name->starts_with('.')) return Fail(r, "An attribute name needs 1 to 63 characters and no leading '.'");
+                                r.patch<K>(a.Node, [&](K &kind) { field::Get<field::At<K, I>{}>(kind) = AttributeNameOf(*name); });
+                            } else if constexpr (TextParameter<F>) {
                                 const auto *value = I == a.Field ? std::get_if<F>(&a.Value) : nullptr;
                                 if (value) r.patch<K>(a.Node, [&](K &kind) { field::Get<field::At<K, I>{}>(kind) = *value; });
                                 set |= value != nullptr;

@@ -3,7 +3,6 @@
 #include "MeshProperties.h"
 #include "mesh/AttributeFields.h"
 #include "mesh/ConvexHull.h"
-#include "mesh/LevelSet.h"
 #include "mesh/Minkowski.h"
 #include "mesh/Primitives.h"
 #include "mesh/Region.h"
@@ -881,35 +880,6 @@ void RegisterManifoldOracleTests() {
             expect(membrane.Faces.size() == 1u) << Label("revolve", seed) << "membranes" << membrane.Faces.size();
             f.Run({.SourceId = id, .Op = MeshTopologyOp::DeleteOnlyFaces, .SelectionElement = Element::Face, .Selection = membrane});
             ExpectSame(ShapeOf(f.Get(id)), ShapeOf(reference), Label("revolve", seed));
-        }
-    };
-    // Compare measures because Manifold additionally snaps nearby lattice points to the surface.
-    "level sets match manifold in measure"_test = [] {
-        GeometryFixture f;
-        for (uint32_t seed = 0; seed < Seeds; ++seed) {
-            Random rng{std::mt19937{seed}};
-            const auto label = Label("level set", seed);
-            const auto radius = rng.Uniform(.5f, .9f);
-            const vec3 center{rng.Uniform(-.2f, .2f), rng.Uniform(-.2f, .2f), rng.Uniform(-.2f, .2f)};
-            const auto edge = rng.Uniform(.1f, .2f);
-            const vec3 min{-1.2f, -1.2f, -1.2f}, max{1.2f, 1.2f, 1.2f};
-            const auto lattice = LatticeOver(min, max, edge);
-            expect(lattice.has_value()) << label;
-            if (!lattice) continue;
-            std::vector<float> values;
-            for (const auto p : lattice->Points()) values.push_back(radius - Length(p - center));
-            const auto id = f.Create(MeshData{lattice->Points()});
-            const auto attribute = f.Store().AddAttribute(id, AttributeDomain::Vertex, AttributeType::Float, "field").value();
-            f.Store().SetAttribute<float>(attribute, 0u, values);
-            const auto result = f.Run(LevelSetTask(f.Store(), id, *lattice, attribute, 0.f));
-            expect(result.Changed) << label << "changed";
-            const auto surface = f.Get(result.GeometryId);
-            expect(surface.HasClosedSurface()) << label << "closed";
-            const auto actual = ShapeOf(surface);
-            const auto reference = ShapeOf(manifold::Manifold::LevelSet([&](manifold::vec3 p) { return double(radius) - Length(vec3{float(p.x), float(p.y), float(p.z)} - center); }, manifold::Box{{min.x, min.y, min.z}, {max.x, max.y, max.z}}, edge));
-            expect(std::abs(actual.Volume - reference.Volume) <= 2e-2 * reference.Volume) << label << "volume" << actual.Volume << "vs" << reference.Volume;
-            expect(std::abs(actual.Area - reference.Area) <= 2e-2 * reference.Area) << label << "area" << actual.Area << "vs" << reference.Area;
-            expect(actual.Euler == reference.Euler) << label << "euler" << actual.Euler << "vs" << reference.Euler;
         }
     };
     // Compare measures to allow for rounding differences at hull intersections.

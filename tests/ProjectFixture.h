@@ -35,6 +35,8 @@
 #include "viewport/InteractionComponents.h"
 #include "viewport/Viewport.h"
 #include "viewport/ViewportComponents.h"
+#include "volume/MeshVolume.h"
+#include "volume/VolumeStore.h"
 
 #include <numeric>
 
@@ -48,6 +50,7 @@ struct Shape {
     std::vector<Corner> Vertices;
     std::vector<std::array<Corner, 2>> Edges;
     std::vector<std::vector<Corner>> Faces;
+    std::vector<std::tuple<std::string, store::Hash128, numeric::Matrix4>> Grids; // Names, contents and transforms
     bool operator==(const Shape &) const = default;
 };
 inline Shape Describe(const MeshStore &meshes, uint32_t id, const GeometrySelection &elements) {
@@ -68,6 +71,7 @@ inline Shape Describe(const MeshStore &meshes, uint32_t id, const GeometrySelect
         for (const auto v : test::FaceVertices(mesh, he::FH{f})) corners.push_back(point(v));
         std::ranges::sort(corners);
     }
+    for (const auto &grid : meshes.Get(id).Grids) shape.Grids.emplace_back(grid.Name, grid.Content, grid.Transform);
     std::ranges::sort(shape.Vertices);
     std::ranges::sort(shape.Edges);
     std::ranges::sort(shape.Faces);
@@ -171,8 +175,8 @@ struct Fixture : Engine {
         return Add(action::object::AddEmpty{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Name = std::move(name)})});
     }
     MeshStore &Store() { return R.Resources.get<MeshStore>(); }
-    std::vector<std::byte> Image() {
-        R.replace<ViewportPanel>(FirstViewport(R), ViewportPanel{.Extent = {64, 64}});
+    std::vector<std::byte> Image(uvec2 extent = {64, 64}) {
+        R.replace<ViewportPanel>(FirstViewport(R), ViewportPanel{.Extent = extent});
         // Process pending restore and workspace changes before rendering as in the app.
         P->Settle();
         SubmitViewports(R);
@@ -217,6 +221,10 @@ inline void CheckLayout(Fixture &f) {
             if ((flags & uint32_t(MeshletInstanceFlag::EditOverlay)) && meshes.HasSharpEdges(record->StoreId)) ++sharp_meshes;
         }
         if (!HasMesh(r, entity)) continue;
+        const auto *volume = r.try_get<const MeshVolume>(entity);
+        if ((volume && !volume->Inside) != IsFog(*record)) fail("a mesh has the layout of a volume, or a volume without a surface lacks it");
+        if (!std::ranges::all_of(record->Grids, [&](const VoxelGrid &grid) { return FindGrid(r.Resources.get<const VolumeStore>(), grid.Content); })) fail("a volume lacks voxels");
+        if (IsFog(*record)) continue;
         const auto *run = r.try_get<const BoundsRun>(entity);
         if (!run) {
             fail("a mesh that objects draw has no bounds run");
@@ -241,6 +249,7 @@ inline void CheckLayout(Fixture &f) {
                 deformed |= record->MorphTargetCount && r.all_of<MorphWeightRange>(object);
             }
         }
+        deformed &= record->Vertices.Count > 0u;
         // Displacement that varies by instance also separates poses, which their first positions identify.
         const auto *displacement = r.try_get<const MeshDisplacement>(entity);
         const auto pose_of = [&](const InstanceRecord &instance) {

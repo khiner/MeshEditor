@@ -287,6 +287,8 @@ struct Reader {
     // Expand instances under or containing a SkelRoot at instance paths for skinning.
     std::vector<SkeletonBinding> Bindings;
     uint32_t SkelRootDepth{0};
+    std::set<std::string> Fields; // Prims that volumes read
+    std::vector<std::string> FieldPrims;
     std::vector<std::pair<std::string, std::string>> Proxies; // Prototype and instance paths, innermost last
     std::map<std::string, bool, std::less<>> HoldsSkelRoot;
     std::vector<PhysicsPrim> PhysicsPrims;
@@ -585,6 +587,101 @@ struct Reader {
             if (auto kept = Keep(child, *NamesOf(std::span{&child, 1u}).front()); HoldsData(kept) || IsElementSet(child)) node.Kept.Prims.emplace(Path(child), std::move(kept));
             read(child);
         }
+    }
+
+    // The prims whose transforms place a prim in its stage's root or in the enclosing prototype.
+    std::vector<Prim> PlacingPrims(std::string_view path) const {
+        std::vector<Prim> prims;
+        for (const auto prim : PrimChain(S, path)) {
+            if (ResetsTransformStack(prim)) prims.clear();
+            prims.push_back(prim);
+        }
+        return prims;
+    }
+    Matrix4 WorldAt(std::string_view path, Time time) const {
+        auto world = Identity4;
+        for (const auto prim : PlacingPrims(path))
+            if (const auto local = LocalTransform(prim, time)) world = Multiply(world, std::bit_cast<Matrix4>(local->Rows));
+        return world;
+    }
+
+    // Read the grid names and files of each field without opening the files.
+    bool ReadVolume(Prim prim, SceneNode &node) {
+        const auto path = ProxyPath(Path(prim));
+        if (path != node.Path) node.GprimPath = path;
+        GeometrySamples samples{.Prim = PrototypeInstancePath(path), .PointsOnly = false, .WidthsOnly = false, .ClipsOnly = false};
+        struct Target {
+            std::string Name, Path;
+            Prim Field;
+        };
+        std::vector<Target> targets;
+        for (const auto &property : PropertyNames(prim)) {
+            constexpr std::string_view Prefix{"field:"};
+            const auto rel = property.starts_with(Prefix) ? RelationshipOf(prim, property) : std::nullopt;
+            const auto target = rel.and_then(FieldTarget);
+            if (!target) continue;
+            const auto field = PrimAt(S, *target);
+            Fields.insert(*target);
+            if (field && TypeName(*field) == "OpenVDBAsset") {
+                targets.emplace_back(property.substr(Prefix.size()), *target, *field);
+                continue;
+            }
+            Problem(std::format("{} field {} is left out because only OpenVDB assets are read", path, property.substr(Prefix.size())));
+            if (field) node.Kept.Prims.emplace(*target, Keep(*field, *NamesOf(std::span{&*field, 1u}).front()));
+        }
+        if (targets.empty()) return false;
+        SceneMesh mesh{.Path = path, .Kind = MeshKind::Volume};
+        if (!Sample) mesh.Slots.push_back(MaterialSlot{.Opinions = MaterialOpinions(prim), .DoubleSided = false, .Volume = true, .Emission = std::ranges::contains(targets, "emission", &Target::Name)});
+        for (const auto &target : targets) {
+            const auto &field = target.Field;
+            if (Sample) continue;
+            for (const auto name : {"filePath", "fieldName", "fieldIndex"})
+                if (const auto attribute = AttributeOf(field, name)) samples.Times.append_range(TimeSamples(*attribute));
+            // The transforms that place the field in the volume. Those of a shared ancestor move both.
+            const auto field_prims = PlacingPrims(target.Path), volume_prims = PlacingPrims(Path(prim));
+            const auto [own, volume] = std::ranges::mismatch(field_prims, volume_prims, {}, [](Prim p) { return Path(p); }, [](Prim p) { return Path(p); });
+            for (const auto &prims : {std::ranges::subrange(own, field_prims.end()), std::ranges::subrange(volume, volume_prims.end())})
+                for (const auto p : prims)
+                    for (const auto &name : PropertyNames(p))
+                        if (name.starts_with("xformOp:")) samples.Times.append_range(TimeSamples(*AttributeOf(p, name)));
+            if (const auto file = AttributeOf(field, "filePath")) {
+                const auto hold = [&](Time time) {
+                    if (const auto asset = Get<AssetPath>(*file, time); asset && !asset->Resolved.empty()) mesh.FieldFiles.insert(asset->Resolved);
+                };
+                hold({});
+                for (const auto time : TimeSamples(*file)) hold(time);
+            }
+            // Export finds these by field name.
+            if (auto kept = Keep(field, *NamesOf(std::span{&field, 1u}).front()); HoldsData(kept)) node.Kept.Prims.emplace(std::format("{}/{}", Path(prim), PrimName(target.Name)), std::move(kept));
+        }
+        SortUnique(samples.Times);
+        Time time = Sample;
+        if (!time && !samples.Times.empty()) time = Timing.HasRange ? Timing.Start : samples.Times.front();
+        const auto from_world = InverseAffine(WorldAt(Path(prim), time));
+        for (const auto &target : targets) {
+            const auto &field = target.Field;
+            const auto file = Get<AssetPath>(field, "filePath", time).value_or(AssetPath{});
+            auto transform = Multiply(from_world, WorldAt(target.Path, time));
+            // Points convert as C p, so the volume's space converts by C alone.
+            for (int c = 0; c < 4; ++c) {
+                const auto rotated = C.Rotate(std::array{transform[c * 4], transform[c * 4 + 1], transform[c * 4 + 2]});
+                for (int k = 0; k < 3; ++k) transform[c * 4 + k] = rotated[k] * C.Scale;
+            }
+            const auto role = std::ranges::find(VectorRoleTokens, Get<Token>(field, "vectorDataRoleHint", time).value_or(Token{"None"}).Text);
+            if (role == VectorRoleTokens.end()) Problem(std::format("{} has an unknown vectorDataRoleHint", target.Path));
+            mesh.Fields.push_back({
+                .Name = target.Name,
+                .Transform = transform,
+                .File = file.Resolved.empty() ? file.Authored : file.Resolved,
+                .Grid = Get<Token>(field, "fieldName", time).value_or(Token{}).Text,
+                .Index = uint32_t(std::max(Get<int32_t>(field, "fieldIndex", time).value_or(0), 0)),
+                .Vectors = role == VectorRoleTokens.end() ? vdb::VectorType::Unset : vdb::VectorType(role - VectorRoleTokens.begin()),
+            });
+        }
+        mesh.Samples = std::move(samples);
+        node.Content = uint32_t(Out.Meshes.size());
+        Out.Meshes.push_back(std::move(mesh));
+        return true;
     }
 
     MaterialSlot ReadSubsetSlot(Prim subset, bool double_sided) {
@@ -1105,7 +1202,11 @@ struct Reader {
         }
         // Keep material order on the materials scope outside the object hierarchy.
         if (std::ranges::any_of(names, [](std::string_view name) { return name.starts_with(MeshEditorNamespace) && name != "mesheditor:materials"; })) SoundPrims.push_back({prim, (node_here(), Stack.back().Node)});
-        const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "HermiteCurves" || type == "Points" || type == "Camera" || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
+        if (std::ranges::contains(names, "mesheditor:fogVoxelSize")) {
+            node_here();
+            Out.Nodes[Stack.back().Node].FogVoxelSize = Read<float>(prim, "mesheditor:fogVoxelSize", 0) * float(C.Scale);
+        }
+        const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "HermiteCurves" || type == "Points" || type == "Volume" || type == "Camera" || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
         if (!VariantSets(prim).empty()) {
             auto path = PrototypeInstancePath(ProxyPath(Path(prim)));
             node_here();
@@ -1236,6 +1337,11 @@ struct Reader {
             unread = !ReadMesh(prim, node_here(), MeshKind::Curves);
         } else if (type == "Points") {
             unread = !ReadMesh(prim, node_here(), MeshKind::Points);
+        } else if (type == "Volume") {
+            unread = !ReadVolume(prim, node_here());
+        } else if (type == "OpenVDBAsset" || type == "Field3DAsset") {
+            FieldPrims.push_back(Path(prim));
+            visit_children = hold_kept = false;
         } else if (std::ranges::contains(ShapeTypes, type)) {
             auto &node = node_here();
             node.Content = ReadShape(prim, type);
@@ -1749,6 +1855,10 @@ std::expected<SceneMesh, std::string> SampleMesh(const Stage &stage, std::string
     reader.Out.Nodes.emplace_back();
     if (reader.Chain.empty()) return std::unexpected{"Missing geometry prim"};
     const auto type = TypeName(reader.Chain.back());
+    if (type == "Volume") {
+        reader.ReadVolume(reader.Chain.back(), reader.Out.Nodes.front());
+        return std::move(reader.Out.Meshes.front());
+    }
     const auto kind = type == "Mesh" ? MeshKind::Polygons : type == "Points" ? MeshKind::Points :
                                                                                MeshKind::Curves;
     if ((kind == MeshKind::Curves && type != "BasisCurves" && type != "HermiteCurves") || !reader.ReadMesh(reader.Chain.back(), reader.Out.Nodes.front(), kind)) return std::unexpected{"Expected a point-based prim"};
@@ -1768,6 +1878,8 @@ std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view
     }
     if (reader.Out.Nodes.empty() && !reader.Out.DomeLight) return std::unexpected{std::string{"the stage holds nothing to import"}};
     reader.ReadLinks();
+    for (const auto &field : reader.FieldPrims)
+        if (!reader.Fields.contains(field)) reader.Problem(std::format("{} is left out because no volume reads it", field));
     // Convert arrays on workers and release them on the stage thread.
     std::vector<std::expected<void, std::string>> converted(reader.Jobs.size());
     ParallelFor(uint32_t(reader.Jobs.size()), [&](uint32_t i) { converted[i] = Convert(reader.Jobs[i], reader.Out.Meshes[reader.Jobs[i].Mesh], reader.C); });

@@ -68,7 +68,7 @@ inline float ProfileValue(device const float *table, float3 d, float scale, floa
     return value;
 }
 
-inline float3 AngularEmission(const thread Scene &scene, LightSource s, float3x3 m, float3 axis, float3 outgoing, bool profiles = true) {
+inline float3 AngularEmission(const thread Scene &scene, device const LightSource &s, float3x3 m, float3 axis, float3 outgoing, bool profiles = true) {
     const float d = clamp(dot(axis, outgoing), -1.f, 1.f);
     float3 factor(1);
     if (s.Cone == 1u) {
@@ -91,19 +91,20 @@ inline float3 AngularEmission(const thread Scene &scene, LightSource s, float3x3
     return factor;
 }
 
-inline float3 DomeBackground(const thread Scene &scene, float3 direction, float blur = 0, uint receiver = InvalidOffset) {
+// Return the light from the domes along a direction, or from those that light a receiver.
+inline float3 DomeBackground(const thread Scene &scene, float3 direction, float blur = 0, uint receiver = InvalidOffset, bool specular = false) {
     float3 color(0);
     constant auto &view = scene.View;
     for (uint i = view.DomeStart; i < view.LightCount; ++i) {
         const auto light = LightAt(scene.B, view, i);
         if (receiver != InvalidOffset && !scene.Includes(light.Instance.Receivers, receiver)) continue;
-        const auto s = light.Source;
+        device const LightSource &s = light.Source;
         const auto world = scene.Model(light.Instance.Transform);
         const auto m = world.Linear.Unpack();
         const auto frame = DomeFrame(m, s.Pole);
         const float3 tex = s.Texture == InvalidSlot ? float3(1) : scene.SampleCubeLod(s.Texture, transpose(frame) * direction, blur * 8).rgb;
         const auto emission = AngularEmission(scene, s, m, getLightEmissionDirection(world), -direction);
-        color += tex * float3(s.Color) * s.Intensity * (receiver == InvalidOffset ? 1.f : s.Specular) * emission;
+        color += tex * float3(s.Color) * s.Intensity * (specular ? s.Specular : 1.f) * emission;
     }
     return color;
 }

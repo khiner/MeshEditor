@@ -253,6 +253,9 @@ inline RoutedMeshlet ClassifyMeshlet(
         const MeshletRoute opaque_route = triangle_topology ? OpaqueVisibilityRoute(cull_backfaces, world) : MeshletRoute::Coverage;
         if (mode == MeshletRouteMode::Visibility || mode == MeshletRouteMode::Selection) {
             result.Routes = RouteBit(alpha_mask ? MeshletRoute::Coverage : opaque_route);
+        } else if (!HasSurface(material)) {
+            // Only the outline of a selected instance draws it.
+            result.Routes = (instance.Flags & uint(MeshletInstanceFlag::Silhouette)) != 0u ? RouteBit(MeshletRoute::Overlay) : 0u;
         } else if (LayeredCoverage(material) && (!scene.View.RayActive || ((triangle_topology || instance.PointSurface) && !DeferredGlass(material)))) {
             result.Routes = RouteBit(MeshletRoute::Blend);
         } else if (mode == MeshletRouteMode::Material) {
@@ -320,6 +323,7 @@ inline CullCandidate ResolveMeshlet(
     return {{range.Instance, meshlet, InvalidOffset, primitive}, range.Bases.Groups};
 }
 
+// The overlay route holds meshlets without a surface beside other overlays.
 constant MeshletRoute SurfaceRoutes[]{
     MeshletRoute::OpaqueCullBack,
     MeshletRoute::Blend,
@@ -327,6 +331,7 @@ constant MeshletRoute SurfaceRoutes[]{
     MeshletRoute::OpaqueCullFront,
     MeshletRoute::OpaqueDoubleSided,
     MeshletRoute::Coverage,
+    MeshletRoute::Overlay,
 };
 
 // Return the source-cull surface route containing entry `i`, or CullRouteCount.
@@ -356,6 +361,10 @@ inline uint SilhouetteRoutes(
     if ((instance.Flags & uint(MeshletInstanceFlag::Silhouette)) == 0u) return 0u;
     const uint route = SourceSurfaceRoute(scene.B, pc, i);
     if (route == uint(MeshletRoute::Blend) || route == uint(MeshletRoute::Transmission)) return 1u << route;
+    if (route == uint(MeshletRoute::Overlay)) {
+        const PrimitiveRecord primitive = BindlessBuffer(PrimitiveRecord, scene.B, pc.PrimitiveSlot)[entry.PrimitiveAddress];
+        return HasSurface(scene.Materials(scene.View.MaterialSlot)[MeshletPrimitiveMaterialIndex(scene, primitive, instance.MaterialOffset)]) ? 0u : 1u << route;
+    }
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, scene.B, pc.MeshletSlot)[entry.MeshletAddress];
     const MeshletBounds bounds = ResolveMeshletBounds(scene, pc, entry, instance_slot, instance, meshlet, scene.Model(instance_slot));
     const bool hidden = !bounds.Valid ||

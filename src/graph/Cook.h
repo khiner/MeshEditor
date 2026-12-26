@@ -7,7 +7,9 @@
 #include "mesh/ElementView.h"
 #include "mesh/NamedAttribute.h"
 
+#include <expected>
 #include <map>
+#include <string>
 
 namespace state {
 struct Registry;
@@ -80,6 +82,8 @@ std::vector<Transform> ReadPlacements(const Mesh &);
 state::Entity SurfaceMesh(const state::Registry &, state::Entity mesh);
 bool MatchesSurface(const state::Registry &, state::Entity mesh, uint32_t record);
 bool MaterializeSurface(state::Registry &, state::Entity mesh);
+// Write the voxels of the drawn volume to a project file and draw its level sets as the file holds them.
+std::expected<void, std::string> StoreDrawnVoxels(state::Registry &, state::Entity mesh);
 bool SurfacePoseOf(const state::Registry &, state::Entity mesh, SurfacePose &);
 bool SampleSurfacePoints(state::Registry &, std::span<const state::Entity> meshes, double frame, double base, uint32_t slot);
 std::optional<uint32_t> SurfaceLevel(const state::Registry &, state::Entity mesh);

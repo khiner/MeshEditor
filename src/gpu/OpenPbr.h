@@ -7,6 +7,7 @@ enum class SurfaceModel : uint32_t {
     Gltf,
     OpenPbr,
     UsdPreview,
+    None, // Only the material's volume shows.
 };
 
 // The open_pbr_surface inputs without a glTF field.

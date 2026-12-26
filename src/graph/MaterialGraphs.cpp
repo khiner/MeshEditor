@@ -78,18 +78,10 @@ auto AttributeRefs(const MeshStore &meshes, uint32_t id, ops::Domain domain, std
            });
 }
 AttributeColumn ColumnOf(const ops::Attribute &a) { return {a.Name, *ops::StorageOf(a.Type)}; }
-// Resolve the names of attributes that graph inputs choose.
-std::vector<ops::Attribute> CurrentAttributes(const state::Registry &shading, const MaterialCode &program) {
-    auto attributes = program.Attributes;
-    for (const auto &[i, e] : program.AttributeInputs) {
-        if (auto name = TextInputOf(shading, shading.get<const Op>(e), "geomprop")) attributes[i].Name = *name;
-    }
-    return attributes;
-}
-
 constexpr mx::Type SurfaceInputType(uint32_t socket) {
     if (socket == detail::BsdfSocket) return mx::Type::Bsdf;
     if (socket == detail::EdfSocket) return mx::Type::Edf;
+    if (socket == detail::VolumeSocket) return mx::Type::VolumeShader;
     return mx::SurfaceInputs[socket].Type;
 }
 static_assert(detail::BsdfSocket == uint32_t(PbrInput::Count));
@@ -102,6 +94,7 @@ struct SurfaceLinks {
     std::vector<uint32_t> Filters;
     std::vector<std::pair<uint32_t, uint16_t>> Outputs;
     std::vector<uint16_t> Sockets;
+    std::optional<std::pair<uint32_t, uint16_t>> Volume{}; // Separate from the inputs of the surface
 };
 std::vector<uint32_t> FiltersOf(const state::Registry &r, const CookPlan &plan) {
     std::vector<uint32_t> filters;
@@ -122,6 +115,10 @@ SurfaceLinks LinksOf(const state::Registry &r, state::Entity material) {
         const auto target = SurfaceInputType(s);
         if ((mx::Distribution(target) || (type && mx::Distribution(*type))) && type != target) links.Mismatch = true;
         if (!type) continue;
+        if (s == detail::VolumeSocket) {
+            links.Volume.emplace(link.FromNode, link.FromSocket);
+            continue;
+        }
         if (s == uint16_t(PbrInput::Displacement)) links.Mismatch |= *type != mx::Type::Float && *type != mx::Type::Vector3;
         else if (*type != target) links.Conversions |= uint64_t(1) << s;
         links.Outputs.emplace_back(link.FromNode, link.FromSocket);
@@ -133,10 +130,13 @@ SurfaceLinks LinksOf(const state::Registry &r, state::Entity material) {
     return links;
 }
 
+ops::Link Emit(OpGraph &graph, ops::Node node, uint32_t owner) {
+    graph.Nodes.push_back(owner);
+    graph.Graph.Nodes.push_back(std::move(node));
+    return {uint32_t(graph.Nodes.size() - 1), 0u};
+}
 void ConvertOutput(OpGraph &graph, size_t output, mx::Type type, uint32_t node) {
-    graph.Graph.Nodes.push_back({.Op = std::string{"convert"}, .Output = type, .Inputs = {{"in", graph.Graph.Outputs[output]}}});
-    graph.Nodes.push_back(node);
-    graph.Graph.Outputs[output] = {uint32_t(graph.Graph.Nodes.size() - 1u), 0u};
+    graph.Graph.Outputs[output] = Emit(graph, {.Op = std::string{"convert"}, .Output = type, .Inputs = {{"in", graph.Graph.Outputs[output]}}}, node);
 }
 template<class T>
 void AppendWords(std::vector<uint32_t> &words, const T &record) {
@@ -147,14 +147,66 @@ const ops::Source *SourceOf(const ops::Node &node, std::string_view name) {
     const auto it = std::ranges::find(node.Inputs, name, &ops::Input::Name);
     return it == node.Inputs.end() ? nullptr : &it->Source;
 }
+// The source of an input, or its default value.
+ops::Source InputOf(const ops::Node &node, const mx::Declaration &decl, std::string_view name) {
+    if (const auto *source = SourceOf(node, name)) return *source;
+    const auto &port = decl.Inputs[mx::PortOf(decl, name)];
+    return ops::Literal{port.Type, port.Default};
+}
 
 struct CompiledMaterial {
     state::Entity Material;
-    const ops::Compiled *Compiled{}, *Displacement{};
+    const ops::Compiled *Compiled{}, *Displacement{}, *Volume{};
     MaterialProgram Program;
     ops::SurfaceCode Optics;
     std::vector<ops::Link> OpticalOutputs;
 };
+// Take the nodes out of a graph, expand compositional definitions and pass each node to `reduce`, which returns the index that later nodes link to.
+// The shared numeric compiler instantiates numeric definitions.
+std::vector<uint32_t> ExpandDistributions(OpGraph &graph, auto &&reduce) {
+    auto nodes = std::exchange(graph.Graph.Nodes, {});
+    const auto owners = std::exchange(graph.Nodes, {});
+    using Value = std::optional<ops::Source>;
+    const auto &lib = mx::Libraries();
+    static const auto implementations = [&] {
+        std::map<uint32_t, mx::FlatGraph> graphs;
+        for (uint32_t i = 0; i < lib.Declarations.size(); ++i)
+            if (lib.Declarations[i].Outputs.size() == 1 && mx::Distribution(lib.Declarations[i].Outputs.front().Type) && std::holds_alternative<mx::Graph>(lib.Implementations[i]))
+                graphs.emplace(i, mx::Flatten(lib, i));
+        return graphs;
+    }();
+    std::vector<uint32_t> mapped(nodes.size());
+    for (uint32_t i = 0; i < nodes.size(); ++i) {
+        auto &node = nodes[i];
+        for (auto &input : node.Inputs)
+            if (auto *link = std::get_if<ops::Link>(&input.Source)) link->Node = mapped[link->Node];
+        const auto *decl = std::get_if<uint32_t>(&node.Op);
+        const auto it = decl ? implementations.find(*decl) : implementations.end();
+        if (it == implementations.end()) {
+            mapped[i] = reduce(std::move(node), owners[i]);
+            continue;
+        }
+        const auto literal = [](const mx::Port &p, const mx::Value &v) -> Value {
+            if (mx::Distribution(p.Type)) return {};
+            return ops::Literal{p.Type, v};
+        };
+        std::vector<Value> args;
+        for (const auto &p : lib.Declarations[*decl].Inputs) {
+            if (const auto *arg = SourceOf(node, p.Name)) args.emplace_back(*arg);
+            else args.push_back(p.DefaultGeomProp ? Value{} : literal(p, p.Default));
+        }
+        auto result = it->second.template Instantiate<Value>(lib, *decl, args, literal, [&](uint32_t op, const mx::Declaration &d, const auto &in, auto &out) {
+            ops::Node n{.Op = op};
+            for (size_t j = 0; j < in.size(); ++j)
+                if (in[j]) n.Inputs.push_back({d.Inputs[j].Name, *in[j]});
+            const auto id = reduce(std::move(n), owners[i]);
+            for (uint32_t j = 0; j < d.Outputs.size(); ++j) out.emplace_back(ops::Link{id, j});
+        });
+        mapped[i] = std::get<ops::Link>(*result.front()).Node;
+    }
+    return mapped;
+}
+
 // Reduce emission, flat export colors and identical diffuse responses to numeric expressions.
 // Keep distinct angular responses in the source graph until the surface walk below.
 void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint32_t surface, CompiledMaterial *material) {
@@ -174,35 +226,24 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
             if (const auto *source = SourceOf(Node, name)) return *source;
             return {};
         }
-        Source Get(std::string_view name) const {
-            if (auto value = Given(name)) return *value;
-            const auto &port = Decl->Inputs[mx::PortOf(*Decl, name)];
-            return Literal{port.Type, port.Default};
-        }
+        Source Get(std::string_view name) const { return InputOf(Node, *Decl, name); }
         uint32_t Child(uint32_t i) const {
             const auto *source = SourceOf(Node, Decl->Inputs[i].Name);
             return source ? std::get<Link>(*source).Node : NoNode;
         }
     };
     const auto &lib = mx::Libraries();
-    auto nodes = std::exchange(graph.Graph.Nodes, {});
-    auto owners = std::exchange(graph.Nodes, {});
     std::vector<Branch> branches;
-    const auto emit = [&](ops::Node node, uint32_t owner) {
-        graph.Nodes.push_back(owner);
-        graph.Graph.Nodes.push_back(std::move(node));
-        return Link{uint32_t(graph.Nodes.size() - 1), 0u};
-    };
     // Links index the numeric graph or distribution branches according to their resolved type.
     const auto reduce = [&](ops::Node node, uint32_t owner) {
         const auto *decl = std::get_if<uint32_t>(&node.Op);
-        if (!decl || !mx::Distribution(lib.Declarations[*decl].Outputs.front().Type)) return emit(std::move(node), owner).Node;
+        if (!decl || !mx::Distribution(lib.Declarations[*decl].Outputs.front().Type)) return Emit(graph, std::move(node), owner).Node;
         const auto index = uint32_t(branches.size());
         auto &n = branches.emplace_back(std::move(node), &lib.Declarations[*decl]);
         const auto &name = n.Decl->Node;
         const bool bsdf = n.Decl->Outputs.front().Type == Type::Bsdf;
         const auto op = [&](const char *name, std::vector<ops::Input> inputs, Type type = Type::Color3) {
-            return emit({.Op = std::string{name}, .Output = type, .Inputs = std::move(inputs)}, owner);
+            return Emit(graph, {.Op = std::string{name}, .Output = type, .Inputs = std::move(inputs)}, owner);
         };
         if (name == "uniform_edf") n.Color = n.Get("color");
         else if (name == "generalized_schlick_edf") {
@@ -245,47 +286,11 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
         }
         return index;
     };
-    // Expand compositional definitions here. The shared numeric compiler instantiates the rest.
-    static const auto implementations = [&] {
-        std::map<uint32_t, mx::FlatGraph> graphs;
-        for (uint32_t i = 0; i < lib.Declarations.size(); ++i)
-            if (lib.Declarations[i].Outputs.size() == 1 && mx::Distribution(lib.Declarations[i].Outputs.front().Type) && std::holds_alternative<mx::Graph>(lib.Implementations[i]))
-                graphs.emplace(i, mx::Flatten(lib, i));
-        return graphs;
-    }();
-    std::vector<uint32_t> mapped(nodes.size());
-    for (uint32_t i = 0; i < nodes.size(); ++i) {
-        auto &node = nodes[i];
-        for (auto &input : node.Inputs)
-            if (auto *link = std::get_if<Link>(&input.Source)) link->Node = mapped[link->Node];
-        const auto *decl = std::get_if<uint32_t>(&node.Op);
-        const auto it = decl ? implementations.find(*decl) : implementations.end();
-        if (it == implementations.end()) {
-            mapped[i] = reduce(std::move(node), owners[i]);
-            continue;
-        }
-        const auto literal = [](const mx::Port &p, const mx::Value &v) -> Value {
-            if (mx::Distribution(p.Type)) return {};
-            return Literal{p.Type, v};
-        };
-        std::vector<Value> args;
-        for (const auto &p : lib.Declarations[*decl].Inputs) {
-            if (const auto *arg = SourceOf(node, p.Name)) args.emplace_back(*arg);
-            else args.push_back(p.DefaultGeomProp ? Value{} : literal(p, p.Default));
-        }
-        auto result = it->second.Instantiate<Value>(lib, *decl, args, literal, [&](uint32_t op, const mx::Declaration &d, const auto &in, auto &out) {
-            ops::Node n{.Op = op};
-            for (size_t j = 0; j < in.size(); ++j)
-                if (in[j]) n.Inputs.push_back({d.Inputs[j].Name, *in[j]});
-            const auto id = reduce(std::move(n), owners[i]);
-            for (uint32_t j = 0; j < d.Outputs.size(); ++j) out.emplace_back(Link{id, j});
-        });
-        mapped[i] = std::get<Link>(*result.front()).Node;
-    }
+    const auto mapped = ExpandDistributions(graph, reduce);
 
     const auto outputs = std::exchange(graph.Graph.Outputs, {});
     const auto output = [&](std::vector<Link> &list, Type type, const Source &source) {
-        list.push_back(emit({.Op = std::string{"dot"}, .Output = type, .Inputs = {{"in", source}}}, surface));
+        list.push_back(Emit(graph, {.Op = std::string{"dot"}, .Output = type, .Inputs = {{"in", source}}}, surface));
         return uint32_t(list.size() - 1);
     };
     uint32_t root = NoNode, words = 0;
@@ -585,6 +590,104 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
     AppendWords(data, SurfaceHeader{lobe_count, radiance, uint32_t(medium || volume), uint32_t(data.size()), attenuation});
 }
 
+// Reduce a volume to the outputs of a VolumeCode program.
+void LowerVolume(OpGraph &graph, uint32_t surface) {
+    using mx::Type;
+    using ops::Source;
+    using Parts = std::array<std::optional<Source>, VolumePartCount>;
+    const auto &lib = mx::Libraries();
+    const auto root = std::exchange(graph.Graph.Outputs, {}).front().Node;
+    std::vector<Parts> branches;
+    const auto color_op = [&](const char *name, std::vector<ops::Input> inputs, uint32_t owner) { return Emit(graph, {.Op = std::string{name}, .Output = Type::Color3, .Inputs = std::move(inputs)}, owner); };
+    const auto gray = [](float value) { return ops::Literal{Type::Color3, std::vector<uint32_t>(3, std::bit_cast<uint32_t>(value))}; };
+    const auto at = [](auto &parts, VolumePart part) -> auto & { return parts[size_t(part)]; };
+    const auto mapped = ExpandDistributions(graph, [&](ops::Node node, uint32_t owner) {
+        const auto *decl = std::get_if<uint32_t>(&node.Op);
+        if (!decl || !mx::Distribution(lib.Declarations[*decl].Outputs.front().Type)) return Emit(graph, std::move(node), owner).Node;
+        const auto &d = lib.Declarations[*decl];
+        const auto op = [&](const char *name, std::vector<ops::Input> inputs) { return color_op(name, std::move(inputs), owner); };
+        const auto get = [&](std::string_view name) { return InputOf(node, d, name); };
+        const auto color = [&](std::string_view name) { return op("convert", {{"in", get(name)}}); };
+        const auto child = [&](std::string_view name) {
+            const auto *source = SourceOf(node, name);
+            return source ? branches[std::get<ops::Link>(*source).Node] : Parts{};
+        };
+        const auto combine = [](const Parts &a, const Parts &b, auto &&join) {
+            Parts out;
+            for (size_t p = 0; p < out.size(); ++p)
+                if (a[p] || b[p]) out[p] = join(a[p], b[p]);
+            return out;
+        };
+        Parts out;
+        if (d.Node == "absorption_vdf") at(out, VolumePart::Absorption) = color("absorption");
+        else if (d.Node == "anisotropic_vdf") {
+            at(out, VolumePart::Absorption) = color("absorption");
+            at(out, VolumePart::Scattering) = color("scattering");
+            at(out, VolumePart::Phase) = op("multiply", {{"in1", *at(out, VolumePart::Scattering)}, {"in2", color("anisotropy")}});
+        } else if (d.Node == "uniform_edf") at(out, VolumePart::Emission) = get("color");
+        else if (d.Node == "volume") {
+            out = child("vdf");
+            at(out, VolumePart::Emission) = child("edf")[size_t(VolumePart::Emission)];
+        } else if (d.Node == "dot") out = child("in");
+        else if (d.Node == "add") {
+            out = combine(child("in1"), child("in2"), [&](const auto &a, const auto &b) -> Source { return a && b ? op("add", {{"in1", *a}, {"in2", *b}}) : a ? *a :
+                                                                                                                                                                *b; });
+        } else if (d.Node == "multiply") {
+            out = child("in1");
+            for (auto &value : out)
+                if (value) value = op("multiply", {{"in1", *value}, {"in2", get("in2")}});
+        } else if (d.Node == "mix") {
+            out = combine(child("fg"), child("bg"), [&](const auto &fg, const auto &bg) -> Source { return op("mix", {{"fg", fg.value_or(gray(0.f))}, {"bg", bg.value_or(gray(0.f))}, {"mix", get("mix")}}); });
+        } else if (d.Node == "generalized_schlick_edf") {
+            // A volume has no normal, so emission keeps the color that faces the viewer.
+            if (const auto base = child("base")[size_t(VolumePart::Emission)]) at(out, VolumePart::Emission) = op("multiply", {{"in1", *base}, {"in2", get("color0")}});
+        }
+        branches.push_back(std::move(out));
+        return uint32_t(branches.size() - 1);
+    });
+
+    const auto name_of = [&](const ops::Node &node) {
+        const auto *name = std::get_if<std::string>(&node.Op);
+        return std::string_view{name ? *name : lib.Declarations[std::get<uint32_t>(node.Op)].Node};
+    };
+    std::vector<bool> varies(graph.Nodes.size());
+    for (size_t n = 0; n < varies.size(); ++n) {
+        const auto &node = graph.Graph.Nodes[n];
+        const auto *decl = std::get_if<uint32_t>(&node.Op);
+        varies[n] = name_of(node) == "geompropvalue" || name_of(node) == "position" ||
+            std::ranges::any_of(node.Inputs, [&](const auto &input) { const auto *link = std::get_if<ops::Link>(&input.Source); return link && varies[link->Node]; }) ||
+            (decl && std::ranges::any_of(lib.Declarations[*decl].Inputs, [&](const auto &port) { return port.DefaultGeomProp && !SourceOf(node, port.Name); }));
+    }
+    // Return a color with the same value at every voxel that is zero only where the source is zero everywhere, or null.
+    const auto gate = [&](this auto &&self, const Source &source) -> std::optional<Source> {
+        const auto *link = std::get_if<ops::Link>(&source);
+        if (!link || !varies[link->Node]) return color_op("absval", {{"in", color_op("multiply", {{"in1", gray(1.f)}, {"in2", source}}, surface)}}, surface);
+        const auto node = graph.Graph.Nodes[link->Node];
+        const auto name = name_of(node);
+        const auto of = [&](std::string_view input) { const auto *from = SourceOf(node, input); return from ? self(*from) : std::nullopt; };
+        if (name == "dot" || name == "convert") return of("in");
+        if (name == "divide") return of("in1");
+        const bool sum = name == "add" || name == "subtract", blend = name == "mix";
+        if (!sum && !blend && name != "multiply") return {};
+        const auto a = of(blend ? "fg" : "in1"), b = of(blend ? "bg" : "in2");
+        if (a && b) return color_op(name == "multiply" ? "multiply" : "add", {{"in1", *a}, {"in2", *b}}, surface);
+        return name != "multiply" ? std::nullopt : a ? a :
+                                                       b;
+    };
+    auto computed = branches[mapped[root]];
+    // Emission that adds a grid to a computed color keeps the grid's direct read.
+    if (const auto *link = at(computed, VolumePart::Emission) ? std::get_if<ops::Link>(&*at(computed, VolumePart::Emission)) : nullptr; link && name_of(graph.Graph.Nodes[link->Node]) == "add") {
+        const auto node = graph.Graph.Nodes[link->Node];
+        const auto *first = SourceOf(node, "in1"), *second = SourceOf(node, "in2");
+        if (first && second) {
+            at(computed, VolumePart::Emission) = *first;
+            at(computed, VolumePart::AddedEmission) = *second;
+        }
+    }
+    for (const auto &part : computed) graph.Graph.Outputs.push_back(color_op("dot", {{"in", part.value_or(gray(0.f))}}, surface));
+    for (const auto &part : computed) graph.Graph.Outputs.push_back(color_op("dot", {{"in", gate(part.value_or(gray(0.f))).value_or(gray(1.f))}}, surface));
+}
+
 // Compile all connected inputs for shading, or just the requested input for baking.
 OpGraph SurfaceGraph(const state::Registry &r, const SurfaceLinks &links, CompiledMaterial *material, size_t first = 0) {
     const auto count = material ? links.Sockets.size() : 1u;
@@ -733,7 +836,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         const auto source = slot.Source(r, plan);
         if (source.FromNode != state::Null) kept.Bindings.push_back({source.FromNode, source.FromSocket, slot.Kind != OpSlotKind::Literal, false, slot.Offset});
     }
-    if (links.Outputs.empty() || links.Mismatch) {
+    if ((links.Outputs.empty() && !links.Volume) || links.Mismatch) {
         DropFaultsExcept(r, plan, links.Mismatch ? std::span<const uint32_t>{&links.Surface, 1u} : std::span<const uint32_t>{});
         if (links.Mismatch) Keep(r, PathOf(plan, links.Surface), NodeError{NodeFault::Mismatch});
         // Ops that do not reach the surface still hold values.
@@ -742,7 +845,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         return {};
     }
     std::vector<uint32_t> faulted;
-    const auto compile = [&](OpGraph &source, MaterialCode &code) -> const ops::Compiled * {
+    const auto compile = [&](OpGraph &source, MaterialCode &code, ops::Domain domain = ops::Domain::Surface) -> const ops::Compiled * {
         // Keep one attribute slot per animated reader, even when two names currently agree.
         for (uint32_t i = 0; i < source.Graph.Nodes.size(); ++i) {
             for (auto &input : source.Graph.Nodes[i].Inputs) {
@@ -750,11 +853,12 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
                 const auto &node = plan.Nodes[source.Nodes[i]];
                 auto *literal = std::get_if<ops::Literal>(&input.Source);
                 if (!literal || node.InBuiltinSubgraph || (!r.all_of<AnimationClips>(node.Entity) && r.get<const Op>(node.Entity).Shared.empty())) continue;
+                if (!TextInputOf(r, r.get<const Op>(node.Entity), "geomprop")) continue;
                 literal->Binding = i;
                 literal->Value = std::string{};
             }
         }
-        const auto &compiled = ops::CompileShared(ops::GetDrivers(r), source.Graph, ops::Domain::Surface);
+        const auto &compiled = ops::CompileShared(ops::GetDrivers(r), source.Graph, domain);
         if (!compiled.Program) {
             for (const auto &fault : compiled.Program.error()) faulted.push_back(source.Nodes[fault.Node]);
             KeepFaults(r, plan, source, compiled.Program.error());
@@ -796,10 +900,20 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         links.Outputs.erase(links.Outputs.begin() + i);
         links.Sockets.erase(links.Sockets.begin() + i);
         links.Inputs &= ~displacement;
-        if (links.Outputs.empty()) {
-            DropFaultsExcept(r, plan, faulted);
-            return m;
+    }
+    if (links.Volume) {
+        auto field = OpGraphOf(r, plan, links.Layout, std::span{&*links.Volume, 1u}, links.Filters);
+        VolumeCode code;
+        LowerVolume(field, links.Surface);
+        m.Volume = compile(field, code, ops::Domain::Voxel);
+        if (m.Volume) {
+            code.Sums = m.Volume->Program->Sums;
+            kept.Volume = std::make_unique<VolumeCode>(std::move(code));
         }
+    }
+    if (links.Outputs.empty()) {
+        DropFaultsExcept(r, plan, faulted);
+        return m;
     }
     kept.Inputs = links.Inputs;
     auto source = SurfaceGraph(r, links, &m);
@@ -808,7 +922,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     if (shades) m.Compiled = compile(source, kept);
     DropFaultsExcept(r, plan, faulted);
     if (shades && !m.Compiled) {
-        kept = {.Displacement = std::move(kept.Displacement), .AlphaImages = std::move(kept.AlphaImages), .Bindings = std::move(kept.Bindings)};
+        kept = {.Displacement = std::move(kept.Displacement), .Volume = std::move(kept.Volume), .AlphaImages = std::move(kept.AlphaImages), .Bindings = std::move(kept.Bindings)};
         return m;
     }
     // Cutouts are tested on candidates. Evaluate optical properties only on the selected boundary.
@@ -846,11 +960,12 @@ void CompileMaterials(state::Registry &r, std::span<const state::Entity> materia
     std::vector<std::string> coverage;
     for (const auto material : materials)
         if (auto program = CompileMaterial(r, material, coverage)) compiled.push_back(std::move(*program));
-    if (std::ranges::any_of(compiled, [](const auto &m) { return m.Compiled || m.Displacement; })) ops::LinkCompiled(ops::GetDrivers(r));
+    if (std::ranges::any_of(compiled, [](const auto &m) { return m.Compiled || m.Displacement || m.Volume; })) ops::LinkCompiled(ops::GetDrivers(r));
     const auto indices = coverage.empty() ? std::vector<uint32_t>{} : GetPipelines(r).Main.Compiler.AddCoverage(coverage);
     for (auto &m : compiled) {
         if (m.Compiled) m.Program.Program = *m.Compiled->Index;
         if (m.Displacement) m.Program.Displacement->Program = *m.Displacement->Index;
+        if (m.Volume) m.Program.Volume->Program = *m.Volume->Index;
         for (auto *part : {&m.Program.Coverage, &m.Program.Optics})
             if (part->Index != InvalidOffset) part->Index = indices[part->Index];
         r.emplace_or_replace<MaterialProgram>(m.Material, std::move(m.Program));
@@ -961,6 +1076,14 @@ std::optional<MaterialBake::PrimvarReader> PreviewPrimvar(const state::Registry 
 
 } // namespace
 
+std::vector<ops::Attribute> AttributesOf(const state::Registry &shading, const MaterialCode &program) {
+    auto attributes = program.Attributes;
+    for (const auto &[i, e] : program.AttributeInputs) {
+        if (auto name = TextInputOf(shading, shading.get<const Op>(e), "geomprop")) attributes[i].Name = *name;
+    }
+    return attributes;
+}
+
 void UpdateSurfaceModes(state::Registry &r, state::Entity material) {
     const auto index = r.get<const Material>(material).Index;
     const auto &m = GetMaterials(r)[index];
@@ -974,6 +1097,7 @@ void UpdateSurfaceModes(state::Registry &r, state::Entity material) {
         if (program->Alpha) inputs |= GraphDirectMask;
         if (program->Inputs & (DistributionInputs | LayeredInputs)) inputs |= GraphDistribution;
     }
+    if (program && program->Volume && program->Volume->Program) inputs |= GraphVolume;
     if (inputs != m.GraphInputs) r.Resources.get<MaterialRecords>().Update(std::as_bytes(std::span{&inputs, 1}), index * sizeof(m) + offsetof(PBRMaterial, GraphInputs));
     if (m.Model == SurfaceModel::Gltf) return;
     const auto mode = SurfaceAlphaMode(m, inputs & GraphOpacity);
@@ -993,7 +1117,9 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     const auto links = r.all_of<MaterialGraph>(material) ? LinksOf(r, material) : SurfaceLinks{.Surface = NoNode};
     if (links.Mismatch) return std::unexpected{"Incompatible MaterialX surface input"};
     const auto &plan = links.Plan;
-    const auto graph = links.Outputs.empty() ? OpGraph{} : OpGraphOf(r, plan, links.Layout, links.Outputs, links.Filters);
+    auto linked = links.Outputs;
+    if (links.Volume) linked.push_back(*links.Volume);
+    const auto graph = linked.empty() ? OpGraph{} : OpGraphOf(r, plan, links.Layout, linked, links.Filters);
     mx::MaterialDocument document{.Name = name, .Graph = {.Name = "NG_" + name}};
     auto &nodes = document.Graph.Nodes;
     const auto output_type = [&](const mx::NodeOutput &from) { return lib.Declarations[nodes[from.Node].Declaration].Outputs[from.Output].Type; };
@@ -1103,6 +1229,10 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         document.Graph.Outputs.push_back(std::move(source));
         return uint32_t(document.Graph.Outputs.size() - 1u);
     };
+    if (links.Volume) {
+        const auto &from = graph.Graph.Outputs.back();
+        document.Volume = graph_output("volume", mx::Type::VolumeShader, mx::NodeOutput{index[from.Node], from.Output});
+    }
     std::array<std::optional<uint32_t>, std::size(detail::SurfaceSockets)> computed;
     for (size_t o = 0; o < links.Sockets.size(); ++o) {
         const auto socket = links.Sockets[o];
@@ -1234,6 +1364,10 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     const bool preview = record.Model == SurfaceModel::UsdPreview;
     const bool open = record.Model == SurfaceModel::OpenPbr;
     const bool distributions = links.Inputs & DistributionInputs;
+    if (record.Model == SurfaceModel::None && !distributions) {
+        document.Shader.clear();
+        return document;
+    }
     const bool unlit = !distributions && record.Model == SurfaceModel::Gltf && record.Unlit;
     const bool opaque = record.AlphaMode == MaterialAlphaMode::Opaque;
     document.Shader = distributions ? "ND_surface" : unlit ? "ND_surface_unlit" :
@@ -1956,7 +2090,7 @@ void SyncAttributeRows(state::Registry &r, bool slots_changed) {
         ForEachPattern(r, [&](state::Entity, const MaterialCode &program, uint32_t index, const MaterialProgram &) {
             if (program.Attributes.empty()) return;
             std::vector<uint32_t> list{uint32_t(program.Attributes.size())};
-            for (const auto &a : CurrentAttributes(shading, program)) {
+            for (const auto &a : AttributesOf(shading, program)) {
                 const auto column = ColumnOf(a);
                 const auto found = std::ranges::find(columns, column);
                 list.push_back(uint32_t(found - columns.begin()));
@@ -2040,7 +2174,7 @@ MaterialReads MaterialReadsOf(const state::Registry &r, uint32_t material, uint3
     // Horizontal displacement follows the first coordinates.
     if (m.DisplacementUV != vec2{} || (program && program->Displacement && program->Displacement->Words == 3u)) reads.push_back(UvSetName(0));
     const auto add = [&](const MaterialCode &code) {
-        for (auto &a : CurrentAttributes(shading, code)) reads.push_back(std::move(a.Name));
+        for (auto &a : AttributesOf(shading, code)) reads.push_back(std::move(a.Name));
         if (code.Needs & OpNeedsTangent) reads.emplace_back(TangentName);
         if (code.Needs & OpNeedsColor) reads.insert(reads.end(), {std::string{ColorName}, std::string{OpacityName}});
     };

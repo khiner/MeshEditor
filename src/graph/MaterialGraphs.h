@@ -2,6 +2,7 @@
 
 #include "animation/AnimationData.h"
 #include "gpu/MaterialPattern.h"
+#include "gpu/OpDriver.h"
 #include "graph/Cook.h"
 #include "graph/OpNodes.h"
 #include "render/Image.h"
@@ -31,8 +32,21 @@ struct MaterialCode {
     std::vector<ops::Attribute> Attributes;
     std::vector<std::pair<uint32_t, state::Entity>> AttributeInputs;
 };
+using PartColors = std::array<vec3, VolumePartCount>;
+// A program over the grids of a volume.
+// It writes the parts and then a color for each that has the same value at every voxel, and is zero for a part that is zero at every voxel.
+struct VolumeCode : MaterialCode {
+    uint32_t Sums{}; // A bit per part that adds up grids times values that are the same at every voxel
+};
+// The values of a material's volume where each grid that it reads is zero, then where each in turn is one, then where each in turn is missing, and last where all are missing.
+struct MaterialVolume {
+    store::Hash128 Inputs{}; // Everything that the values depend on
+    uint32_t Parts{}; // A bit per part that is not zero at every voxel
+    std::vector<PartColors> Points{};
+};
 struct MaterialProgram : MaterialCode {
     std::unique_ptr<MaterialCode> Displacement;
+    std::unique_ptr<VolumeCode> Volume;
     std::vector<uint32_t> Surface;
     std::vector<state::Entity> AlphaImages;
     struct Binding {
@@ -50,6 +64,8 @@ struct MaterialProgram : MaterialCode {
 };
 
 void RegisterMaterialGraphHandlers(state::Registry &);
+// The attributes a program reads, with the names that its graph's inputs choose.
+std::vector<ops::Attribute> AttributesOf(const state::Registry &shading, const MaterialCode &);
 // Resolve coverage and transmission once after graph compilation and material edits.
 void UpdateSurfaceModes(state::Registry &, state::Entity material);
 // Invalidate previews after changing material or subgraph literals.

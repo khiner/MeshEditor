@@ -10,6 +10,7 @@ constant uint OverlayCullSimdGroups = OverlayCullBlockSize / 32u;
 
 inline bool OverlayJobEnabled(constant SceneViewUBO &view, OverlayJob job, uint instance_state, bool extras_only) {
     if (view.ShowOverlays == 0u || (instance_state & STATE_HIDDEN) != 0u) return false;
+    if (job.Kind == OverlayJobKind::VolumeBounds) return job.SourceOffset != 0u || view.ShowVolumeBounds != 0u;
     if (extras_only) return job.Kind == OverlayJobKind::Extras && view.ShowExtras != 0u;
     if (job.Kind == OverlayJobKind::Extras) return view.ShowExtras != 0u;
     if ((instance_state & STATE_SELECTED) == 0u) return false;

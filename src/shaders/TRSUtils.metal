@@ -30,6 +30,12 @@ inline float MaxStretch(Affine t) {
     const float3 d = float3(dot(m[0], m[0]), dot(m[1], m[1]), dot(m[2], m[2])) + off.xxz + off.yzy;
     return sqrt(max(d.x, max(d.y, d.z)));
 }
+inline Affine MakeAffine(float3x3 linear, float3 p) {
+    Affine out;
+    for (uint c = 0; c < 3u; ++c) out.Linear.Columns[c] = linear[c];
+    out.P = p;
+    return out;
+}
 inline float4x4 ToMatrix(Affine t) {
     const auto m = t.Linear.Unpack();
     return float4x4(float4(m[0], 0), float4(m[1], 0), float4(m[2], 0), float4(float3(t.P), 1));

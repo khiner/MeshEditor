@@ -15,7 +15,6 @@ uint32_t Cuts(uint32_t flags, float value) {
 } // namespace
 
 MeshStore::TopologyCounts TopologyOutputBounds(const MeshTopologyTask &task, MeshStore::TopologyCounts source) {
-    if (task.Outputs) return {task.Outputs->x, task.Outputs->y, task.Outputs->z};
     const uint64_t V = source.Vertices, H = source.Halfedges, F = source.Faces;
     const auto counts = [](uint64_t v, uint64_t h, uint64_t f) {
         return MeshStore::TopologyCounts{GpuCount(v), GpuCount(h), GpuCount(f)};
@@ -124,8 +123,6 @@ MeshStore::TopologyCounts TopologyOutputBounds(const MeshTopologyTask &task, Mes
         }
         case MeshTopologyOp::ConnectVertices:
         case MeshTopologyOp::RotateEdges: return counts(V, 3 * H, H);
-        // Each lattice point owns seven edges and six tetrahedra of up to two triangles.
-        case MeshTopologyOp::LevelSet: return counts(7 * V, 36 * V, 12 * V);
         default: return source;
     }
 }

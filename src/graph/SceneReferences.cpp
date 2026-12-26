@@ -196,10 +196,11 @@ bool CanExpose(const state::Registry &r, std::span<const state::Entity> items, c
     }
     return false;
 }
-// "BaseColorTexture.Slot" reads "Base color texture".
+// "OpacityTexture.Texture.Slot" reads "Opacity texture".
 std::string TextureLabel(uint32_t offset) {
     std::string_view path{action::FieldAt<PBRMaterial>(uint16_t(offset)).Path};
     if (path.ends_with(".Slot")) path.remove_suffix(5);
+    if (path.ends_with("Texture.Texture")) path.remove_suffix(8);
     std::string label;
     for (const char c : path) {
         const bool upper = std::isupper(static_cast<unsigned char>(c));

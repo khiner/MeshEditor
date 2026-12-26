@@ -136,6 +136,12 @@ std::optional<Stage> Open(const std::filesystem::path &path, bool load_payloads,
     return stage;
 }
 
+std::optional<Stage> OpenText(const std::string &text) {
+    auto layer = SdfLayer::CreateAnonymous(".usda");
+    if (!layer->ImportFromString(text)) return {};
+    return Wrap(UsdStage::Open(layer));
+}
+
 std::optional<Stage> OpenOver(const Stage &stage, std::span<const Prim> prims) {
     auto layer = SdfLayer::CreateAnonymous();
     layer->SetSubLayerPaths({stage.Handle->Source->GetRootLayer()->GetIdentifier()});
@@ -279,6 +285,11 @@ std::vector<std::string> Targets(Relationship rel) {
     Native(rel).GetTargets(&paths);
     return Strings(paths);
 }
+std::optional<std::string> FieldTarget(Relationship rel) {
+    SdfPathVector paths;
+    return Native(rel).GetForwardedTargets(&paths) && paths.size() == 1 && paths.front().IsPrimPath() ? std::optional{paths.front().GetString()} : std::nullopt;
+}
+bool ValidPropertyName(std::string_view name) { return SdfPath::IsValidNamespacedIdentifier(std::string{name}); }
 std::optional<std::string> AnchoredAssetPath(Attribute attr, Time time) {
     const auto &a = Native(attr);
     SdfAssetPath asset;
@@ -700,13 +711,13 @@ std::optional<Value> detail::Metadata(const Stage *owner, UsdObjectKind kind, in
     return obj.GetMetadata(key, &value) ? Convert(value) : std::nullopt;
 }
 
-std::optional<PackageMember> detail::OpenPackageMember(const std::string &path) {
+std::optional<File::Mapping> detail::OpenPackageMember(const std::string &path) {
     if (!ArIsPackageRelativePath(path)) return {};
     const auto asset = ArGetResolver().OpenAsset(ArResolvedPath(path));
     if (!asset) return {};
     auto buffer = asset->GetBuffer();
     if (!buffer) return {};
-    return PackageMember{buffer, std::as_bytes(std::span{buffer.get(), asset->GetSize()})};
+    return File::Mapping{buffer, std::as_bytes(std::span{buffer.get(), asset->GetSize()})};
 }
 
 struct CollectionQuery {
@@ -783,6 +794,24 @@ ShadingOpinions MaterialOpinions(const Stage &stage, std::string_view path) {
     return prim ? MaterialOpinions(*prim) : ShadingOpinions{};
 }
 
+namespace {
+// Return the output of the first node graph with an own node's name along the first connections.
+UsdAttribute OwnNodeOutput(UsdShadeConnectionSourceInfo source) {
+    const auto name = Name(OwnNodeName);
+    for (std::set<SdfPath> visited; source && source.source.IsContainer();) {
+        const auto prim = source.source.GetPrim();
+        const bool output = source.sourceType == UsdShadeAttributeType::Output;
+        const auto attr = output ? source.source.GetOutput(source.sourceName).GetAttr() : source.source.GetInput(source.sourceName).GetAttr();
+        if (!attr || !visited.insert(attr.GetPath()).second) return {};
+        if (prim.HasAttribute(name)) return output ? attr : UsdAttribute{};
+        const auto next = UsdShadeConnectableAPI::GetConnectedSources(attr);
+        if (next.empty()) return {};
+        source = next.front();
+    }
+    return {};
+}
+} // namespace
+
 InputSource SourceOf(Prim prim, std::string_view property) {
     const auto attr = Native(prim).GetAttribute(Name(property));
     if (!attr) return {};
@@ -790,7 +819,9 @@ InputSource SourceOf(Prim prim, std::string_view property) {
     // Read the first hop as an attribute so mesheditor: ports can share the same traversal.
     for (const auto &source : UsdShadeConnectableAPI::GetConnectedSources(attr)) {
         UsdShadeAttributeVector values;
-        if (source.sourceType == UsdShadeAttributeType::Output) {
+        if (const auto own = OwnNodeOutput(source)) {
+            values.push_back(own);
+        } else if (source.sourceType == UsdShadeAttributeType::Output) {
             auto output = source.source.GetOutput(source.sourceName);
             if (source.source.IsContainer()) values = UsdShadeUtils::GetValueProducingAttributes(output, shader_only);
             else values.push_back(output.GetAttr());

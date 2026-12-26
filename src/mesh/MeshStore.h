@@ -23,6 +23,7 @@
 #include "mesh/SelectionView.h"
 #include "mesh/VertexFanStore.h"
 #include "project/store/LiveTrie.h"
+#include "volume/VoxelGrid.h"
 
 #include <set>
 
@@ -221,6 +222,8 @@ struct MeshStore {
         std::vector<float> DefaultMorphWeights{};
         std::vector<BlendShape> Shapes{};
         uint32_t NextShape{1};
+        std::vector<VoxelGrid> Grids{};
+        store::Hash128 Surface{}; // The level sets among the grids whose zero surface the elements are. Other volumes have no elements.
         // Cover domain handle bounds and leave absent layer ranges empty.
         Range Skin{}, Morph{};
         Range CornerSectors{}, NormalSectors{}; // Present when corners can reference sector roots
@@ -717,6 +720,7 @@ constexpr MeshStore::ElementDomain ElementDomainOf(AttributeDomain domain) {
         case AttributeDomain::Edge: return MeshStore::ElementDomain::Edge;
         case AttributeDomain::Face: return MeshStore::ElementDomain::Face;
         case AttributeDomain::Corner: return MeshStore::ElementDomain::Halfedge;
+        case AttributeDomain::Voxel: return MeshStore::ElementDomain::None;
     }
     std::unreachable();
 }
@@ -771,3 +775,6 @@ const MeshStore::Record *TryRecordOf(const state::Registry &, state::Entity);
 const MeshStore::Record &RecordOf(const state::Registry &, state::Entity);
 // Capture the drawn record before editing.
 MeshStore::Record &EditRecordOf(state::Registry &, state::Entity);
+
+// A volume of fog has no faces. Level sets draw as a mesh.
+inline bool IsFog(const MeshStore::Record &record) { return !record.Grids.empty() && !record.FaceData.Count; }

@@ -36,6 +36,7 @@ enum class AttributeDomain : uint32_t {
     Edge,
     Face,
     Corner,
+    Voxel, // Of a volume, whose attributes are its grids
 };
 
 // Index values from handle zero in words for numeric attributes and bits for booleans.

@@ -68,6 +68,7 @@
 #include "render/SceneUpdates.h"
 #include "render/Textures.h"
 #include "scene/WorldTransform.h"
+#include "selection/SelectionComponents.h"
 #include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
 #include "timeline/Timeline.h"
@@ -76,6 +77,8 @@
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportEvents.h"
 #include "viewport/ViewportInteractionState.h"
+#include "viewport/VolumeRender.h"
+#include "volume/MeshVolume.h"
 
 namespace {
 mtl::DepthAttachment ScratchDepth(const RenderTargets::ScreenT &screen) {
@@ -167,6 +170,7 @@ void BuildOverlayJobs(const state::Registry &r, GpuBuffers &buffers, bool boundi
             if (bounding_boxes && DrawsMesh(r, buffer_entity)) {
                 emit(OverlayJob{.Kind = OverlayJobKind::Bounds, .InstanceIndex = slot}, 12u);
             }
+            if (const auto *volume = r.try_get<const MeshVolume>(buffer_entity); volume && !volume->Inside) emit(OverlayJob{.Kind = OverlayJobKind::VolumeBounds, .InstanceIndex = slot, .SourceOffset = !volume->Drawn()}, 12u);
             if (const auto *tets = r.try_get<const TetBuffers>(buffer_entity); tets && tets->EdgeIndices.Count != 0u) {
                 emit(OverlayJob{.Kind = OverlayJobKind::TetWire, .InstanceIndex = slot, .SourceOffset = tets->Positions.Offset, .IndexOffset = tets->EdgeIndices.Offset}, tets->EdgeIndices.Count / 2u);
             }
@@ -874,7 +878,9 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
             instance_record = {.Mesh = instance_record.Mesh, .ObjectId = instance_record.ObjectId, .MaterialOffset = instance_record.MaterialOffset, .MaterialLodPinned = instance_record.MaterialLodPinned, .ExcitedVertex = instance_record.ExcitedVertex};
         }
     };
-    if (!record) {
+    const bool volume = record && IsFog(*record);
+    if (volume) LayOutVolume(r, mesh_entity, *models);
+    if (!record || volume) {
         reset_records();
         r.remove<BoundsRun, PosedLayout>(mesh_entity);
         return;
@@ -932,7 +938,7 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
         }
         SortUnique(pose.Armatures);
     }
-    const bool posed = record->Vertices && (displaced || morphed || !pose.Armatures.empty());
+    const bool posed = record->Vertices.Count && (displaced || morphed || !pose.Armatures.empty());
     const uint32_t count = posed ? uint32_t(first.size()) : 1u;
     const bool authored_morph = posed && !displaced && morphed && record->MorphShadingAuthored;
     PoseBlockCounts blocks{};
@@ -1087,6 +1093,11 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     signature_view.ViewProj = mat4{1};
     signature_view.ViewRotation = mat3{1};
     signature_view.CameraPosition = {};
+    signature_view.CameraNear = signature_view.CameraFar = signature_view.ScreenPixelScale = signature_view.TargetDepth = signature_view.EarlyDepthOffset = 0.f;
+    signature_view.CameraSlope = {};
+    signature_view.ClipPlaneOffset = 0;
+    signature_view.Volumes = {.Count = view.Volumes.Count};
+    signature_view.VolumeShutter = {};
     signature_view.RayFrame = 0;
     signature_view.EditingPositions = 0;
     // Exclude transient pattern offsets, queue and list capacities and buffer addresses because resizing preserves shading inputs.
@@ -1124,7 +1135,7 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     return {shading_hash, hash};
 }
 
-void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassChain &chain, const PreludeSource &prelude, RenderPhase phase, uint32_t ubo_offset, uint32_t sample_weight = 1u, uint32_t sequence = 0, uint32_t max_lights = 0) {
+void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassChain &chain, const PreludeSource &prelude, RenderPhase phase, uint32_t ubo_offset, uint32_t sample_weight = 1u, uint32_t sequence = 0, uint32_t max_lights = 0, bool same_scene = false) {
     const profile::CpuScope scope{"RecordRenderCommandBuffer"};
     const bool draw_scene = phase != RenderPhase::BlurResolve;
     const bool draw_overlays = !IsBlurAccumulate(phase);
@@ -1159,12 +1170,11 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto &canonical = view_at(ubo_offset);
     const auto materials = MaterialsFor(r, canonical);
     const bool ray_tracing = HasFeature(pbr_features, PbrFeature::RayTracing);
-    const bool traces = ray_tracing || HasFeature(pbr_features, PbrFeature::Shadows);
+    // Volumes inside meshes end where rays cross the meshes.
+    const bool traces = ray_tracing || HasFeature(pbr_features, PbrFeature::Shadows) || HasFeature(pbr_features, PbrFeature::Interiors);
     if (!settings.RayTracing.Enabled) targets.RayTracing.reset();
     if (!traces) viewport.Rays.reset();
     if (!HasFeature(pbr_features, PbrFeature::TiledLights)) targets.LightTiles.reset();
-    const bool prepare_lights = canonical.SampleLighting || HasFeature(pbr_features, PbrFeature::AreaLights);
-    if (!prepare_lights && phase == RenderPhase::Full) targets.PreparedAreaLights.reset();
     const bool ray_glass = HasFeature(pbr_features, PbrFeature::Transmission);
     const bool traced_diffuse = settings.RayTracing.Diffuse == DiffuseLighting::RayTraced;
     const uint32_t canonical_ubo_offset = ubo_offset;
@@ -1177,11 +1187,32 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto &ray_view = view_at(ubo_offset);
     ray_view.LightTileSlot = InvalidSlot;
     ray_view.RayAreaLightSlot = InvalidSlot;
+    // The samples of a shutter share one list, which is the same for all of them.
+    const bool lists_volumes = show_fill && settings.DebugChannel == DebugChannel::None;
+    auto *const listed = !lists_volumes ? nullptr : same_scene ? targets.Volumes.get() :
+                                                                 ListVolumes(r, chain.Cmd.Ctx, targets, ray_view, instance_states, settings, ray_tracing, max_lights);
+    if (listed) ray_view.Volumes = listed->Slots;
+    auto *const volumes = draw_scene ? listed : nullptr;
+    if (volumes && phase == RenderPhase::BlurFast) {
+        // The volumes show the motion themselves. Others follow the motion vectors.
+        const auto open = view_at(GpuBuffers::SceneViewUboOffset(1)).ModelSlot, close = view_at(GpuBuffers::SceneViewUboOffset(2)).ModelSlot;
+        const auto models = [&](uint32_t slot) { return std::ranges::find(buffers.BlurPoses, slot, [](const auto &pose) { return pose.Transforms->Slot; })->Transforms->GetSpan<Affine>(); };
+        const auto from = models(open), to = models(close);
+        if (std::ranges::any_of(volumes->Draws.GetSpan<VolumeDraw>(), [&](const auto &draw) { return from[draw.Instance] != to[draw.Instance]; })) {
+            ray_view.Volumes.OpenModels = open;
+            ray_view.Volumes.CloseModels = close;
+        }
+    }
+    canonical.Volumes = ray_view.Volumes;
+    if (!volumes && phase == RenderPhase::Full) targets.Volumes.reset();
+    const bool prepare_lights = canonical.SampleLighting || HasFeature(pbr_features, PbrFeature::AreaLights);
+    if (!prepare_lights && phase == RenderPhase::Full) targets.PreparedAreaLights.reset();
     const bool real_transmission = !ray_tracing && RealTransmission(r, viewport_entity, settings, pbr_features);
     const auto &samplers = viewport.Samplers;
     if (std::exchange(scene_state.OverlayJobsDirty, false)) BuildOverlayJobs(r, buffers, scene_state.Displays.BoundingBoxes);
     const bool render_silhouette = show_overlays && settings.Overlays.OutlineSelected && !is_excite_mode &&
-        buffers.FlagWork(uint32_t(MeshletInstanceFlag::Silhouette)).Meshlets > 0u;
+        (buffers.FlagWork(uint32_t(MeshletInstanceFlag::Silhouette)).Meshlets > 0u ||
+         (listed && std::ranges::any_of(listed->Draws.GetSpan<VolumeDraw>(), [&](const VolumeDraw &draw) { return draw.Interior == VolumeInterior::None && (instance_states[draw.Instance] & ElementStateSelected) != 0u; })));
 
     if (phase == RenderPhase::Full) RecordSceneCounters(buffers, viewport);
 
@@ -1220,7 +1251,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     if (is_edit_mode && std::exchange(scene_state.EditPositionsPending, false))
         for (const auto [_, work] : r.view<const MeshEditWork>().each()) InvalidateRayPositions(*buffers.RayGeometry, work.StoreId, true);
-    if (phase == RenderPhase::Prepare) return;
+    if (phase == RenderPhase::Prepare) {
+        if (listed) PlaceVolumes(r, chain, viewport, *listed, ubo_offset);
+        return;
+    }
     auto &envs = r.Resources.get<EnvironmentStore>();
     if (!envs.PendingDistributions.empty()) {
         const auto pass = chain.BeginCompute("RayEnvironment", MTL::StageFragment | MTL::StageDispatch);
@@ -1255,7 +1289,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool trace_diffuse_transmission = HasFeature(pbr_features, PbrFeature::DiffuseTrans) && traced_diffuse;
     const bool trace_sheen = HasFeature(pbr_features, PbrFeature::Sheen) && (settings.RayTracing.Reflections || traced_diffuse);
     const bool trace_surface = ray_tracing && draw_scene && meshlet_fill;
-    const bool trace_lights = draw_scene && meshlet_fill && show_rendered;
+    const bool trace_lights = draw_scene && (meshlet_fill || volumes) && show_rendered;
     if (IsBlurAccumulate(phase)) {
         ray_view.LightStrata = sample_weight;
         ray_view.RayFrame = sequence;
@@ -1316,7 +1350,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const auto list_transparent_fragments = [&] {
         lists->Listed = true;
         auto *words = **lists->Words;
-        const auto blit = chain.BeginBlit(MTL::StageFragment);
+        const auto blit = chain.BeginBlit(MTL::StageFragment | MTL::StageDispatch);
         blit->fillBuffer(words, NS::Range::Make(0, sizeof(uint32_t)), 0);
         blit->fillBuffer(words, NS::Range::Make(FragmentListHeader * sizeof(uint32_t), uint64_t(lists->Entries - FragmentListHeader) * sizeof(uint32_t)), 0xFF);
         const auto pass = mtl::MakePassDescriptor({}, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
@@ -1349,14 +1383,31 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool quincunx_glass = ray_glass && denoise && step >= 4u;
     bool history_valid = false, object_motion = false, scene_changed = false, shading_changed = false;
     vec2 film_jitter{};
+    const auto [shading_hash, light_hash] = [&] -> std::pair<store::Hash128, store::Hash128> {
+        if (!trace_surface && !filter_shadows && !volumes) return {};
+        const std::array refined{
+            uint32_t(denoise), uint32_t(traced_diffuse), ray_view.RayFastGI ? uint32_t(settings.RayTracing.FastGiResolution) : 0u,
+            uint32_t(settings.Shadows.Samples), ray_tracing ? 0u : settings.Shadows.RefinementFrames
+        };
+        return ShadingHashes(r, viewport, scene_buffers, buffers, meshes, ray_view, materials, BytesOf(refined));
+    }();
+    const auto shading_key = store::HashBytes(BytesOf(std::tuple{shading_hash, light_hash, viewport.Rays ? viewport.Rays->Revision() : 0u, viewport.Rays ? viewport.Rays->GeometryRevision() : 0u}));
+    const VolumeFrame volume_frame{
+        .Shading = shading_key,
+        .Phase = phase,
+        .Sequence = sequence,
+        .Samples = sample_weight,
+        .Studio = !show_rendered,
+        .OccludedByDepth = !xray,
+        .Refractions = shade_transparent && real_transmission ? lists->Capacity : 0u,
+    };
+    if (volumes) AdvanceVolumes(r, viewport, *volumes, ray_view, volume_frame);
     if (trace_surface) {
         auto &rt = *ray_targets;
-        const std::array ray_settings{uint32_t(denoise), uint32_t(traced_diffuse), ray_view.RayFastGI ? uint32_t(settings.RayTracing.FastGiResolution) : 0u};
-        const auto [shading_hash, light_hash] = ShadingHashes(r, viewport, scene_buffers, buffers, meshes, ray_view, materials, BytesOf(ray_settings));
         object_motion = rt.SceneRevision != viewport.Rays->Revision();
         const bool lighting_changed = rt.LightHash != light_hash;
         shading_changed = rt.ShadingHash != shading_hash;
-        scene_changed = object_motion || rt.PreviousCameraProj != camera_view_proj || lighting_changed;
+        scene_changed = object_motion || rt.PreviousCameraProj != camera_view_proj || lighting_changed || (volumes && volumes->Work.Relit);
         if (!denoise || IsBlurAccumulate(phase) || lighting_changed || shading_changed || rt.GeometryRevision != viewport.Rays->GeometryRevision()) rt.Frames = rt.SampleIndex = rt.JitterIndex = 0;
         history_valid = rt.Frames > 0;
         if (scene_changed) rt.Frames = 0;
@@ -1376,29 +1427,37 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         rt.SceneRevision = viewport.Rays->Revision();
         rt.GeometryRevision = viewport.Rays->GeometryRevision();
     }
+    auto &refinement = targets.Refinement;
+    if (!filter_shadows && !volumes) refinement = {};
     float shadow_radius = 0.f;
     bool shadow_restart = false;
-    if (filter_shadows) {
-        auto &shadow = targets.EnsureShadowResources(chain.Cmd.Ctx);
-        const uint32_t frames = std::clamp(settings.Shadows.RefinementFrames, 1u, 4096u);
-        const std::array shadow_settings{uint32_t(settings.Shadows.Samples), frames};
-        const std::tuple shaded{ShadingHashes(r, viewport, scene_buffers, buffers, meshes, ray_view, materials, BytesOf(shadow_settings)), viewport.Rays ? viewport.Rays->Revision() : 0u, viewport.Rays ? viewport.Rays->GeometryRevision() : 0u, camera_view_proj};
-        if (std::exchange(shadow.Shaded, shaded) != shaded || IsBlurAccumulate(phase)) shadow.Frames = 0;
-        if (!transparent) shadow.Transparent.reset();
-        else if (!shadow.Transparent) {
-            shadow.Transparent.emplace(mtl::CreateTexture2D(chain.Cmd.Ctx, mtl::Format::HdrColor, main_extent, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite));
-            shadow.Frames = 0;
+    if (filter_shadows || volumes) {
+        const auto &slots = ray_view.Volumes;
+        const auto shown = store::HashBytes(BytesOf(std::tuple{camera_view_proj, slots.SliceAxis, slots.SlicePosition, uint32_t(filter_shadows), uint32_t(xray)}));
+        const auto inputs = store::HashBytes(BytesOf(std::array{shading_key, shown, volumes ? volumes->Lit : store::Hash128{}}));
+        // The mean of volumes starts once the light of their cells is final, and has one frame while the scene moves.
+        if (std::exchange(refinement.Inputs, inputs) != inputs || IsBlurAccumulate(phase) || (volumes && (phase != RenderPhase::Full || viewport.OcclusionStale || volumes->Work.Steps))) refinement.Frames = 0;
+        if (filter_shadows) {
+            auto &shadow = targets.EnsureShadowResources(chain.Cmd.Ctx);
+            if (!transparent) shadow.Transparent.reset();
+            else if (!shadow.Transparent) {
+                shadow.Transparent.emplace(mtl::CreateTexture2D(chain.Cmd.Ctx, mtl::Format::HdrColor, main_extent, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite));
+                refinement.Frames = 0;
+            }
         }
         // Stop averaging after the final refinement sample.
-        const uint32_t frame = std::min(shadow.Frames, frames);
-        shadow_restart = frame == 0u;
-        if (!IsBlurAccumulate(phase)) ray_view.RayFrame = std::min(frame, frames - 1u);
-        ray_view.ShadowSampleWeight = frame < frames ? 1.f / float(frame + 1u) : 0.f;
-        // Narrow the filter as sample count increases to reduce blur.
-        shadow_radius = 2.f / std::sqrt(float(ray_view.RayFrame + 1u));
-        shadow.Frames = frame + 1u;
+        const uint32_t frames = std::clamp(ray_tracing ? settings.RayTracing.RefinementFrames : settings.Shadows.RefinementFrames, 1u, 4096u), frame = std::min(refinement.Frames, frames);
+        ray_view.SampleWeight = frame < frames ? 1.f / float(frame + 1u) : 0.f;
+        refinement.Frames = frame + 1u;
         // Use blur steps as samples and skip refinement.
-        shadow.Refining = phase == RenderPhase::Full && shadow.Frames < frames;
+        refinement.Active = phase == RenderPhase::Full && (refinement.Frames < frames || (volumes && volumes->StepsLeft));
+        if (volumes) volumes->Constants.Frame = IsBlurAccumulate(phase) ? sequence : frame;
+        if (filter_shadows) {
+            shadow_restart = frame == 0u;
+            if (!IsBlurAccumulate(phase)) ray_view.RayFrame = std::min(frame, frames - 1u);
+            // Narrow the filter as sample count increases to reduce blur.
+            shadow_radius = 2.f / std::sqrt(float(ray_view.RayFrame + 1u));
+        }
     }
 
     const bool film_layer = trace_surface && history_valid && scene_changed && usage.BlendedTransmission;
@@ -1440,7 +1499,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         cull->dispatchThreadgroups({tiles * ((ray_view.DomeStart + 31u) / 32u), 1, 1}, {32, 1, 1});
         profile::RecordCounter("LightTileBytes", bytes);
     }
-    const bool has_silhouette = render_silhouette && meshlet_fill;
+    const bool has_silhouette = render_silhouette && (meshlet_fill || listed);
     const bool need_visibility = meshlet_fill && (show_fill || has_silhouette || overlay_scene_depth);
     if (pattern_targets && pattern_targets->Base && need_visibility) {
         pattern_targets->Recorded = true;
@@ -1486,7 +1545,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     // Write the nearest blended surface to visibility after opaque geometry during ray tracing.
     const bool ray_blends = ray_tracing && usage.Coverage;
     // Overlay depth needs a cleared visibility depth even without meshlets.
-    if (need_visibility || overlay_scene_depth || phase == RenderPhase::BlurFast) {
+    if (need_visibility || overlay_scene_depth || volumes || phase == RenderPhase::BlurFast) {
         RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, real_transmission, ray_blends && !ray_lists, ubo_offset, {});
     }
     if (ray_lists) {
@@ -1548,7 +1607,11 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         record_pyramid();
         targets.Screen->DepthPyramidValid = true;
     }
-    if (has_silhouette) RecordSilhouetteDepthPass(chain, slots, pipelines, viewport, buffers, ubo_offset);
+    if (shade_transparent) list_transparent_fragments();
+    const bool shade_volumes = volumes && ray_view.SampleWeight > 0.f;
+    if (shade_volumes) RecordVolumes(r, chain, viewport, *volumes, ray_view, ubo_offset, pbr, hit_instances);
+    else if (listed && !volumes) PlaceVolumes(r, chain, viewport, *listed, ubo_offset);
+    if (has_silhouette) RecordSilhouetteDepthPass(r, chain, slots, pipelines, viewport, buffers, ubo_offset);
 
     if (transmission_active && draw_scene) {
         const std::array colors{mtl::ClearColor(*targets.Transmission->Mip0View)};
@@ -1567,7 +1630,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
 
     // Compute patterned inputs and per-fragment shading before storing transparent layers.
     if (shade_transparent) {
-        list_transparent_fragments();
         const auto compute = chain.BeginCompute("TransparentShade", MTL::StageFragment | MTL::StageDispatch | MTL::StageAccelerationStructure);
         encode::BindScene(compute, slots, buffers, viewport, ubo_offset);
         encode::SetPushConstants(compute, encode::VisibilityDecodePc(buffers));
@@ -1576,6 +1638,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         if (raster_shadows) viewport.Rays->Bind(chain.Cmd, hit_instances);
         compute->dispatchThreadgroups(listed_arguments(), {FragmentThreadgroup, 1, 1});
     }
+    if (shade_volumes) ShadeVolumes(r, chain, viewport, *volumes, ubo_offset, lists ? listed_arguments() : 0u);
 
     // Blend transparent surfaces after filtering opaque shadows.
     auto *const shadow = filter_shadows ? targets.Shadows.get() : nullptr;
@@ -1605,7 +1668,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         };
         const auto depth = show_fill && meshlet_fill && !xray ? mtl::LoadDepth(*targets.Screen->VisibilityDepth) : ScratchDepth(*targets.Screen);
         const auto pass = mtl::MakePassDescriptor(std::span{colors}.first(shadow ? 3u : 1u), depth);
-        if (transparent && !shadow) set_transparency_tiles(pass.get());
+        if (transparent && !shadow && !(volumes && shade_transparent)) set_transparency_tiles(pass.get());
         encoder = encode::BeginScenePass(
             chain, pass.get(), draw_scene ? "ScenePass" : "SceneDepthPass",
             {{MTL::StageAccelerationStructure, MTL::StageFragment}, {MTL::StageDispatch, MTL::StageVertex | MTL::StageMesh | MTL::StageFragment}, {MTL::StageFragment | MTL::StageBlit, MTL::StageFragment}},
@@ -1626,15 +1689,19 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             draw_quad();
         }
 
-        if (show_fill) {
-            if (meshlet_fill && draw_scene && show_rendered) {
+        if (show_fill && draw_scene) {
+            if (meshlet_fill && show_rendered && !composite_transmission && !ray_tracing) {
                 if (raster_shadows) viewport.Rays->Bind(chain.Cmd, hit_instances);
-                if (!composite_transmission && !ray_tracing) {
-                    pbr->Visibility.Bind(encoder);
-                    decode_visibility();
-                }
-                if (transparent && !shadow) draw_transparent();
-            } else if (xray_fill && draw_scene) {
+                pbr->Visibility.Bind(encoder);
+                decode_visibility();
+            } else if (meshlet_fill && !show_rendered && !xray_fill) {
+                main.WorkspaceVisibility.Bind(encoder);
+                decode_visibility();
+            }
+            if (volumes && !shadow && !trace_surface) CompositeVolumes(r, encoder, *volumes);
+            if (show_rendered) {
+                if (shade_transparent && !shadow && !volumes) draw_transparent();
+            } else if (xray_fill) {
                 main.TransparencyInit.Bind(encoder);
                 draw_quad();
                 main.WorkspaceTransparent.Bind(encoder);
@@ -1644,9 +1711,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 }
                 main.TransparencyResolve.Bind(encoder);
                 draw_quad();
-            } else if (meshlet_fill && draw_scene) {
-                main.WorkspaceVisibility.Bind(encoder);
-                decode_visibility();
             }
         }
     }
@@ -1658,12 +1722,12 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             filter.Cmd->SetBytes(ShadowFilterPushConstants{Inverse(camera_view_proj), shadow_radius}, BufferIndex_PushConstants);
             filter->dispatchThreadgroups({(main_extent.Width + 15u) / 16u, (main_extent.Height + 15u) / 16u, 1}, {16, 16, 1});
         }
-        if (transparent) {
+        if (transparent && !volumes) {
             const std::array colors{mtl::LoadColor(*targets.Screen->SceneColorImage)};
             const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
             set_transparency_tiles(pass.get());
             // Load scene color after the scene pass writes it, which the shadow filter does not wait for when lighting is sampled.
-            encoder = encode::BeginScenePass(chain, pass.get(), "TransparentPass", {{MTL::StageDispatch, MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
+            encoder = encode::BeginScenePass(chain, pass.get(), "TransparentPass", {{MTL::StageDispatch, MTL::StageVertex | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
             draw_transparent();
         }
     }
@@ -1960,18 +2024,26 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         rt.PreviousCameraProj = camera_view_proj;
         if (denoise) rt.Frames += samples;
     }
+    if (volumes && (shadow || trace_surface)) {
+        const std::array colors{mtl::LoadColor(*targets.Screen->SceneColorImage)};
+        const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
+        encoder = encode::BeginScenePass(chain, pass.get(), "VolumePass", {{MTL::StageDispatch | MTL::StageBlit, MTL::StageVertex | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
+        CompositeVolumes(r, encoder, *volumes);
+    }
 
     if (ray_tracing && draw_scene) viewport.Rays->CapturePositions(chain, buffers);
 
     const bool meshlet_edit_overlay_drawn = show_overlays &&
         buffers.FlagWork(uint32_t(MeshletInstanceFlag::EditOverlay)).Meshlets > 0;
+    const bool any_volume = UsesOfVolumes(r).Grids;
     const bool overlay_jobs = show_overlays && buffers.OverlayJobs.UsedSize > 0u &&
-        (settings.Overlays.Extras || settings.Selection.BoundingBoxes || settings.Selection.TetWireframe);
+        (settings.Overlays.Extras || settings.Selection.BoundingBoxes || settings.Selection.TetWireframe || any_volume);
+    const bool volume_bricks = show_overlays && any_volume && settings.Volumes.Boxes == VolumeBoxes::Bricks;
     const bool draw_origins = show_overlays && settings.Overlays.Origins && (!r.view<const Selected>().empty() || !r.view<const Active>().empty());
     const bool overlay_pass_needed = has_silhouette ||
         (show_overlays && settings.Overlays.Grid) ||
         meshlet_edit_overlay_drawn || element_overlay_meshlets > 0u || vertex_overlays || wire_meshlets ||
-        overlay_jobs ||
+        overlay_jobs || volume_bricks ||
         normal_meshlets > 0u || bone_meshlets > 0u || draw_origins;
     if (ubo_offset != canonical_ubo_offset) {
         ubo_offset = canonical_ubo_offset;
@@ -1980,7 +2052,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             if ((draw_overlays && overlay_pass_needed) || phase == RenderPhase::BlurFast) {
                 if (cull_scene_meshlets) record_cull(InvalidSlot);
                 if (need_visibility || overlay_scene_depth) RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, real_transmission, ray_blends, ubo_offset, {});
-                if (has_silhouette) RecordSilhouetteDepthPass(chain, slots, pipelines, viewport, buffers, ubo_offset);
+                if (has_silhouette) RecordSilhouetteDepthPass(r, chain, slots, pipelines, viewport, buffers, ubo_offset);
                 // Cull edit and vertex overlays against the unjittered depth pyramid.
                 if (build_pyramid && !overlays_through && !xray && (meshlet_edit_overlay_drawn || vertex_overlays)) record_pyramid();
             }
@@ -1990,7 +2062,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
 
     if (!draw_overlays) {
         if (ray_tracing && targets.RayTracing) targets.RayTracing->Frames = 0;
-        if (targets.Shadows) targets.Shadows->Frames = 0;
+        refinement.Frames = 0;
         const std::array colors{
             phase == RenderPhase::BlurAccumulateFirst ? mtl::ClearColor(*targets.MotionBlur->OutputImage) : mtl::LoadColor(*targets.MotionBlur->OutputImage)
         };
@@ -2121,6 +2193,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             main.OverlayJobLines.Bind(encoder);
             DrawOverlayJobs(encoder, buffers, meshes);
         }
+        if (volume_bricks) DrawVolumeBricks(r, encoder, instance_states);
 
         if (normal_meshlets > 0u) draw_meshlet_overlay(main.FaceNormalMesh, MeshletRoute::Overlay, MeshletInstanceFlag::FaceNormal, 64u);
         if (vertex_overlays) {
@@ -2381,10 +2454,26 @@ void RecordMeshletCull(
 }
 
 void RecordSilhouetteDepthPass(
-    mtl::PassChain &chain, const mtl::BindlessSet &slots, const Pipelines &pipelines, const Viewport &viewport,
+    state::Registry &r, mtl::PassChain &chain, const mtl::BindlessSet &slots, const Pipelines &pipelines, const Viewport &viewport,
     GpuBuffers &buffers, uint32_t ubo_offset
 ) {
     const auto &screen = *viewport.Targets.Screen;
+    const std::array colors{mtl::ClearColor(*screen.SilhouetteImage)};
+    const auto pass = mtl::MakePassDescriptor(colors, ScratchDepth(screen));
+    const auto begin = [&] {
+        return encode::BeginScenePass(
+            chain, pass.get(), "SilhouetteDepth", {{MTL::StageDispatch, MTL::StageVertex | MTL::StageMesh | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}},
+            screen.SilhouetteImage.Extent, slots, buffers, viewport, ubo_offset
+        );
+    };
+    const auto outline_volumes = [&](mtl::RenderEncoder encoder) {
+        const auto &view = *reinterpret_cast<const SceneViewUBO *>(viewport.SceneViewUBO.Contents().data() + ubo_offset);
+        if (view.Volumes.Count) OutlineVolumes(r, encoder, *viewport.Targets.Volumes);
+    };
+    if (!buffers.MeshletInstanceCount) {
+        outline_volumes(begin());
+        return;
+    }
     const auto &samplers = viewport.Samplers;
     auto decode_pc = encode::VisibilityDecodePc(buffers);
     const auto compute = chain.BeginCompute("SilhouetteCull", MTL::StageFragment);
@@ -2414,12 +2503,7 @@ void RecordSilhouetteDepthPass(
     mtl::ComputeBarrier(compute);
     RecordMeshletCompaction(compute, pipelines, buffers);
 
-    const std::array colors{mtl::ClearColor(*screen.SilhouetteImage)};
-    const auto pass = mtl::MakePassDescriptor(colors, ScratchDepth(screen));
-    const auto encoder = encode::BeginScenePass(
-        chain, pass.get(), "SilhouetteDepth", {{MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}},
-        screen.SilhouetteImage.Extent, slots, buffers, viewport, ubo_offset
-    );
+    const auto encoder = begin();
     pipelines.SilhouetteSeed.Bind(encoder);
     encoder.Cmd->SetTexture(*screen.VisibilityImage, 0u);
     encoder.Cmd->SetTexture(*screen.VisibilityDepth, 1u);
@@ -2435,6 +2519,8 @@ void RecordSilhouetteDepthPass(
     for (const auto [route, cull] : VisibilityRoutes) draw_route(route, cull);
     draw_route(MeshletRoute::Blend, MTL::CullModeNone);
     draw_route(MeshletRoute::Transmission, MTL::CullModeNone);
+    draw_route(MeshletRoute::Overlay, MTL::CullModeNone);
+    outline_volumes(encoder);
 }
 
 void DrawMeshlets(
@@ -2494,11 +2580,11 @@ void RecordBlurStepsCommandBuffer(state::Registry &r, state::Entity viewport, mt
         max_lights = std::max(max_lights, reinterpret_cast<const SceneViewUBO *>(views + GpuBuffers::SceneViewUboOffset(i))->LightCount);
     uint32_t sequence = 0;
     for (uint32_t i = 0; i < sample_weights.size(); ++i) {
-        RecordPhase(r, viewport, chain, prelude, i == 0 ? RenderPhase::BlurAccumulateFirst : RenderPhase::BlurAccumulate, GpuBuffers::SceneViewUboOffset(i + 1), sample_weights[i], sequence, max_lights);
+        RecordPhase(r, viewport, chain, prelude, i == 0 ? RenderPhase::BlurAccumulateFirst : RenderPhase::BlurAccumulate, GpuBuffers::SceneViewUboOffset(i + 1), sample_weights[i], sequence, max_lights, i > 0);
         sequence += sample_weights[i];
     }
     r.edit<Viewport>(viewport).IntegrationWeight = sequence;
-    if (resolve) RecordPhase(r, viewport, chain, prelude, RenderPhase::BlurResolve, 0);
+    if (resolve) RecordPhase(r, viewport, chain, prelude, RenderPhase::BlurResolve, 0, 1u, 0u, 0u, true);
     profile::EndRecording();
 }
 
@@ -2611,6 +2697,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .ShowExtras = settings.Overlays.Extras ? 1u : 0u,
         .ShowBoundingBoxes = settings.Selection.BoundingBoxes ? 1u : 0u,
         .ShowTetWireframe = settings.Selection.TetWireframe ? 1u : 0u,
+        .ShowVolumeBounds = settings.Volumes.Boxes == VolumeBoxes::Bounds || settings.ViewportShading == ViewportShadingMode::Wireframe,
         .TransmissionFramebufferSamplerSlot = viewport.Samplers.Transmission,
         .TransmissionFramebufferMipCount = targets.Transmission ? targets.Transmission->Image.MipLevels : 1u,
         .UseRealTransmission = (is_pbr_mode && active_lighting.RealTransmission && targets.Transmission) ? 1u : 0u,
@@ -2675,6 +2762,11 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     // Enable visible material lobes and read computed inputs from pattern words.
     if (show_rendered) features |= usage.Features;
     if (display.DebugChannel != DebugChannel::None) features |= PbrFeature::Debug;
+    else if (show_rendered) {
+        const auto uses = UsesOfVolumes(r);
+        if (uses.Grids || uses.Fills) features |= PbrFeature::Volumes;
+        if (uses.Fills) features |= PbrFeature::Interiors;
+    }
     if (display.DebugChannel != DebugChannel::None || buffers.DrawsNonTriangles()) features &= ~FeatureBit(PbrFeature::UnlitOnly);
     // Visibility can vary across the shutter. Compile for the possible shapes and
     // relationships once. Each sample supplies its own visible bindings and counts.
@@ -2743,11 +2835,12 @@ void StepShading(state::Registry &r, state::Entity viewport_entity, ViewportDisp
     if (viewport.Compiling && ready) RequestFrame(r, viewport_entity);
     viewport.Compiling = !ready;
     if (!ready) {
-        // Reuse the previous pipeline only while its function table and hit storage still match.
+        // Reuse the previous pipeline only while its function table and hit storage still match and it can shade every volume.
         const auto &previous = viewport.Shading;
         if (previous.Display != asked) shading = ShadingOf(r, viewport_entity, previous.Display);
         constexpr auto storage = FeatureBit(PbrFeature::Patterns) | PbrFeature::PackedPatterns | PbrFeature::Transmission | PbrFeature::GraphCoverage;
-        if (compiler.CanReuse(previous.Features) && !((previous.Features ^ shading.Features) & storage)) {
+        constexpr auto volumes = FeatureBit(PbrFeature::Volumes) | PbrFeature::Interiors;
+        if (compiler.CanReuse(previous.Features) && !((previous.Features ^ shading.Features) & storage) && !(shading.Features & ~previous.Features & volumes)) {
             shading.Features = previous.Features;
         } else {
             shading = {.Display = asked};
@@ -3174,10 +3267,10 @@ std::function<void()> RefreshEditedPositions(state::Registry &r, mtl::ComputeCha
     if (footprints_pending) chain.Submit();
     RecordGeometryEditBatch(r, chain, jobs, changes);
     auto repair = RetessellateGeometry(r, chain, jobs, changes);
-    auto &scene = r.Resources.get<GpuSceneState>();
-    scene.EditPositionsPending = true;
+    const auto &buffers = r.Resources.get<const GpuBuffers>();
     for (const auto &change : changes) {
         const auto entity = change.Entity;
+        InvalidateRayPositions(*buffers.RayGeometry, *DrawnStoreId(r, entity), true);
         auto &work = r.edit<MeshEditWork>(entity);
         work.Modified = work.PreviewActive = true;
         r.emplace_or_replace<MeshLayoutDirty>(entity);

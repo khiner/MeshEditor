@@ -1,5 +1,6 @@
 #include "BakeTexels.metal"
 #include "OpCall.metal"
+#include "VoxelGrid.h"
 
 kernel void OpElementsDriver(JOB_TABLE_ARGS(OpElementsJob), OpPrograms programs [[buffer(BufferIndex_Programs)]]) {
     JOB_THREAD(job, i);
@@ -29,15 +30,22 @@ kernel void OpMasksDriver(JOB_TABLE_ARGS(OpMasksJob), OpPrograms programs [[buff
 }
 
 kernel void OpPointDriver(
+    uint i [[thread_position_in_grid]],
     device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],
     constant OpPointPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
     OpPrograms programs [[buffer(BufferIndex_Programs)]]
 ) {
+    uint4 grids[OpMaxGrids];
+    for (uint a = 0u; a < pc.Attributes; ++a) grids[a] = uint4(as_type<uint3>(float3(a + 1u == i)), a + 1u == i);
     OpPoint p;
     OpStart(p, b, pc.Program, pc.Frame, pc.Time);
+    p.Position = float3(.37f, .71f, .13f); // Away from the zeros of noise at integers
+    p.Grids = grids;
+    p.GridMask = i == 2u * pc.Attributes + 1u ? 0u : i > pc.Attributes ? ~(1u << (i - pc.Attributes - 1u)) :
+                                                                         ~0u;
     uint out[OpMaxOutputWords];
     OpRun(programs, b, pc.Program, p, out);
-    device uint *result = BindlessBufferMutable(uint, b, pc.Result.Slot) + pc.Result.Offset;
+    device uint *result = BindlessBufferMutable(uint, b, pc.Result.Slot) + pc.Result.Offset + i * pc.Words;
     for (uint w = 0u; w < pc.Words; ++w) result[w] = out[w];
 }
 
@@ -107,4 +115,46 @@ kernel void OpGridDriver(
     uint out[OpMaxOutputWords];
     OpRun(programs, b, pc.Program, p, out);
     OpWriteTexel(b, pc.Output, i, pc.Stride, out, pc.Components);
+}
+
+kernel void OpVoxelsDriver(
+    uint i [[thread_position_in_grid]],
+    device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],
+    constant OpVoxelsPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
+    OpPrograms programs [[buffer(BufferIndex_Programs)]]
+) {
+    const uint voxels = pc.BrickCount << 3u * VolumeBrickLog2, tile = i - voxels;
+    if (i >= voxels + pc.TileCount) return;
+    float3 at;
+    if (i < voxels) {
+        at = float3(CoordAt(OpWords(b, pc.Corners), i >> 3u * VolumeBrickLog2) + BrickVoxel(i));
+    } else {
+        const VolumeTile cube = reinterpret_cast<device const VolumeTile *>(OpWords(b, pc.Cubes))[tile];
+        at = float3(int3(cube.Origin)) + .5f * float(cube.Side - 1u);
+    }
+    uint4 grids[OpMaxGrids];
+    device const VolumeRead *reads = reinterpret_cast<device const VolumeRead *>(OpWords(b, pc.Reads));
+    for (uint a = 0u; a < pc.Attributes; ++a) {
+        const VolumeRead read = reads[a];
+        grids[a] = uint4(0u);
+        if (read.Grid == InvalidOffset) continue;
+        const VoxelGrid grid = VoxelGrid::Make(b, pc.Store, read.Grid);
+        const float3 p = TransformPoint(read.GridFromPoint, at), nearest = rint(p);
+        const float3 value = TransformVector(read.Vectors, all(p == nearest) ? grid.Centered(int3(nearest)) : grid.Filtered(p));
+        grids[a] = uint4(as_type<uint3>(value), grid.Integral() ? grid.Integer(int3(nearest)) : uint(int(value.x)));
+    }
+    OpPoint p;
+    OpStart(p, b, pc.Program, pc.Frame, pc.Time);
+    p.Position = TransformPoint(pc.ObjectFromVoxel, at);
+    p.Grids = grids;
+    p.GridMask = ~pc.Missing;
+    uint out[OpMaxOutputWords];
+    OpRun(programs, b, pc.Program, p, out);
+    device uint *output = BindlessBufferMutable(uint, b, pc.Output);
+    for (uint k = 0u; k < VolumePartCount; ++k) {
+        if (pc.Bricks[k] == InvalidOffset) continue;
+        const uint3 value(out[3u * k], out[3u * k + 1u], out[3u * k + 2u]);
+        if (i < voxels) StoreVoxel(output + pc.Bricks[k], pc.Type, pc.Half, i, value);
+        else reinterpret_cast<device packed_uint3 *>(output + pc.Tiles[k])[tile] = packed_uint3(value);
+    }
 }

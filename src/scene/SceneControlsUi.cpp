@@ -20,6 +20,7 @@
 #include "graph/ModelResults.h"
 #include "image/ImageDecode.h"
 #include "materialx/Library.h"
+#include "mesh/MeshStore.h"
 #include "ml/Models.h"
 #include "physics/PhysicsUi.h"
 #include "render/GpuBufferOps.h"
@@ -40,6 +41,8 @@
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportIcons.h"
 #include "viewport/ViewportOps.h"
+#include "volume/MeshVolume.h"
+#include "volume/VolumeStore.h"
 #include <imgui_stdlib.h>
 
 using numeric::Degrees;
@@ -446,6 +449,33 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
     PopID();
     PopID();
 }
+const char *ObjectTypeLabel(const state::Registry &r, state::Entity object) {
+    const auto *geometry = r.try_get<const ObjectGeometry>(object);
+    if (geometry && HasMesh(r, geometry->Entity) && !RecordOf(r, geometry->Entity).Grids.empty()) return "Volume";
+    const auto *kind = r.try_get<const ObjectKind>(object);
+    return field::EnumLabel(kind ? kind->Value : ObjectType::Empty);
+}
+
+void DrawGrids(const VolumeStore &store, std::span<const VoxelGrid> grids) {
+    MetaTable("Grids", {"Grid", "Type", "Class", "Voxel size", "Active voxels"}, grids.size(), [&](size_t i) {
+        const auto &grid = grids[i];
+        const auto *stored = FindGrid(store, grid.Content);
+        if (!stored) return;
+        const auto transform = numeric::Multiply(grid.Transform, stored->Transform);
+        const auto size = [&](int axis) { return std::hypot(transform[axis * 4], transform[axis * 4 + 1], transform[axis * 4 + 2]); };
+        const bool uniform = std::abs(size(1) - size(0)) <= 1e-6 * size(0) && std::abs(size(2) - size(0)) <= 1e-6 * size(0);
+        for (const auto &cell : {
+                 grid.Name,
+                 std::format("{}{}", field::EnumLabel(stored->Type), stored->Half ? " (half)" : ""),
+                 std::string{field::EnumLabel(stored->Class)},
+                 uniform ? std::format("{:.4g}", size(0)) : std::format("{:.4g} x {:.4g} x {:.4g}", size(0), size(1), size(2)),
+                 std::format("{:L}", store.Lattices[stored->Lattice].ActiveVoxels),
+             }) {
+            TableNextColumn();
+            TextUnformatted(cell.c_str());
+        }
+    });
+}
 } // namespace
 
 std::string SceneLabel(const state::Registry &r, state::Entity scene) {
@@ -818,16 +848,19 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
     if (const auto *bone_attachment = r.try_get<BoneAttachment>(active_entity)) {
         Text("Attached bone ID: %u", bone_attachment->Bone);
     }
-    const auto object_type = r.all_of<ObjectKind>(active_entity) ? r.get<const ObjectKind>(active_entity).Value : ObjectType::Empty;
-    Text("Object type: %s", field::EnumLabel(object_type));
     const auto *active_geometry = r.try_get<ObjectGeometry>(active_entity);
     const bool is_mesh_object = active_geometry && HasMesh(r, active_geometry->Entity);
+    Text("Object type: %s", ObjectTypeLabel(r, active_entity));
     if (is_mesh_object) {
         const auto active_mesh_entity = active_geometry->Entity;
         const auto active_mesh = GetMesh(r, active_mesh_entity);
-        TextUnformatted(
-            std::format("Vertices | Edges | Faces: {:L} | {:L} | {:L}", active_mesh.VertexCount(), active_mesh.EdgeCount(), active_mesh.FaceCount()).c_str()
-        );
+        if (const auto &grids = RecordOf(r, active_mesh_entity).Grids; !grids.empty()) DrawGrids(r.Resources.get<const VolumeStore>(), grids);
+        else TextUnformatted(std::format("Vertices | Edges | Faces: {:L} | {:L} | {:L}", active_mesh.VertexCount(), active_mesh.EdgeCount(), active_mesh.FaceCount()).c_str());
+        if (const auto *volume = r.try_get<const MeshVolume>(active_mesh_entity); volume && volume->Inside) {
+            const auto *voxels = r.try_get<const FogVoxels>(active_entity);
+            const FogVoxels current = voxels ? *voxels : FogVoxels{};
+            ui::PatchEdit<FogVoxels>{current, active_entity}.Draw<&FogVoxels::Size>();
+        }
     } else if (const auto *armature_object = r.try_get<ArmatureObject>(active_entity)) {
         const auto &armature = r.get<const Armature>(armature_object->Entity);
         Text("Bones: %zu", armature.Bones.size());
@@ -1010,7 +1043,8 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
         }
     }
     ui::ValueClipProperties(r, active_entity);
-    RenderObjectVariants(r, active_entity, is_mesh_object || object_type == ObjectType::Empty);
+    const auto *kind = r.try_get<const ObjectKind>(active_entity);
+    RenderObjectVariants(r, active_entity, is_mesh_object || !kind || kind->Value == ObjectType::Empty);
     if (r.all_of<CameraOptics>(active_entity)) {
         if (CollapsingHeader("Camera")) {
             RenderCameraLensFields(r, active_entity, explicit_target);
@@ -1574,9 +1608,7 @@ static void RenderObjectTree(state::Registry &r) {
     };
 
     const auto GetEntityTypeName = [&](state::Entity e) -> std::string_view {
-        if (r.all_of<BoneIndex>(e)) return "Bone";
-        if (r.all_of<ObjectKind>(e)) return field::EnumLabel(r.get<const ObjectKind>(e).Value);
-        return field::EnumLabel(ObjectType::Empty);
+        return r.all_of<BoneIndex>(e) ? "Bone" : ObjectTypeLabel(r, e);
     };
     const auto &outliner = r.get<const OutlinerRows>(state::Document);
     const auto &rows = outliner.Rows;

@@ -334,6 +334,7 @@ void Apply(state::Registry &r, const Action &action) {
                     r.replace<Transform>(duplicate, r.get<const Transform>(src));
                     if (auto *s = r.try_get<const TransformStack>(src)) r.emplace<TransformStack>(duplicate, *s);
                     if (r.all_of<ResetTransform>(src)) r.emplace<ResetTransform>(duplicate);
+                    if (const auto *voxels = r.try_get<const FogVoxels>(src)) r.emplace<FogVoxels>(duplicate, *voxels);
                     if (auto *clips = r.try_get<const AnimationClips>(src)) r.emplace_or_replace<AnimationClips>(duplicate, *clips);
                     if (auto *edit = r.try_get<const UnkeyedPose>(src)) r.emplace_or_replace<UnkeyedPose>(duplicate, *edit);
                 }
@@ -493,6 +494,10 @@ void Apply(state::Registry &r, const Action &action) {
                 ::AddMeshPrimitive(r, a.Parameters, *a.Info);
                 if (a.Info->BeginTranslate) begin_translate();
             },
+            [&](const AddVolumeBox &a) {
+                ::AddVolumeBox(r, *a.Info);
+                if (a.Info->BeginTranslate) begin_translate();
+            },
             [&](const ImportMesh &a) { RequestImportMesh(r, a.Path, *a.Info); },
             [&]<typename T>(const UpdateMaterial<T> &a) {
                 const auto *material = r.valid(a.Material) ? r.try_get<const Material>(a.Material) : nullptr;
@@ -591,6 +596,9 @@ void Apply(state::Registry &r, const Action &action) {
                 });
             },
             [&](const SetActiveOutput &a) { r.patch<RenderOutputs>(state::Document, [&](auto &outputs) { outputs.Active = a.Path; }); },
+            [&](const PatchFields<FogVoxels, float> &a) {
+                if (r.valid(a.Entity)) r.emplace_or_replace<FogVoxels>(a.Entity, a.Value);
+            },
             [&](const SetProjection &a) {
                 ForEachObjectTarget(r, a.Target, [&](state::Entity e) {
                     if (!r.all_of<CameraOptics>(e)) return;

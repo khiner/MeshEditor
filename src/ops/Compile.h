@@ -6,6 +6,7 @@
 namespace ops {
 // Texel weights triangle corners over a mesh UV layout and Uv supplies unit-square coordinates for every texture coordinate without mesh fields.
 // Surface weights object-space corners at raster or ray hits without stored fields.
+// Voxel reads named grids at a voxel's center in object space.
 enum class Domain : uint8_t {
     Point,
     Vertex,
@@ -15,14 +16,15 @@ enum class Domain : uint8_t {
     Texel,
     Uv,
     Surface,
+    Voxel,
 };
-using Domains = uint8_t; // A bit per domain
+using Domains = uint16_t; // A bit per domain
 constexpr Domains DomainBit(Domain domain) { return Domains(1u << uint32_t(domain)); }
-inline constexpr Domains AllDomains{0b11111111};
+inline constexpr Domains AllDomains{0b111111111};
 inline constexpr Domains MeshDomains = DomainBit(Domain::Vertex) | DomainBit(Domain::Edge) | DomainBit(Domain::Face) | DomainBit(Domain::Corner);
 // Use neighboring points along each axis for filtering and derivatives.
 constexpr bool Differentiable(Domain domain) { return domain == Domain::Texel || domain == Domain::Uv || domain == Domain::Surface; }
-constexpr bool ReadsFields(Domain domain) { return domain != Domain::Point && domain != Domain::Uv && domain != Domain::Surface; }
+constexpr bool ReadsFields(Domain domain) { return domain != Domain::Point && domain != Domain::Uv && domain != Domain::Surface && domain != Domain::Voxel; }
 constexpr bool Weighted(Domain domain) { return domain == Domain::Texel || domain == Domain::Surface; }
 constexpr Domain StoringDomain(Domain domain) { return Weighted(domain) ? Domain::Corner : domain; }
 
@@ -103,6 +105,7 @@ enum class Fault : uint8_t {
     Ambiguous, // Multiple storage domains for an unavailable native source
     Unstored, // Unsupported output storage type
     OutputLimit, // Output word limit exceeded
+    GridLimit, // A voxel program reads more than OpMaxGrids grids
 };
 struct NodeFault {
     uint32_t Node;
@@ -129,6 +132,7 @@ struct Program {
     std::vector<Attribute> Attributes; // By attribute table slot, or by column list entry for a surface program
     uint32_t Needs; // Required point fields
     std::vector<mx::Type> Outputs; // Written as consecutive words
+    uint32_t Sums{}; // A bit per output of a voxel program that adds up attributes times values that are the same at every voxel
 };
 std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &, const Graph &, Domain, const std::vector<Attribute> *surface_attributes = nullptr);
 

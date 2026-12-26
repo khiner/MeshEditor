@@ -78,3 +78,11 @@ inline float2 OpAttributeDerivative(const thread OpPoint &p, uint slot, const th
     for (uint e = 0u; e < 3u; ++e) value += weights[e] * OpLoad(float2(0.0f), words, a.Values.Offset + elements[e]);
     return value;
 }
+
+// A named grid's value at a voxel. Scalar grids fill every component.
+inline float3 OpVoxelAttribute(const thread OpPoint &p, uint slot, float3 fallback) { return p.GridMask >> slot & 1u ? as_type<float3>(p.Grids[slot].xyz) : fallback; }
+inline float2 OpVoxelAttribute(const thread OpPoint &p, uint slot, float2 fallback) { return p.GridMask >> slot & 1u ? as_type<float2>(p.Grids[slot].xy) : fallback; }
+inline float4 OpVoxelAttribute(const thread OpPoint &p, uint slot, float4 fallback) { return p.GridMask >> slot & 1u ? float4(as_type<float3>(p.Grids[slot].xyz), 1.f) : fallback; }
+inline float OpVoxelAttribute(const thread OpPoint &p, uint slot, float fallback) { return p.GridMask >> slot & 1u ? as_type<float>(p.Grids[slot].x) : fallback; }
+inline int OpVoxelAttribute(const thread OpPoint &p, uint slot, int fallback) { return p.GridMask >> slot & 1u ? int(p.Grids[slot].w) : fallback; }
+inline bool OpVoxelAttribute(const thread OpPoint &p, uint slot, bool fallback) { return p.GridMask >> slot & 1u ? p.Grids[slot].w != 0u : fallback; }

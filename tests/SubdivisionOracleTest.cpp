@@ -297,7 +297,6 @@ constexpr std::string_view CornerUv{"uv"};
 Refined Cooked(const MeshStore &meshes, uint32_t id, uint32_t holes = InvalidOffset) {
     const Mesh mesh{meshes, id};
     const auto &a = meshes.Arenas();
-    const auto &record = meshes.Get(id);
     const auto index = FaceVertexIndices(mesh);
     Refined refined;
     for (const auto v : mesh.vertices())

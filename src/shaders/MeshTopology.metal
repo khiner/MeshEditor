@@ -6,7 +6,6 @@
 #include "MeshTopologyWeld.metal"
 #include "MeshTopologyBoolean.metal"
 #include "MeshTopologyBezier.metal"
-#include "MeshTopologyLevelSet.metal"
 #include "ScreenSpace.metal"
 #include "SimplifyQuadric.metal"
 #include "gpu/Simplify.h"
@@ -650,10 +649,6 @@ kernel void TopologyCountVertices(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(v);
     if (v >= job.SrcVertexCount) return;
     const uint entry = ctx.VertexEntry(v);
-    if (job.Op == MeshTopologyOp::LevelSet) {
-        ctx.WriteCounts(job, entry, TopoLevelSetOutputs(ctx, job, v));
-        return;
-    }
     uint own = job.Op == MeshTopologyOp::EdgeSplit ? TopoSectorCount(ctx, job, v) : (TopoVertexKept(ctx, job, v) ? 1u : 0u);
     if (job.Op == MeshTopologyOp::Wireframe && (job.Flags & TopologyFlagWireBoundary) && (ctx.FlagVertices(job)[v] & TopoInRegion)) {
         uint2 edges;
@@ -854,10 +849,6 @@ kernel void TopologyScatterVertices(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(v);
     if (v >= job.SrcVertexCount) return;
     const uint entry = ctx.VertexEntry(v);
-    if (job.Op == MeshTopologyOp::LevelSet) {
-        TopoLevelSetEmit(ctx, job, v, entry);
-        return;
-    }
     device const uint *offsets = ctx.Counts(job, TopoCountVertices);
     const uint count = offsets[entry + 1u] - offsets[entry];
     if (TopologyIsBevel(job.Op) && (ctx.FlagVertices(job)[v] & TopoInRegion)) {

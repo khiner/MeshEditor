@@ -1,6 +1,7 @@
 #pragma once
 #include "MaterialX.h"
 #include "RayHistory.h"
+#include "RayRandom.h"
 #include "SurfacePoint.metal"
 #include "TextureCoordinates.h"
 #include "TiledAlpha.h"
@@ -269,7 +270,7 @@ bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id
     if (RayElementHidden(scene, triangle)) return false;
     const uint material_index = triangle.Material(scene);
     device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[material_index];
-    if (!front && !material.DoubleSided && !SolidMedium(material)) return false;
+    if (!HasSurface(material) || (!front && !material.DoubleSided && !SolidMedium(material))) return false;
     return RayAcceptLayer(programs, scene, triangle, barycentric, material_index, material, filter);
 }
 struct PointIntersection {
@@ -292,7 +293,7 @@ PointIntersection RayPointAccepted(uint instance [[instance_id]], uint primitive
     const uint index = surface.Material(scene);
     device const auto &material = scene.Materials(scene.View.MaterialSlot)[index];
     const auto coordinates = PointCoordinates(hit);
-    if (!RayAcceptLayer(programs, scene, surface, coordinates, index, material, filter)) return {};
+    if (!HasSurface(material) || !RayAcceptLayer(programs, scene, surface, coordinates, index, material, filter)) return {};
     filter.PointCoordinates = coordinates;
     return {true, hit.Distance / scale};
 }
@@ -369,16 +370,6 @@ inline bool RayOccluded(const thread Scene &scene, const thread RayGeometry &rt,
     RayHitFilter filter = MakeRayHitFilter(scene, rt, RayHitMode::Shadow);
     return RayAcceptedHit(rt, ray{origin, direction, 0.0f, maximum}, filter, true).type != intersection_type::none;
 }
-inline uint RayHash(uint x) { return HashMix(x); }
-inline float RayRandom(thread uint &state) {
-    state = RayHash(state + 0x9e3779b9u);
-    return float(state >> 8) * (1.0f / 16777216.0f);
-}
-inline float3x3 RayFrame(float3 n) {
-    const float3 t = normalize(cross(abs(n.z) < 0.999f ? float3(0, 0, 1) : float3(1, 0, 0), n));
-    return float3x3(t, cross(n, t), n);
-}
-
 inline device const RayMediumState &RayCameraState(const thread RayScene &rt) {
     return *reinterpret_cast<device const RayMediumState *>(rt.Environment);
 }
@@ -389,9 +380,6 @@ inline float3 Beam(float3 extinction, float dist) {
 }
 inline float3 Absorption(float3 color, float distance) {
     return distance > 0.f ? -log(saturate(color)) / distance : float3(0);
-}
-inline float3 applyVolumeAttenuation(float3 radiance, float dist, float3 color, float depth) {
-    return radiance * Beam(Absorption(color, depth), dist);
 }
 inline float3 RayMediumAttenuation(const thread RayMediumState &media, float length) {
     return !EnableExtinction || media.Count == 0u ? float3(1) : Beam(float3(media.Extinction[media.Count - 1u]), length);
@@ -443,7 +431,7 @@ inline OpticalBoundary BoundaryAt(const thread Scene &scene, OpPrograms programs
             RayBoundaryProgram(programs, scene, triangle, coordinates, pattern, pattern.Optics, -direction, values.Words);
             if (m.GraphInputs & GraphDistribution) {
                 const bool solid = m.GraphInputs & GraphMedium;
-                return {as_type<float3>(uint3(values.Words[0], values.Words[1], values.Words[2])), solid ? as_type<float3>(uint3(values.Words[3], values.Words[4], values.Words[5])) : float3(0), solid};
+                return {as_type<float3>(uint3(values.Words[0], values.Words[1], values.Words[2])), solid && !(m.GraphInputs & GraphVolume) ? as_type<float3>(uint3(values.Words[3], values.Words[4], values.Words[5])) : float3(0), solid};
             }
             values.Inputs = pattern.Inputs & OpticalInputs;
         }
@@ -479,7 +467,7 @@ inline OpticalBoundary BoundaryAt(const thread Scene &scene, OpPrograms programs
         if (film.x > 0.f) f = mix(f, pbrlib::mx_fresnel_airy(cosine, pbrlib::mx_init_fresnel_dielectric(ior, film.y, values.Value(PbrInput::FilmIor, m.Iridescence.Ior))), film.x);
     }
     const float3 reflection = solid ? f : 2.f * f / (1.f + f);
-    return {saturate(transmission) * tint * (1.f - reflection), extinction, solid};
+    return {saturate(transmission) * tint * (1.f - reflection), m.GraphInputs & GraphVolume ? float3(0) : extinction, solid};
 }
 inline uint RayMediumFind(const thread RayMediumState &media, uint object) {
     uint found = media.Count;

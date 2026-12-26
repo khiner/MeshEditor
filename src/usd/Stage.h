@@ -164,6 +164,8 @@ bool SetClips(const Stage &, const std::string &path, const ClipSets &);
 std::optional<Stage> ClipStage(const ClipSets &, const std::string &prim, double rate);
 // Session-layer selections override all stage layers.
 std::optional<Stage> Open(const std::filesystem::path &, bool load_payloads = true, std::span<const VariantChoice> selections = {});
+// Open an in-memory stage from .usda text.
+std::optional<Stage> OpenText(const std::string &);
 // Open an in-memory root over the original layers with one over per supplied prim to limit each selection to one recomposition.
 std::optional<Stage> OpenOver(const Stage &, std::span<const Prim>);
 
@@ -261,6 +263,9 @@ std::vector<std::string> Connections(Attribute);
 // Resolve the default asset path relative to its authoring layer.
 std::optional<std::string> AnchoredAssetPath(Attribute, Time = {});
 std::vector<std::string> Targets(Relationship);
+// The prim that a volume's field relationship leads to. A field has one, directly or through other relationships.
+std::optional<std::string> FieldTarget(Relationship);
+bool ValidPropertyName(std::string_view);
 
 namespace detail {
 bool ReadScalar(Attribute, Storage, Time, void *);
@@ -346,7 +351,9 @@ struct Property {
 };
 struct ShaderOutput : Property {};
 using InputSource = std::variant<std::monostate, Property, ShaderOutput>;
-// Follow graph outputs and interface inputs to the first connected source.
+// The name of one of MeshEditor's own nodes on the node graph that implements it for other readers.
+inline constexpr std::string_view OwnNodeName{"mesheditor:node"};
+// Follow graph outputs and interface inputs to the first connected source. Stop at a graph with an own node's name.
 // Unresolved inputs and mesheditor: attributes use their own authored values or samples.
 InputSource SourceOf(Prim, std::string_view property);
 // Accept MaterialX aliases as well as USD color space names.

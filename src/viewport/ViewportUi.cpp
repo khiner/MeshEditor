@@ -1,11 +1,13 @@
 #include "viewport/ViewportUi.h"
 
 #include "Camera.h"
+#include "FileDialog.h"
 #include "Panel.h"
 #include "TransformMath.h"
 #include "action/Animation.h"
 #include "action/Audio.h"
 #include "action/Bone.h"
+#include "action/Io.h"
 #include "action/Object.h"
 #include "action/Selection.h"
 #include "action/Timeline.h"
@@ -41,6 +43,7 @@
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportIcons.h"
 #include "viewport/ViewportOps.h"
+#include "viewport/VolumeRender.h"
 
 #include "gizmo/OrientationGizmo.h"
 
@@ -942,6 +945,11 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                     DrawLightMenu(std::make_unique<ObjectCreateInfo>());
                     EndMenu();
                 }
+                if (BeginMenu("Volume")) {
+                    if (MenuItem("Volume Box")) action::Emit(action::object::AddVolumeBox{std::make_unique<MeshObjectCreateInfo>()});
+                    if (MenuItem("Import OpenVDB")) FileDialog::ShowOpen("vdb", [](const std::filesystem::path &path) { action::Emit(action::io::Load{.Path = path}); });
+                    EndMenu();
+                }
             });
             header_menu("Object", [&] { DrawObjectMenu(r); });
         }
@@ -1219,7 +1227,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         ui::EndIconButtonGroup();
         if (IsItemHovered()) frame.OverlayControlsHovered = true;
         {
-            SetNextWindowPos(group_start + ImVec2{0.f, header_button_size.y + 2.f});
+            SetNextWindowPos(group_start + ImVec2{overlay_group_width, header_button_size.y + 2.f}, ImGuiCond_Always, {1.f, 0.f});
             PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 8});
             if (BeginPopup("##OverlayDropdown")) {
                 frame.OverlayControlsHovered = true;
@@ -1230,6 +1238,19 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 if (!SelectedIn(r).empty()) {
                     edit.Section<&ViewportDisplay::Selection>();
                     ui::DrawFields<SelectionOverlays>(edit.Sub<&ViewportDisplay::Selection>());
+                }
+                if (UsesOfVolumes(r).Grids) {
+                    edit.Section<&ViewportDisplay::Volumes>();
+                    auto volumes = edit.Sub<&ViewportDisplay::Volumes>();
+                    volumes.Draw<&VolumeDisplay::Boxes>();
+                    if (settings.ViewportShading == ViewportShadingMode::Solid) {
+                        volumes.Draw<&VolumeDisplay::Density>();
+                        volumes.Draw<&VolumeDisplay::Slice>();
+                        if (settings.Volumes.Slice) {
+                            volumes.Draw<&VolumeDisplay::SliceAxis>();
+                            volumes.Draw<&VolumeDisplay::SlicePosition>();
+                        }
+                    }
                 }
                 EndPopup();
             }

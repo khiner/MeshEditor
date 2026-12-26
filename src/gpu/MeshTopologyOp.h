@@ -57,8 +57,6 @@ enum class MeshTopologyOp : uint32_t {
     ExtrudeVertices = 40,
     // Apply BooleanOperation in Param0 to two closed surfaces.
     Boolean = 41,
-    // Extract the level set at Param1 from the lattice field in Param0Attribute.
-    LevelSet = 42,
 };
 // OpenSubdiv uniform subdivision rules
 enum class SubdivisionScheme : uint32_t {
@@ -175,7 +173,7 @@ inline bool TopologyDisplaces(MeshTopologyOp op, uint32_t flags) {
 inline bool TopologyPlaces(MeshTopologyOp op) {
     return op == MeshTopologyOp::InsetRegion || op == MeshTopologyOp::InsetIndividual || op == MeshTopologyOp::Poke || op == MeshTopologyOp::Solidify || op == MeshTopologyOp::Wireframe || TopologyIsBevel(op);
 }
-inline bool TopologyCreatesRecord(MeshTopologyOp op) { return op == MeshTopologyOp::KeepSelectedFaces || op == MeshTopologyOp::Boolean || op == MeshTopologyOp::LevelSet; }
+inline bool TopologyCreatesRecord(MeshTopologyOp op) { return op == MeshTopologyOp::KeepSelectedFaces || op == MeshTopologyOp::Boolean; }
 inline MeshTopologyOp TopologyBaseOp(MeshTopologyOp op) {
     switch (op) {
         case MeshTopologyOp::InsetRegion: return MeshTopologyOp::ExtrudeRegion;

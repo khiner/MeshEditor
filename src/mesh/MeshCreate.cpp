@@ -297,6 +297,12 @@ std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, 
     const auto &record = store.Get(id);
     const auto &a = store.Arenas();
     auto &data = source.Data;
+    if (!record.Grids.empty() && !source.Grids.empty()) {
+        if (record.PrimitiveMaterials.Count != std::max<size_t>(1, source.Primitives.MaterialIndices.size())) return {};
+        const bool changed = record.Grids != source.Grids;
+        if (changed) store.WriteRecord(id).Grids = std::move(source.Grids);
+        return SourceRefresh{.Moved = false, .RenderChanged = changed};
+    }
     const auto refresh_positions = [&] {
         if (std::ranges::equal(a.Vertices.Get(record.Vertices), data.Positions, {}, &Vertex::Position)) return false;
         const auto dst = a.Vertices.Buffer.GetMutableSpan<Vertex>(a.Vertices.Dense(record.Vertices));
@@ -309,7 +315,7 @@ std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, 
         if (changed) std::ranges::copy(source.Attrs.PointData, a.PointData.Buffer.GetMutableSpan<uint32_t>(record.PointData).begin());
         return SourceRefresh{refresh_positions() || changed, false};
     }
-    if (!data.FaceCount() || source.Weld || !data.Edges.empty() ||
+    if (!data.FaceCount() || !record.Grids.empty() || source.Weld || !data.Edges.empty() ||
         data.FaceCount() != mesh.FaceCount() || data.Positions.size() != mesh.VertexCount() ||
         data.FaceCorners.size() != mesh.HalfEdgeCount() || a.FaceCorners.LiveBound(record.FaceCorners) != record.FaceCorners.Count ||
         a.FaceTriangles.LiveBound(record.FaceData) != record.FaceData.Count || record.PrimitiveMaterials.Count != std::max<size_t>(1, source.Primitives.MaterialIndices.size())) return {};
@@ -366,6 +372,7 @@ std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> 
             auto &source = sources[i];
             ids[i] = meshes.CreateMeshSource(source.Data);
             meshes.CreateDeformSource(ids[i], source.Deform, source.Morph);
+            if (!source.Grids.empty()) meshes.WriteRecord(ids[i]).Grids = std::move(source.Grids);
             if (source.Morph) prepared[i].MorphTangentDeltas = std::move(source.Morph->TangentDeltas);
             source.Data.Positions = std::vector<vec3>{};
             if (source.Data.FaceCount() > 0) source.Data.FaceCorners = std::vector<uint32_t>{};

@@ -23,7 +23,7 @@ void RegisterMesh(Tables &tables) {
             graph::NodeKinds{}
         ),
         TypeList<>{},
-        TypeList<MeshGeometryDirty, MeshPositionsChanged, AuthoredCornerNormals, graph::CookPlan, graph::TimeReads, graph::TexcoordWriters, graph::StagedNode, graph::ItemNode, graph::MaterialProgram>{}
+        TypeList<MeshGeometryDirty, MeshPositionsChanged, AuthoredCornerNormals, graph::CookPlan, graph::TimeReads, graph::TexcoordWriters, graph::StagedNode, graph::ItemNode, graph::MaterialProgram, graph::MaterialVolume>{}
     );
 }
 } // namespace snapshot::detail

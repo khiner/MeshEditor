@@ -75,6 +75,8 @@ void RenderTargets::SetExtent(const mtl::Context &ctx, mtl::Extent2D extent, mtl
     MotionBlur.reset();
     RayTracing.reset();
     Shadows.reset();
+    Volumes.reset();
+    Refinement = {};
     Fragments.reset();
     Patterns.reset();
 }
@@ -82,6 +84,11 @@ void RenderTargets::SetExtent(const mtl::Context &ctx, mtl::Extent2D extent, mtl
 RenderTargets::ShadowResourcesT::ShadowResourcesT(const mtl::Context &ctx, mtl::Extent2D extent)
     : Shadowed{mtl::CreateTexture2D(ctx, Format::HdrColor, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
       Unshadowed{mtl::CreateTexture2D(ctx, Format::HdrColor, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)} {}
+
+RenderTargets::VolumeResourcesT::VolumeResourcesT(const mtl::Context &ctx, mtl::BufferContext &buffers, mtl::Extent2D extent)
+    : Light{mtl::CreateTexture2D(ctx, Format::HdrColor, extent, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite)},
+      Transmittance{mtl::CreateTexture2D(ctx, Format::HdrColor, extent, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite)},
+      Draws{buffers, 0, mtl::BufferLifetime::Workspace}, Terms{buffers, 0, mtl::BufferLifetime::Workspace}, Views{buffers, 0, mtl::BufferLifetime::Workspace}, Worlds{buffers, 0, mtl::BufferLifetime::Workspace}, Tiles{buffers, 0, mtl::BufferLifetime::Workspace}, Cells{buffers, 0, mtl::BufferLifetime::Workspace}, Gather{buffers, 0, mtl::BufferLifetime::Workspace}, Sources{buffers, 0, mtl::BufferLifetime::Workspace}, Dots{buffers, 0, mtl::BufferLifetime::Workspace} {}
 
 RenderTargets::PatternResourcesT::PatternResourcesT(const mtl::Context &ctx, mtl::Extent2D extent, uint32_t ray_samples)
     : Work{ctx, (uint64_t(extent.Width) * extent.Height + SurfacePatternPixels) * sizeof(uint32_t)}, RaySamples{ray_samples} {
@@ -145,6 +152,11 @@ RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mt
 }
 
 RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
+    // Restart accumulation after an overflow to exclude incomplete samples.
+    const auto restart = [&] {
+        if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
+        Refinement.Frames = 0u;
+    };
     if (Patterns && std::exchange(Patterns->Recorded, false)) {
         auto &p = *Patterns;
         p.Overflowed = p.Words->GetSpan<uint32_t>({2, 1})[0] != 0;
@@ -154,8 +166,7 @@ RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
                 return FragmentFit::Exhausted;
             }
             p.Capacity = uint32_t(std::min(uint64_t(p.Capacity) * 2, uint64_t(p.Limit)));
-            if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
-            if (Shadows) Shadows->Frames = 0u;
+            restart();
             return FragmentFit::Overflowed;
         }
     }
@@ -171,9 +182,7 @@ RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
     }
     if (capacity == Fragments->Limit) return FragmentFit::Exhausted;
     capacity = uint32_t(std::min(std::bit_ceil(uint64_t(listed)), uint64_t(Fragments->Limit)));
-    // Restart accumulation after fragment overflow to exclude incomplete samples.
-    if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
-    if (Shadows) Shadows->Frames = 0u;
+    restart();
     Fragments->Overflowed = true;
     return FragmentFit::Overflowed;
 }

@@ -177,16 +177,7 @@ inline PointSurface TracePoint(const thread Scene &scene, DrawData draw, uint co
     const auto span = ReadPoint(scene, draw, control_id);
     const float2 ndc = pixel / float2(scene.View.ViewportSize) * float2(2, -2) + float2(-1, 1);
     const float4x4 vp = scene.ViewProj();
-    const float3 camera = float3(scene.View.CameraPosition);
-    const float3x3 axes = transpose(scene.View.ViewRotation.Unpack());
-    const float4 at_unit = vp * float4(camera - axes[2], 1);
-    const float2 scale = float2((vp * float4(axes[0], 0)).x, (vp * float4(axes[1], 0)).y);
-    const bool ortho = scene.View.ScreenPixelScale < 0.f;
-    const float2 xy = (ndc * at_unit.w - at_unit.xy) / scale;
-    const float3 offset = axes[0] * xy.x + axes[1] * xy.y;
-    const float3 tilt = axes[0] * scene.View.CameraSlope.x + axes[1] * scene.View.CameraSlope.y;
-    const float3 origin = ortho ? camera + offset - tilt : camera;
-    const float3 direction = ortho ? tilt - axes[2] : offset - axes[2];
+    const float3 origin = CameraRayOrigin(scene, ndc), direction = WorldBackgroundDirection(scene, ndc);
     const auto local = [&](float3 p) { return InverseTransformPoint(world, p); };
     const float3 o = local(origin), d = local(origin + direction) - o;
     const float clip_w = (vp * float4(TransformPoint(world, span.Position.A), 1)).w;

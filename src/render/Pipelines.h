@@ -22,6 +22,8 @@ struct PbrVariant {
     // Resolve transparent layers with mean light over refinement frames.
     std::optional<mtl::RenderPipeline> FilteredBackground, TransparencyResolveMean;
     std::optional<mtl::ComputePipeline> ShadowFilter;
+    std::optional<mtl::ComputePipeline> VolumeCells, VolumeDirect; // Present with the volumes feature.
+    std::optional<mtl::ComputePipeline> VolumeHits; // Present with the volumes feature in ray tracing.
 };
 
 // Specializes PBR pipelines to the features each viewport shades with and to the output attachments.
@@ -111,6 +113,9 @@ namespace ThreadgroupMemory {
 inline constexpr uint32_t BoundsFoldVector{8 * sizeof(float) * 4};
 inline constexpr uint32_t DepthPyramidTile{32 * 32 * sizeof(float)};
 } // namespace ThreadgroupMemory
+
+// Antialiased strokes from a mesh shader into the overlay pass.
+mtl::RenderPipeline StrokePipeline(mtl::LibraryCache &, mtl::FunctionRef mesh, bool include_outer = false, bool scene_occluded = true);
 
 struct Pipelines {
     Pipelines(mtl::LibraryCache &);

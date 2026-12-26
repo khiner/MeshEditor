@@ -41,11 +41,13 @@ constexpr std::string_view MeshCollisionNames[]{"physics:approximation"};
 constexpr std::string_view JointNames[]{"physics:body0", "physics:body1", "physics:localPos0", "physics:localPos1", "physics:localRot0", "physics:localRot1", "physics:jointEnabled", "physics:collisionEnabled", "physics:breakForce", "physics:breakTorque", "physics:axis", "physics:lowerLimit", "physics:upperLimit", "physics:coneAngle0Limit", "physics:coneAngle1Limit", "physics:minDistance", "physics:maxDistance"};
 constexpr std::string_view PhysicsSceneNames[]{"physics:gravityDirection", "physics:gravityMagnitude"};
 constexpr std::string_view GroupNames[]{"physics:filteredGroups", "physics:mergeGroup", "physics:invertFilteredGroups"};
+constexpr std::string_view VolumeNames[]{"extent"};
+constexpr std::string_view FieldNames[]{"filePath", "fieldName", "fieldIndex", "vectorDataRoleHint"};
 constexpr std::string_view SkeletonNames[]{"joints", "bindTransforms", "restTransforms"};
 constexpr std::string_view SkelAnimationNames[]{"joints", "translations", "rotations", "scales", "blendShapes", "blendShapeWeights"};
 constexpr std::string_view BlendShapeNames[]{"offsets", "normalOffsets", "pointIndices"};
 constexpr std::string_view SkelBindingNames[]{"skel:skeleton", "skel:animationSource", "skel:joints", "skel:blendShapes", "skel:blendShapeTargets", "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:geomBindTransform", "primvars:skel:skinningMethod"};
-constexpr std::pair<std::string_view, Names> TypeNames[]{{"Mesh", MeshNames}, {"BasisCurves", CurveNames}, {"HermiteCurves", CurveNames}, {"Points", PointNames}, {"Cube", CubeNames}, {"Sphere", SphereNames}, {"Cylinder", AxialNames}, {"Cone", AxialNames}, {"Capsule", AxialNames}, {"Cylinder_1", TwoRadiiNames}, {"Capsule_1", TwoRadiiNames}, {"Plane", PlaneNames}, {"Camera", CameraNames}, {"DistantLight", DistantNames}, {"SphereLight", SphereLightNames}, {"RectLight", RectNames}, {"DiskLight", DiskNames}, {"CylinderLight", CylinderLightNames}, {"DomeLight", DomeNames}, {"DomeLight_1", DomeNames}, {"PointInstancer", InstancerNames}, {"Skeleton", SkeletonNames}, {"SkelAnimation", SkelAnimationNames}, {"BlendShape", BlendShapeNames}, {"PhysicsScene", PhysicsSceneNames}, {"PhysicsCollisionGroup", GroupNames}};
+constexpr std::pair<std::string_view, Names> TypeNames[]{{"Mesh", MeshNames}, {"BasisCurves", CurveNames}, {"HermiteCurves", CurveNames}, {"Points", PointNames}, {"Cube", CubeNames}, {"Sphere", SphereNames}, {"Cylinder", AxialNames}, {"Cone", AxialNames}, {"Capsule", AxialNames}, {"Cylinder_1", TwoRadiiNames}, {"Capsule_1", TwoRadiiNames}, {"Plane", PlaneNames}, {"Camera", CameraNames}, {"DistantLight", DistantNames}, {"SphereLight", SphereLightNames}, {"RectLight", RectNames}, {"DiskLight", DiskNames}, {"CylinderLight", CylinderLightNames}, {"DomeLight", DomeNames}, {"DomeLight_1", DomeNames}, {"PointInstancer", InstancerNames}, {"Volume", VolumeNames}, {"OpenVDBAsset", FieldNames}, {"Skeleton", SkeletonNames}, {"SkelAnimation", SkelAnimationNames}, {"BlendShape", BlendShapeNames}, {"PhysicsScene", PhysicsSceneNames}, {"PhysicsCollisionGroup", GroupNames}};
 constexpr std::string_view InterpretedApis[]{"MaterialBindingAPI", "ShapingAPI", "ShadowAPI", "SkelBindingAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysicsFilteredPairsAPI"};
 
 struct Mapping {
@@ -61,6 +63,10 @@ struct Mapping {
         if ((Type == "Mesh" || Type == "Points" || Type == "BasisCurves" || Type == "HermiteCurves" || Type == "PointInstancer") && (name == "velocities" || name == "accelerations" || name == "angularVelocities")) {
             for (const auto stream : {"points", "positions", "velocities", "accelerations", "angularVelocities"})
                 if (const auto a = AttributeOf(Owner, stream); a && !TimeSamples(*a).empty()) return true;
+        }
+        if (Type == "Volume" && name.starts_with("field:")) {
+            const auto field = RelationshipOf(Owner, name).and_then(FieldTarget).and_then([&](const auto &path) { return PrimAt(*Owner.Owner, path); });
+            return field && TypeName(*field) == "OpenVDBAsset";
         }
         if (Type == "BlendShape" && name.starts_with("inbetweens:")) return true;
         if (Imageable && (name == "visibility" || name == "extentsHint")) return true;
@@ -168,7 +174,7 @@ KeptPrim Keep(Prim prim, std::span<const std::string> property_names, bool unrea
     auto mapping = MappingOf(prim);
     if (unread) {
         mapping.Primvars = false;
-        std::erase_if(mapping.Lists, [](Names names) { return names.data() == GprimNames || names.data() == MeshNames || names.data() == CurveNames || names.data() == PointNames || names.data() == InstancerNames; });
+        std::erase_if(mapping.Lists, [](Names names) { return names.data() == GprimNames || names.data() == MeshNames || names.data() == CurveNames || names.data() == PointNames || names.data() == InstancerNames || names.data() == VolumeNames; });
     }
     KeptPrim kept{.Type = mapping.Type};
     for (const auto &api : mapping.Apis) {
@@ -202,4 +208,5 @@ std::string PrimName(std::string_view name) {
     if (out.empty() || (out[0] >= '0' && out[0] <= '9')) out.insert(out.begin(), '_');
     return out;
 }
+std::string PropertyName(std::string_view name) { return ValidPropertyName(name) ? std::string{name} : PrimName(name); }
 } // namespace usd

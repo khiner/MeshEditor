@@ -3,6 +3,8 @@
 #include "gpu/ConnectivityRef.h"
 #include "gpu/ElementWork.h"
 #include "gpu/OpPoint.h"
+#include "gpu/Transform.h"
+#include "gpu/VolumeGrid.h"
 
 struct OpOutput {
     NamedAttributeRef Attribute DEFAULT();
@@ -41,12 +43,13 @@ struct OpMasksJob {
     SlotOffset Masks DEFAULT();
 };
 
-// A single thread writes Words output words to Result.
+// Each thread evaluates one point and writes Words output words to Result in order.
+// Every grid that a voxel program reads is zero at the first point. Then each in turn is one, then each in turn is missing, and last all are missing.
 struct OpPointPushConstants {
     OpProgramRef Program DEFAULT();
     SlotOffset Result DEFAULT();
     float Frame DEFAULT(), Time DEFAULT();
-    uint32_t Words DEFAULT();
+    uint32_t Attributes DEFAULT(), Words DEFAULT(); // Attributes of a voxel program
 };
 
 // Write the first Components words of output zero in top-down rows of Stride words per texel using one thread per texel.
@@ -70,4 +73,34 @@ struct OpGridPushConstants {
     SlotOffset Output DEFAULT();
     float Frame DEFAULT(), Time DEFAULT();
     uint32_t Width DEFAULT(), Height DEFAULT(), Apron DEFAULT(), Components DEFAULT(), Stride DEFAULT(), Tile DEFAULT();
+};
+
+// The outputs of a volume program, which are colors per unit length.
+enum class VolumePart : uint32_t {
+    Absorption,
+    Scattering,
+    Phase, // Scattering times the mean cosine of its angle
+    Emission,
+    AddedEmission, // The other half of emission that is a sum
+    Count,
+};
+GPU_CONSTANT uint32_t VolumePartCount = uint32_t(VolumePart::Count);
+// Evaluate a voxel program at each voxel of some bricks and then at the center of each of some tiles.
+struct OpVoxelsPushConstants {
+    OpProgramRef Program DEFAULT();
+    SlotOffset Reads DEFAULT(); // One VolumeRead per attribute
+    float Frame DEFAULT(), Time DEFAULT();
+    uint32_t Attributes DEFAULT();
+    uint32_t Missing DEFAULT(); // A bit per attribute that keeps its default value
+    VolumeBuffers Store DEFAULT(); // For the attributes
+    Affine ObjectFromVoxel DEFAULT();
+    SlotOffset Corners DEFAULT(); // The minimum voxel of each brick
+    SlotOffset Cubes DEFAULT(); // The VolumeTile of each tile
+    uint32_t BrickCount DEFAULT(), TileCount DEFAULT();
+    // The stored values. Bricks have halves if Half is set, and tiles have three words each.
+    AttributeType Type DEFAULT();
+    uint32_t Half DEFAULT();
+    // Offsets in the buffer at slot Output for the parts to store. The first is the output of a program with one.
+    uint32_t Output DEFAULT(InvalidSlot);
+    GpuArray<uint32_t, VolumePartCount> Bricks DEFAULT(InvalidOffset, InvalidOffset, InvalidOffset, InvalidOffset, InvalidOffset), Tiles DEFAULT();
 };

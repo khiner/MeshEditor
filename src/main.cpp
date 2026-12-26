@@ -795,6 +795,7 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
             if (BeginMenu("Import")) {
                 if (MenuItem("glTF 2.0 (.glb/.gltf)")) import_dialog("gltf;glb");
                 if (MenuItem("USD (.usd/.usda/.usdc/.usdz)")) import_dialog("usd;usda;usdc;usdz");
+                if (MenuItem("OpenVDB (.vdb)")) import_dialog("vdb");
                 if (MenuItem("Wavefront (.obj)")) import_dialog("obj");
                 if (MenuItem("Stanford PLY (.ply)")) import_dialog("ply");
                 if (MenuItem("MaterialX (.mtlx)")) import_dialog("mtlx");
@@ -1355,7 +1356,8 @@ Scene:
   --overlays                  Draw the editor overlays
   --no-overlays               Hide editor overlays, including during benchmarks
   --lod-error PIXELS          Screen-space error budget for the cluster LOD cut
-  --display LIST              Comma-separated: vertex-normals, face-normals, bounds, tet-wireframe
+  --display LIST              Comma-separated: vertex-normals, face-normals, bounds, tet-wireframe,
+                              volume-bounds, volume-bricks, volume-slice
 
 Capture:
   --screenshot PATH           Write one image and exit
@@ -1418,6 +1420,8 @@ struct CaptureRequest {
     std::optional<ShadowSettings> Shadows;
     float LodErrorPixels{-1.f}; // LOD error in pixels, negative for the viewport setting
     SelectionOverlays Selection{};
+    VolumeBoxes VolumeBoxes{VolumeBoxes::None};
+    bool VolumeSlice{false};
 };
 
 struct BenchmarkDriver {
@@ -2062,6 +2066,8 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
     if (capture.Selection.FaceNormals) Perform(r, action::UpdateOf<&ViewportDisplay::Selection, &SelectionOverlays::FaceNormals>(viewport, true));
     if (capture.Selection.BoundingBoxes) Perform(r, action::UpdateOf<&ViewportDisplay::Selection, &SelectionOverlays::BoundingBoxes>(viewport, true));
     if (capture.Selection.TetWireframe) Perform(r, action::UpdateOf<&ViewportDisplay::Selection, &SelectionOverlays::TetWireframe>(viewport, true));
+    if (capture.VolumeBoxes != VolumeBoxes::None) Perform(r, action::UpdateOf<&ViewportDisplay::Volumes, &VolumeDisplay::Boxes>(viewport, capture.VolumeBoxes));
+    if (capture.VolumeSlice) Perform(r, action::UpdateOf<&ViewportDisplay::Volumes, &VolumeDisplay::Slice>(viewport, true));
 
     frame_state.DeltaTime = driver.RenderDt;
     int bench_frames = capture.BenchFrames + capture.BenchSettle;
@@ -2314,6 +2320,9 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
                 else if (item == "face-normals") capture.Selection.FaceNormals = true;
                 else if (item == "bounds") capture.Selection.BoundingBoxes = true;
                 else if (item == "tet-wireframe") capture.Selection.TetWireframe = true;
+                else if (item == "volume-bounds") capture.VolumeBoxes = VolumeBoxes::Bounds;
+                else if (item == "volume-bricks") capture.VolumeBoxes = VolumeBoxes::Bricks;
+                else if (item == "volume-slice") capture.VolumeSlice = true;
                 else {
                     std::println(stderr, "Unknown display overlay '{}'.", item);
                     return std::unexpected(1);

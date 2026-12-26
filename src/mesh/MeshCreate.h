@@ -11,6 +11,7 @@ struct MeshSource {
     MeshPrimitives Primitives{};
     std::optional<ArmatureDeformData> Deform{};
     std::optional<MorphTargetData> Morph{};
+    std::vector<VoxelGrid> Grids{};
     bool Weld{false};
     bool KeepLooseVertices{true}; // Retain unreferenced vertices during welding
     bool FlatShaded{false};

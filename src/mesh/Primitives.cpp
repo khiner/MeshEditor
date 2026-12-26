@@ -3,14 +3,6 @@
 using std::views::transform, std::ranges::iota_view, std::ranges::to;
 
 namespace primitive {
-namespace {
-std::vector<CustomAttribute> CornerUvs(std::span<const vec2> uvs) {
-    if (uvs.empty()) return {};
-    return {TexcoordAttribute(UvSetName(0), uvs)};
-}
-
-constexpr std::array<std::array<uint32_t, 2>, 4> CellCorners{{{0u, 0u}, {1u, 0u}, {1u, 1u}, {0u, 1u}}};
-
 MeshSource PointSource(std::vector<vec3> positions, float radius, PointBasis basis, bool cyclic) {
     PointBuilder builder;
     const auto count = int32_t(positions.size());
@@ -26,6 +18,14 @@ MeshSource PointSource(std::vector<vec3> positions, float radius, PointBasis bas
     source.Attrs.PointData = builder.Finish();
     return source;
 }
+
+namespace {
+std::vector<CustomAttribute> CornerUvs(std::span<const vec2> uvs) {
+    if (uvs.empty()) return {};
+    return {TexcoordAttribute(UvSetName(0), uvs)};
+}
+
+constexpr std::array<std::array<uint32_t, 2>, 4> CellCorners{{{0u, 0u}, {1u, 0u}, {1u, 1u}, {0u, 1u}}};
 
 MeshSource Generate(const Points &p, bool) {
     std::vector<vec3> positions(p.Count);
@@ -192,9 +192,9 @@ MeshSource Generate(const IcoSphere &p, bool texcoords) {
     };
     // clang-format on
 
-    std::unordered_map<uint32_t, uint32_t> cache;
+    std::unordered_map<uint64_t, uint32_t> cache;
     const auto AddMidVertex = [&](uint32_t p1, uint32_t p2) -> uint32_t {
-        const uint32_t key = (std::min(p1, p2) << 16) + std::max(p1, p2);
+        const uint64_t key = uint64_t{std::min(p1, p2)} << 32 | std::max(p1, p2);
         if (const auto found = cache.find(key); found != cache.end()) return found->second;
 
         vertices.emplace_back(Normalize((vertices[p1] + vertices[p2]) / 2.f));

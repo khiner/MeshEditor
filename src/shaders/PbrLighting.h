@@ -2,6 +2,7 @@
 #include "EeveeDenoise.h"
 #include "LightCullingLib.h"
 #include "PbrMaterial.h"
+#include "VolumeMarch.h"
 #include "tonemapping.metal"
 
 // Return zero reflection weight when scene reflections are disabled.
@@ -118,6 +119,8 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
 struct PbrImageLight {
     float3 Diffuse, Glossy;
     float Occlusion;
+    // The light of the scene behind the surface, and the part of it that Diffuse holds.
+    float3 Background = float3(0), Refracted = float3(0);
 };
 __attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl, bool untraced = false) {
     if (cl.HasSurface()) {
@@ -147,11 +150,14 @@ __attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scen
     const float3 irradiance = DiffuseEnvironment(scene, n);
     float3 diffuse = cl.DiffuseWeight * irradiance;
     if (cl.DiffuseTransmission > 0.0f) diffuse += cl.DiffuseTransmissionWeight * DiffuseEnvironment(scene, -n);
+    float3 background(0), refracted(0);
     if (cl.Transmission > 0.0f) {
         const bool real = !TransmissionPrepass && view.UseRealTransmission != 0u && view.TransmissionFramebufferSamplerSlot != InvalidSlot;
         // glTF dispersion is twenty times the OpenPBR dispersion scale divided by its Abbe number.
         const float dispersion = EnableOpenPbr && cl.OpenPbr ? 20.0f * ctx.Value(PbrInput::Dispersion, material.Dispersion) / max(ctx.Value(PbrInput::DispersionAbbe, material.OpenPbr.DispersionAbbe), 1e-6f) : ctx.Value(PbrInput::Dispersion, material.Dispersion);
-        diffuse += cl.TransmissionWeight * getVolumeRefraction(scene, n, v, ctx.In.WorldPosition, cl.Thickness, cl.Roughness, cl.Ior, dispersion, real);
+        background = getVolumeRefraction(scene, n, v, ctx.In.WorldPosition, cl.Thickness, cl.Roughness, cl.Ior, dispersion, real);
+        diffuse += cl.TransmissionWeight * background;
+        if (real) refracted = cl.TransmissionWeight;
     }
     float3 glossy = cl.SpecularAlbedo * (cl.HasAnisotropy ? getIBLRadianceAnisotropy(scene, n, v, cl.Roughness, cl.AnisotropyStrength, cl.AnisotropicB) : GgxEnvironment(scene, n, v, cl.Roughness));
     if (cl.HasSheen) glossy += cl.SheenWeight * irradiance;
@@ -160,7 +166,7 @@ __attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scen
     glossy *= occlusion.Scale;
     if (cl.HasClearcoat) glossy += cl.CoatAlbedo * GgxEnvironment(scene, cl.ClearcoatN, v, cl.ClearcoatRoughness);
     if (EnableFuzz && cl.HasFuzz) glossy += cl.FuzzWeight * irradiance;
-    return {diffuse, glossy, occlusion.Value};
+    return {diffuse, glossy, occlusion.Value, background, refracted * occlusion.Scale};
 }
 
 // Keep each transmissive query outside the emitter-sampling loop's compiled body.
@@ -283,6 +289,15 @@ __attribute__((always_inline)) inline bool LightVisibility(
     return true;
 }
 
+// The part of a light that volumes pass toward a surface.
+// As a separate function, it adds one copy of the march to a pipeline instead of one for each light loop.
+__attribute__((noinline)) float3 VolumeVisibility(const thread Scene &scene, LightRecord record, const thread PbrLight &light, float3 position) {
+    if (!EnableVolumes || !EnableShadows || !scene.View.Volumes.Count || !record.Source.Shadows || record.Source.Shadow.Distance == 0) return float3(1);
+    const bool distant = record.Source.Type == LightType::Directional || record.Source.Type == LightType::Dome;
+    const float limit = distant ? VolumeFar : length(light.ToLight), reach = record.Source.Shadow.Distance;
+    return mix(float3(record.Source.Shadow.Color), float3(1), exp(-VolumeDepth(scene, position, light.Area ? normalize(light.ToLight) : light.L, reach < 0 ? limit : min(limit, reach), record.Instance.Casters, scene.View.VolumeShutter.z)));
+}
+
 __attribute__((always_inline)) inline uint SceneLightCount(constant SceneViewUBO &view) { return EnableSceneLights ? view.LightCount : 0u; }
 
 #include "Emitter.h"
@@ -310,7 +325,7 @@ __attribute__((always_inline)) inline void ForEachLight(const thread Scene &scen
         }
         const auto record = LightAt(scene.B, view, i);
         if (EnableLightLinks && !scene.Includes(record.Instance.Receivers, ctx.InstanceSlot)) continue;
-        const auto s = record.Source;
+        device const LightSource &s = record.Source;
         if (s.Intensity <= 0) continue;
         const auto world = scene.Model(record.Instance.Transform);
         const bool sampled = EmitterSampling && s.Sampled != 0;
@@ -325,28 +340,19 @@ __attribute__((always_inline)) inline void ForEachLight(const thread Scene &scen
                                     fract(lut.read(NoisePixel(view, uint2(ctx.In.Position.xy)), 0u).xy + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
         }
         for (uint k = 0; k < count; ++k) {
-            float3 L{}, target{}, intensity{};
+            EmitterLight emitted;
             if (sampled) {
-                const auto p = BindlessBuffer(PreparedAreaLight, scene.B, view.RayAreaLightSlot)[i];
+                device const auto &p = BindlessBuffer(PreparedAreaLight, scene.B, view.RayAreaLightSlot)[i];
                 const float2 u = fract(noise + float2(p.NoiseRotation) + eevee_denoise::hammersley(k, count));
-                intensity = EmitterSample(scene, s, p, world, position, cl, u, RayRandom(seed), L, target) * (sky ? float(domes) / float(samples) : 1.f / float(count));
+                emitted = EmitterSample(scene, s, p, world, position, cl, u, RayRandom(seed));
+                emitted.Radiance *= sky ? float(domes) / float(samples) : 1.f / float(count);
             } else if (area) {
-                target = emitter.Center;
-                L = normalize(target);
-                intensity = emitter.Radiance;
+                emitted = {emitter.Radiance, normalize(emitter.Center), emitter.Center};
             } else {
-                const float3 axis = getLightEmissionDirection(world);
-                const bool sun = s.Type == LightType::Directional;
-                target = sun ? -axis : float3(world.P) - position;
-                L = safeNormalize(target, -axis);
-                const float d = max(length(target), LIGHT_EPSILON);
-                const float attenuation = sun ? 1.f : LightFalloff(s.Range, d) / (d * d);
-                intensity = attenuation * s.Intensity * float3(s.Color);
-                if (s.Cone || s.Focus > 0 || s.Profile != InvalidSlot)
-                    intensity *= AngularEmission(scene, s, world.Linear.Unpack(), axis, -L, EmitterSampling);
+                emitted = PunctualEmitter(scene, s, world, position, EmitterSampling);
             }
-            if (!any(intensity > 0)) continue;
-            PbrLight light{L, target, intensity, area, emitter};
+            if (!any(emitted.Radiance > 0)) continue;
+            PbrLight light{emitted.L, emitted.Target, emitted.Radiance, area, emitter};
             shade(record, light);
         }
     }
@@ -486,6 +492,7 @@ __attribute__((always_inline)) inline float3 DirectLighting(const thread Scene &
     ForEachLight(scene, scene.View, ctx, cl, rt.Lut, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
         bool sampled;
         if (!LightVisibility(scene, ctx, rt, cl, record, light, rng, primary, noise, true, light.Radiance, sampled)) return;
+        light.Radiance *= VolumeVisibility(scene, record, light, ctx.In.WorldPosition);
         const auto l = ReflectLight(cl, light, area, rt.Lut, true, record.Source.Diffuse, record.Source.Specular);
         direct += l.Diffuse + l.Glossy;
     });

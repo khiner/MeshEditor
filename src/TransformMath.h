@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/Transform.h"
+#include "numeric/Affine64.h"
 #include "numeric/MatrixMath.h"
 
 using numeric::I4;
@@ -25,12 +26,31 @@ inline Affine ToAffine(const Transform &t) {
     return {m, t.P};
 }
 inline Affine ToAffine(const mat4 &m) { return {ToMat3(m), vec3{m[3]}}; }
+inline Affine ToAffine(const numeric::Matrix4 &m) {
+    Affine a;
+    for (int c = 0; c < 3; ++c)
+        for (int row = 0; row < 3; ++row) a.Linear[c][row] = float(m[c * 4 + row]);
+    a.P = {float(m[12]), float(m[13]), float(m[14])};
+    return a;
+}
+inline numeric::Matrix4 ToMatrix64(const Affine &a) {
+    auto m = numeric::Identity4;
+    for (int c = 0; c < 3; ++c)
+        for (int row = 0; row < 3; ++row) m[c * 4 + row] = a.Linear[c][row];
+    for (int row = 0; row < 3; ++row) m[12 + row] = a.P[row];
+    return m;
+}
 inline mat4 ToMatrix(const Affine &a) {
     auto m = ToMat4(a.Linear);
     m[3] = vec4{a.P, 1};
     return m;
 }
 inline vec3 TransformPoint(const Affine &t, vec3 p) { return t.Linear * p + t.P; }
+inline vec3 TransformVector(const VectorTransform &t, vec3 v) {
+    if (t.Change == VectorChange::None) return v;
+    const auto out = TransformPoint(t.Matrix, v);
+    return t.Change == VectorChange::Normalize && out != vec3{} ? out / Length(out) : out;
+}
 inline Affine operator*(const Affine &a, const Affine &b) { return {a.Linear * b.Linear, TransformPoint(a, b.P)}; }
 inline vec3 AxisScale(const Affine &a) {
     const auto &m = a.Linear;

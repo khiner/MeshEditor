@@ -96,6 +96,10 @@ mesheditor_library(MeshEditorMetal
 )
 
 mesheditor_library(MeshEditorMesh
+    src/volume/Vdb.cpp
+    src/volume/VolumeStore.cpp
+    src/volume/VolumeConvert.cpp
+    src/volume/VolumeEdit.cpp
     src/mesh/Mesh.cpp
     src/mesh/MeshClone.cpp
     src/mesh/MeshCreate.cpp
@@ -122,7 +126,6 @@ mesheditor_library(MeshEditorMesh
     src/mesh/Neighborhood.cpp
     src/mesh/Minkowski.cpp
     src/mesh/Region.cpp
-    src/mesh/LevelSet.cpp
     src/mesh/SnapSymmetry.cpp
     src/mesh/EditVisibility.cpp
     src/mesh/ConnectivityEditWork.cpp
@@ -195,6 +198,7 @@ mesheditor_library(MeshEditorRender
     src/selection/SelectionGpu.cpp
     src/selection/SelectionState.cpp
     src/viewport/ViewportRenderGpu.cpp
+    src/viewport/VolumeRender.cpp
 )
 
 mesheditor_library(MeshEditorPhysics
@@ -248,6 +252,7 @@ mesheditor_library(MeshEditorEditor
     src/usd/SceneImport.cpp
     src/usd/AnimationImport.cpp
     src/usd/ValueClips.cpp
+    src/usd/VolumeLayer.cpp
     src/usd/PhysicsImport.cpp
     src/usd/AudioImport.cpp
     src/project/Sessions.cpp
@@ -272,6 +277,7 @@ mesheditor_library(MeshEditorEditor
     src/graph/Subgraph.cpp
     src/graph/BuiltinSubgraphs.cpp
     src/graph/MaterialGraphs.cpp
+    src/graph/MeshVolumes.cpp
     src/graph/MaterialImport.cpp
     src/graph/AudioGraphs.cpp
     src/graph/ModelResults.cpp
@@ -356,7 +362,7 @@ endif()
 
 target_include_directories(MeshEditorMetal SYSTEM PUBLIC lib/metal-cpp)
 target_link_libraries(MeshEditorMetal PUBLIC MeshEditorProjectStore mesheditor_support mesheditor_imgui PRIVATE "-framework Metal" "-framework Foundation" "-framework QuartzCore")
-target_link_libraries(MeshEditorMesh PUBLIC MeshEditorMetal PRIVATE meshoptimizer mesheditor_serialization)
+target_link_libraries(MeshEditorMesh PUBLIC MeshEditorMetal PRIVATE compression meshoptimizer mesheditor_serialization)
 target_link_libraries(MeshEditorOps PUBLIC MeshEditorMesh MeshEditorMaterialX)
 target_link_libraries(MeshEditorScene PUBLIC MeshEditorMesh)
 target_link_libraries(MeshEditorRender PUBLIC MeshEditorScene PRIVATE MeshEditorMaterialX meshoptimizer mesheditor_image_codecs basisu_transcoder)

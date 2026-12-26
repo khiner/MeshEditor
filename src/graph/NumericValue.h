@@ -21,6 +21,7 @@ enum class DataType : uint8_t { Float,
                                 Bsdf,
                                 Edf,
                                 Vdf,
+                                VolumeShader,
                                 String,
                                 Audio,
                                 Clip };

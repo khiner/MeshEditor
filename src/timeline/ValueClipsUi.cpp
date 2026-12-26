@@ -206,8 +206,8 @@ void SetProperties(state::Registry &r, PanelsState &panels, Editor &editor, doub
     Describe("Reload", "Read the clip files again and refresh geometry and property animation.");
     std::string summary = std::format("Sources ({})", s.Files.size());
     if (s.Files.size() > 2) {
-        const auto pattern = graph::SequencePattern(s.Files.front(), false);
-        if (pattern && pattern == graph::SequencePattern(s.Files.back(), false))
+        const auto pattern = graph::SequencePattern(s.Files.front(), false, s.Files);
+        if (pattern && pattern == graph::SequencePattern(s.Files.back(), false, s.Files))
             summary = std::format("{}   {} files", pattern->filename().string(), s.Files.size());
     }
     if (TreeNode("files", "%s", summary.c_str())) {

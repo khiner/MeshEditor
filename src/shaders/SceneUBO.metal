@@ -53,6 +53,16 @@ inline float3 WorldBackgroundDirection(const thread Scene &scene, float2 ndc) {
     const float2 slope = float2(scene.View.CameraSlope);
     return any(slope != 0.0f) ? ray + transpose(rotation) * float3(slope, 0) : ray;
 }
+// Return where the camera ray through a position in NDC starts.
+inline float3 CameraRayOrigin(const thread Scene &scene, float2 ndc) {
+    const float3 camera = float3(scene.View.CameraPosition);
+    if (scene.View.ScreenPixelScale > 0.0f) return camera;
+    const float3x3 rotation = scene.View.ViewRotation.Unpack();
+    const float4x4 vp = scene.ViewProj();
+    const float3x3 projection = float3x3(vp[0].xyz, vp[1].xyz, vp[2].xyz) * transpose(rotation);
+    const float2 center = (vp * float4(camera, 1.0f)).xy;
+    return camera + transpose(rotation) * float3((ndc - center) / float2(projection[0][0], projection[1][1]), 0.0f);
+}
 
 template<typename SetT>
 inline float4 WireBaseColor(const thread SceneT<SetT> &scene) {

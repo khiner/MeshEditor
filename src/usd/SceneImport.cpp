@@ -4,6 +4,7 @@
 #include "usd/LightFields.h"
 #include "usd/PhysicsImport.h"
 #include "usd/ValueClips.h"
+#include "usd/VolumeLayer.h"
 
 #include "Path.h"
 #include "Profile.h"
@@ -16,6 +17,7 @@
 #include "armature/BoneConstraint.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialImport.h"
+#include "graph/MeshVolumes.h"
 #include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
 #include "object/ObjectOps.h"
@@ -29,8 +31,10 @@
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
 #include "state/EntityReferences.h"
+#include "timeline/Timeline.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportEvents.h"
+#include "volume/FogVoxels.h"
 
 #include <zpp_bits.h>
 
@@ -115,6 +119,7 @@ bool SharesMaterialX(const Stage &stage, const std::string &path, const std::str
             if (!data.Properties.contains("outputs:mtlx:surface")) return {};
             data.Properties.erase("outputs:surface");
             data.Properties.erase("outputs:displacement");
+            data.Properties.erase("outputs:volume");
         }
         data.MakeTargetsRelative(root + "/");
         return data;
@@ -263,6 +268,31 @@ struct Loader {
         for (const auto &[slot, path] : variants) MaterialOf(*slot, *path);
     }
 
+    // The coefficients of an unbound volume are per unit of the stage, and a material's are per metre.
+    state::Entity StageUnitVolume(bool emission) {
+        const auto name = emission ? "emissive volume" : "volume";
+        if (Splice) {
+            for (const auto [e, material] : R.view<const Material>(state::Exclude<PrimPath>).each())
+                if (material.Name == name && R.all_of<graph::MaterialGraph>(e)) return e;
+        }
+        const auto entity = AddMaterial(R, GetMaterials(R)[0], name);
+        action::nodes::Apply(R, action::nodes::Action{action::nodes::AddMaterialVolume{entity}});
+        const auto volume = graph::InputOf(R, graph::SurfaceNodeOf(R, entity), graph::detail::VolumeSocket).FromNode;
+        const auto set = [&](std::string input, mx::Type type, std::initializer_list<float> values) {
+            auto words = values | std::views::transform([](float v) { return std::bit_cast<uint32_t>(v); }) | std::ranges::to<std::vector>();
+            action::nodes::Apply(R, action::nodes::Action{action::nodes::SetOpInput{volume, std::move(input), std::make_unique<action::nodes::OpInputValue>(action::nodes::OpLiteral{type, std::move(words)})}});
+        };
+        const auto scale = 1.f / Context.MetersPerUnit;
+        set("density", mx::Type::Float, {scale});
+        set("color", mx::Type::Color3, {.18f, .18f, .18f});
+        if (emission) {
+            set("emission", mx::Type::Float, {scale});
+            action::nodes::Apply(R, action::nodes::Action{action::nodes::SetOpInput{volume, "emission_field", std::make_unique<action::nodes::OpInputValue>(std::string{"emission"})}});
+        }
+        R.Resources.get<RenderChanges>().Materials.emplace(entity);
+        return entity;
+    }
+
     state::Entity MaterialOf(const MaterialSlot &slot, const std::string &path) {
         if (!path.empty()) {
             if (const auto found = Materials.find(MaterialPath(path)); found != Materials.end()) {
@@ -272,6 +302,7 @@ struct Loader {
         const auto &c = slot.DisplayColor;
         const auto key = slot.DisplayKey();
         if (const auto found = DisplayMaterials.find(key); found != DisplayMaterials.end()) return found->second;
+        if (slot.Volume && Context.MetersPerUnit != 1.f) return DisplayMaterials.emplace(key, StageUnitVolume(slot.Emission)).first->second;
         const auto records = GetMaterials(R);
         const auto held = slot.HeldDisplay | slot.InstanceReads;
         const auto record = DisplayColorRecord(records[0], c, c.w < 1.f || slot.Translucent || (slot.InstanceReads & DisplayOpacityBit) ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque, slot.DoubleSided ? 1u : 0u, !(held & DisplayColorBit), !(held & DisplayOpacityBit));
@@ -545,6 +576,9 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         auto source = TakeMeshSource(mesh);
         source.Primitives.MaterialIndices = std::move(records);
         AttachDeform(scene, m, source);
+        std::vector<std::string> problems;
+        source.Grids = graph::ReadFields(r, mesh.Fields, problems);
+        for (auto &problem : problems) action::Warn(r, std::format("The volume {} leaves out {}", mesh.Path, problem));
         sources.push_back(std::move(source));
         mesh_of_source.push_back(m);
     }
@@ -562,6 +596,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
     }
     auto created = CreateMeshes(r, sources);
+    graph::DrawLevelSets(r, created | std::views::transform([](auto &mesh) { return &mesh.StoreId; }) | std::ranges::to<std::vector>());
     std::vector<state::Entity> mesh_entities(scene.Meshes.size(), state::Null);
     if (splice)
         for (const auto &[index, mesh] : splice->Meshes) mesh_entities[index] = mesh;
@@ -776,6 +811,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         const auto e = objects[n];
         if (e == state::Null) continue;
+        if (const auto size = scene.Nodes[n].FogVoxelSize; size > 0) r.emplace_or_replace<FogVoxels>(e, size);
         if (scene.Nodes[n].Invisible) r.emplace_or_replace<Visibility>(e, 0u);
         else if (splice && n == splice->Root && r.all_of<Visibility>(e)) r.remove<Visibility>(e);
         else continue;
@@ -940,10 +976,12 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
 
 std::expected<state::Entity, std::string> LoadStage(state::Registry &r, const std::filesystem::path &path) {
     const profile::CpuScope scope{"LoadStage"};
-    const auto stage = Open(project::ResolveAsset(r, path));
+    std::vector<std::string> problems;
+    const auto stage = OpenAsset(project::ResolveAsset(r, path), r.get<const TimelineRange>(state::Document).Fps, {}, &problems);
     if (!stage) return std::unexpected{std::string{"the stage does not open"}};
     auto read = ReadScene(*stage);
     if (!read) return std::unexpected{std::move(read.error())};
+    read->Problems.append_range(std::move(problems));
     // Create a scene for a document without one and store stage-level data there.
     if (FrameScene(r) == state::Null) {
         const auto created = r.create();

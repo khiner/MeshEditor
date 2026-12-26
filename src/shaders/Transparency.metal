@@ -141,12 +141,13 @@ fragment half4 TransparencyResolveMeanFragment(
     float transmittance;
     const float4 layers = CompositeTransparency(values, float4(0.0f), transmittance);
     const uint2 pixel = uint2(position.xy);
-    const float weight = view.ShadowSampleWeight;
-    float3 light = layers.rgb;
+    const float weight = view.SampleWeight;
+    // Show the mean as the texture stores it, so that frames after the last sample repeat its image.
+    half3 light = half3(layers.rgb);
     if (weight < 1.0f) {
         const float3 previous = mean.read(pixel).rgb;
-        light = previous + (light - previous) * weight;
+        light = half3(previous + (layers.rgb - previous) * weight);
     }
-    if (weight > 0.0f) mean.write(float4(light, 0.0f), pixel);
-    return half4(float4(light, layers.a) + transmittance * float4(background));
+    if (weight > 0.0f) mean.write(float4(float3(light), 0.0f), pixel);
+    return half4(float4(float3(light), layers.a) + transmittance * float4(background));
 }

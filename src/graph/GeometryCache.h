@@ -105,8 +105,19 @@ double CodeAt(const state::Registry &, state::Entity node, const CacheLink &, do
 // One-based source ordinals. A zero value marks a new point.
 inline constexpr std::string_view CacheRow = ".cacheRow";
 uint64_t CacheDomainHash(const MeshStore &, uint32_t id, Element);
+// The fields that a cache node reads at a frame, without contents.
+std::expected<std::vector<VoxelGrid>, std::string> FieldsAt(state::Registry &, state::Entity node, double frame);
+// During playback, read the volumes of upcoming frames on workers.
+void ReadVolumesAhead(state::Registry &);
+// Return the grids with their contents and decode those that the volume store doesn't hold. Append a message per grid left out.
+std::vector<VoxelGrid> ReadFields(state::Registry &, std::span<const VoxelGrid>, std::vector<std::string> &problems);
+// Write the grids to a project file for a Source node, unless one holds them already.
+std::expected<void, std::string> StoreVoxels(state::Registry &, std::span<VoxelGrid>);
+// Decode the grids that the volume store doesn't hold. Fail for a file that changed since the grids were read.
+std::expected<void, std::string> LoadVoxels(state::Registry &, std::span<const VoxelGrid>);
 struct CacheSample {
     MeshSource Source;
+    std::vector<std::string> Problems; // Fields left out of the source
     std::vector<int64_t> Ids;
     std::optional<SourceRefresh> Refreshed;
 };

@@ -47,11 +47,16 @@ MaterialUsage DrawnMaterials(const MaterialPatterns &patterns, const MeshStore &
             if (!trace && !mesh->TriangleData.Count) return 0;
             usage.Traceable |= trace;
             uint8_t sides = trace && mesh->PointData.Count ? Complex : 0;
+            bool hidden = false;
             ForEachTriangleMaterial(meshes, buffers, *mesh, instance.MaterialOffset, [&](uint32_t i) {
                 if (i >= materials.size()) return;
                 shaded[i] = true;
                 if (!trace) return;
                 const auto &m = materials[i];
+                if (!HasSurface(m)) {
+                    hidden = true;
+                    return;
+                }
                 const bool glass = Transmissive(m), opaque = m.AlphaMode == MaterialAlphaMode::Opaque, animated_glass = changes_glass(i);
                 if (LayeredCoverage(m)) {
                     usage.BlendedTransmission |= animated_glass || DeferredGlass(m);
@@ -61,7 +66,7 @@ MaterialUsage DrawnMaterials(const MaterialPatterns &patterns, const MeshStore &
                 if (!opaque || glass || animated_glass) sides = Complex;
                 else sides |= m.DoubleSided ? Double : Single;
             });
-            return sides;
+            return hidden && sides ? Complex : sides;
         });
         if (kind == Complex) complex.push_back(slot);
         else simple |= kind;
@@ -80,6 +85,10 @@ MaterialUsage DrawnMaterials(const MaterialPatterns &patterns, const MeshStore &
     for (uint32_t i = 0; i < shaded.size(); ++i) {
         if (!shaded[i]) continue;
         const auto &m = materials[i];
+        if (!HasSurface(m)) {
+            shaded[i] = 1u << 4;
+            continue;
+        }
         const bool glass = Transmissive(m) || changes_glass(i);
         shaded[i] = 1u | (uint8_t(m.DoubleSided) << 1) | (uint8_t(m.AlphaMode == MaterialAlphaMode::Opaque && !Transmissive(m)) << 2) |
             (uint8_t(SolidMedium(m)) << 3);

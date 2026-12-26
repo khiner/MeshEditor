@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <dispatch/dispatch.h>
 
 // Run body(i) concurrently for i in [0, count).
@@ -16,4 +17,9 @@ void ParallelFor(uint32_t count, auto &&body) {
 // Run body(first, last) concurrently over `runs` consecutive ranges that split [0, count).
 void ParallelRanges(size_t count, uint32_t runs, auto &&body) {
     ParallelFor(runs, [&](uint32_t run) { body(count * run / runs, count * (run + 1u) / runs); });
+}
+
+// Run body(run, first, last) concurrently over consecutive runs of `size` elements.
+void ParallelRuns(size_t count, uint32_t size, auto &&body) {
+    ParallelFor(uint32_t((count + size - 1) / size), [&](uint32_t run) { body(run, size_t{run} * size, std::min(count, size_t{run + 1} * size)); });
 }

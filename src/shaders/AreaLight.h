@@ -79,7 +79,7 @@ inline PreparedAreaLight PrepareAreaLight(LightRecord light, Affine world, uint 
     return result;
 }
 
-inline bool PrepareAreaEmitter(const thread Scene &scene, LightSource light, float3 center, thread AreaEmitter &emitter, uint light_index) {
+inline bool PrepareAreaEmitter(const thread Scene &scene, device const LightSource &light, float3 center, thread AreaEmitter &emitter, uint light_index) {
     emitter.Center = center;
     const float falloff = LightFalloff(light.Range, length(center));
     if (falloff == 0.0f) return false;

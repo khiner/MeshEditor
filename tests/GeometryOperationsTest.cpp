@@ -378,6 +378,10 @@ MeshData Grid(uint32_t side, std::string_view squares) {
 void RegisterManifoldOracleTests();
 void RegisterSubdivisionOracleTests();
 void RegisterGeometryOperationsTests() {
+    "adjacent triangles of an icosphere share their vertices at every level"_test = [] {
+        for (uint32_t level = 0u; level <= 8u; ++level) expect(primitive::CreateMesh(primitive::IcoSphere{.Subdivisions = level}).Data.Positions.size() == (10u << 2u * level) + 2u);
+    };
+
     "simplify toward a ratio keeps that fraction of the triangles"_test = [] {
         GeometryFixture f;
         const auto id = f.Create(primitive::CreateMesh(primitive::IcoSphere{.Subdivisions = 2}).Data);

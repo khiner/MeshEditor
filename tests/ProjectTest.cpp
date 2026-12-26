@@ -6,6 +6,8 @@
 #include "armature/Armature.h"
 #include "gltf/GltfScene.h"
 #include "graph/GeometryCache.h"
+#include "graph/MaterialGraphs.h"
+#include "graph/MaterialImport.h"
 #include "image/ImageEncode.h"
 #include "materialx/Library.h"
 #include "mesh/Neighborhood.h"
@@ -16,6 +18,7 @@
 #include "usd/SceneExport.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
+#include "volume/VolumeStore.h"
 
 using boost::ut::expect, boost::ut::fatal;
 
@@ -29,6 +32,22 @@ const auto UsdFixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/f
 void WriteFile(const std::filesystem::path &path, std::string_view text) {
     std::filesystem::create_directories(path.parent_path());
     std::ofstream{path, std::ios::binary} << text;
+}
+
+state::Entity EntityNamed(const state::Registry &r, std::string_view name) {
+    for (const auto [e, n] : r.view<const Name>().each())
+        if (n.Value == name) return e;
+    return state::Null;
+}
+
+// An image of the whole shutter, as in a capture.
+std::vector<std::byte> CapturedImage(Fixture &f, state::Entity viewport) {
+    auto &frame = f.R.Resources.get<FrameState>();
+    frame.Capturing = true;
+    RequestFrame(f.R, viewport);
+    auto image = f.Image();
+    frame.Capturing = false;
+    return image;
 }
 
 void WriteTriangle(const std::filesystem::path &path, float x) {
@@ -58,10 +77,7 @@ void UnkeyedPoseAuthoring(Fixture &f) {
     for (const auto method : {MotionBlurMethod::Fast, MotionBlurMethod::FullSampling}) {
         f.Do(action::UpdateOf<&ViewportDisplay::MotionBlur>(viewport, std::optional{MotionBlur{.Shutter = 2.f, .Steps = 4, .Method = method}}));
         const auto document = f.P->History.MaterializeLive();
-        r.Resources.get<FrameState>().Capturing = true;
-        RequestFrame(r, viewport);
-        f.Image();
-        r.Resources.get<FrameState>().Capturing = false;
+        CapturedImage(f, viewport);
         expect(r.get<const Viewport>(viewport).RecordedPhase == (method == MotionBlurMethod::Fast ? RenderPhase::BlurFast : RenderPhase::BlurAccumulate));
         expect(f.P->History.MaterializeLive() == document);
         expect(WorldTransformOf(r, cube)->P == vec3{2, 0, 0});
@@ -308,12 +324,7 @@ void SceneOrderRows(Fixture &f, const std::filesystem::path &file) {
     };
     const auto before = rows();
     f.Do(action::io::Load{file});
-    const auto named = [&](std::string_view name) {
-        for (const auto [e, n] : r.view<const Name>().each())
-            if (n.Value == name) return e;
-        return state::Null;
-    };
-    const auto zed = named("Zed"), group = named("Group"), item10 = named("item10"), item2 = named("Item2");
+    const auto zed = EntityNamed(r, "Zed"), group = EntityNamed(r, "Group"), item10 = EntityNamed(r, "item10"), item2 = EntityNamed(r, "Item2");
     std::map<state::Entity, std::vector<state::Entity>> below{{state::Null, {zed, group}}, {group, {item10, item2}}};
     const auto expect_rows = [&] {
         auto expected = before;
@@ -745,7 +756,17 @@ void ShapeEditing(Fixture &f, const std::filesystem::path &dir) {
     expect(false);
 }
 
+// The numbers of a sequence have as many digits as its shortest one, whichever file is chosen.
+void SequencePatterns(const std::filesystem::path &dir) {
+    std::filesystem::create_directories(dir);
+    for (int i = 1; i <= 12; ++i)
+        for (const auto &file : {std::format("a.{}.vdb", i), std::format("b{:03}_v2.png", i), std::format("c{:03}.png", i), std::format("d.{}.1002.png", i)}) WriteFile(dir / file, "");
+    for (const auto &[file, pattern] : {std::pair{"a.1.vdb", "a.{frame}.vdb"}, std::pair{"a.10.vdb", "a.{frame}.vdb"}, std::pair{"b010_v2.png", "b010_v{frame}.png"}, std::pair{"c012.png", "c{03frame}.png"}, std::pair{"d.12.1002.png", "d.{frame}.<UDIM>.png"}})
+        expect(graph::SequencePattern(dir / file, std::string_view{pattern}.contains("UDIM")).value().filename() == pattern) << file;
+}
+
 void ImageSequence(Fixture &f, const std::filesystem::path &dir) {
+    SequencePatterns(dir / "patterns");
     WriteFile(dir / "sequence.usda", R"(#usda 1.0
 (
     metersPerUnit = 1
@@ -1196,6 +1217,229 @@ void AnimatedTopology(Fixture &f, const std::filesystem::path &file) {
     f.Audit();
 }
 
+vdb::Topology FilledBricks(std::vector<vdb::Coord> origins) {
+    const auto count = origins.size();
+    return {.Bricks = std::move(origins), .Active = std::vector(count, vdb::FullBrick)};
+}
+void WriteVdb(const std::filesystem::path &file, std::span<const vdb::Topology> topologies, std::span<const vdb::Grid> grids, const auto &...values) {
+    const auto words = [](const auto &grid) { return std::span{reinterpret_cast<const uint32_t *>(grid.data()), std::as_bytes(std::span{grid}).size() / sizeof(uint32_t)}; };
+    expect(bool(File::WriteAtomic(file, vdb::Write(topologies, grids, std::array<std::span<const uint32_t>, sizeof...(values)>{words(values)...}).value())));
+}
+
+// The start of a layer of four frames in metres with Y up.
+constexpr std::string_view UsdHeader = "#usda 1.0\n(\n    endTimeCode = 4\n    metersPerUnit = 1\n    startTimeCode = 1\n    timeCodesPerSecond = 24\n    upAxis = \"Y\"\n)\n";
+std::string ShaderPrim(std::string_view name, std::string_view type, std::string_view node, std::initializer_list<std::string> inputs) {
+    auto text = std::format("    def Shader \"{}\" {{\n        uniform token info:id = \"ND_{}\"\n        {} outputs:out\n", name, node, type);
+    for (const auto &input : inputs) text += "        " + input + '\n';
+    return text + "    }\n";
+}
+// A field that reads the grid of its name.
+std::string FieldPrim(std::string_view name, std::string_view file) {
+    return std::format("    def OpenVDBAsset \"{0}\" {{\n        asset filePath = @./{1}@\n        token fieldName = \"{0}\"\n    }}\n", name, file);
+}
+// A material with the shaders named Surface and Volume as its outputs.
+std::string MaterialPrim(std::string_view name, std::string_view shaders) {
+    auto text = std::format("def Material \"{}\" {{\n", name);
+    for (const auto &[output, shader] : {std::pair{"surface", "Surface"}, std::pair{"volume", "Volume"}})
+        if (shaders.contains(std::format("Shader \"{}\"", shader))) text += std::format("    token outputs:mtlx:{}.connect = </{}/{}.outputs:out>\n", output, name, shader);
+    return text.append(shaders) + "}\n";
+}
+
+// Mean brightness of each 8x8 pixel block of a 64x64 image.
+using PixelBlocks = std::array<float, 64>;
+PixelBlocks BlocksOf(const std::vector<std::byte> &image) {
+    PixelBlocks means{};
+    for (uint32_t i = 0; i < 64 * 64; ++i) means[(i % 64) / 8 + i / 512 * 8] += float(image[i * 4 + 1]) / 64.f;
+    return means;
+}
+float Apart(const PixelBlocks &a, const PixelBlocks &b) {
+    float most = 0.f;
+    for (size_t i = 0; i < a.size(); ++i) most = std::max(most, std::abs(a[i] - b[i]));
+    return most;
+}
+
+// A cloud grows over its frames, until its cache holds one of them.
+void VolumeSequence(Fixture &f) {
+    auto &r = f.R;
+    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/usd-museum/geometry/volumes/volumes/volumes.usda"});
+    const auto voxels = [&](double frame) {
+        f.Do(action::timeline::SetFrame{frame});
+        uint64_t sum = 0;
+        const auto &store = r.Resources.get<const VolumeStore>();
+        for (const auto [_, evaluated] : r.view<const EvaluatedMesh>().each())
+            for (const auto &grid : f.Store().Get(evaluated.StoreId).Grids) sum += store.Lattices[FindGrid(store, grid.Content)->Lattice].ActiveVoxels;
+        return sum;
+    };
+    const auto first = voxels(1), last = voxels(96), middle = voxels(49);
+    expect(0 < first && first < middle && middle < last && voxels(1) == first) << first << middle << last;
+    using Change = action::nodes::CacheChange;
+    f.Do(action::timeline::SetFrame{49});
+    for (const auto cache : SortedEntities(r.view<const graph::CacheLink>())) f.Do(action::nodes::EditCache{cache, std::make_unique<Change>(Change{Change::Operation::MakeStatic})});
+    expect(voxels(1) == middle && voxels(96) == middle);
+}
+
+struct VolumeCoefficients {
+    vec3 Extinction{}, Scattering{}, Emission{}, Phase{};
+};
+// Volumes of two bricks, whose materials scale grids directly or evaluate their coefficients per voxel.
+void VolumeMaterials(Fixture &f, const std::filesystem::path &dir) {
+    struct Voxel {
+        float Density, Temperature;
+    };
+    constexpr std::array voxels{Voxel{.5f, .5f}, Voxel{.25f, 1.f}};
+    std::array<std::vector<float>, 2> values;
+    for (const auto &voxel : voxels) {
+        values[0].insert(values[0].end(), vdb::BrickVoxels, voxel.Density);
+        values[1].insert(values[1].end(), vdb::BrickVoxels, voxel.Temperature);
+    }
+    WriteVdb(dir / "fields.vdb", std::array{FilledBricks({{0, 0, 0}, {8, 0, 0}})}, std::array{vdb::Grid{{.Name = "density", .Class = vdb::GridClass::Fog}}, vdb::Grid{{.Name = "temperature", .Class = vdb::GridClass::Fog}}}, values[0], values[1]);
+    struct Row {
+        std::string Shaders; // Without shaders the volume has no material
+        uint32_t Computed; // Grids evaluated per voxel
+        VolumeCoefficients (*Expected)(const Voxel &);
+    };
+    const auto Temperature = ShaderPrim("Temperature", "float", "geompropvalue_float", {"string inputs:geomprop = \"temperature\""});
+    const auto Square = Temperature + ShaderPrim("Square", "float", "multiply_float", {"float inputs:in1.connect = <../Temperature.outputs:out>", "float inputs:in2.connect = <../Temperature.outputs:out>"});
+    const auto rows = std::to_array<Row>({
+        {{}, 0, [](const Voxel &v) { return VolumeCoefficients{.Extinction = vec3{v.Density}, .Scattering = vec3{.18f * v.Density}}; }},
+        {ShaderPrim("Volume", "token", "standard_volume", {"float inputs:density = 2", "color3f inputs:color = (.5, .25, 1)", "float inputs:anisotropy = .3", "float inputs:emission = 3", "string inputs:emission_field = \"temperature\""}),
+         0, [](const Voxel &v) {
+             const auto scattering = vec3{.5f, .25f, 1.f} * (2.f * v.Density);
+             return VolumeCoefficients{vec3{2.f * v.Density}, scattering, vec3{3.f * v.Temperature}, scattering * .3f};
+         }},
+        // The temperature mixes a volume that absorbs with one that scatters, which need a grid per coefficient.
+        {Square + ShaderPrim("Volume", "token", "volume", {"token inputs:vdf.connect = <../Mix.outputs:out>", "token inputs:edf.connect = <../Glow.outputs:out>"}) + ShaderPrim("Density", "float", "geompropvalue_float", {"string inputs:geomprop = \"density\""}) + ShaderPrim("Mix", "token", "mix_vdf", {"token inputs:fg.connect = <../Absorb.outputs:out>", "token inputs:bg.connect = <../Scatter.outputs:out>", "float inputs:mix.connect = <../Square.outputs:out>"}) + ShaderPrim("Absorb", "token", "absorption_vdf", {"vector3f inputs:absorption = (1, 2, 3)"}) + ShaderPrim("Scatter", "token", "anisotropic_vdf", {"vector3f inputs:scattering = (4, 2, 0)", "float inputs:anisotropy = -.5"}) + ShaderPrim("Color", "color3f", "convert_float_color3", {"float inputs:in.connect = <../Density.outputs:out>"}) + ShaderPrim("Glow", "token", "uniform_edf", {"color3f inputs:color.connect = <../Color.outputs:out>"}), 3, [](const Voxel &v) {
+             const auto mix = v.Temperature * v.Temperature;
+             const auto scattering = vec3{4.f, 2.f, 0.f} * (1.f - mix);
+             return VolumeCoefficients{vec3{1.f, 2.f, 3.f} * mix + scattering, scattering, vec3{v.Density}, scattering * -.5f};
+         }},
+        // Every coefficient is a multiple of the density, so they share a grid.
+        {Square + ShaderPrim("Volume", "token", "standard_volume", {"float inputs:density.connect = <../Square.outputs:out>", "color3f inputs:color = (0.25, 0.5, 1)", "float inputs:anisotropy = 0.5"}), 1, [](const Voxel &v) {
+             const auto density = v.Density * v.Temperature * v.Temperature;
+             const auto scattering = vec3{.25f, .5f, 1.f} * density;
+             return VolumeCoefficients{vec3{density}, scattering, {}, scattering * .5f};
+         }},
+    });
+    std::string text{UsdHeader};
+    for (size_t i = 0; i < rows.size(); ++i) {
+        text += std::format(R"(def Volume "V{0}" (prepend apiSchemas = ["MaterialBindingAPI"]) {{
+    double3 xformOp:translate = (0, {1}, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    {2}
+    rel field:density = </V{0}/density>
+    rel field:temperature = </V{0}/temperature>
+)",
+                            i, 20 * i, rows[i].Shaders.empty() ? "" : std::format("rel material:binding = </M{}>", i));
+        for (const auto *field : {"density", "temperature"}) text += FieldPrim(field, "fields.vdb");
+        text += "}\n" + (rows[i].Shaders.empty() ? "" : MaterialPrim(std::format("M{}", i), rows[i].Shaders));
+    }
+    WriteFile(dir / "materials.usda", text);
+    f.Do(action::io::Load{dir / "materials.usda"});
+    auto &r = f.R;
+    const auto &store = r.Resources.get<const VolumeStore>();
+    const auto fill_of = [&](size_t i) -> const VolumeFill & { return r.get<const MeshVolume>(r.get<const ObjectGeometry>(EntityNamed(r, std::format("V{}", i))).Entity).Fills.begin()->second; };
+    // The coefficients of a row at a voxel, whose brick has one value.
+    const auto coefficients = [&](size_t i, size_t voxel) {
+        VolumeCoefficients sum;
+        for (const auto &term : fill_of(i).Terms) {
+            vec3 value{1.f};
+            if (term.Grid != InvalidOffset) {
+                const auto &grid = store.Grids[term.Grid];
+                const auto topology = TopologyOf(store, grid.Lattice);
+                const auto brick = std::ranges::find(topology.Bricks, vdb::Coord{8 * int(voxel), 0, 0}) - topology.Bricks.begin();
+                value = ReadAs(grid.Type, BrickValue(grid, BrickValues(store, grid), brick * vdb::BrickVoxels));
+            }
+            sum.Extinction += value * term.Extinction;
+            sum.Scattering += value * term.Scattering;
+            sum.Emission += value * term.Emission;
+            sum.Phase += value * term.Phase;
+        }
+        return sum;
+    };
+    const auto near = [](vec3 a, vec3 b) { return Length(a - b) <= 2e-3f * std::max(Length(b), .01f); };
+    for (size_t i = 0; i < rows.size(); ++i) {
+        expect(std::ranges::count_if(fill_of(i).Terms, [&](const auto &term) { return term.Grid != InvalidOffset && !store.Grids[term.Grid].Multiples.empty(); }) == rows[i].Computed) << i;
+        for (size_t v = 0; v < voxels.size(); ++v) {
+            const auto actual = coefficients(i, v), wanted = rows[i].Expected(voxels[v]);
+            expect(near(actual.Extinction, wanted.Extinction) && near(actual.Scattering, wanted.Scattering) && near(actual.Emission, wanted.Emission) && near(actual.Phase, wanted.Phase)) << i << v;
+        }
+    }
+
+    // Clicks and boxes select a volume where it is visible.
+    const auto viewport = FirstViewport(r);
+    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
+    r.patch<ViewCameraState>(viewport, [&](auto &v) { v.Active = ViewCamera{{8, 24, 40}, {8, 24, 0}, v.Active.Data}; });
+    f.Image();
+    const auto object = EntityNamed(r, "V1");
+    expect(RunBoxSelect(r, viewport, {uvec2{2, 30}, uvec2{6, 34}}).empty() && RunBoxSelect(r, viewport, {uvec2{30, 30}, uvec2{34, 34}}) == std::vector{object});
+    f.Do(action::selection::Pick{false, PickObject(r, viewport, uvec2{32, 32})});
+    expect(r.all_of<Selected>(object));
+
+    // The volume of an edited material changes with it.
+    const auto material = *std::ranges::find_if(r.view<const graph::MaterialProgram>(), [&](state::Entity e) { return r.get<const Material>(e).Name == "M3"; });
+    const auto surface = graph::SurfaceNodeOf(r, material);
+    f.Do(action::nodes::Unlink{material, surface, graph::detail::VolumeSocket});
+    expect(near(coefficients(3, 0).Scattering, vec3{.09f}));
+    f.Do(action::nodes::AddMaterialVolume{material});
+    f.Do(action::nodes::SetOpInput{graph::InputOf(r, surface, graph::detail::VolumeSocket).FromNode, "density", std::make_unique<action::nodes::OpInputValue>(action::nodes::OpLiteral{mx::Type::Float, {std::bit_cast<uint32_t>(4.f)}})});
+    expect(near(coefficients(3, 0).Extinction, vec3{2.f}));
+}
+
+// Pairs of stages draw the same fog, still and through a shutter.
+void VolumePairs(Fixture &f, const std::filesystem::path &dir) {
+    std::vector<vdb::Coord> around;
+    for (int i = 0; i < 27; ++i) around.push_back({8 * (i % 3 - 1), 8 * (i / 3 % 3 - 1), 8 * (i / 9 - 1)});
+    // Eight metres per frame.
+    WriteVdb(dir / "puff.vdb", std::array{FilledBricks({{0, 0, 0}}), FilledBricks(around)}, std::array{vdb::Grid{{.Name = "density", .Class = vdb::GridClass::Fog}}, vdb::Grid{{.Name = "vel", .Type = AttributeType::Vec3}, 1}}, std::vector(vdb::BrickVoxels, 1.f), std::vector(around.size() * vdb::BrickVoxels, vec3{192.f, 0.f, 0.f}));
+    constexpr std::string_view Puff = R"(def Volume "Puff" (prepend apiSchemas = ["MaterialBindingAPI"]) {{
+    rel material:binding = </Glow>
+    rel field:density = </Puff/density>
+    {}
+{}{}}}
+)";
+    constexpr std::string_view Cube = R"({}
+def Cube "Fog" (prepend apiSchemas = ["MaterialBindingAPI"]) {{
+    rel material:binding = </Look>
+    double size = 16
+}}
+)";
+    const auto Glow = MaterialPrim("Glow", ShaderPrim("Volume", "token", "standard_volume", {"float inputs:density = .05", "string inputs:emission_field = \"density\"", "float inputs:emission = .1"}));
+    const auto puff = [&](std::string_view motion) { return Glow + std::format(Puff, motion, FieldPrim("density", "puff.vdb"), FieldPrim("vel", "puff.vdb")); };
+    const auto cube = [&](std::string_view light, std::string_view shaders) { return std::format(Cube, light) + MaterialPrim("Look", shaders); };
+    const auto dome = [](float specular) { return std::format("def DomeLight \"Sky\" {{\n    float inputs:specular = {}\n}}", specular); };
+    const auto Fog = ShaderPrim("Volume", "token", "standard_volume", {"float inputs:density = .1"});
+    const auto Thin = ShaderPrim("Surface", "token", "open_pbr_surface_surfaceshader", {"float inputs:transmission_weight = 1", "bool inputs:geometry_thin_walled = true"});
+    const std::array rows{
+        // A velocity grid blurs a volume like a placement that moves as fast.
+        std::array{puff("rel field:vel = </Puff/vel>"), puff("double3 xformOp:translate.timeSamples = {1: (0, 0, 0), 4: (24, 0, 0)}\n    uniform token[] xformOpOrder = [\"xformOp:translate\"]")},
+        // Fog scatters the diffuse light of a dome.
+        std::array{cube(dome(0.f), Fog), cube(dome(4.f), Fog)},
+        // A thin wall has no interior to fill.
+        std::array{cube(dome(1.f), Thin + Fog), cube(dome(1.f), Thin)},
+    };
+    const auto viewport = FirstViewport(f.R);
+    const auto empty = f.P->History.Present.value();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        std::array<std::vector<PixelBlocks>, 2> images; // Still, and with each method
+        for (const size_t s : {0, 1}) {
+            const auto file = dir / std::format("pair{}{}.usda", i, s);
+            WriteFile(file, UsdHeader + rows[i][s]);
+            f.Navigate(empty);
+            f.Do(action::io::Load{file});
+            f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
+            f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
+            f.R.patch<ViewCameraState>(viewport, [&](auto &v) { v.Active = ViewCamera{vec3{8, 4, 30}, vec3{8, 4, 0}, v.Active.Data}; });
+            images[s].push_back(BlocksOf(f.Image()));
+            for (const auto method : {MotionBlurMethod::Fast, MotionBlurMethod::FullSampling}) {
+                f.Do(action::UpdateOf<&ViewportDisplay::MotionBlur>(viewport, std::optional{MotionBlur{.Shutter = 2.f, .Steps = 16, .Method = method}}));
+                images[s].push_back(BlocksOf(CapturedImage(f, viewport)));
+                if (!i) expect(Apart(images[s].back(), images[s][0]) > 20.f) << s << Apart(images[s].back(), images[s][0]);
+            }
+        }
+        for (size_t k = 0; k < images[0].size(); ++k) expect(Apart(images[0][k], images[1][k]) < (k ? 4.f : .5f)) << i << k << Apart(images[0][k], images[1][k]);
+    }
+}
+
 void SceneBranches(Fixture &f, const std::filesystem::path &file) {
     const auto chair = f.Instantiate(f.AddCube());
     const auto part = [&](float height) {
@@ -1637,6 +1881,9 @@ def Xform "Group" {
             });
         }
         Scenario(f, other, "animated topology", [&](Fixture &f) { AnimatedTopology(f, package.Path / "topology.usda"); });
+        Scenario(f, other, "volume sequence", VolumeSequence);
+        Scenario(f, other, "volume materials", [&](Fixture &f) { VolumeMaterials(f, package.Path); });
+        Scenario(f, other, "volume pairs", [&](Fixture &f) { VolumePairs(f, package.Path); });
         Scenario(f, other, "independent scene variants", [&](Fixture &f) { SceneBranches(f, package.Path / "branches.usdz"); });
         Scenario(f, other, "unbound faces", [&](Fixture &f) { UnboundFaces(f, package.Path); });
         Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });

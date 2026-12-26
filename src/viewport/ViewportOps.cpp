@@ -15,7 +15,14 @@
 bool CanEnterInteractionMode(const state::Registry &r, InteractionMode mode, bool active_is_armature) {
     switch (mode) {
         case InteractionMode::Object: return true;
-        case InteractionMode::Edit: return active_is_armature || r.get<const SelectionFlags>(state::Document).AllMeshes;
+        case InteractionMode::Edit: {
+            const auto &flags = r.get<const SelectionFlags>(state::Document);
+            const auto volume = [&](state::Entity mesh) {
+                const auto *record = TryRecordOf(r, mesh);
+                return record && !record->Grids.empty();
+            };
+            return active_is_armature || (flags.AllMeshes && std::ranges::none_of(flags.Meshes, volume));
+        }
         case InteractionMode::Excite: return !r.view<const SoundVertices>().empty();
         case InteractionMode::Pose: return active_is_armature;
     }

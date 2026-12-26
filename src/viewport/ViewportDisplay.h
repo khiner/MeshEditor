@@ -124,6 +124,29 @@ template<> inline constexpr field::SpecTable<ShadowSettings> Specs<ShadowSetting
     {&ShadowSettings::Transmission, {.Label = "Transmitted shadows", .Help = "Approximate glass attenuation along straight shadow rays. Does not bend light or focus caustics."}},
 };
 
+enum class VolumeBoxes : uint8_t { None,
+                                   Bounds,
+                                   Bricks };
+enum class VolumeSliceAxis : uint8_t { X,
+                                       Y,
+                                       Z };
+
+struct VolumeDisplay {
+    float Density{1.f};
+    bool Slice{false};
+    VolumeSliceAxis SliceAxis{VolumeSliceAxis::Z};
+    float SlicePosition{0.5f};
+    VolumeBoxes Boxes{VolumeBoxes::None};
+    bool operator==(const VolumeDisplay &) const = default;
+};
+template<> inline constexpr field::SpecTable<VolumeDisplay> Specs<VolumeDisplay>{
+    {&VolumeDisplay::Density, {.Min = 0, .Max = 100, .Label = "Density", .Help = "Multiplier on the density of volumes in Solid shading"}},
+    {&VolumeDisplay::Slice, {.Help = "Show one plane through each volume in Solid shading"}},
+    {&VolumeDisplay::SliceAxis, {.Label = "Axis", .Help = "Local axis perpendicular to the slice"}},
+    {&VolumeDisplay::SlicePosition, {.Min = 0, .Max = 1, .Label = "Position", .Help = "Position of the slice across the volume's bounds"}},
+    {&VolumeDisplay::Boxes, {.Help = "Wire boxes around each volume or around each of its bricks of 8 voxels per side. Wireframe shading always draws the bounds."}},
+};
+
 // Changes require command-buffer recording.
 struct ViewportDisplay {
     ViewportShadingMode ViewportShading{ViewportShadingMode::Solid};
@@ -131,6 +154,7 @@ struct ViewportDisplay {
     bool ShowOverlays{true};
     ViewportOverlays Overlays;
     SelectionOverlays Selection;
+    VolumeDisplay Volumes;
     // Screen-space LOD error in pixels, zero for original geometry
     float LodErrorPixels{1.f};
     DebugChannel DebugChannel{DebugChannel::None};
@@ -149,6 +173,7 @@ template<> inline constexpr field::SpecTable<ViewportDisplay> Specs<ViewportDisp
     {&ViewportDisplay::ShowOverlays, {.Help = "Draw the viewport and selection overlays"}},
     {&ViewportDisplay::Overlays, {.Help = "Overlays drawn in the viewport"}},
     {&ViewportDisplay::Selection, {.Label = "Selection overlays", .Help = "Overlays drawn on selected objects"}},
+    {&ViewportDisplay::Volumes, {.Help = "Display of volumes in the viewport"}},
     {&ViewportDisplay::LodErrorPixels, {.Unit = FieldUnit::Pixels, .Label = "LOD error", .Help = "Largest screen-space level-of-detail error. Zero renders the original geometry."}},
     {&ViewportDisplay::DebugChannel, {.Help = "Material or geometry channel shown in place of the shaded color"}},
     {&ViewportDisplay::SampleCamera, {.Label = "Sample camera", .Help = "Preview the camera shutter and aperture. Turn off for a sharp view while editing."}},

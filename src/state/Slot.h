@@ -46,7 +46,7 @@ inline constexpr TypeId MetalCount = 6;
 inline constexpr TypeId ObjectCount = 2;
 inline constexpr TypeId OpsCount = 1;
 inline constexpr TypeId PhysicsCount = 24;
-inline constexpr TypeId GraphCount = 114;
+inline constexpr TypeId GraphCount = 130;
 inline constexpr TypeId ProjectCount = 2;
 inline constexpr TypeId RenderCount = 45;
 inline constexpr TypeId SceneCount = 26; // Scene domain and the root camera and path types
@@ -56,6 +56,7 @@ inline constexpr TypeId TimelineCount = 7;
 inline constexpr TypeId UiCount = 1;
 inline constexpr TypeId UsdCount = 4;
 inline constexpr TypeId ViewportCount = 33; // Viewport domain and the root event, panel and main types
+inline constexpr TypeId VolumeCount = 4;
 
 inline constexpr TypeId ActionBase = 0;
 inline constexpr TypeId AnimationBase = ActionBase + ActionCount;
@@ -81,7 +82,8 @@ inline constexpr TypeId TimelineBase = SnapshotBase + SnapshotCount;
 inline constexpr TypeId UiBase = TimelineBase + TimelineCount;
 inline constexpr TypeId UsdBase = UiBase + UiCount;
 inline constexpr TypeId ViewportBase = UsdBase + UsdCount;
-inline constexpr TypeId SchemaSize = ViewportBase + ViewportCount;
+inline constexpr TypeId VolumeBase = ViewportBase + ViewportCount;
+inline constexpr TypeId SchemaSize = VolumeBase + VolumeCount;
 
 template<TypeId Base, TypeId Count, typename... Ts> struct Schema {
     static_assert(sizeof...(Ts) == Count, "update the domain's count");

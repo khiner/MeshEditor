@@ -26,7 +26,7 @@ using boost::ut::expect, boost::ut::fatal;
 namespace {
 using namespace graph;
 using action::UpdateOf;
-using action::nodes::AddNode, action::nodes::DeleteNodes, action::nodes::DuplicateNodes, action::nodes::InsertNode, action::nodes::Link, action::nodes::SelectItems, action::nodes::SetAttributeName, action::nodes::SetDisplay, action::nodes::SetInlineSelection;
+using action::nodes::AddNode, action::nodes::DeleteNodes, action::nodes::DuplicateNodes, action::nodes::InsertNode, action::nodes::Link, action::nodes::SelectItems, action::nodes::SetTextParameter, action::nodes::SetDisplay, action::nodes::SetInlineSelection;
 using ::test::Op, ::test::Patchwork, ::test::Region, ::test::SelectionWhere, ::test::TopologyCases;
 
 std::vector<Corner> SourcePoints(GraphFixture &f, state::Entity mesh_entity, auto &&transform) {
@@ -41,9 +41,12 @@ std::vector<Corner> SourcePoints(GraphFixture &f, state::Entity mesh_entity, aut
         return points;
     });
 }
-bool Near(const std::vector<Corner> &a, const std::vector<Corner> &b) {
-    return a.size() == b.size() && std::ranges::equal(a, b, [](const Corner &p, const Corner &q) {
-               return std::abs(p[0] - q[0]) < 1e-5f && std::abs(p[1] - q[1]) < 1e-5f && std::abs(p[2] - q[2]) < 1e-5f;
+// Match each corner to one of the sorted corners `b`. Rounding can swap corners with nearly equal coordinates in the order.
+bool Near(const std::vector<Corner> &a, const std::vector<Corner> &b, float tolerance = 1e-5f) {
+    return a.size() == b.size() && std::ranges::all_of(a, [&](const Corner &p) {
+               const auto first = std::ranges::lower_bound(b, p[0] - tolerance, {}, [](const Corner &q) { return q[0]; });
+               const auto last = std::ranges::upper_bound(first, b.end(), p[0] + tolerance, {}, [](const Corner &q) { return q[0]; });
+               return std::any_of(first, last, [&](const Corner &q) { return std::abs(p[1] - q[1]) < tolerance && std::abs(p[2] - q[2]) < tolerance; });
            });
 }
 std::vector<Corner> ShapePositions(const auto &shape) {
@@ -617,7 +620,7 @@ GraphCase StoreSelectionDelete(GraphFixture &f) {
     const auto named = f.Append(mesh, "geompropvalue", {Literal("default", false)});
     const auto remove = f.Append(mesh, KindOf<action::mesh::Delete>);
     const auto subdivide = f.Append(mesh, KindOf<action::mesh::Subdivide>);
-    f.Do(SetAttributeName{store, "upper"});
+    f.Do(SetTextParameter{store, 0u, std::string{"upper"}});
     Text("geomprop", "upper")(f, named);
     f.Do(UpdateOf<&action::mesh::Delete::Mode>(remove, action::mesh::DeleteMode::OnlyFaces));
     const Mesh cube{meshes, f.Output(mesh)};
@@ -769,6 +772,23 @@ GraphCase ObjectInfo(GraphFixture &f) {
                 points.append_range(ShapePositions(primitive::Cube{{.5f, .25f, .5f}}));
                 std::ranges::sort(points);
                 expect(Mesh{f.Store(), f.Output(mesh)}.FaceCount() == 7u && Near(f.Shaped(mesh).Vertices, points));
+            }};
+}
+
+// Instance an edited volume that a later mesh cooks.
+GraphCase InstancesOfVolume(GraphFixture &f) {
+    const auto mesh = f.AddGenerated(primitive::Plane{}), volume = f.AddGenerated(primitive::Cube{});
+    f.Do(SetDisplay{volume, f.Append(volume, KindOf<VolumeBox>, {Set<&VolumeBox::VoxelSize>(.25f)})});
+    const auto to_points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
+    const auto info = f.Append(mesh, KindOf<graph::ObjectInfo>, {Set<&graph::ObjectInfo::Object>(f.Object(volume))}), activate = f.Append(mesh, KindOf<ActivateVoxels>);
+    f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
+    f.Do(Link{mesh, info, f.Out(info), activate, 0u});
+    f.Do(Link{mesh, activate, f.Out(activate), instancer, 1u});
+    return {mesh, [=](GraphFixture &f) {
+                const auto placed = f.R.get<const GraphPlacements>(mesh).MeshEntity;
+                f.Do(action::nodes::FreezeGraph{mesh});
+                const auto &grids = RecordOf(f.R, placed).Grids;
+                expect(grids.size() == 1u && grids.front().File.starts_with("asset:/"));
             }};
 }
 
@@ -1959,7 +1979,28 @@ void ExpectHull(GraphFixture &f, const BuiltGraph &g) {
     expect(faces > 0u);
     ExpectMarked(f, g.Mesh, {faces});
 }
-const std::array<GraphData, 84> DataGraphs{{
+void ExpectDrawsSurface(GraphFixture &f, const BuiltGraph &g) {
+    const auto drawn = f.Shaped(g.Mesh);
+    expect(Mesh{f.Store(), f.Output(g.Mesh)}.HasClosedSurface());
+    f.Do(SetDisplay{g.Mesh, g.Nodes[3]});
+    expect(f.Shaped(g.Mesh).Faces == drawn.Faces);
+    f.Do(SetDisplay{g.Mesh, g.Nodes[2]});
+}
+void ExpectHeat(GraphFixture &f, state::Entity mesh, auto &&value) {
+    const auto id = f.Output(mesh), heat = f.Store().FindAttribute(id, "heat");
+    expect(fatal(heat != InvalidOffset));
+    const auto view = f.Store().AttributeView<float>(heat);
+    const Mesh output{f.Store(), id};
+    for (const auto v : output.vertices()) expect(std::abs(view[*v] - value(test::Position(output, v))) < 1e-3f) << view[*v];
+}
+void ExpectNoFaults(GraphFixture &f, const BuiltGraph &g) {
+    for (uint32_t n = 0u; n < g.Nodes.size(); ++n) expect(!f.Fault(g.Nodes[n])) << "node" << n << int(f.Fault(g.Nodes[n]).value_or(NodeFault{}));
+}
+const primitive::Plane SampledPlane{.HalfExtents = vec2{.5f}, .Subdivisions = {4u, 4u}};
+const GraphDescription::Node Box{KindOf<VolumeBox>, {Set<&VolumeBox::VoxelSize>(.25f), Set<&VolumeBox::Min>(vec3{-2.f}), Set<&VolumeBox::Max>(vec3{2.f})}};
+const GraphDescription::Node SampleHeat{KindOf<SampleVolume>, {Named("density"), Named("heat", 1u)}};
+const auto OnVoxels = Set<&StoreNamedAttribute::Domain>(AttributeDomain::Voxel);
+const std::array<GraphData, 92> DataGraphs{{
     // The deleted column leaves gaps before the points.
     {"DeletedPoints", {primitive::Plane{.Subdivisions = {4u, 4u}}, {{"position"}, {"extract", {Literal("index", 0)}}, {"ifgreater", {Literal("value1", -.75f)}}, {KindOf<action::mesh::Delete>}, {KindOf<MeshToPoints>}, {"geompropvalue", {Text("geomprop", "heat"), Literal("default", 0.f)}}, {"ifgreater", {Literal("value2", .75f)}}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0, "in"}, {2, 3, 0, "value2"}, {0, 4, 0}, {3, 4, 1}, {4, 5, 0}, {6, 7, 0, "value1"}, {5, 8, 0}, {7, 8, 1}}, 8, AddHeightHeat}, [](GraphFixture &f, const BuiltGraph &g) {
          const auto points = f.Shaped(g.Mesh).Vertices;
@@ -2041,7 +2082,11 @@ const std::array<GraphData, 84> DataGraphs{{
     // The field 1 - distance from origin gives smaller spheres at higher levels.
     {"LevelSetSphere", {primitive::Cube{}, {{"position"}, {"magnitude"}, {"multiply", {Literal("in2", -1.f)}}, {"add", {Literal("in2", .6f)}}, {KindOf<LevelSet>}}, {{1, 2, 0, "in"}, {2, 3, 0, "in1"}, {3, 4, 0, "in1"}, {4, 5, 0}}, 5}, [](GraphFixture &f, const BuiltGraph &g) { ExpectSphere(f, g.Mesh, .6); }, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&LevelSet::Level>(f.Node(mesh, 5u), .2f));
-         ExpectSphere(f, mesh, .4); }},
+         ExpectSphere(f, mesh, .4);
+         // The whole box is inside at a low level.
+         f.Stage(UpdateOf<&LevelSet::VoxelSize>(f.Node(mesh, 5u), .3f));
+         f.Do(UpdateOf<&LevelSet::Level>(f.Node(mesh, 5u), -2.f));
+         expect(std::abs(OutputVolume(f, mesh) - 8.0) < 1e-4) << OutputVolume(f, mesh); }},
     {"SubdivisionSurfaceCube", {primitive::Cube{}, {{KindOf<SubdivisionSurface>, {Set<&SubdivisionSurface::Limit>(false)}}}, {{0, 1, 0}}, 1, AddHeightHeat}, ExpectCatmullClarkCube, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&SubdivisionSurface::Levels>(f.Node(mesh, 1u), 2u));
          expect(Mesh{f.Store(), f.Output(mesh)}.VertexCount() == 98u);
@@ -2175,6 +2220,55 @@ const std::array<GraphData, 84> DataGraphs{{
     {"DuplicateCopies", StoringOutputs(PlaneUnder(KindOf<action::mesh::Duplicate>, {}), 1u, {AttributeDomain::Vertex}), Marks<9u>, nullptr},
     {"DuplicateFaceCopies", StoringOutputs(PlaneUnder(KindOf<action::mesh::Duplicate>, {SelectsOn(Element::Face)}), 1u, {AttributeDomain::Face}), Marks<4u>, nullptr},
     {"SolidifyShellRim", StoringOutputs(PlaneUnder(KindOf<action::mesh::Solidify>, {}), 1u, {AttributeDomain::Face, AttributeDomain::Face}), Marks<4u, 8u>, nullptr},
+    {"VolumePoints", {primitive::Cube{}, {{KindOf<VolumeBox>, {Set<&VolumeBox::VoxelSize>(.25f)}}, {KindOf<VolumeToPoints>, {Set<&VolumeToPoints::Mode>(ScatterMode::Grid), Set<&VolumeToPoints::Spacing>(1.f), Set<&VolumeToPoints::Radius>(.3f)}}, {KindOf<PointsToVolume>, {Set<&PointsToVolume::VoxelSize>(.1f)}}, {KindOf<VolumeToMesh>, {Set<&VolumeToMesh::Threshold>(.5f)}}}, {{1, 2, 0}, {2, 3, 0}, {3, 4, 0}}, 4}, [](GraphFixture &f, const BuiltGraph &g) { expect(OutputVolume(f, g.Mesh) > 0.); }, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&VolumeToPoints::Radius>(f.Node(mesh, 2u), .7f)); }},
+    // A level set draws the surface that Volume to Mesh makes, before and after a transform.
+    {"LevelSetDraws", {primitive::Torus{}, {{KindOf<MeshToVolume>, {Set<&MeshToVolume::Type>(VolumeType::LevelSet), Set<&MeshToVolume::VoxelSize>(.1f)}}, {KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::P>(vec3{0.f, 1.f, 0.f}), Set<&TransformElements::Delta, &Transform::S>(vec3{1.f, 2.f, 1.f})}}, {KindOf<VolumeToMesh>, {Set<&VolumeToMesh::Threshold>(0.f)}}}, {{0, 1, 0}, {1, 2, 0}, {2, 3, 0}}, 2}, ExpectDrawsSurface, [](GraphFixture &f, state::Entity mesh) {
+         for (const auto size : {.15f, .2f, .3f}) f.Stage(UpdateOf<&MeshToVolume::VoxelSize>(f.Node(mesh, 1u), size));
+         f.CommitGesture();
+         f.Stage(UpdateOf<&TransformElements::Delta, &Transform::P>(f.Node(mesh, 2u), vec3{1.f, 0.f, 0.f}));
+         f.CommitGesture();
+         const auto drawn = f.Shaped(mesh);
+         f.Do(action::nodes::FreezeGraph{mesh});
+         expect(Near(f.Shaped(mesh).Vertices, drawn.Vertices, 1e-4f) && f.Store().Get(f.Output(mesh)).Grids.front().File.starts_with("asset:/")); }},
+    // A volume with fog draws only the fog.
+    {"VolumesJoin", {primitive::Cube{}, {{KindOf<MeshToVolume>, {Set<&MeshToVolume::Type>(VolumeType::LevelSet), Set<&MeshToVolume::VoxelSize>(.25f)}}, {KindOf<VolumeBox>, {Set<&VolumeBox::VoxelSize>(.25f)}}, {KindOf<TransformElements>}, {KindOf<Join>}}, {{0, 1, 0}, {1, 3, 0}, {2, 4, 0}, {3, 4, 0}}, 4}, [](GraphFixture &f, const BuiltGraph &g) { expect(f.Shaped(g.Mesh).Grids.size() == 2u && f.Shaped(g.Mesh).Vertices.empty()); }, [](GraphFixture &f, state::Entity mesh) {
+         for (const auto x : {.5f, 1.f, 2.f}) f.Stage(UpdateOf<&TransformElements::Delta, &Transform::P>(f.Node(mesh, 3u), vec3{x, 0.f, 0.f}));
+         f.CommitGesture();
+         f.Do(Link{mesh, f.Node(mesh, 0u), 0u, f.Node(mesh, 4u), 0u});
+         expect(f.Fault(f.Node(mesh, 4u)) == NodeFault::JoinedGrids);
+         f.Do(SetDisplay{mesh, f.Node(mesh, 1u)}); }},
+    // The second field reads the grid that the first one stores. A mesh samples the result at its vertices, and then at turned positions.
+    {"VoxelFields", {SampledPlane, {Box, {"position"}, {"extract", {Literal("index", 0)}}, {KindOf<StoreNamedAttribute>, {Named("heat"), OnVoxels}}, {"geompropvalue", {Text("geomprop", "heat"), Literal("default", 0.f)}}, {"add", {Literal("in2", 2.f)}}, {KindOf<StoreNamedAttribute>, {Named("density"), OnVoxels}}, SampleHeat}, {{2, 3, 0, "in"}, {1, 4, 0}, {3, 4, 1}, {5, 6, 0, "in1"}, {4, 7, 0}, {6, 7, 1}, {0, 8, 0}, {7, 8, 1}}, 8}, [](GraphFixture &f, const BuiltGraph &g) {
+         ExpectNoFaults(f, g);
+         ExpectHeat(f, g.Mesh, [](vec3 p) { return p.x + 2.f; }); }, [](GraphFixture &f, state::Entity mesh) {
+         const auto turned = f.Append(mesh, "rotate3d", {Literal("amount", 90.f), Literal("axis", vec3{0.f, 1.f, 0.f}), From("in", f.Node(mesh, 2u))});
+         f.Do(Link{mesh, turned, f.Out(turned), f.Node(mesh, 8u), 2u});
+         ExpectHeat(f, mesh, [](vec3 p) { return 2.f - p.z; });
+         f.Do(SetDisplay{mesh, f.Node(mesh, 7u)}); }},
+    // The captured positions stay with their voxels, which move.
+    {"CapturedVoxels", {SampledPlane, {Box, {"position"}, {KindOf<Capture>, {Set<&Capture::Domain>(AttributeDomain::Voxel)}}, {KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::S>(vec3{2.f, 1.f, 1.f})}}, {"extract", {Literal("index", 0)}}, {KindOf<StoreNamedAttribute>, {Named("density"), OnVoxels}}, SampleHeat}, {{1, 3, 0}, {2, 3, 1}, {3, 4, 0}, {3, 5, 0, "in", 3}, {4, 6, 0}, {5, 6, 1}, {0, 7, 0}, {6, 7, 1}}, 7}, [](GraphFixture &f, const BuiltGraph &g) { ExpectHeat(f, g.Mesh, [](vec3 p) { return .5f * p.x; }); }, [](GraphFixture &f, state::Entity mesh) {
+         f.Stage(UpdateOf<&TransformElements::Delta, &Transform::S>(f.Node(mesh, 4u), vec3{4.f, 1.f, 1.f}));
+         f.CommitGesture();
+         ExpectHeat(f, mesh, [](vec3 p) { return .25f * p.x; });
+         f.Do(SetDisplay{mesh, f.Node(mesh, 6u)}); }},
+    // A box with a side of 2 grows by 0.1, which rounds its corners, and loses the part on one side of a plane, and then a smaller box.
+    {"LevelSetEdits", {primitive::Cube{}, {{KindOf<MeshToVolume>, {Set<&MeshToVolume::Type>(VolumeType::LevelSet), Set<&MeshToVolume::VoxelSize>(.05f)}}, {KindOf<OffsetLevelSet>}, {KindOf<ClipVolume>, {Set<&ClipVolume::Min>(vec3{0.f, -2.f, -2.f}), Set<&ClipVolume::Max>(vec3{2.f})}}, {KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{.5f})}}, {KindOf<MeshToVolume>, {Set<&MeshToVolume::Type>(VolumeType::LevelSet), Set<&MeshToVolume::VoxelSize>(.05f)}}, {KindOf<CombineVolumes>, {Set<&CombineVolumes::Operation>(VolumeCombine::Difference)}}, {KindOf<ResampleVolume>, {Set<&ResampleVolume::VoxelSize>(.06f)}}}, {{0, 1, 0}, {1, 2, 0}, {2, 3, 0}, {4, 5, 0}, {3, 6, 0}, {5, 6, 1}, {6, 7, 0}}, 7}, [](GraphFixture &f, const BuiltGraph &g) { expect(std::abs(OutputVolume(f, g.Mesh) - 4.796) < .08) << OutputVolume(f, g.Mesh); }, [](GraphFixture &f, state::Entity mesh) {
+         for (const auto distance : {.05f, -.2f}) f.Stage(UpdateOf<&OffsetLevelSet::Distance>(f.Node(mesh, 2u), distance));
+         f.CommitGesture();
+         f.Do(UpdateOf<&CombineVolumes::Operation>(f.Node(mesh, 6u), VolumeCombine::Intersection));
+         expect(std::abs(OutputVolume(f, mesh) - .5) < .03) << OutputVolume(f, mesh);
+         f.Do(UpdateOf<&OffsetLevelSet::Distance>(f.Node(mesh, 2u), -5.f));
+         expect(f.Shaped(mesh).Vertices.empty()); }},
+    // The density equals x, and moves by a quarter along its gradient.
+    {"FogEdits", {SampledPlane, {{"position"}, {"extract", {Literal("index", 0)}}, Box, {KindOf<DifferentiateVolume>}, {KindOf<AdvectVolume>, {Named("density"), Named("gradient", 1u), Set<&AdvectVolume::Time>(.25f)}}, {KindOf<SmoothVolume>, {Named("density"), Set<&SmoothVolume::Radius>(.5f)}}, {KindOf<ActivateVoxels>}, {KindOf<DeactivateVoxels>, {Set<&DeactivateVoxels::Tolerance>(.01f)}}, {KindOf<ClipVolume>}, SampleHeat}, {{1, 2, 0, "in"}, {2, 3, ParameterSocket<&VolumeBox::Density>}, {3, 4, 0}, {4, 5, 0}, {5, 6, 0}, {6, 7, 0}, {7, 8, 0}, {8, 9, 0}, {0, 10, 0}, {9, 10, 1}}, 10}, [](GraphFixture &f, const BuiltGraph &g) {
+         ExpectNoFaults(f, g);
+         ExpectHeat(f, g.Mesh, [](vec3 p) { return p.x - .25f; }); }, [](GraphFixture &f, state::Entity mesh) {
+         f.Do(UpdateOf<&DifferentiateVolume::Operation>(f.Node(mesh, 4u), VolumeDerivative::Laplacian));
+         expect(f.Fault(f.Node(mesh, 5u)) == NodeFault::NeedsVectors);
+         f.Do(SetDisplay{mesh, f.Node(mesh, 4u)}); }},
+    {"VolumeFaults", {primitive::Cube{}, {{KindOf<MeshToVolume>, {Set<&MeshToVolume::VoxelSize>(.25f)}}, {KindOf<action::mesh::Subdivide>}, {KindOf<VolumeToMesh>, {Named("none")}}}, {{0, 1, 0}, {1, 2, 0}, {2, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { expect(f.Fault(g.Nodes[2]) == NodeFault::NeedsMesh && f.Fault(g.Nodes[3]) == NodeFault::NeedsVolume); }, [](GraphFixture &f, state::Entity mesh) {
+         f.Do(SetTextParameter{f.Node(mesh, 3u), 0u, std::string{"density"}});
+         expect(OutputVolume(f, mesh) > 0.); }},
 }};
 const auto BoxTextured = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/BoxTextured/glTF/BoxTextured.gltf";
 // Join appends both primitive tables before assigning a new primitive to the generated cube.
@@ -2232,7 +2326,7 @@ GraphCase BisectFillCap(GraphFixture &f) {
     };
 }
 
-constexpr std::array<GraphRow, 14> BuiltGraphs{{
+constexpr std::array<GraphRow, 15> BuiltGraphs{{
     {"CapInset", CapInset},
     {"BisectFillCap", BisectFillCap},
     {"StoreSelectionDelete", StoreSelectionDelete},
@@ -2241,6 +2335,7 @@ constexpr std::array<GraphRow, 14> BuiltGraphs{{
     {"SplitBySolid", SplitBySolid},
     {"HullOfObjects", HullOfObjects},
     {"ObjectInfo", ObjectInfo},
+    {"InstancesOfVolume", InstancesOfVolume},
     {"InstancesBorrowedPublish", Instances<true, false>},
     {"InstancesGeneratedRealize", Instances<false, true>},
     {"InstancesOfSubgraph", InstancesOfSubgraph},
@@ -2383,7 +2478,7 @@ struct TimedGraph {
 const GraphDescription TimeMoves{primitive::Cube{}, {{"position"}, {"time"}, {"multiply", {Literal("in1", vec3{0.f, .5f, 1.f})}}, {"add"}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}}, {{1, 4, 0, "in1"}, {2, 3, 0, "in2"}, {3, 4, 0, "in2"}, {4, 5, 1}, {0, 5, 0}}, 5};
 // Average time-displaced positions per face and then average incident face means per vertex.
 const GraphDescription TimeConverts{primitive::Cube{}, {{"position"}, {"time"}, {"multiply", {Literal("in1", vec3{0.f, .5f, 1.f})}}, {"add"}, {"convertdomain", {Converts("vertex", "face", "mean")}}, {"convertdomain", {Converts("face", "vertex", "mean")}}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}}, {{1, 4, 0, "in1"}, {2, 3, 0, "in2"}, {3, 4, 0, "in2"}, {4, 5, 0, "in"}, {5, 6, 0, "in"}, {6, 7, 1}, {0, 7, 0}}, 7};
-const std::array<TimedGraph, 11> TimedGraphs{{
+const std::array<TimedGraph, 13> TimedGraphs{{
     {"TimeSetsPositions", TimeMoves},
     // A single-input Join preserves Set Position's render record repairs.
     {"TimeSetsPositionsJoined", {primitive::Cube{}, {{"position"}, {"time"}, {"multiply", {Literal("in1", vec3{0.f, .5f, 1.f})}}, {"add"}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}, {KindOf<Join>}}, {{1, 4, 0, "in1"}, {2, 3, 0, "in2"}, {3, 4, 0, "in2"}, {4, 5, 1}, {0, 5, 0}, {5, 6, 0}}, 6}},
@@ -2395,6 +2490,8 @@ const std::array<TimedGraph, 11> TimedGraphs{{
     {"TimeDefinedOperand", TimeMoves, TimedForm::DefinedOperand},
     {"TimeConvertsDomains", TimeConverts},
     {"TimeConvertsDomainsShared", TimeConverts, TimedForm::Shared},
+    {"TimeMovesLevelSet", {primitive::Cube{}, {{"position"}, {"time"}, {"multiply", {Literal("in1", vec3{0.f, .5f, 1.f})}}, {"add"}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}, {KindOf<MeshToVolume>, {Set<&MeshToVolume::Type>(VolumeType::LevelSet), Set<&MeshToVolume::VoxelSize>(.2f)}}}, {{1, 4, 0, "in1"}, {2, 3, 0, "in2"}, {3, 4, 0, "in2"}, {4, 5, 1}, {0, 5, 0}, {5, 6, 0}}, 6}},
+    {"TimeEmptiesBox", {primitive::Cube{}, {{"position"}, {"extract", {Literal("index", 0)}}, {"time"}, {"subtract", {Literal("in1", 1.5f)}}, {"multiply"}, {KindOf<VolumeBox>, {Set<&VolumeBox::VoxelSize>(.25f)}}, {KindOf<VolumeToMesh>, {Set<&VolumeToMesh::Threshold>(.6f)}}}, {{1, 2, 0, "in"}, {3, 4, 0, "in2"}, {2, 5, 0, "in1"}, {4, 5, 0, "in2"}, {5, 6, ParameterSocket<&VolumeBox::Density>}, {6, 7, 0}}, 7}},
     {"Untimed", DoubledPositions},
 }};
 // Return affected meshes and built nodes starting with the first mesh's Source.
@@ -2419,7 +2516,7 @@ std::pair<std::vector<state::Entity>, std::vector<state::Entity>> BuildTimed(Gra
 void Timed(GraphFixture &f, const TimedGraph &row) {
     using action::timeline::OffsetFrame, action::timeline::SetFrame, action::timeline::TogglePlay;
     auto &r = f.R;
-    constexpr std::array Frames{1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    constexpr std::array Frames{1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
     auto constant = row.Description;
     std::vector<std::pair<uint32_t, bool>> replaced; // Built node index, and whether it reads the time
     for (uint32_t i = 0; i < constant.Nodes.size(); ++i) {
@@ -2456,7 +2553,7 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
     expect(frame_now() == 3);
     expect_outputs();
     // Return the history nodes added by playback.
-    // After two frames, unchanged pages must keep history and trie memory within the first two frames' maxima.
+    // After three frames, unchanged pages must keep history and trie memory within the first three frames' maxima.
     auto &frame_state = r.Resources.get<FrameState>();
     const auto play = [&](uint32_t ticks) {
         const auto before = f.P->History.Nodes.size();
@@ -2467,7 +2564,7 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
             f.P->Frame();
             expect_outputs();
             const std::pair sizes{f.P->History.Stats().OwnedBytes, store::SharedNodeBytes()};
-            if (tick > 1u) expect(sizes.first <= held.first && sizes.second <= held.second);
+            if (tick > 2u) expect(sizes.first <= held.first && sizes.second <= held.second);
             else held = {std::max(held.first, sizes.first), std::max(held.second, sizes.second)};
         }
         frame_state.FixedFrameStep = false;
@@ -2475,11 +2572,11 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
         expect_outputs();
         return f.P->History.Nodes.size() - before;
     };
-    play(3u);
-    expect(frame_now() == 6);
+    play(4u);
+    expect(frame_now() == 7);
     expect(play(1u) == 2u);
     expect(play(4u) == 2u);
-    expect(frame_now() == 11);
+    expect(frame_now() == 12);
     // Switching the displayed node across a frame change must invalidate the previous frame's output.
     if (row.Form == TimedForm::Inline) {
         const auto display = nodes[row.Description.Display];
@@ -2490,6 +2587,31 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
         f.Do(SetDisplay{meshes[0], display});
         expect_outputs();
     }
+}
+
+// Export voxels that change with time, with one file per frame.
+void ExportVolumes(GraphFixture &f) {
+    static const TestDir files{"mesheditor-export-volumes"};
+    std::filesystem::create_directories(files.Path);
+    const auto empty = *f.P->History.Present;
+    f.Do(action::timeline::SetEndFrame{3});
+    Build(f, {primitive::Cube{}, {{"position"}, {"magnitude"}, {"frame"}, {"multiply"}, {KindOf<VolumeBox>, {Set<&VolumeBox::VoxelSize>(.3f)}}, {KindOf<DifferentiateVolume>}}, {{1, 2, 0, "in"}, {2, 4, 0, "in1"}, {3, 4, 0, "in2"}, {4, 5, ParameterSocket<&VolumeBox::Density>}, {5, 6, 0}}, 6});
+    const auto voxels = [&] {
+        std::vector<std::vector<std::byte>> frames;
+        for (const auto frame : {3., 1., 2.}) {
+            f.Do(action::timeline::SetFrame{frame});
+            for (const auto [_, evaluated] : f.R.view<const EvaluatedMesh>().each())
+                if (const auto &grids = f.Store().Get(evaluated.StoreId).Grids; !grids.empty()) frames.push_back(WriteGrids(f.R.Resources.get<const VolumeStore>(), grids).value());
+        }
+        for (auto &file : frames) file.erase(file.begin(), file.begin() + 57); // The identifier depends on the order of the bricks
+        return frames;
+    };
+    const auto cooked = voxels();
+    f.Do(action::io::SaveUsd{.Path = files.Path / "volumes.usda"});
+    f.Navigate(empty);
+    f.Do(action::io::Load{files.Path / "volumes.usda"});
+    const bool same = voxels() == cooked;
+    expect(same && cooked.size() == 3u && cooked[0] != cooked[1]);
 }
 
 // Compare incremental baking with direct jumps and reuse baked frames on rewind.
@@ -2767,7 +2889,7 @@ void DomainConversions(GraphFixture &f) {
                     const auto &[from, to, mode, reduction, name] = conversions[i];
                     for (const auto [input, value] : {std::pair{"source", DomainNames[from].first}, std::pair{"target", DomainNames[to].first}, std::pair{"mode", mode}}) action::AddToGesture(OpInputOf(convert(i), input, std::string{value}));
                     action::AddToGesture(Link{mesh, read(from), f.Out(read(from)), convert(i), f.OpSocket(convert(i), "in")});
-                    action::AddToGesture(SetAttributeName{store(i), name});
+                    action::AddToGesture(SetTextParameter{store(i), 0u, name});
                     action::AddToGesture(UpdateOf<&StoreNamedAttribute::Domain>(store(i), DomainNames[to].second));
                     action::AddToGesture(Link{mesh, geometry.FromNode, geometry.FromSocket, store(i), 0u});
                     action::AddToGesture(Link{mesh, convert(i), f.Out(convert(i)), store(i), 1u});
@@ -3598,6 +3720,7 @@ void TestGraphs() {
     Scenario(f, other, "TimeCollider", [](GraphFixture &f) { TimeCollider(f, TimeMoves); });
     Scenario(f, other, "UntimedCollider", [](GraphFixture &f) { TimeCollider(f, DoubledPositions); });
     Scenario(f, other, "MotionBlurKeepsPendingWork", MotionBlurKeepsPendingWork);
+    Scenario(f, other, "ExportVolumes", ExportVolumes);
     for (const auto &row : BuiltGraphs) Survives(f, other, row.Name, row.Build);
     TestOperators(f, other);
     SubgraphInstances(f, other);

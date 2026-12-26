@@ -9,7 +9,7 @@
 // List transparent fragments in front of each pixel's opaque surface.
 // The header contains the total count including overflow and the dispatch arguments for stored entries.
 // Store pixel heads after the header, followed by entries of triangle key, next index and linear pixel index.
-// Shading replaces the pixel index and following word with color.
+// Shading replaces the pixel index and following word with color, and in a view with volumes the key with the distance from the view plane.
 GPU_CONSTANT uint32_t FragmentListHeader = 4u, FragmentEntryWords = 4u;
 GPU_CONSTANT uint32_t FragmentListEnd = ~0u;
 GPU_CONSTANT uint32_t FragmentThreadgroup = 64u;

@@ -5,6 +5,7 @@
 #include "animation/Keying.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
+#include "graph/MeshVolumes.h"
 #include "graph/OccurrenceImages.h"
 #include "graph/OpNodes.h"
 #include "graph/PointOperations.h"
@@ -28,7 +29,6 @@
 #include "mesh/BeautifyFaces.h"
 #include "mesh/ElementWorkSort.h"
 #include "mesh/GeometryRefresh.h"
-#include "mesh/LevelSet.h"
 #include "mesh/MeshChanges.h"
 #include "mesh/MeshClone.h"
 #include "mesh/MeshComponents.h"
@@ -64,6 +64,10 @@
 #include "viewport/FrameState.h"
 #include "viewport/Viewport.h"
 #include "viewport/ViewportEvents.h"
+#include "volume/MeshVolume.h"
+#include "volume/VolumeConvert.h"
+#include "volume/VolumeEdit.h"
+#include "volume/VolumeStore.h"
 
 using state::On;
 
@@ -208,13 +212,12 @@ struct CookRound;
 // Return the input record for unchanged operations.
 using Outcome = std::expected<uint32_t, NodeFault>;
 // For kept edits, repair drawn records before saving state.
-// Extruded and Created are optional outputs for extrusion vertices and new records.
+// Extruded is an optional output for extrusion vertices.
 struct StagedTask {
     MeshTopologyTask Task;
     DrawnEdits *Drawn{};
     std::vector<ExtrusionSource> *Extruded{};
     bool Kept{};
-    std::optional<Outcome> *Created{};
 };
 // Later plans read this round's results.
 // Set Keeps to save mesh storage in the next round's Kept field, with room in the Growing records.
@@ -724,7 +727,7 @@ void TakeShaded(state::Registry &r, const mtl::ComputeChain &chain, std::vector<
     if (RepairsOwnEdit(drawn)) repairs.emplace_back(drawn.Entity, triangles);
     else if (triangles.Count) AccumulateChanged(r, drawn, id, chain.Scratch, triangles.Triangles);
 }
-// Execute the stage across meshes and publish extrusion data and new record outcomes.
+// Execute the stage across meshes and publish extrusion data.
 // Batch kept and self-repairing edits into one render repair and one element repair.
 void ExecuteStage(state::Registry &r, std::vector<StagedTask> &stage) {
     const auto tasks = stage | std::views::transform([](StagedTask &staged) { return std::move(staged.Task); }) | std::ranges::to<std::vector>();
@@ -735,7 +738,7 @@ void ExecuteStage(state::Registry &r, std::vector<StagedTask> &stage) {
             if (auto *vertices = stage[first + i].Extruded) *vertices = edits[i].ExtrusionSources(r);
         }
     };
-    const auto results = ExecuteGeometryTopology(r, tasks, [&](mtl::ComputeChain &chain, std::span<MeshTopologyEdit> edits, uint32_t first) {
+    ExecuteGeometryTopology(r, tasks, [&](mtl::ComputeChain &chain, std::span<MeshTopologyEdit> edits, uint32_t first) {
         std::vector<std::pair<state::Entity, const MeshTopologyEdit *>> renders;
         std::vector<std::pair<DrawnEdits *, const MeshTopologyEdit *>> accumulated;
         std::vector<DrawnRepair> repairs;
@@ -775,9 +778,6 @@ void ExecuteStage(state::Registry &r, std::vector<StagedTask> &stage) {
         }
         if (!repairs.empty()) RepairDrawnElements(r, chain, repairs);
         BuildMeshlets(r, chain, built, {}); }, extruded);
-    for (size_t i = 0u; i < stage.size(); ++i) {
-        if (auto *created = stage[i].Created) *created = results[i].Changed ? Outcome{results[i].GeometryId} : std::unexpected(NodeFault::Empty);
-    }
 }
 void PublishInput(state::Registry &r, uint32_t id, const Masks &masks) {
     if (!masks.Publish || !masks.In) return;
@@ -957,7 +957,7 @@ template<typename K> Outcome RepositionBy(state::Registry &r, uint32_t id, const
     return Reposition(r, id, masks, op, factor, repeat, options);
 }
 
-// Name hidden attributes by producer occurrence and socket for reuse across plans.
+// Name hidden attributes and grids by producer occurrence and socket for reuse across plans.
 // Store a creation mask or a captured field.
 constexpr std::string_view OutputPrefix = ".out.";
 std::string OutputName(std::span<const state::Entity> path, uint16_t socket) {
@@ -972,9 +972,18 @@ bool HiddenOutput(const CookPlan &plan, uint32_t node, uint16_t socket) {
 }
 // Write only outputs with a required reader.
 bool Linked(const CookPlan &plan, uint32_t node, uint16_t socket) { return plan.Consumers[plan.SocketFirst[node] + socket] != 0u; }
+bool ReadsRecord(const CookPlan &plan, const PlanLink &link) { return link.FromNode != NoNode && (NodeSockets(plan, link.FromNode)[link.FromSocket].Types & ResultTypes); }
+uint32_t SlotOf(const CookPlan &plan, const PlanLink &link) { return plan.SocketFirst[link.FromNode] + link.FromSocket; }
 // Read the output's hidden attribute on record `id` or the stored-field op's output.
 uint32_t StoredFieldOf(const MeshStore &meshes, const CookPlan &plan, std::span<const SocketValue> values, uint32_t id, uint32_t from, uint16_t socket) {
     return HiddenOutput(plan, from, socket) ? meshes.FindAttribute(id, OutputName(PathOf(plan, from), socket)) : values[plan.SocketFirst[from] + socket].Attribute;
+}
+bool IsVisible(const VoxelGrid &grid) { return !grid.Name.starts_with(OutputPrefix); }
+bool AnyGrid(const vdb::GridHeader &) { return true; }
+// The named grid, or the first one that `takes` accepts without a name.
+const VoxelGrid *FindVisible(const VolumeStore &volumes, std::span<const VoxelGrid> grids, std::string_view name, auto &&takes) {
+    const auto found = std::ranges::find_if(grids, [&](const VoxelGrid &grid) { return IsVisible(grid) && (name.empty() || grid.Name == name) && takes(*FindGrid(volumes, grid.Content)); });
+    return found == grids.end() ? nullptr : &*found;
 }
 // Zero identifies an empty set.
 store::Hash128 OutputsHash(std::vector<std::string_view> names) {
@@ -989,6 +998,8 @@ store::Hash128 RecordOutputs(const MeshStore &meshes, uint32_t id) {
     meshes.ForEachNamedAttribute(id, [&](uint32_t, const auto &a) {
         if (a.NameView().starts_with(OutputPrefix)) names.push_back(a.NameView());
     });
+    for (const auto &grid : meshes.Get(id).Grids)
+        if (!IsVisible(grid)) names.push_back(grid.Name);
     return OutputsHash(std::move(names));
 }
 
@@ -1724,6 +1735,15 @@ Outcome Run(state::Registry &r, const TransformElements &p, uint32_t id, const M
     }
     return Reposition(r, id, m, PositionEditOp::Transform, 1.f, 1u, {.Transform = PositionTransform{p.Delta, p.Pivot, mirrors ? Normalize(p.Mirror) : vec3{}, p.AlignHandles}, .Shape = p.Shape}, p.Frame);
 }
+// Move the voxels of a volume in the same way as the vertices of a mesh.
+void TransformVolume(MeshStore &meshes, const TransformElements &p, uint32_t id) {
+    const auto reflection = Dot(p.Mirror, p.Mirror) > 0.f ? Normalize(p.Mirror) : vec3{};
+    auto linear = ToAffine(p.Delta).Linear;
+    for (auto column : {0, 1, 2}) linear[column] = ToAffine(p.Delta).Linear * (vec3{float(column == 0), float(column == 1), float(column == 2)} - 2.f * reflection[column] * reflection);
+    const Affine edit{linear, p.Pivot + p.Delta.P - linear * p.Pivot};
+    const auto transform = numeric::Multiply(ToMatrix64(Inverse(p.Frame)), numeric::Multiply(ToMatrix64(edit), ToMatrix64(p.Frame)));
+    for (auto &grid : meshes.WriteRecord(id).Grids) grid.Transform = numeric::Multiply(transform, grid.Transform);
+}
 Outcome Run(state::Registry &r, MeshToPoints, uint32_t id, const Masks &m) {
     if (const auto shape = r.Resources.get<const MeshStore>().Points(id)) {
         if (shape->Basis != PointBasis::Points) return std::unexpected(NodeFault::Unavailable);
@@ -1735,16 +1755,6 @@ Outcome Run(state::Registry &r, MeshToPoints, uint32_t id, const Masks &m) {
         auto task = Task(id, MeshTopologyOp(uint32_t(DeleteMode::OnlyEdgesAndFaces)), {});
         return ExecuteStages(r, std::span{&task, 1u}, Masks{.Round = m.Round, .Step = m.Step, .Topology = m.Topology});
     });
-}
-// March in place over the lattice points used to evaluate Value.
-Outcome Run(state::Registry &r, const LevelSet &p, uint32_t id, uint32_t attribute, const Masks &m) {
-    const auto &meshes = r.Resources.get<const MeshStore>();
-    if (attribute == InvalidOffset || !ElementParameter(meshes, attribute, AttributeDomain::Vertex)) return std::unexpected(NodeFault::Attribute);
-    const auto lattice = *LatticeOver(p.Min, p.Max, p.EdgeLength);
-    auto &stages = m.Topology.Stages;
-    if (stages.empty()) stages.emplace_back();
-    stages.front().push_back({.Task = LevelSetTask(meshes, id, lattice, attribute, p.Level), .Created = m.Planned});
-    return id;
 }
 Outcome Run(state::Registry &r, const SetPosition &p, uint32_t id, uint32_t attribute, const std::optional<PositionProgram> &program, const Masks &m) {
     const auto &meshes = r.Resources.get<const MeshStore>();
@@ -1772,6 +1782,22 @@ Outcome Store(MeshStore &meshes, std::string_view name, AttributeDomain domain, 
     }
     temporaries.erase(temporary);
     return meshes.RenameAttribute(attribute, name) ? Outcome{id} : std::unexpected(NodeFault::Attribute);
+}
+
+// Without a name, the attribute has the grid's name.
+std::string_view SampledName(const SampleVolume &p, const VoxelGrid &grid) { return NameView(p.Name).empty() ? std::string_view{grid.Name} : NameView(p.Name); }
+Outcome Run(state::Registry &r, const SampleVolume &p, uint32_t id, const VoxelGrid &grid, uint32_t position, const Masks &m) {
+    if (!ElementParameter(r.Resources.get<const MeshStore>(), position, p.Domain, AttributeType::Vec3) || position == InvalidOffset) return std::unexpected(NodeFault::Attribute);
+    return PlanAfterRound(m, id, [&r, domain = p.Domain, name = std::string{SampledName(p, grid)}, id, grid, position, m] -> Outcome {
+        auto &meshes = r.Resources.get<MeshStore>();
+        if (const auto i = FindCornerIndices(meshes, id, name); i != InvalidOffset) meshes.ReleaseAttribute(i);
+        meshes.RemoveAttribute(id, name);
+        const auto sampled = meshes.AddAttribute(id, domain, FindGrid(r.Resources.get<const VolumeStore>(), grid.Content)->Type, name);
+        if (!sampled) return std::unexpected(NodeFault::Attribute);
+        auto &chain = ChainOf(m.Round);
+        chain.Lane(id, [&] { RecordSampleElements(r, chain, id, grid, position, *sampled); });
+        return id;
+    });
 }
 
 void WriteSelection(MeshStore &meshes, uint32_t attribute, const GeometryMasks &masks) {
@@ -1881,6 +1907,8 @@ constexpr std::string_view TemporaryPrefix = ".cook.";
 std::string TemporaryName(uint32_t node, uint32_t socket) { return std::format("{}{}.{}", TemporaryPrefix, node, socket); }
 void ReleasePrefixed(MeshStore &meshes, uint32_t id, std::string_view prefix) {
     ReleaseAttributes(meshes, id, [&](const NamedAttribute &a) { return a.NameView().starts_with(prefix); });
+    const auto named = [&](const VoxelGrid &grid) { return grid.Name.starts_with(prefix); };
+    if (std::ranges::any_of(meshes.Get(id).Grids, named)) std::erase_if(meshes.WriteRecord(id).Grids, named);
 }
 
 bool Takes(const CookPlan &plan, uint32_t node, uint16_t socket, DataType type) { return NodeSockets(plan, node)[socket].Types & TypeBit(type); }
@@ -1890,8 +1918,7 @@ Operand OperandOf(const CookPlan &plan, std::span<const SocketValue> values, std
     if (input >= InputCount[plan.Nodes[node].Kind]) return {};
     const auto link = plan.Inputs[plan.InputFirst[node] + input];
     if (link.Constant) return Takes(plan, node, uint16_t(input), link.Constant->Type) ? Operand{.Constant = link.Constant} : Operand{};
-    if (link.FromNode == NoNode) return {};
-    if (NodeSockets(plan, link.FromNode)[link.FromSocket].Varies) return {attributes.empty() ? InvalidOffset : attributes[input]};
+    if (link.FromNode == NoNode || NodeSockets(plan, link.FromNode)[link.FromSocket].Varies) return {attributes.empty() ? InvalidOffset : attributes[input]};
     const auto &source = values[plan.SocketFirst[link.FromNode] + link.FromSocket];
     if (!Takes(plan, node, uint16_t(input), source.Type)) return {};
     return {.Constant = NumericValue{source.Value, source.Type}};
@@ -2080,6 +2107,13 @@ StoredDomains StoredDomainsOf(const state::Registry &r, const CookPlan &plan, st
     }
     std::unreachable();
 }
+// The domain that a node stores a field on.
+std::optional<AttributeDomain> StoredDomain(const state::Registry &r, const NodeRecord &node) {
+    if (node.Kind == KindOf<StoreNamedAttribute>) return r.get<const StoreNamedAttribute>(node.Entity).Domain;
+    if (node.Kind == KindOf<Capture>) return r.get<const Capture>(node.Entity).Domain;
+    if (node.Kind == KindOf<SampleVolume>) return r.get<const SampleVolume>(node.Entity).Domain;
+    return {};
+}
 // Evaluate varying inputs on the consumer's domain.
 // Use node parameters when socket values are unavailable.
 ops::Domain InputDomain(const state::Registry &r, const CookPlan &plan, std::span<const SocketValue> values, uint32_t node, uint16_t socket) {
@@ -2087,9 +2121,9 @@ ops::Domain InputDomain(const state::Registry &r, const CookPlan &plan, std::spa
     const auto &at = Authored(r, plan.Nodes[node]);
     if (kind == KindOf<Op>) return IsFilterOp(r, plan, node) ? ops::Domain::Uv : StoredDomainsOf(r, plan, values, node).Input;
     if (KindSockets(kind)[socket].Selection) return ops::DomainOf(AttributeDomainOf(SelectionDomain(r, plan, values, node, socket)));
-    if (kind == KindOf<StoreNamedAttribute>) return ops::DomainOf(at.get<const StoreNamedAttribute>(entity).Domain);
-    if (kind == KindOf<Capture>) return ops::DomainOf(at.get<const Capture>(entity).Domain);
+    if (const auto stored = StoredDomain(at, plan.Nodes[node])) return ops::DomainOf(*stored);
     if (kind == KindOf<Bake>) return ops::Domain::Texel;
+    if (kind == KindOf<VolumeBox> || kind == KindOf<LevelSet>) return ops::Domain::Voxel;
     auto domain = ops::Domain::Vertex;
     VisitKind(kind, [&]<typename K> { domain = ops::DomainOf(FieldDomain(values.empty() ? at.get<const K>(entity) : Parameters<K>(r, plan, values, node))); });
     return domain;
@@ -2107,6 +2141,9 @@ bool CallsAtElements(uint16_t kind, uint16_t socket) {
     const auto input = KindSockets(kind)[socket];
     return input.Selection || input.Called || (input.Varies && kind == KindOf<Bake>);
 }
+// The output that an unlinked Position input of Sample Volume reads.
+constexpr std::pair<uint32_t, uint16_t> ElementPosition{NoNode, 0u};
+constexpr uint16_t SamplePosition = 2u;
 // Group requests by domain and issue separate requests for programs called per element.
 // Stored-field ops also request uniform inputs, while filters request varying inputs only.
 std::vector<OpRequest> RequestsOf(const state::Registry &r, const CookPlan &plan, std::span<const SocketValue> values, uint32_t node) {
@@ -2116,6 +2153,11 @@ std::vector<OpRequest> RequestsOf(const state::Registry &r, const CookPlan &plan
     for (uint16_t slot = 0; slot < InputsOf(plan, node); ++slot) {
         const auto &link = plan.Inputs[plan.InputFirst[node] + slot];
         const auto socket = SlotSocket(kind, slot);
+        if (kind == KindOf<SampleVolume> && socket == SamplePosition && link.FromNode == NoNode && !link.Constant) {
+            // The voxels of a volume have their own positions.
+            if (const auto domain = InputDomain(r, plan, values, node, socket); domain != ops::Domain::Voxel) requests.push_back({domain, {ElementPosition}, {{socket, 0u}}});
+            continue;
+        }
         if (!IsInlineOp(r, plan, link.FromNode) || !NodeSockets(plan, node)[socket].Varies) continue;
         if ((!stored || IsFilterOp(r, plan, node)) && !NodeSockets(plan, link.FromNode)[link.FromSocket].Varies) continue;
         const auto domain = InputDomain(r, plan, values, node, socket);
@@ -2145,7 +2187,7 @@ std::optional<std::string_view> ReadName(const mx::Library &lib, const ops::Node
 OpProgram &ProgramOf(state::Registry &r, OpPass &pass, uint32_t shape, const CookPlan &plan, const OpLayout &layout, uint32_t consumer, const OpRequest &request, std::span<const uint32_t> unheld = {}) {
     OpProgramKey key{shape, consumer, request.Domain, request.Outputs, {unheld.begin(), unheld.end()}};
     if (const auto found = pass.Programs.find(key); found != pass.Programs.end()) return found->second;
-    auto graph = OpGraphOf(r, plan, layout, request.Outputs, unheld);
+    auto graph = request.Outputs.front() == ElementPosition ? OpGraph{.Graph = {.Nodes = {{.Op = *mx::FindDeclaration(mx::Libraries(), "position", {}, mx::Type::Vector3)}}, .Outputs = {{0u, 0u}}}, .Nodes = {consumer}} : OpGraphOf(r, plan, layout, request.Outputs, unheld);
     for (const auto &read : graph.Reads) std::get<std::string>(std::get<ops::Literal>(graph.Graph.Nodes[read.Node].Inputs.front().Source).Value) = TemporaryName(read.From, read.Socket);
     const auto &compiled = ops::CompileShared(ops::GetDrivers(r), graph.Graph, request.Domain);
     return pass.Programs.emplace(std::move(key), OpProgram{request.Domain, std::move(graph), &compiled}).first->second;
@@ -3102,8 +3144,19 @@ Outcome RunKind(state::Registry &r, state::Entity mesh, const CookPlan &plan, st
     if (mode == RunMode::Handle) return id;
     if (!path_run || path_run->Reuse != TopologyReuse::Restored) PublishInput(r, id, masks);
     Outcome edited = id;
+    // The attribute that an input reads, which holds a constant at every element.
+    const auto attribute_of = [&](uint16_t socket, AttributeDomain domain) {
+        const auto operand = OperandOf(plan, values, evaluation.Attributes, node, socket);
+        if (operand.Attribute != InvalidOffset || !operand.Constant) return operand.Attribute;
+        return evaluation.Temporaries.emplace_back(meshes.AddAttribute(id, domain, StorageOf(operand.Constant->Type), TemporaryName(node, socket), operand.Constant->Words).value());
+    };
     VisitKind(kind, [&]<typename K> {
         auto p = Parameters<K>(r, plan, values, node);
+        if (!meshes.Get(id).Grids.empty()) {
+            if constexpr (std::same_as<K, TransformElements>) TransformVolume(meshes, p, id);
+            else edited = std::unexpected(NodeFault::NeedsMesh);
+            return;
+        }
         if constexpr (requires { PointJob(p); }) {
             if (meshes.Get(id).PointData.Count) {
                 auto &step = masks.Step;
@@ -3155,6 +3208,11 @@ Outcome RunKind(state::Registry &r, state::Entity mesh, const CookPlan &plan, st
         } else if constexpr (std::same_as<K, Capture>) {
             // Use the same storage as Store Named Attribute for linked Capture outputs.
             if (const auto output = FieldOutput(kind); Linked(plan, node, output)) edited = PlanAfterRound(masks, id, [&meshes, p, id, name = OutputName(path, output), value = OperandOf(plan, values, evaluation.Attributes, node, 1u), &temporaries = masks.Step.Temporaries] { return Store(meshes, name, p.Domain, id, value, temporaries); });
+        } else if constexpr (std::same_as<K, SampleVolume>) {
+            const auto &link = plan.Inputs[plan.InputFirst[node] + 1u];
+            const auto volume = ReadsRecord(plan, link) ? values[SlotOf(plan, link)].Record : InvalidOffset;
+            const auto *grid = volume == InvalidOffset ? nullptr : FindVisible(r.Resources.get<const VolumeStore>(), meshes.Get(volume).Grids, NameView(p.Grid), AnyGrid);
+            edited = grid ? Run(r, p, id, *grid, attribute_of(SamplePosition, p.Domain), masks) : std::unexpected(NodeFault::NeedsVolume);
         } else if constexpr (std::same_as<K, Skin>) {
             edited = RunSkin(r, HeldResultFile(r, HolderOf(plan, node)), p.Frame, id, masks);
         } else if constexpr (std::same_as<K, Paint>) {
@@ -3167,15 +3225,8 @@ Outcome RunKind(state::Registry &r, state::Entity mesh, const CookPlan &plan, st
             edited = RunParts(r, HeldResultFile(r, HolderOf(plan, node)), p.Count, id, masks);
         } else if constexpr (std::same_as<K, StoreSelection>) {
             edited = PlanAfterRound(masks, id, [&meshes, p, id, masks] { return Store(meshes, p, id, masks); });
-        } else if constexpr (std::same_as<K, LevelSet>) {
-            edited = Run(r, p, id, OperandOf(plan, values, evaluation.Attributes, node, 0u).Attribute, masks);
         } else if constexpr (std::same_as<K, SetPosition>) {
-            auto position = OperandOf(plan, values, evaluation.Attributes, node, 1u);
-            if (position.Attribute == InvalidOffset && position.Constant) {
-                position.Attribute = meshes.AddAttribute(id, AttributeDomain::Vertex, StorageOf(position.Constant->Type), TemporaryName(node, 1u), position.Constant->Words).value();
-                evaluation.Temporaries.push_back(position.Attribute);
-            }
-            edited = Run(r, p, id, position.Attribute, evaluation.Programs[1u], masks);
+            edited = Run(r, p, id, attribute_of(1u, AttributeDomain::Vertex), evaluation.Programs[1u], masks);
         } else if constexpr (requires(const K &p, const Masks &m) { Run(r, p, id, m, linked); }) {
             edited = Run(r, p, id, masks, linked);
         } else if constexpr (requires(const K &p, const Masks &m) { Run(r, p, id, m); }) {
@@ -3472,28 +3523,34 @@ std::optional<uint32_t> MaterializeSource(state::Registry &r, const SourceState 
     }
     const auto id = meshes.CloneStored(source.State, source.StoreId, round.Readers);
     if (!id) return std::nullopt;
+    if (!LoadVoxels(r, meshes.Get(*id).Grids)) {
+        meshes.Release(*id);
+        return std::nullopt;
+    }
     meshes.RebuildSelectionIndex(std::array{*id});
     round.Unselected.push_back(*id);
     return id;
 }
 
-bool ReadsRecord(const CookPlan &plan, const PlanLink &link) { return link.FromNode != NoNode && (NodeSockets(plan, link.FromNode)[link.FromSocket].Types & ResultTypes); }
 bool ReadsOtherRecords(const CookPlan &plan, uint32_t node) {
     return std::ranges::any_of(NodeLinks(plan, node).subspan(1u), [&](const PlanLink &link) { return ReadsRecord(plan, link); });
 }
+// Nodes that make volumes or read their voxels.
+constexpr auto VolumeKind = detail::PerKind(NodeKinds{}, []<typename K> { return InTypeList<K, TypeList<VolumeBox, LevelSet, MeshToVolume, PointsToVolume, VolumeToMesh, VolumeToPoints>>; });
+// Nodes that edit the grids of their volume.
+constexpr auto GridKind = detail::PerKind(NodeKinds{}, []<typename K> { return InTypeList<K, TypeList<ResampleVolume, SmoothVolume, ClipVolume, ActivateVoxels, DeactivateVoxels, AdvectVolume, OffsetLevelSet, CombineVolumes, DifferentiateVolume>>; });
 // Test whether the node edits its first input's record in place. Every other node with a geometry output makes its record.
 bool EditsInput(const CookPlan &plan, uint32_t node) {
     const auto kind = plan.Nodes[node].Kind;
-    if (!InputCount[kind] || !ResultSocket(kind) || KindSockets(kind).front().Types != TypeBit(DataType::Geometry) || kind == KindOf<QuadLayout>) return false;
+    if (!InputCount[kind] || !ResultSocket(kind) || KindSockets(kind).front().Types != TypeBit(DataType::Geometry) || kind == KindOf<QuadLayout> || VolumeKind[kind]) return false;
     return (kind != KindOf<Boolean> && kind != KindOf<Minkowski>) || !ReadsOtherRecords(plan, node);
 }
-// Retessellation replaces tangents, and position edits can write a shape or point data instead of vertices.
+// Retessellation replaces tangents, and position edits can write a shape, point data or the transforms of grids instead of vertices.
 bool CopiesPositionsOnly(const MeshStore &meshes, uint32_t id) {
     const auto &record = meshes.Get(id);
-    return !HasTangents(meshes, id) && !record.MorphTargetCount && !record.PointData.Count;
+    return !HasTangents(meshes, id) && !record.MorphTargetCount && !record.PointData.Count && record.Grids.empty();
 }
 uint32_t ResultSlot(const CookPlan &plan, uint32_t node) { return plan.SocketFirst[node] + *ResultSocket(plan.Nodes[node].Kind); }
-uint32_t SlotOf(const CookPlan &plan, const PlanLink &link) { return plan.SocketFirst[link.FromNode] + link.FromSocket; }
 
 // A node that reads a hidden attribute, directly or through ops.
 struct HiddenRead {
@@ -3671,7 +3728,9 @@ void FinishNode(state::Registry &r, const PathRun &run, size_t i, store::Hash128
         else nodes.erase(KeyOf(plan, run.Path[i]));
         return;
     }
-    NodeResult result{i ? KeyOf(plan, run.Path[i - 1u]) : NodePath{}, state, run.Out.Record, state != store::Hash128{} ? RecordOutputs(r.Resources.get<const MeshStore>(), run.Out.Record) : store::Hash128{}, state != store::Hash128{} && GrowsFrom(run, i + 1u)};
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    NodeResult result{i ? KeyOf(plan, run.Path[i - 1u]) : NodePath{}, state, run.Out.Record, state != store::Hash128{} ? RecordOutputs(meshes, run.Out.Record) : store::Hash128{}, state != store::Hash128{} && GrowsFrom(run, i + 1u)};
+    result.Voxels = meshes.Get(run.Out.Record).Grids | std::views::transform(&VoxelGrid::Content) | std::ranges::to<std::vector>();
     if (!run.Displays) return void(nodes.insert_or_assign(KeyOf(plan, run.Path[i]), std::move(result)));
     Keep(r, path, std::move(result));
     ListExact(r, run.Cook->Mesh, {state, run.Rendered});
@@ -3919,7 +3978,11 @@ void ResumePath(state::Registry &r, PathRun &run, CookRound &round) {
         const auto found = results.Nodes.find(KeyOf(plan, path[i]));
         return found != results.Nodes.end() ? &found->second : nullptr;
     };
-    const auto result_at = [&](size_t i) { return run.Displays ? CookedOf<NodeResult>(r, entity_at(i)) : held_at(i); };
+    const auto &volumes = r.Resources.get<const VolumeStore>();
+    const auto result_at = [&](size_t i) -> const NodeResult * {
+        const auto *result = run.Displays ? CookedOf<NodeResult>(r, entity_at(i)) : held_at(i);
+        return result && std::ranges::all_of(result->Voxels, [&](auto content) { return FindGrid(volumes, content); }) ? result : nullptr;
+    };
     const auto follows = [&](size_t i, const NodeResult *result) { return result && std::ranges::equal(result->Input, entity_at(i - 1u)); };
     const auto after = [&](size_t i) { return OutputsAfter(run.Outputs, i); };
     size_t held = 0u;
@@ -4272,6 +4335,21 @@ struct SurfaceBatch {
     }
 };
 
+// Collect the grids of volumes in the first one. Other inputs can only be empty meshes.
+Outcome JoinVolumes(MeshStore &meshes, std::span<const ConcatPart> parts) {
+    std::vector<VoxelGrid> grids;
+    for (const auto &part : parts) {
+        const auto &record = meshes.Get(part.StoreId);
+        if (record.Grids.empty() && record.Vertices.Count) return std::unexpected(NodeFault::JoinedGrids);
+        for (const auto &grid : record.Grids) {
+            const bool held = std::ranges::contains(grids, grid.Name, &VoxelGrid::Name);
+            if (held && IsVisible(grid)) return std::unexpected(NodeFault::JoinedGrids);
+            if (!held) grids.push_back(grid);
+        }
+    }
+    meshes.WriteRecord(parts.front().StoreId).Grids = std::move(grids);
+    return parts.front().StoreId;
+}
 // Append each Join's other inputs to its first, or copy their positions into a record that already contains them.
 void RunJoins(state::Registry &r, CookRound &round, std::span<const CookStep> steps) {
     auto &meshes = r.Resources.get<MeshStore>();
@@ -4299,6 +4377,8 @@ void RunJoins(state::Registry &r, CookRound &round, std::span<const CookStep> st
         }
         if (joined.size() < 2u) {
             FinishNode(r, run, at.Index);
+        } else if (std::ranges::any_of(joined, [&](const ConcatPart &part) { return !meshes.Get(part.StoreId).Grids.empty(); })) {
+            TakeOutcome(r, at, JoinVolumes(meshes, joined));
         } else if (moves) {
             run.Drawn.Moved.append_range(meshes.CopyAppendedPositions(GetMeshPipelines(r), ChainOf(round), joined));
             run.Drawn.Recorded = true;
@@ -4626,11 +4706,8 @@ std::expected<SocketValue, NodeFault> ModelOpNode(state::Registry &r, GraphCook 
     return store({grid.Width * scale, grid.Height * scale}, components, std::move(texels), estimates && components == 2u);
 }
 
-std::vector<uint32_t> CreateGenerated(state::Registry &r, CookRound &round, std::span<GeneratedNode> generated) {
-    return CreateUnshaded(r, round, generated | std::views::transform([](GeneratedNode &node) { return std::move(node.Source); }) | std::ranges::to<std::vector>());
-}
 void RunGenerated(state::Registry &r, CookRound &round, std::span<GeneratedNode> generated) {
-    const auto created = CreateGenerated(r, round, generated);
+    const auto created = CreateUnshaded(r, round, generated | std::views::transform([](GeneratedNode &node) { return std::move(node.Source); }) | std::ranges::to<std::vector>());
     for (size_t i = 0u; i < created.size(); ++i) {
         const auto &[at, _, second] = generated[i];
         auto &cook = *at.Run->Cook;
@@ -4644,27 +4721,6 @@ void RunGenerated(state::Registry &r, CookRound &round, std::span<GeneratedNode>
         at.Run->Start = created[i];
     }
 }
-// Evaluate fields on shaded lattices and march them in a separate topology batch.
-void RunLevelSets(state::Registry &r, CookRound &round, std::span<GeneratedNode> lattices, Step &step) {
-    if (lattices.empty()) return;
-    const auto grids = CreateGenerated(r, round, lattices);
-    SubmitRound(r, round);
-    for (uint32_t i = 0u; i < lattices.size(); ++i) {
-        const auto at = lattices[i].At;
-        auto &cook = *at.Run->Cook;
-        RunNode(r, *cook.Plan, cook.Values, at.Node, grids[i], cook.Ops, cook.Mode == RunMode::Publish ? RunMode::Publish : RunMode::Transient, round, step, [&r, &round, at, grid = grids[i]](const Outcome &marched) {
-            const bool made = marched && *marched != grid;
-            if (made) ReleasePrefixed(r.Resources.get<MeshStore>(), *marched, TemporaryPrefix);
-            else Fail(r, *at.Run->Cook, at.Node, marched ? NodeFault::Empty : marched.error());
-            TakeMade(r, round, at, made ? *marched : InvalidOffset);
-        });
-        SubmitPastBudget(r, round);
-    }
-    RunStep(r, round, step);
-    // Submission releases the grids' temporary attributes.
-    SubmitRound(r, round);
-    r.Resources.get<MeshStore>().Release(grids);
-}
 void RunRealizes(state::Registry &r, CookRound &round, std::span<const CookStep> steps) {
     const auto realized = Realize(r, steps | std::views::transform([](const CookStep &at) {
                                          const auto in = ReadPath(*at.Run->Cook, at.Node, 0u);
@@ -4674,20 +4730,381 @@ void RunRealizes(state::Registry &r, CookRound &round, std::span<const CookStep>
     for (uint32_t k = 0u; const auto &at : steps) TakeMade(r, round, at, realized[k++]);
 }
 
+// What a node reads at the voxels of a volume through a varying input.
+struct VoxelField {
+    std::optional<NumericValue> Constant{}; // In place of a program
+    const ops::Compiled *Compiled{};
+    SlotOffset Values{};
+    std::vector<OpImageTexture> Images{};
+    std::vector<const VoxelGrid *> Reads{}; // By the program's attributes, or null for a grid that the volume doesn't have
+    // The type of the values, or nothing if grids don't store it.
+    std::optional<AttributeType> Type() const {
+        const auto type = Compiled ? ops::StorageOf(Compiled->Program->Outputs.front()) : std::optional{StorageOf(Constant->Type)};
+        return type == AttributeType::Vec2 || type == AttributeType::Vec4 ? std::nullopt : type;
+    }
+    bool ReadsPosition() const { return Compiled && Compiled->Program->Needs & OpNeedsPosition; }
+};
+std::optional<VoxelField> VoxelFieldOf(state::Registry &r, GraphCook &cook, uint32_t node, uint16_t socket, std::span<const VoxelGrid> grids) {
+    const auto &plan = *cook.Plan;
+    const auto &volumes = r.Resources.get<const VolumeStore>();
+    const auto type_of = [&](const VoxelGrid &grid) { return FindGrid(volumes, grid.Content)->Type; };
+    const auto find = [&](std::string_view name, std::optional<AttributeType> type) {
+        const auto found = std::ranges::find_if(grids, [&](const VoxelGrid &grid) { return grid.Name == name && (!type || type_of(grid) == type); });
+        return found == grids.end() ? nullptr : &*found;
+    };
+    auto &drivers = ops::GetDrivers(r);
+    const auto requests = RequestsOf(r, plan, cook.Values, node);
+    const auto request = std::ranges::find_if(requests, [&](const OpRequest &held) { return std::ranges::contains(held.Inputs, socket, &std::pair<uint16_t, uint32_t>::first); });
+    if (request == requests.end()) {
+        if (const auto constant = OperandOf(plan, cook.Values, {}, node, socket).Constant) return VoxelField{.Constant = constant};
+        const auto &link = plan.Inputs[plan.InputFirst[node] + socket];
+        const auto *grid = link.FromNode != NoNode && HiddenOutput(plan, link.FromNode, link.FromSocket) ? find(OutputName(PathOf(plan, link.FromNode), link.FromSocket), {}) : nullptr;
+        if (!grid) return {};
+        // Read the captured grid through a program too.
+        const auto &compiled = ops::CompileShared(drivers, {.Nodes = {{.Op = std::string{"geompropvalue"}, .Output = ValueTypeOf(DataTypeOf(type_of(*grid))), .Inputs = {{"geomprop", ops::Literal{mx::Type::String, std::string{"captured"}}}}}}, .Outputs = {{0u, 0u}}}, ops::Domain::Voxel);
+        ops::LinkCompiled(drivers);
+        return VoxelField{.Compiled = &compiled, .Reads = {grid}};
+    }
+    const auto &program = ProgramOf(r, cook.Ops.Pass, cook.Ops.Shape, plan, cook.Ops.Layout, node, *request, cook.Ops.Unheld);
+    ops::LinkCompiled(drivers);
+    std::vector<GraphFault> faults;
+    if (!program.Compiled->Program) {
+        ApplyFaults(r, cook.Ops, plan, program, faults);
+        return {};
+    }
+    const auto &lib = mx::Libraries();
+    const auto &nodes = program.Graph.Graph.Nodes;
+    VoxelField field{.Compiled = program.Compiled, .Values = ValuesOf(cook.Ops, program), .Images = ImageTable(r, plan, cook.Values, program.Graph)};
+    bool evaluates = true;
+    for (const auto &attribute : program.Compiled->Program->Attributes) {
+        const auto type = ops::StorageOf(attribute.Type);
+        const auto captured = std::ranges::find_if(program.Graph.Reads, [&](const OpRead &read) { return attribute.Name == *ReadName(lib, nodes[read.Node]) && nodes[read.Node].Output == attribute.Type; });
+        const bool named = captured == program.Graph.Reads.end();
+        const bool stored = named || HiddenOutput(plan, captured->From, captured->Socket);
+        const auto *grid = stored ? find(named ? attribute.Name : OutputName(PathOf(plan, captured->From), captured->Socket), type) : nullptr;
+        field.Reads.push_back(grid);
+        if (grid) continue;
+        evaluates &= named;
+        if (!named) faults.emplace_back(captured->Node, NodeFault::Attribute);
+        for (uint32_t n = 0u; named && n < nodes.size(); ++n) {
+            const auto *declaration = std::get_if<uint32_t>(&nodes[n].Op);
+            if (declaration && ReadName(lib, nodes[n]) == attribute.Name && lib.Declarations[*declaration].Outputs.front().Type == attribute.Type) faults.emplace_back(n, NodeFault::NotFound);
+        }
+    }
+    ApplyFaults(r, cook.Ops, plan, program, faults);
+    return evaluates ? std::optional{std::move(field)} : std::nullopt;
+}
+// Evaluate a field at the voxels of a new grid and return the edit that stores its values.
+VoxelEditPushConstants RecordVoxelField(state::Registry &r, const OpPass &pass, mtl::ComputeChain &chain, const VoxelField &field, const EditVoxels &voxels, AttributeType type, bool half) {
+    if (field.Constant) return {.Edit = VoxelEdit::Constant, .Positions = chain.Upload(BytesOf(field.Constant->Words)).Offset};
+    const auto &[bricks, _, tiles] = voxels.Topology;
+    const auto &volumes = r.Resources.get<const VolumeStore>();
+    const auto brick_words = uint64_t{bricks.size()} * vdb::BrickWords(type, half);
+    const auto values = TakeScratch(chain, brick_words + 3u * tiles.size()).Offset;
+    OpVoxelsPushConstants job{
+        .Program = {.Index = *field.Compiled->Index, .Needs = field.Compiled->Program->Needs, .Values = field.Values},
+        .Frame = float(pass.Frame),
+        .Time = pass.Time,
+        .Corners = chain.Upload(BytesOf(bricks)),
+        .Cubes = chain.Upload(BytesOf(tiles)),
+        .BrickCount = uint32_t(bricks.size()),
+        .TileCount = uint32_t(tiles.size()),
+        .Type = type,
+        .Half = half,
+        .Output = chain.Scratch.Buffer.Slot,
+    };
+    job.Bricks[0] = values;
+    job.Tiles[0] = values + uint32_t(brick_words);
+    const auto reads = field.Reads | std::views::transform([&](const VoxelGrid *grid) { return grid ? std::optional{SourceOf(volumes, *grid)} : std::nullopt; }) | std::ranges::to<std::vector>();
+    ops::RecordVoxels(chain, ops::GetDrivers(r), volumes, reads, field.Images, numeric::Multiply(voxels.Placed, voxels.Transform), job);
+    return {.Edit = VoxelEdit::Field, .Bricks = job.Bricks[0], .Tiles = job.Tiles[0]};
+}
+// Evaluate a field at the voxels of a box. The volume is new, so the field has no grids to read.
+void RecordBoxField(state::Registry &r, const OpPass &pass, mtl::ComputeChain &chain, const VoxelField &field, std::optional<EditVoxels> voxels, vdb::GridHeader made, TakeGrid then) {
+    if (!voxels || !FitsBudget(r.Resources.get<const VolumeStore>(), voxels->Topology, vdb::BrickWords(made.Type, made.Half))) return then({});
+    const auto pc = RecordVoxelField(r, pass, chain, field, *voxels, made.Type, made.Half);
+    RecordEdit(r, chain, pc, std::move(*voxels), std::move(made), std::move(then));
+}
+// Extract the surface from voxels with centers from each side of the box to the other, so that it closes at the sides.
+void RecordLevelSet(state::Registry &r, const OpPass &pass, mtl::ComputeChain &chain, const VoxelField &field, const LevelSet &p, std::function<void(std::optional<MeshData>)> then) {
+    const auto extent = p.Max - p.Min;
+    const auto size = VoxelSizeOf(p.VoxelSize, extent);
+    vec3 steps;
+    for (int a = 0; a < 3; ++a) steps[a] = std::max(std::round(extent[a] / size), 1.f);
+    auto voxels = BoxVoxels({}, steps + vec3{1.f}, 1.f, field.Compiled);
+    if (voxels) voxels->Transform = ToMatrix64(ToAffine(Transform{.P = p.Min, .S = extent / steps}));
+    const vdb::GridHeader made{.Background = {std::bit_cast<uint32_t>(std::numeric_limits<float>::lowest())}};
+    RecordBoxField(r, pass, chain, field, std::move(voxels), made, [&r, &chain, level = p.Level, then = std::move(then)](std::optional<VoxelGrid> grid) {
+        if (grid) RecordVolumeToMesh(r, chain, *grid, level, then);
+        else then({});
+    });
+}
+
+bool HasFloats(const vdb::GridHeader &grid) { return grid.Type == AttributeType::Float || grid.Type == AttributeType::Vec3; }
+bool HasVectors(const vdb::GridHeader &grid) { return grid.Type == AttributeType::Vec3; }
+bool HasScalars(const vdb::GridHeader &grid) { return grid.Type == AttributeType::Float; }
+
+// What a node makes of volumes. One that edits the volume of its input replaces only the grids.
+struct VolumeResult {
+    MeshSource Source{};
+    std::optional<NodeFault> Fault{};
+};
+// Take the grid at an index once it is made.
+TakeGrid TakeAt(VolumeResult &out, size_t i) {
+    return [&out, i](std::optional<VoxelGrid> grid) {
+        if (grid) out.Source.Grids[i] = std::move(*grid);
+        else out.Fault = NodeFault::TooLarge;
+    };
+}
+// Take the grid with this name in place of the one that has it.
+TakeGrid TakeNamed(VolumeResult &out, std::string_view name) {
+    auto &grids = out.Source.Grids;
+    const auto i = size_t(std::ranges::find(grids, name, &VoxelGrid::Name) - grids.begin());
+    if (i == grids.size()) grids.push_back({.Name = std::string{name}, .Content = grids.front().Content});
+    return TakeAt(out, i);
+}
+std::vector<const VoxelGrid *> VisibleGrids(std::span<const VoxelGrid> grids) {
+    std::vector<const VoxelGrid *> visible;
+    for (const auto &grid : grids)
+        if (IsVisible(grid)) visible.push_back(&grid);
+    return visible;
+}
+// A grid's background value, with vectors in object space.
+AttributeValue BackgroundOf(const VolumeStore &store, const VoxelGrid &grid) {
+    const auto &stored = *FindGrid(store, grid.Content);
+    return HasVectors(stored) ? WordsOf(stored.Type, false, TransformVector(VectorTransformOf(store, grid), ReadAs(stored.Type, stored.Background))) : stored.Background;
+}
+// Store a field at the voxels of the grids that it reads and the one that it replaces, or else of every grid.
+void RecordStoreVoxels(state::Registry &r, GraphCook &cook, uint32_t node, std::string_view name, mtl::ComputeChain &chain, VolumeResult &out) {
+    const auto &volumes = r.Resources.get<const VolumeStore>();
+    const auto field = VoxelFieldOf(r, cook, node, 1u, out.Source.Grids);
+    if (!field) return void(out.Fault = NodeFault::Attribute);
+    const auto type = field->Type();
+    if (!type) return void(out.Fault = NodeFault::Unstored);
+    const auto held = std::ranges::find(out.Source.Grids, name, &VoxelGrid::Name);
+    const auto *replaced = held == out.Source.Grids.end() || FindGrid(volumes, held->Content)->Type != type ? nullptr : &*held;
+    std::vector<const VoxelGrid *> grids{replaced};
+    grids.append_range(field->Reads);
+    std::erase(grids, nullptr);
+    auto voxels = VoxelsOf(volumes, grids.empty() ? VisibleGrids(out.Source.Grids) : grids, field->ReadsPosition(), type == AttributeType::Vec3);
+    if (!voxels) return void(out.Fault = NodeFault::TooLarge);
+    vdb::GridHeader made{.Name = std::string{name}, .Type = *type, .Half = type == AttributeType::Float || type == AttributeType::Vec3};
+    if (replaced) {
+        const auto &stored = *FindGrid(volumes, replaced->Content);
+        // Fields are evaluated at the centers of voxels.
+        made.Half = stored.Half;
+        made.Class = CenteredClass(stored);
+        made.Vectors = VectorsOf(volumes, *replaced);
+        made.Background = BackgroundOf(volumes, *replaced);
+    } else if (type == AttributeType::Float && (name == "density" || !voxels->Every)) made.Class = vdb::GridClass::Fog;
+    auto &topology = voxels->Topology;
+    if (!FitsBudget(volumes, topology, vdb::BrickWords(made.Type, made.Half))) return void(out.Fault = NodeFault::TooLarge);
+    // Where every voxel has a value, the background value is that of a voxel far from the grids, or zero if it depends on the position.
+    const bool probes = field->Compiled && voxels->Every && !replaced && !field->ReadsPosition();
+    if (probes) topology.Tiles.push_back({{1 << 26, 1 << 26, 1 << 26}, 1u});
+    auto pc = RecordVoxelField(r, cook.Ops.Pass, chain, *field, *voxels, made.Type, made.Half);
+    if (probes) {
+        topology.Tiles.pop_back();
+        pc.Background = pc.Tiles + 3u * uint32_t(topology.Tiles.size());
+    }
+    RecordEdit(r, chain, pc, std::move(*voxels), std::move(made), TakeNamed(out, name));
+}
+// Store another volume's grid at each voxel, or at the position that the voxel has in a field.
+void RecordSampleVolume(state::Registry &r, GraphCook &cook, uint32_t node, mtl::ComputeChain &chain, VolumeResult &out) {
+    const auto &volumes = r.Resources.get<const VolumeStore>();
+    const auto &plan = *cook.Plan;
+    const auto p = Parameters<SampleVolume>(r, plan, cook.Values, node);
+    const auto volume = ReadPath(cook, node, 1u).Record;
+    const auto *found = volume == InvalidOffset ? nullptr : FindVisible(volumes, r.Resources.get<const MeshStore>().Get(volume).Grids, NameView(p.Grid), AnyGrid);
+    if (!found) return void(out.Fault = NodeFault::NeedsVolume);
+    const auto grid = *found;
+    const std::string name{SampledName(p, grid)};
+    const auto &stored = *FindGrid(volumes, grid.Content);
+    auto voxels = VoxelsOf(volumes, VisibleGrids(out.Source.Grids), true, HasVectors(stored));
+    if (!voxels || !FitsBudget(volumes, voxels->Topology, 3u * vdb::BrickVoxels)) return void(out.Fault = NodeFault::TooLarge);
+    const bool fog = !voxels->Every && stored.Class == vdb::GridClass::Fog;
+    vdb::GridHeader made{.Name = name, .Type = stored.Type, .Half = stored.Half, .Class = fog ? vdb::GridClass::Fog : vdb::GridClass::Unknown, .Vectors = VectorsOf(volumes, grid), .Background = BackgroundOf(volumes, grid)};
+    VoxelEditPushConstants pc{.Edit = VoxelEdit::Sample};
+    auto object_from_point = numeric::Multiply(voxels->Placed, voxels->Transform);
+    if (const auto &link = plan.Inputs[plan.InputFirst[node] + SamplePosition]; link.FromNode != NoNode || link.Constant) {
+        const auto field = VoxelFieldOf(r, cook, node, SamplePosition, out.Source.Grids);
+        if (!field || field->Type() != AttributeType::Vec3) return void(out.Fault = NodeFault::Attribute);
+        if (field->Compiled) pc.Positions = RecordVoxelField(r, cook.Ops.Pass, chain, *field, *voxels, AttributeType::Vec3, false).Bricks;
+        object_from_point = field->Compiled ? numeric::Identity4 : ToMatrix64({mat3{0.f}, ReadAs(AttributeType::Vec3, field->Constant->Words)});
+    }
+    pc.Read = ReadOf(SourceOf(volumes, grid), object_from_point);
+    RecordEdit(r, chain, pc, std::move(*voxels), std::move(made), TakeNamed(out, name));
+}
+
+// Record a node that edits the grids of its volume.
+void RecordGridEdits(state::Registry &r, GraphCook &cook, uint32_t node, mtl::ComputeChain &chain, VolumeResult &out) {
+    auto &volumes = r.Resources.get<VolumeStore>();
+    const auto &plan = *cook.Plan;
+    // Edit the named grid, or every grid that `takes` accepts without a name.
+    const auto each = [&](const AttributeName &grid_name, auto &&takes, NodeFault none, auto &&record) {
+        const auto name = NameView(grid_name);
+        bool found = false;
+        for (size_t i = 0u; i < out.Source.Grids.size(); ++i) {
+            const auto grid = out.Source.Grids[i];
+            if (!IsVisible(grid) || (!name.empty() && grid.Name != name) || !takes(*FindGrid(volumes, grid.Content))) continue;
+            found = true;
+            record(grid, TakeAt(out, i));
+        }
+        if (!found) out.Fault = none;
+    };
+    VisitKind(plan.Nodes[node].Kind, [&]<typename K> {
+        if constexpr (std::same_as<K, StoreNamedAttribute>) {
+            const auto name = NameView(Authored(r, plan.Nodes[node]).get<const K>(plan.Nodes[node].Entity).Name);
+            if (name.empty()) out.Fault = NodeFault::Parameter;
+            else RecordStoreVoxels(r, cook, node, name, chain, out);
+        } else if constexpr (std::same_as<K, Capture>) {
+            if (const auto output = FieldOutput(KindOf<K>); Linked(plan, node, output)) RecordStoreVoxels(r, cook, node, OutputName(PathOf(plan, node), output), chain, out);
+        } else if constexpr (std::same_as<K, SampleVolume>) {
+            RecordSampleVolume(r, cook, node, chain, out);
+        } else if constexpr (GridKind[KindOf<K>]) {
+            const auto p = Parameters<K>(r, plan, cook.Values, node);
+            if constexpr (std::same_as<K, ResampleVolume>) {
+                each(p.Grid, AnyGrid, NodeFault::NeedsVolume, [&](const VoxelGrid &grid, TakeGrid then) { RecordResample(r, chain, grid, p.VoxelSize, std::move(then)); });
+            } else if constexpr (std::same_as<K, SmoothVolume>) {
+                each(p.Grid, HasFloats, NodeFault::NeedsVolume, [&](const VoxelGrid &grid, TakeGrid then) { RecordSmooth(r, chain, grid, p.Radius, std::move(then)); });
+            } else if constexpr (std::same_as<K, ClipVolume>) {
+                each(p.Grid, AnyGrid, NodeFault::NeedsVolume, [&](const VoxelGrid &grid, TakeGrid then) { RecordClip(r, chain, grid, p.Min, p.Max, p.Invert, std::move(then)); });
+            } else if constexpr (std::same_as<K, ActivateVoxels>) {
+                each(p.Grid, AnyGrid, NodeFault::NeedsVolume, [&](const VoxelGrid &grid, TakeGrid then) { RecordActivate(r, chain, grid, p.Voxels, std::move(then)); });
+            } else if constexpr (std::same_as<K, DeactivateVoxels>) {
+                each(p.Grid, AnyGrid, NodeFault::NeedsVolume, [&](const VoxelGrid &grid, TakeGrid then) { RecordDeactivate(r, chain, grid, p.Tolerance, std::move(then)); });
+            } else if constexpr (std::same_as<K, OffsetLevelSet>) {
+                each(p.Grid, IsLevelSet, NodeFault::NeedsLevelSet, [&](const VoxelGrid &grid, TakeGrid then) { RecordOffset(r, chain, grid, p.Distance, std::move(then)); });
+            } else if constexpr (std::same_as<K, AdvectVolume>) {
+                const VoxelGrid *velocity = NameView(p.Velocity).empty() ? nullptr : FindVisible(volumes, out.Source.Grids, NameView(p.Velocity), HasVectors);
+                for (size_t i = 0u; i < VelocityNames.size() && !velocity && NameView(p.Velocity).empty(); ++i) velocity = FindVisible(volumes, out.Source.Grids, VelocityNames[i], HasVectors);
+                if (!velocity) return void(out.Fault = NodeFault::NeedsVectors);
+                each(p.Grid, HasFloats, NodeFault::NeedsVolume, [&, velocity = *velocity](const VoxelGrid &grid, TakeGrid then) { RecordAdvect(r, chain, grid, velocity, p.Time, p.Steps, std::move(then)); });
+            } else if constexpr (std::same_as<K, CombineVolumes>) {
+                const auto other = ReadPath(cook, node, 1u).Record;
+                if (other == InvalidOffset) return;
+                const auto &others = r.Resources.get<const MeshStore>().Get(other).Grids;
+                const bool surfaces = p.Operation <= VolumeCombine::Difference;
+                const auto takes = [surfaces](const vdb::GridHeader &grid) { return surfaces ? IsLevelSet(grid) : HasFloats(grid); };
+                const auto *first = FindVisible(volumes, out.Source.Grids, NameView(p.Grid), takes);
+                const auto *second = first && NameView(p.OtherGrid).empty() ? FindVisible(volumes, others, first->Name, takes) : nullptr;
+                if (!second) second = FindVisible(volumes, others, NameView(p.OtherGrid), takes);
+                if (!first || !second) out.Fault = surfaces ? NodeFault::NeedsLevelSet : NodeFault::NeedsVolume;
+                else RecordCombine(r, chain, p.Operation, VoxelGrid{*first}, *second, TakeAt(out, first - out.Source.Grids.data()));
+            } else {
+                const bool vectors = p.Operation == VolumeDerivative::Divergence || p.Operation == VolumeDerivative::Curl;
+                const auto *grid = FindVisible(volumes, out.Source.Grids, NameView(p.Grid), vectors ? HasVectors : p.Operation == VolumeDerivative::Gradient ? HasScalars :
+                                                                                                                                                               HasFloats);
+                if (!grid) return void(out.Fault = vectors ? NodeFault::NeedsVectors : NodeFault::NeedsVolume);
+                auto name = NameView(p.Name).empty() ? std::string{field::EnumLabel(p.Operation)} : std::string{NameView(p.Name)};
+                if (NameView(p.Name).empty()) name.front() = char(std::tolower(name.front()));
+                RecordDerivative(r, chain, p.Operation, VoxelGrid{*grid}, name, TakeNamed(out, name));
+            }
+        }
+    });
+}
+// Convert and edit volumes on one chain and then make the new records together.
+void RunVolumes(state::Registry &r, CookRound &round, std::span<const CookStep> steps) {
+    auto &meshes = r.Resources.get<MeshStore>();
+    const auto &volumes = r.Resources.get<const VolumeStore>();
+    mtl::ComputeChain chain{meshes.BufferContext()};
+    std::vector<VolumeResult> results(steps.size());
+    const auto makes = [&](size_t i) { return VolumeKind[steps[i].Run->Cook->Plan->Nodes[steps[i].Node].Kind]; };
+    for (size_t i = 0u; i < steps.size(); ++i) {
+        const auto node = steps[i].Node;
+        auto &cook = *steps[i].Run->Cook;
+        auto &out = results[i];
+        if (!makes(i)) {
+            out.Source.Grids = meshes.Get(steps[i].Run->Out.Record).Grids;
+            RecordGridEdits(r, cook, node, chain, out);
+            continue;
+        }
+        const auto volume = [&out] {
+            out.Source = {.Primitives = {.MaterialIndices = {0u}}, .Grids = {VoxelGrid{}}};
+            return TakeAt(out, 0u);
+        };
+        const auto take = [&out](bool fits, bool empty, auto &&source) {
+            if (fits && !empty) out.Source = source();
+            else out.Fault = fits ? NodeFault::Empty : NodeFault::TooLarge;
+        };
+        const auto take_surface = [take](std::optional<MeshData> surface) {
+            take(surface.has_value(), surface && !surface->FaceCount(), [&] { return MeshSource{.Data = std::move(*surface)}; });
+        };
+        VisitKind(cook.Plan->Nodes[node].Kind, [&]<typename K> {
+            if constexpr (std::same_as<K, VolumeBox>) {
+                const auto p = Parameters<K>(r, *cook.Plan, cook.Values, node);
+                auto field = VoxelFieldOf(r, cook, node, ParameterSocket<&VolumeBox::Density>, {});
+                if (!field || field->Constant) field = VoxelField{.Constant = NumericValue{{std::bit_cast<uint32_t>(p.Density)}}};
+                if (p.Max.x < p.Min.x || p.Max.y < p.Min.y || p.Max.z < p.Min.z) out.Fault = NodeFault::Parameter;
+                else RecordBoxField(r, cook.Ops.Pass, chain, *field, BoxVoxels(p.Min, p.Max, p.VoxelSize, field->Compiled), {.Name = "density", .Half = true, .Class = vdb::GridClass::Fog}, volume());
+            } else if constexpr (std::same_as<K, LevelSet>) {
+                const auto p = Parameters<K>(r, *cook.Plan, cook.Values, node);
+                const auto field = VoxelFieldOf(r, cook, node, 0u, {});
+                if (!field) out.Fault = NodeFault::Attribute;
+                else if (!(p.Max.x > p.Min.x && p.Max.y > p.Min.y && p.Max.z > p.Min.z)) out.Fault = NodeFault::Parameter;
+                else RecordLevelSet(r, cook.Ops.Pass, chain, *field, p, take_surface);
+            } else if constexpr (VolumeKind[KindOf<K>]) {
+                const auto p = Parameters<K>(r, *cook.Plan, cook.Values, node);
+                const auto id = ReadPath(cook, node, 0u).Record;
+                const auto &record = meshes.Get(id);
+                if constexpr (std::same_as<K, MeshToVolume> || std::same_as<K, PointsToVolume>) {
+                    const Mesh mesh{meshes, id};
+                    const auto points = meshes.Points(id);
+                    const VoxelizeOptions options{p.Type == VolumeType::LevelSet, p.VoxelSize, p.Density, p.Falloff};
+                    if constexpr (std::same_as<K, PointsToVolume>) {
+                        if (!points) out.Fault = NodeFault::NeedsPoints;
+                        else if (!record.Vertices.Count) out.Fault = NodeFault::Empty;
+                        else RecordPointsToVolume(r, chain, mesh, points, options, volume());
+                    } else if (points || !record.Grids.empty()) out.Fault = NodeFault::NeedsMesh;
+                    else if (!mesh.HasClosedSurface()) out.Fault = NodeFault::NotClosed;
+                    else RecordMeshToVolume(r, chain, mesh, options, volume());
+                } else {
+                    const auto *grid = FindVisible(volumes, record.Grids, NameView(p.Grid), [](const vdb::GridHeader &held) { return AttributeComponents(held.Type) == 1u; });
+                    if (!grid) return void(out.Fault = NodeFault::NeedsVolume);
+                    if constexpr (std::same_as<K, VolumeToMesh>) {
+                        RecordVolumeToMesh(r, chain, *grid, p.Threshold, take_surface);
+                    } else {
+                        RecordVolumeToPoints(r, chain, *grid, {p.Density, p.Mode == ScatterMode::Grid ? p.Spacing : 0.f, p.Threshold, p.Seed}, [take, radius = p.Radius](std::optional<std::vector<vec3>> positions) {
+                            take(positions.has_value(), positions && positions->empty(), [&] { return primitive::PointSource(std::move(*positions), radius, PointBasis::Points, false); });
+                        });
+                    }
+                }
+            }
+        });
+    }
+    chain.Drain();
+    std::vector<MeshSource> sources;
+    for (size_t i = 0u; i < steps.size(); ++i)
+        if (makes(i) && !results[i].Fault) sources.push_back(std::move(results[i].Source));
+    const auto created = CreateUnshaded(r, round, std::move(sources));
+    for (size_t i = 0u, k = 0u; i < steps.size(); ++i) {
+        auto &run = *steps[i].Run;
+        auto &[source, fault] = results[i];
+        if (makes(i)) {
+            if (fault) Fail(r, *run.Cook, steps[i].Node, *fault);
+            TakeMade(r, round, steps[i], fault ? InvalidOffset : created[k++]);
+            continue;
+        }
+        auto &held = meshes.WriteRecord(run.Out.Record).Grids;
+        if (!fault) held = std::move(source.Grids);
+        std::erase_if(held, [&](const VoxelGrid &grid) { return std::ranges::any_of(run.Outputs, [&](const PathOutput &output) { return output.Last == steps[i].Index && output.Name == grid.Name; }); });
+        TakeOutcome(r, steps[i], fault ? Outcome{std::unexpected{*fault}} : Outcome{run.Out.Record});
+    }
+}
+
 // Steps of one round whose nodes make records, by kind.
 struct StepWork {
     Step &Nodes;
-    std::vector<CookStep> Joins{}, Booleans{}, Minkowskis{}, Realizes{};
-    std::vector<GeneratedNode> LevelSets{}, Generated{};
+    std::vector<CookStep> Joins{}, Booleans{}, Minkowskis{}, Realizes{}, Volumes{};
+    std::vector<GeneratedNode> Generated{};
 };
 // After round completion, batch record creation by kind.
 void RunMaking(state::Registry &r, CookRound &round, StepWork &work) {
-    for (const auto &[steps, run] : {std::pair{&work.Joins, &RunJoins}, std::pair{&work.Booleans, &RunBooleans}, std::pair{&work.Minkowskis, &RunMinkowskis}, std::pair{&work.Realizes, &RunRealizes}}) {
+    for (const auto &[steps, run] : {std::pair{&work.Joins, &RunJoins}, std::pair{&work.Booleans, &RunBooleans}, std::pair{&work.Minkowskis, &RunMinkowskis}, std::pair{&work.Realizes, &RunRealizes}, std::pair{&work.Volumes, &RunVolumes}}) {
         if (steps->empty()) continue;
         SubmitRound(r, round);
         run(r, round, *steps);
     }
-    RunLevelSets(r, round, work.LevelSets, work.Nodes);
     if (round.Pending) round.Pending->RecordLanes();
     RunGenerated(r, round, work.Generated);
 }
@@ -4781,12 +5198,18 @@ void RunCookStep(state::Registry &r, GraphCook &cook, const CookStep &at, CookRo
         const auto held = records.find(read_mesh);
         if (read_mesh == state::Null) return fail(NodeFault::NoMesh);
         const auto record = held != records.end() ? held->second : *DrawnStoreId(r, read_mesh);
+        // The file of a volume can be missing.
+        if (record != InvalidOffset && !LoadVoxels(r, meshes.Get(record).Grids)) return fail(NodeFault::NoMesh);
         // Clone the other object's record for edits or drawing.
         const bool lends = record == InvalidOffset || (!run.Displays && run.Path.size() == 1u);
         return TakeRoot(r, run, {.MeshEntity = lends ? read_mesh : state::Null, .Object = object, .Record = lends ? record : CloneOnRound(r, round, record)});
     }
     if (auto source = GeneratedSourceOf(r, cook.Mesh, plan, values, node, cook.Ops.Pass.SampleTime)) {
         step.Generated.push_back({at, std::move(*source)});
+        return;
+    }
+    if (VolumeKind[kind]) {
+        if (kind == KindOf<VolumeBox> || kind == KindOf<LevelSet> || ReadPath(cook, node, 0u).Record != InvalidOffset) step.Volumes.push_back(at);
         return;
     }
     const auto requester = HolderOf(plan, node);
@@ -4873,13 +5296,6 @@ void RunCookStep(state::Registry &r, GraphCook &cook, const CookStep &at, CookRo
         return;
     }
     const auto node_mode = publish || cook.Mode == RunMode::RebuildSurface ? cook.Mode : RunMode::Transient;
-    if (kind == KindOf<LevelSet>) {
-        const auto p = Parameters<LevelSet>(r, plan, values, node);
-        const auto lattice = LatticeOver(p.Min, p.Max, p.EdgeLength);
-        if (!lattice || lattice->Count() > (1u << 22u)) return fail(NodeFault::Parameter);
-        step.LevelSets.push_back({at, {.Data = MeshData{lattice->Points()}}});
-        return;
-    }
     if (publish && kind == KindOf<Boolean> && EditsInput(plan, node)) Drop<BooleanPlacement>(r, occurrence);
     const auto in = i ? run.Out : ReadPath(cook, node, 0u);
     const auto input = in.Record;
@@ -4902,7 +5318,7 @@ void RunCookStep(state::Registry &r, GraphCook &cook, const CookStep &at, CookRo
         };
         const auto image = paints ? InputImage(r, cook, node, 1u) : NoImage;
         if (input == InvalidOffset || (paints && !image.Texture.Texture)) return pass();
-        if (meshes.Get(input).PointData.Count) return fail(NodeFault::NeedsMesh);
+        if (meshes.Get(input).PointData.Count || !meshes.Get(input).Grids.empty()) return fail(NodeFault::NeedsMesh);
         SubmitRound(r, round);
         if (paints && meshes.FindTexcoords(input, UvSetName(0)) == InvalidOffset) return fail(NodeFault::Attribute);
         auto faced = FacedMeshOf(Mesh{meshes, input}, paints);
@@ -4933,8 +5349,13 @@ void RunCookStep(state::Registry &r, GraphCook &cook, const CookStep &at, CookRo
         }
     }
     if (kind == KindOf<Join>) return void(step.Joins.push_back(at));
+    const auto volume = [&](uint32_t record) { return record != InvalidOffset && !meshes.Get(record).Grids.empty(); };
     if (kind == KindOf<Boolean> || kind == KindOf<Minkowski>) {
         if (EditsInput(plan, node)) return pass();
+        if (std::ranges::any_of(NodeLinks(plan, node), [&](const PlanLink &link) { return ReadsRecord(plan, link) && volume(values[SlotOf(plan, link)].Record); })) {
+            fail(NodeFault::NeedsMesh);
+            return pass();
+        }
         return void((kind == KindOf<Boolean> ? step.Booleans : step.Minkowskis).push_back(at));
     }
     if (input == InvalidOffset) return pass();
@@ -4957,11 +5378,17 @@ void RunCookStep(state::Registry &r, GraphCook &cook, const CookStep &at, CookRo
     if (kind == KindOf<RealizeInstances>) {
         // Keep the points of instances that have no geometry record.
         if (in.Subgraph != state::Null) fail(NodeFault::Parameter);
-        if (in.Subgraph != state::Null || in.Instance == InvalidOffset) return pass();
+        else if (volume(in.Instance)) fail(NodeFault::NeedsMesh);
+        if (in.Subgraph != state::Null || in.Instance == InvalidOffset || volume(in.Instance)) return pass();
         step.Realizes.push_back(at);
         return;
     }
     if (run.RefreshPreview && i + 1u == run.Path.size()) return pass();
+    // The domain of a volume's grids is Voxel, and other geometry has the other domains.
+    const auto stored = StoredDomain(authored, plan.Nodes[node]);
+    if (stored && (stored == AttributeDomain::Voxel) != volume(input)) return TakeOutcome(r, at, std::unexpected(NodeFault::Domain));
+    if (GridKind[kind] && !volume(input)) return TakeOutcome(r, at, std::unexpected(NodeFault::NeedsVolume));
+    if (GridKind[kind] || stored == AttributeDomain::Voxel) return void(step.Volumes.push_back(at));
     // Release hidden attributes after submission at their last use.
     for (const auto &output : run.Outputs) {
         if (const auto attribute = output.Last == i ? meshes.FindAttribute(input, output.Name) : InvalidOffset; attribute != InvalidOffset) step.Nodes.Temporaries.push_back(attribute);
@@ -5038,6 +5465,7 @@ std::vector<uint32_t> FinishCooks(state::Registry &r, CookRound &round, std::deq
         auto &cook = cooks[i];
         auto &run = cook.Paths.front();
         auto &out = run.Out;
+        if (out.Record != InvalidOffset) ReleasePrefixed(meshes, out.Record, OutputPrefix);
         if (cook.Mode == RunMode::Publish) {
             // Clone pending geometry for instances because the mesh draws the points.
             if (!transforms[i].empty() && out.Subgraph == state::Null && (out.MeshEntity == state::Null || out.MeshEntity == cook.Mesh)) {
@@ -5045,7 +5473,6 @@ std::vector<uint32_t> FinishCooks(state::Registry &r, CookRound &round, std::deq
                 meshes.SetTemporary(owned[i], false);
             }
             if (out.Record == InvalidOffset) out.Record = CreateShadedMesh(r, {});
-            ReleasePrefixed(meshes, out.Record, OutputPrefix);
             TakeMaterials(meshes, run.Materials, out.Record);
             // Join adds material slots without replacing the drawn record.
             if (MaterialsOf(meshes, out.Record) != run.Materials) r.Resources.get<GraphChanges>().Nodes.emplace(cook.Mesh);
@@ -5060,6 +5487,20 @@ std::vector<uint32_t> FinishCooks(state::Registry &r, CookRound &round, std::deq
             }
         }
         ReleaseResults(meshes, cook);
+    }
+    std::vector<uint32_t *> records;
+    std::vector<PathRun *> runs;
+    for (uint32_t i = 0u; i < cooks.size(); ++i) {
+        if (cooks[i].Mode != RunMode::Publish) continue;
+        records.push_back(&cooks[i].Paths.front().Out.Record);
+        runs.push_back(&cooks[i].Paths.front());
+        if (owned[i] != InvalidOffset) records.push_back(&owned[i]), runs.push_back(nullptr);
+    }
+    const auto surfaced = DrawLevelSets(r, records);
+    for (size_t k = 0u; k < runs.size(); ++k) {
+        if (!surfaced[k] || !runs[k]) continue;
+        runs[k]->Rendered = false;
+        ReleaseMeshEditWork(r, runs[k]->Cook->Mesh);
     }
     SurfaceBatch previews{meshes};
     for (uint32_t i = 0u; i < cooks.size(); ++i) {
@@ -5471,21 +5912,29 @@ struct TransientMeshes {
 };
 
 void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Entity, const CookPlan *>> plans, double frame, RunMode mode, auto &&read, ShutterSample *shutter = nullptr, std::span<const state::Entity> prototypes = {}, std::span<const std::pair<const AnimationChannel *, uint32_t *>> ports = {}) {
-    TransientMeshes guard{r};
+    std::optional<TransientMeshes> guard{r};
     CacheReadBatch batch{r.Resources.get<CacheReaders>()};
     auto pass = PassAt(r, frame);
     pass.Shutter = shutter;
     for (auto e : prototypes) pass.Records.emplace(e, InvalidOffset);
     const auto seconds = animation::FrameSeconds(r, frame);
     if (mode == RunMode::Transient && !r.Resources.get<const AnimationChanges>().GraphInputs.empty()) pass.SampleTime = seconds;
-    for (const auto &[channel, words] : ports) guard.Sample(*channel, seconds, words);
+    for (const auto &[channel, words] : ports) guard->Sample(*channel, seconds, words);
     for (const auto [mesh, plan] : plans) {
-        if (pass.SampleTime) guard.SampleInputs(pass, mesh, *plan, seconds);
+        if (pass.SampleTime) guard->SampleInputs(pass, mesh, *plan, seconds);
         PrepareOpPrograms(r, pass, mesh, *plan);
     }
     if (!pass.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
     for (const auto [mesh, plan] : plans) pass.Records.emplace(mesh, Evaluate(r, mesh, *plan, pass, {}, mode));
+    if (mode == RunMode::Transient) {
+        std::vector<uint32_t *> records;
+        for (auto &[_, record] : pass.Records)
+            if (record != InvalidOffset) records.push_back(&record);
+        DrawLevelSets(r, records);
+    }
     read(std::as_const(pass.Records));
+    guard.reset();
+    TrimVoxels(r);
 }
 } // namespace
 } // namespace graph
@@ -5749,10 +6198,20 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
     }
     if (pass == EventPass::Restore) {
         cooked_time = now;
-        // The document restores the result mesh. Regenerate the deformation stencils without publishing geometry.
-        std::vector<state::Entity> rebuild;
+        // The document restores the result mesh. Regenerate the deformation stencils and voxels without publishing geometry.
+        std::vector<state::Entity> rebuild, voxels;
         auto &store = r.Resources.get<MeshStore>();
+        const auto &volumes = r.Resources.get<const VolumeStore>();
+        const auto lacks_voxels = [&](state::Entity mesh) {
+            const auto *record = TryRecordOf(r, mesh);
+            return record && !std::ranges::all_of(record->Grids, [&](const VoxelGrid &grid) { return FindGrid(volumes, grid.Content); });
+        };
+        // These volumes came from files, and stay empty without them.
+        for (const auto [mesh, live] : r.view<const MeshHandle>().each())
+            if (!r.all_of<GraphOwnedMesh>(mesh)) (void)LoadVoxels(r, store.Get(live.StoreId).Grids);
         for (const auto [mesh, live, plan] : r.view<const EvaluatedMesh, const CookPlan>().each()) {
+            const auto *own = r.try_get<const GraphOwnedMesh>(mesh);
+            if (lacks_voxels(mesh) || (own && lacks_voxels(own->MeshEntity))) voxels.push_back(mesh);
             const auto node = TerminalSurface(plan);
             if (node == state::Null) continue;
             surfaces.Forget(mesh);
@@ -5761,14 +6220,39 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
             const auto input = SurfaceInput(plan);
             if (record.SkinGroups || record.MorphTargetCount || (input != NoNode && plan.Nodes[input].Kind == KindOf<GeometryCache>)) rebuild.push_back(mesh);
         }
-        if (!rebuild.empty()) {
+        if (!rebuild.empty() || !voxels.empty()) {
             TransientMeshes guard{r};
             CookBatch batch{store.BufferContext()};
-            for (auto mesh : rebuild) PrepareOpPrograms(r, ops, mesh, r.get<const CookPlan>(mesh));
+            for (const auto &meshes : {rebuild, voxels})
+                for (auto mesh : meshes) PrepareOpPrograms(r, ops, mesh, r.get<const CookPlan>(mesh));
             if (!ops.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
             for (auto mesh : rebuild) Evaluate(r, mesh, r.get<const CookPlan>(mesh), ops, {}, RunMode::RebuildSurface, &batch);
             RunCooks(r, batch);
+            // The GPU that saved the project can have cooked other voxels than this one. Show these for the saved contents.
+            const auto cook_voxels = [&] {
+                const auto cooked_meshes = batch.Cooks | std::views::transform(&GraphCook::Mesh) | std::ranges::to<std::vector>();
+                const auto records = RunCooks(r, batch);
+                const auto alias = [&](state::Entity mesh, uint32_t cooked) {
+                    if (cooked == InvalidOffset) return;
+                    for (const auto &grid : store.Get(cooked).Grids)
+                        for (const auto &saved : RecordOf(r, mesh).Grids)
+                            if (saved.Name == grid.Name) AliasGrid(r.Resources.get<VolumeStore>(), saved.Content, grid.Content);
+                };
+                for (const auto &[mesh, record] : std::views::zip(cooked_meshes, records)) {
+                    alias(mesh, record);
+                    if (const auto *own = r.try_get<const GraphOwnedMesh>(mesh)) alias(own->MeshEntity, ops.Records.at(own->MeshEntity));
+                }
+            };
+            for (auto mesh : ReadOrder(voxels, changes.Readers)) {
+                const auto &plan = r.get<const CookPlan>(mesh);
+                // The graph can read the volumes of others.
+                if (std::ranges::contains(plan.Nodes, KindOf<ObjectInfo>, &NodeRecord::Kind)) cook_voxels();
+                if (const auto *own = r.try_get<const GraphOwnedMesh>(mesh)) ops.Records.emplace(own->MeshEntity, InvalidOffset);
+                Evaluate(r, mesh, plan, ops, {}, RunMode::Transient, &batch);
+            }
+            cook_voxels();
         }
+        TrimVoxels(r);
     }
     if (!cook) return {};
     std::map<state::Entity, std::vector<bool>> timed;
@@ -5776,6 +6260,7 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
         const bool frame = now.Frame != cooked_time.Frame;
         cooked_time = now;
         for (const auto [mesh, reads, plan] : r.view<const TimeReads, const CookPlan>().each()) {
+            if (const auto *record = sampling ? TryRecordOf(r, mesh) : nullptr; record && !record->Grids.empty()) continue;
             std::vector<bool> nodes(plan.Nodes.size());
             for (const auto n : ActiveTimeReads(r, plan, reads)) nodes[n] = true;
             if (frame)
@@ -5967,7 +6452,8 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
                 skip.insert(e);
                 break;
             }
-            errors.erase(node);
+            if (sample->Problems.empty()) errors.erase(node);
+            else errors[node] = sample->Problems | std::views::join_with('\n') | std::ranges::to<std::string>();
             if (selecting && link->Slot != UINT32_MAX) groups[e] = CacheController(r, node);
             if (!sample->Refreshed) {
                 ops.Samples.emplace(node, std::move(*sample));
@@ -5982,9 +6468,12 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
         }
     }
     batch_points.Submit(r);
-    for (const auto &[e, rendered] : refreshed) {
-        const auto &live = r.get<const EvaluatedMesh>(e);
-        PublishCooked(r, e, live.StoreId, live.Tip, rendered, false);
+    auto refreshed_records = refreshed | std::views::keys | std::views::transform([&](state::Entity e) { return r.get<const EvaluatedMesh>(e).StoreId; }) | std::ranges::to<std::vector>();
+    const auto surfaced = DrawLevelSets(r, refreshed_records | std::views::transform([](uint32_t &record) { return &record; }) | std::ranges::to<std::vector>());
+    for (size_t i = 0; i < refreshed.size(); ++i) {
+        const auto [e, rendered] = refreshed[i];
+        if (surfaced[i]) ReleaseMeshEditWork(r, e);
+        PublishCooked(r, e, refreshed_records[i], NodePath{r.get<const EvaluatedMesh>(e).Tip}, rendered && !surfaced[i], surfaced[i]);
     }
     // Prototype groups can exchange rows. Capture selected source IDs before the
     // first group publishes, then translate them into the new visible ordering.
@@ -6046,6 +6535,7 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
         }
     }
     r.Resources.get<CookCount>().Value += order.size();
+    TrimVoxels(r);
     handle();
     // A cook can change the drawn primitive materials that decide whether generators write texture coordinates.
     std::vector<state::Entity> stale;
@@ -6070,6 +6560,7 @@ void SettleGeometryGraphs(state::Registry &r, EventPass pass) {
     // Cook the meshes whose UV writers changed with their drawn materials again, so no step holds writers that its records do not match.
     // One more cook settles the writers unless the primitive materials of a result depend on its texture coordinates.
     if (const auto stale = settle({}); !stale.empty()) settle(stale);
+    if (pass == EventPass::Frame && r.get<const TimelinePlayback>(state::Document).Playing) graph::ReadVolumesAhead(r);
 }
 
 std::vector<state::Entity> TimeDependentMeshes(const state::Registry &r) {
@@ -6206,6 +6697,27 @@ bool MaterializeSurface(state::Registry &r, state::Entity mesh) {
     PublishCooked(r, mesh, id, {}, false, true);
     if (prior != id) store.Release(prior);
     return true;
+}
+
+std::expected<void, std::string> StoreDrawnVoxels(state::Registry &r, state::Entity mesh) {
+    using namespace graph;
+    auto &store = r.Resources.get<MeshStore>();
+    auto id = *DrawnStoreId(r, mesh);
+    if (store.Get(id).Grids.empty()) return {};
+    if (const auto stored = StoreVoxels(r, store.WriteRecord(id).Grids); !stored) return stored;
+    // Written distances round differently and move the surface slightly.
+    if (auto *const record = &id; DrawLevelSets(r, {&record, 1u}).front()) {
+        ReleaseMeshEditWork(r, mesh);
+        if (const auto *evaluated = r.try_get<const EvaluatedMesh>(mesh)) {
+            PublishCooked(r, mesh, id, NodePath{evaluated->Tip}, false, true);
+        } else {
+            r.replace<MeshHandle>(mesh, id);
+            RefreshMeshBinding(r, id);
+            r.emplace_or_replace<MeshGeometryDirty>(mesh);
+        }
+    }
+    r.emplace_or_replace<MeshLayoutDirty>(mesh);
+    return {};
 }
 
 bool SurfacePoseOf(const state::Registry &r, state::Entity mesh, SurfacePose &pose) {

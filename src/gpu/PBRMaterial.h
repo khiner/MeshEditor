@@ -51,13 +51,16 @@ struct PBRMaterial {
     vec2 DisplacementUV DEFAULT(0);
     uint32_t GraphInputs DEFAULT();
 };
-GPU_CONSTANT uint32_t GraphTransmission = 1, GraphOpacity = 2, GraphDirectMask = 4, GraphDistribution = 8, GraphMedium = 16, GraphDiffuseTransmission = 32;
+GPU_CONSTANT uint32_t GraphTransmission = 1, GraphOpacity = 2, GraphDirectMask = 4, GraphDistribution = 8, GraphMedium = 16, GraphDiffuseTransmission = 32, GraphVolume = 64;
 #ifdef __METAL_VERSION__
 using MaterialRead = PBRMaterial;
 #else
 using MaterialRead = const PBRMaterial &;
 #endif
 
+inline bool HasSurface(MaterialRead m) {
+    return m.Model != SurfaceModel::None || (m.GraphInputs & GraphDistribution);
+}
 // Arbitrary graph cutouts need the computed hit value. Defer them to the existing coverage layers.
 inline bool DeferredMask(MaterialRead m) {
     return m.AlphaMode == MaterialAlphaMode::Mask && (m.GraphInputs & (GraphOpacity | GraphDirectMask)) == GraphOpacity;
@@ -70,10 +73,14 @@ inline bool UnlitSurface(MaterialRead m) {
 }
 inline bool Transmissive(MaterialRead m) {
     if (m.GraphInputs & GraphDistribution) return m.GraphInputs & GraphTransmission;
-    return m.Model != SurfaceModel::UsdPreview && !UnlitSurface(m) && ((m.GraphInputs & GraphTransmission) || m.Transmission.Factor > 0.f);
+    return m.Model != SurfaceModel::UsdPreview && m.Model != SurfaceModel::None && !UnlitSurface(m) && ((m.GraphInputs & GraphTransmission) || m.Transmission.Factor > 0.f);
 }
 inline bool SolidMedium(MaterialRead m) {
     return Transmissive(m) && ((m.GraphInputs & GraphMedium) || (!(m.GraphInputs & GraphDistribution) && m.Volume.ThicknessFactor > 0.f));
+}
+// A linked volume fills the inside of a mesh in place of the surface's medium. A thin wall has no inside.
+inline bool FillsMesh(MaterialRead m) {
+    return (m.GraphInputs & GraphVolume) && (!Transmissive(m) || SolidMedium(m));
 }
 // Arbitrary lobes keep their own normals, widths and sampling probabilities.
 inline bool DeferredGlass(MaterialRead m) {
@@ -90,6 +97,7 @@ inline float ForegroundWeight(device const PBRMaterial &m, float coverage) {
 }
 #else
 inline MaterialAlphaMode SurfaceAlphaMode(const PBRMaterial &m, bool linked) {
+    if (m.Model == SurfaceModel::None) return MaterialAlphaMode::Opaque;
     if (m.Model == SurfaceModel::UsdPreview && m.AlphaCutoff > 0.f) return MaterialAlphaMode::Mask;
     return linked || m.OpacityTexture.Texture.Slot != InvalidSlot || m.BaseColorFactor.w < 1.f ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque;
 }

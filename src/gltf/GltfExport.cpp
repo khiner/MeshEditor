@@ -2369,6 +2369,10 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         for (auto &i : scene.nodeIndices) i = nodes[i].Root;
     asset.nodes.append_range(transforms.Parents | std::views::as_rvalue);
     if (options.Warnings) {
+        std::set<state::Entity> volumes;
+        for (const auto [e, geometry] : r.view<const ObjectGeometry>().each())
+            if (const auto id = DrawnStoreId(r, geometry.Entity); id && IsFog(meshes.Get(*id)) && volumes.insert(geometry.Entity).second)
+                options.Warnings->emplace_back(std::format("The volume {} is left out because glTF has no volumes. Save a USD file to export it.", GetName(r, e)));
         if (transforms.Sampled) options.Warnings->emplace_back("glTF samples complex transform animation. Motion between samples may differ.");
         if (transforms.Projective) options.Warnings->emplace_back("glTF saves only the affine part of projective transforms.");
     }

@@ -5,7 +5,8 @@
 #include "ops/OpsSchema.h"
 
 #include "Range.h"
-#include "gpu/OpPoint.h"
+#include "gpu/OpDriver.h"
+#include "volume/VolumeStore.h"
 
 struct MeshPipelines;
 struct MeshStore;
@@ -23,12 +24,12 @@ struct Compiled {
     std::expected<Program, std::vector<NodeFault>> Program;
     std::optional<uint32_t> Index{};
 };
-// Register Texels for mesh UV layouts and Grid for the unit square on first use.
+// Register the drivers of mesh UV layouts, the unit square and volumes on first use.
 struct Drivers {
     mtl::ComputeDriver &Elements, &Masks, &Positions, &Point;
     mtl::ProgramRegistry &Registry;
     const MeshPipelines &Pipelines;
-    mtl::ComputeDriver *Texels{}, *Grid{};
+    mtl::ComputeDriver *Texels{}, *Grid{}, *Voxels{};
     std::unordered_map<store::Hash128, Compiled, store::Hash128Hasher> Programs{}; // Graph and domain hash
     std::vector<decltype(Programs)::value_type *> Unlinked{};
 };
@@ -54,6 +55,8 @@ void RecordMasks(mtl::ComputeChain &, const Drivers &, const MeshStore &, uint32
 PositionProgram PositionInput(const Drivers &, const MeshStore &, uint32_t id, const Compiled &, SlotOffset values, std::vector<OpAttributeRef> attributes, std::vector<OpImageTexture> images, float frame, float time);
 // Read output words from chain scratch after submission.
 Range RecordPoint(mtl::ComputeChain &, const Drivers &, const Compiled &, SlotOffset values, std::span<const OpImageTexture> images, float frame, float time);
+// Evaluate the first points of OpPointPushConstants. Supply the program's index, needs and values, and the number of words that it writes.
+Range RecordPoints(mtl::ComputeChain &, const Drivers &, OpProgramRef, std::span<const OpImageTexture> images, uint32_t attributes, uint32_t words, uint32_t points, float frame, float time);
 
 struct TexelGrid {
     uint32_t Texcoords; // The attribute with the layout
@@ -77,4 +80,8 @@ void RecordGrid(mtl::ComputeChain &, Drivers &, const Compiled &, SlotOffset val
 // Blur into the square in top-first order with samples clamped to the grid.
 // Use box width `size` in UV units or Gaussian deviation `size` / 6 per axis.
 void RecordBlur(mtl::ComputeChain &, const MeshPipelines &, UvGrid, SlotOffset texels, uint32_t stride, float size, bool gaussian, SlotOffset output);
+
+// Evaluate a voxel program over the voxels and tiles in the job, which lacks what the other arguments give.
+// Read a grid for each attribute, or zeros without one. An attribute without a source keeps its default value.
+void RecordVoxels(mtl::ComputeChain &, Drivers &, const VolumeStore &, std::span<const std::optional<GridSource>> reads, std::span<const OpImageTexture> images, const numeric::Matrix4 &object_from_voxel, OpVoxelsPushConstants);
 } // namespace ops

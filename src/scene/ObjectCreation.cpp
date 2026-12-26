@@ -95,21 +95,22 @@ std::pair<state::Entity, state::Entity> AddMesh(state::Registry &r, uint32_t sto
     return {mesh_entity, AddMeshObject(r, mesh_entity, info)};
 }
 
-std::pair<state::Entity, state::Entity> AddMeshPrimitive(state::Registry &r, const PrimitiveParameters &parameters, const MeshObjectCreateInfo &info) {
+namespace {
+template<typename K> std::pair<state::Entity, state::Entity> AddGenerated(state::Registry &r, const K &generator, MeshObjectCreateInfo info) {
     using namespace graph;
-    return std::visit(
-        [&]<typename K>(const K &shape) {
-            const auto node = CreateNode(r, KindOf<K>);
-            r.replace<K>(node, shape);
-            const auto mesh_entity = r.create();
-            RootGraph(r, mesh_entity, node, KindOf<K>);
-            auto named = info;
-            if (named.Name.empty()) named.Name = field::TypeLabel<K>.c_str();
-            return std::pair{mesh_entity, AddMeshObject(r, mesh_entity, named)};
-        },
-        parameters
-    );
+    const auto node = CreateNode(r, KindOf<K>);
+    r.replace<K>(node, generator);
+    const auto mesh_entity = r.create();
+    RootGraph(r, mesh_entity, node, KindOf<K>);
+    if (info.Name.empty()) info.Name = field::TypeLabel<K>.c_str();
+    return {mesh_entity, AddMeshObject(r, mesh_entity, info)};
 }
+} // namespace
+
+std::pair<state::Entity, state::Entity> AddMeshPrimitive(state::Registry &r, const PrimitiveParameters &parameters, const MeshObjectCreateInfo &info) {
+    return std::visit([&](const auto &shape) { return AddGenerated(r, shape, info); }, parameters);
+}
+std::pair<state::Entity, state::Entity> AddVolumeBox(state::Registry &r, const MeshObjectCreateInfo &info) { return AddGenerated(r, graph::VolumeBox{}, info); }
 
 state::Entity CreateExtrasObject(state::Registry &r, ObjectType type, const ObjectCreateInfo &info, std::string_view default_name) {
     // Defer wireframe construction until object parameters are available.

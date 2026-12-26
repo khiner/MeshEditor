@@ -27,7 +27,8 @@ inline PBRMaterial DisplayColorRecord(PBRMaterial record, vec4 color, MaterialAl
     return record;
 }
 
-inline constexpr std::array<std::string_view, 4> StageExtensions{".usd", ".usda", ".usdc", ".usdz"};
+// OpenVDB files open as stages of one volume.
+inline constexpr std::array<std::string_view, 5> StageExtensions{".usd", ".usda", ".usdc", ".usdz", ".vdb"};
 
 // Return the first camera outside prototypes or Null and report changes and omissions as action warnings.
 // Validate the full stage before modifying the document to preserve it on failure.

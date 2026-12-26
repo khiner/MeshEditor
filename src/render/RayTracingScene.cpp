@@ -229,6 +229,10 @@ uint32_t RayTracingScene::UpdateCameraMedia(const SceneViewUBO &view, bool shadi
 }
 bool RayTracingScene::PreviousCameraInsideMedium() const { return Data->CameraMedia().Count != 0u; }
 uint32_t RayTracingScene::InstanceCount() const { return Data->Top.Handle && Data->Instances ? uint32_t(Data->Instances.Length() / sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor)) : 0u; }
+MTL::ResourceID RayTracingScene::StructureOf(uint32_t slot) const {
+    const auto index = slot < Data->InstanceIndex.size() ? Data->InstanceIndex[slot] : InvalidOffset;
+    return index < InstanceCount() ? reinterpret_cast<const MTL::IndirectAccelerationStructureInstanceDescriptor *>(Data->Instances.Contents().data())[index].accelerationStructureID : MTL::ResourceID{};
+}
 uint64_t RayTracingScene::Revision() const { return Data->Revision; }
 uint64_t RayTracingScene::GeometryRevision() const { return Data->GeometryRevision; }
 
@@ -358,7 +362,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     ++out.Visit;
     // For opaque instances match RayHitAccepted with hardware back-face culling.
     struct InstanceOptions {
-        bool Volume, Opaque, Cull;
+        bool Surface, Volume, Opaque, Cull;
     };
     MeshMaterialCache<InstanceOptions> instance_options{meshes};
     out.Triangles = out.IndexBytes = out.Compact = 0;
@@ -496,22 +500,24 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         out.InstanceIndex[slot] = uint32_t(native.size());
         auto &descriptor = native.emplace_back();
         descriptor.transformationMatrix = std::bit_cast<decltype(descriptor.transformationMatrix)>(transform);
-        const auto [volume, opaque, cull] = instance_options.Get(instance, [&] {
-            bool volume = false;
+        const auto [surface, volume, opaque, cull] = instance_options.Get(instance, [&] {
+            bool surface = false, volume = false;
             // Edit-mode hidden faces need `RayHitAccepted` to reject them.
             // Opaque instances require uniform sidedness for hardware culling.
             bool opaque = !points && view.InteractionMode != InteractionMode::Edit, cull = !points, double_sided = true;
             ForEachTriangleMaterial(meshes, buffers, *record, instance.MaterialOffset, [&](uint32_t index) {
                 const auto &material = materials[index];
                 const bool transmissive = Transmissive(material);
-                opaque &= material.AlphaMode == MaterialAlphaMode::Opaque && !transmissive;
+                surface |= HasSurface(material);
+                opaque &= material.AlphaMode == MaterialAlphaMode::Opaque && !transmissive && HasSurface(material);
                 volume |= !points && SolidMedium(material);
                 cull &= !material.DoubleSided && !volume;
                 double_sided &= material.DoubleSided;
             });
-            return InstanceOptions{volume, opaque && (cull || double_sided), cull};
+            return InstanceOptions{surface, volume, opaque && (cull || double_sided), cull};
         });
-        descriptor.mask = 1u | (volume ? 2u : 0u);
+        // Rays pass a mesh without a surface, whose structure still bounds its volume.
+        descriptor.mask = surface ? 1u | (volume ? 2u : 0u) : 0u;
         descriptor.options = (opaque ? MTL::AccelerationStructureInstanceOptionOpaque : MTL::AccelerationStructureInstanceOptionNonOpaque) |
             (cull ? MTL::AccelerationStructureInstanceOptionNone : MTL::AccelerationStructureInstanceOptionDisableTriangleCulling);
         placed.emplace_back(&cached, &primitives);

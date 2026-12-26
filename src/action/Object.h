@@ -9,6 +9,7 @@
 #include "object/ObjectCreateInfo.h"
 #include "render/LightComponents.h"
 #include "viewport/ViewportInteractionState.h"
+#include "volume/FogVoxels.h"
 
 #include <filesystem>
 #include <span>
@@ -110,6 +111,9 @@ struct AddMeshPrimitive {
     PrimitiveParameters Parameters;
     std::unique_ptr<MeshObjectCreateInfo> Info;
 };
+struct AddVolumeBox {
+    std::unique_ptr<MeshObjectCreateInfo> Info;
+};
 struct ImportMesh {
     std::filesystem::path Path;
     std::unique_ptr<MeshObjectCreateInfo> Info;
@@ -161,11 +165,11 @@ using Action = std::variant<
     Delete, Duplicate, DuplicateLinked, Instantiate, ToggleHidden, SetVisible, ShadeSelected,
     SetSelectedSharp,
     ParentToActive, ClearParent, SetParent, ApplyRig, PaintFromImage, ApplySkin,
-    AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, ImportMesh,
+    AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, AddVolumeBox, ImportMesh,
     SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage, SetUdim,
     UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<SurfaceModel>, UpdateMaterial<ColorChannel>, SetTextureUv,
-    SetLightType, SetProjection, EditPlanes, AddOutput, EditOutput, SetActiveOutput>;
+    SetLightType, SetProjection, EditPlanes, AddOutput, EditOutput, SetActiveOutput, PatchFields<FogVoxels, float>>;
 
 void Apply(state::Registry &, const Action &);
 // Copy both geometry graph and drawn record.

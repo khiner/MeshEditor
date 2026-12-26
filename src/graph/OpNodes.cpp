@@ -31,6 +31,7 @@ constexpr TypePair ValueTypes[]{
     {DataType::Bsdf, mx::Type::Bsdf},
     {DataType::Edf, mx::Type::Edf},
     {DataType::Vdf, mx::Type::Vdf},
+    {DataType::VolumeShader, mx::Type::VolumeShader},
 };
 // PostedOps take a posted result, and ModelOps, like ml::Estimators, compute in the cook.
 constexpr std::string_view PostedOps[]{"text2image", "edit", "image2mask", "image2text", "text2text"}, ModelOps[]{"denoise", "cutout", "upscale"};
@@ -172,6 +173,7 @@ NodeFault FaultOf(ops::Fault fault) {
         case ops::Fault::Ambiguous: return NodeFault::Ambiguous;
         case ops::Fault::Unstored: return NodeFault::Unstored;
         case ops::Fault::OutputLimit: return NodeFault::OutputLimit;
+        case ops::Fault::GridLimit: return NodeFault::GridLimit;
     }
     std::unreachable();
 }

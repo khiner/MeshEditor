@@ -9,6 +9,7 @@
 #include "action/Mesh.h"
 #include "audio/AudioSamples.h"
 #include "gpu/Transform.h"
+#include "gpu/VolumeEdit.h"
 #include "graph/BuiltinSubgraphs.h"
 #include "graph/NumericValue.h"
 #include "mesh/Minkowski.h"
@@ -46,11 +47,11 @@ struct Minkowski {
     MinkowskiOperation Operation{MinkowskiOperation::Sum};
 };
 
-// Extract the positive-inside Value field at Level and close the surface at the box boundary.
-// EdgeLength sets the target spacing of the body-centered lattice.
+// Extract the surface of the Value field at Level, with larger values inside, and close it at the sides of the box.
+// The voxels stretch to fit the box.
 struct LevelSet {
     vec3 Min{-1, -1, -1}, Max{1, 1, 1};
-    float EdgeLength{.1f};
+    float VoxelSize{.05f};
     float Level{};
 };
 
@@ -64,6 +65,82 @@ struct SceneFromImages {
 
 struct QuadLayout {
     uint32_t Seed{};
+};
+
+enum class VolumeType : uint8_t { Fog,
+                                  LevelSet };
+// Store Density as the grid `density` at voxels with centers in the box.
+struct VolumeBox {
+    float Density{1};
+    vec3 Min{-1, -1, -1}, Max{1, 1, 1};
+    float VoxelSize{};
+};
+// Store the fog `density` or the level set `surface` inside a closed mesh or the spheres of points.
+struct MeshToVolume {
+    VolumeType Type{};
+    float VoxelSize{}, Density{1}, Falloff{.1f};
+};
+struct PointsToVolume {
+    VolumeType Type{};
+    float VoxelSize{}, Density{1}, Falloff{.1f};
+};
+// An unnamed grid is the volume's first with numbers.
+struct VolumeToMesh {
+    AttributeName Grid{};
+    float Threshold{.1f};
+};
+enum class ScatterMode : uint8_t { Random,
+                                   Grid };
+struct VolumeToPoints {
+    ScatterMode Mode{};
+    AttributeName Grid{};
+    float Density{100};
+    uint32_t Seed{};
+    float Spacing{.1f}, Threshold{.1f}, Radius{.02f};
+};
+// These nodes edit the grids of their volume. Without a name, they edit every grid that they can.
+struct ResampleVolume {
+    AttributeName Grid{};
+    float VoxelSize{};
+};
+struct SmoothVolume {
+    AttributeName Grid{};
+    float Radius{.1f};
+};
+struct ClipVolume {
+    AttributeName Grid{};
+    vec3 Min{-1, -1, -1}, Max{1, 1, 1};
+    bool Invert{};
+};
+struct ActivateVoxels {
+    AttributeName Grid{};
+    uint32_t Voxels{1};
+};
+struct DeactivateVoxels {
+    AttributeName Grid{};
+    float Tolerance{};
+};
+struct AdvectVolume {
+    AttributeName Grid{}, Velocity{};
+    float Time{.1f};
+    uint32_t Steps{1};
+};
+struct OffsetLevelSet {
+    AttributeName Grid{};
+    float Distance{.1f};
+};
+// These nodes read one grid of each volume, or the first that they can without a name.
+struct CombineVolumes {
+    VolumeCombine Operation{VolumeCombine::Union};
+    AttributeName Grid{}, OtherGrid{};
+};
+struct DifferentiateVolume {
+    VolumeDerivative Operation{VolumeDerivative::Gradient};
+    AttributeName Grid{}, Name{};
+};
+struct SampleVolume {
+    AttributeName Grid{}, Name{};
+    AttributeDomain Domain{AttributeDomain::Vertex};
 };
 
 using Generators = TypeList<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve>;
@@ -378,6 +455,7 @@ constexpr AttributeType StorageOf(DataType type) {
         case DataType::Image:
         case DataType::Bsdf:
         case DataType::Vdf:
+        case DataType::VolumeShader:
         case DataType::Edf:
         case DataType::String:
         case DataType::Audio:
@@ -434,6 +512,8 @@ struct Op {
 using NodeKinds = TypeList<
     Source, GeometryCache, Join, Boolean, Minkowski,
     primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet, MeshFromImage, SceneFromImages, QuadLayout,
+    VolumeBox, MeshToVolume, PointsToVolume, VolumeToMesh, VolumeToPoints,
+    ResampleVolume, SmoothVolume, ClipVolume, ActivateVoxels, DeactivateVoxels, AdvectVolume, OffsetLevelSet, CombineVolumes, DifferentiateVolume, SampleVolume,
     action::mesh::Delete, action::mesh::Merge, Extrude, action::mesh::Duplicate, action::mesh::Split, action::mesh::Dissolve,
     action::mesh::Subdivide, SubdivisionSurface, SmoothSurface, action::mesh::SplitFaces, action::mesh::TrisToQuads, action::mesh::Poke, action::mesh::FlipNormals, action::mesh::EdgeSplit,
     action::mesh::Inset, action::mesh::Solidify, action::mesh::Wireframe, action::mesh::Bevel, action::mesh::SmoothVertices, action::mesh::ShrinkFatten,
@@ -518,6 +598,14 @@ inline constexpr Socket SetPositionSockets[]{{Geometry, In}, {.Types = Vec3, .Di
 inline constexpr Socket StrandSockets[]{{Geometry, In}, {Int, In, Varying, false, "Group ID"}, {Float, In, Varying, false, "Weight"}, {Geometry, Out}};
 inline constexpr Socket PointsSockets[]{{Geometry, In}, {Geometry, Out, Single, false, "Points"}};
 inline constexpr Socket WholeSockets[]{{Geometry, In}, {Geometry, Out}};
+inline constexpr Socket VolumeSockets[]{{Geometry, Out, Single, false, "Volume"}};
+inline constexpr Socket MeshToVolumeSockets[]{{Geometry, In, Single, false, "Mesh"}, {Geometry, Out, Single, false, "Volume"}};
+inline constexpr Socket PointsToVolumeSockets[]{{Geometry, In, Single, false, "Points"}, {Geometry, Out, Single, false, "Volume"}};
+inline constexpr Socket VolumeToMeshSockets[]{{Geometry, In, Single, false, "Volume"}, {Geometry, Out, Single, false, "Mesh"}};
+inline constexpr Socket VolumeToPointsSockets[]{{Geometry, In, Single, false, "Volume"}, {Geometry, Out, Single, false, "Points"}};
+inline constexpr Socket EditVolumeSockets[]{{Geometry, In, Single, false, "Volume"}, {Geometry, Out, Single, false, "Volume"}};
+inline constexpr Socket CombineVolumesSockets[]{{Geometry, In, Single, false, "Volume 1"}, {Geometry, In, Single, true, "Volume 2"}, {Geometry, Out, Single, false, "Volume"}};
+inline constexpr Socket SampleVolumeSockets[]{{Geometry, In}, {Geometry, In, Single, true, "Volume"}, {Vec3, In, Varying, false, "Position"}, {Geometry, Out}};
 inline constexpr Socket PaintSockets[]{{Geometry, In}, {Image, In}, {Geometry, Out}};
 inline constexpr Socket InstanceSockets[]{{Geometry, In, Single, false, "Points"}, {Geometry, In, Single, true, "Instance"}, {Instances, Out}};
 inline constexpr Socket RealizeSockets[]{{Instances, In, Single, true}, {Geometry, Out}};
@@ -538,8 +626,9 @@ inline constexpr Socket SurfaceSockets[]{
 #undef SURFACE_INPUT
         {TypeBit(DataType::Bsdf), In, Varying, false, "bsdf"},
     {TypeBit(DataType::Edf), In, Varying, false, "edf"},
+    {TypeBit(DataType::VolumeShader), In, Varying, false, "volume"},
 };
-inline constexpr uint16_t BsdfSocket = std::size(SurfaceSockets) - 2u, EdfSocket = BsdfSocket + 1u;
+inline constexpr uint16_t BsdfSocket = std::size(SurfaceSockets) - 3u, EdfSocket = BsdfSocket + 1u, VolumeSocket = EdfSocket + 1u;
 
 } // namespace detail
 
@@ -550,6 +639,7 @@ enum class KindGroup : uint8_t { Sources,
                                  Math,
                                  Generators,
                                  Instances,
+                                 Volumes,
                                  Audio };
 // Evaluate linked selections on the operator's domain.
 struct KindSpec {
@@ -577,10 +667,25 @@ template<> inline constexpr KindSpec Kind<primitive::QuadSphere>{.Sockets = deta
 template<> inline constexpr KindSpec Kind<primitive::Torus>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a torus around the Y axis"};
 template<> inline constexpr KindSpec Kind<primitive::Cylinder>{.Sockets = detail::CylinderSockets, .Group = KindGroup::Generators, .Help = "Generates a cylinder, frustum or cone along the Y axis, centered on the origin"};
 template<> inline constexpr KindSpec Kind<primitive::Capsule>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a cylinder capped by hemispheres along the Y axis, centered on the origin"};
-template<> inline constexpr KindSpec Kind<LevelSet>{.Sockets = detail::LevelSetSockets, .Group = KindGroup::Generators, .Help = "Marches the surface where a field crosses a level over a box"};
+template<> inline constexpr KindSpec Kind<LevelSet>{.Sockets = detail::LevelSetSockets, .Group = KindGroup::Generators, .Help = "Extracts the surface where a field crosses a level inside a box"};
 template<> inline constexpr KindSpec Kind<MeshFromImage>{.Sockets = detail::MeshFromImageSockets, .Group = KindGroup::Generators, .Model = true, .Help = "Makes a mesh of the object an image shows, with a model"};
 template<> inline constexpr KindSpec Kind<SceneFromImages>{.Sockets = detail::SceneFromImagesSockets, .Group = KindGroup::Generators, .Model = true, .Help = "Makes a mesh of the scene in one to eight images, or in one image in metres, and a point at each camera, with a model"};
 template<> inline constexpr KindSpec Kind<QuadLayout>{.Sockets = detail::WholeSockets, .Model = true, .Help = "Lays quads out over the surface, with a model"};
+template<> inline constexpr KindSpec Kind<VolumeBox>{.Sockets = detail::VolumeSockets, .Group = KindGroup::Volumes, .Help = "Fills a box with fog. A linked field gives each voxel its density."};
+template<> inline constexpr KindSpec Kind<MeshToVolume>{.Sockets = detail::MeshToVolumeSockets, .Group = KindGroup::Volumes, .Help = "Fills a closed mesh with fog, or stores the distance to its surface as a level set"};
+template<> inline constexpr KindSpec Kind<PointsToVolume>{.Sockets = detail::PointsToVolumeSockets, .Group = KindGroup::Volumes, .Help = "Fills the spheres of points with fog, or stores the distance to their surface as a level set"};
+template<> inline constexpr KindSpec Kind<VolumeToMesh>{.Sockets = detail::VolumeToMeshSockets, .Group = KindGroup::Volumes, .Help = "Makes the closed surface where a grid crosses the threshold, with one quad for each pair of adjacent voxels on different sides"};
+template<> inline constexpr KindSpec Kind<VolumeToPoints>{.Sockets = detail::VolumeToPointsSockets, .Group = KindGroup::Volumes, .Help = "Places points inside a volume, at random by density or on a regular grid"};
+template<> inline constexpr KindSpec Kind<ResampleVolume>{.Sockets = detail::EditVolumeSockets, .Group = KindGroup::Volumes, .Help = "Stores grids with another voxel size. Larger voxels hold the mean of the values they cover."};
+template<> inline constexpr KindSpec Kind<SmoothVolume>{.Sockets = detail::EditVolumeSockets, .Group = KindGroup::Volumes, .Help = "Averages the values around each voxel, weighted by a Gaussian. A level set's distances are measured again after it."};
+template<> inline constexpr KindSpec Kind<ClipVolume>{.Sockets = detail::EditVolumeSockets, .Group = KindGroup::Volumes, .Help = "Removes the part of a volume outside a box, or inside it"};
+template<> inline constexpr KindSpec Kind<ActivateVoxels>{.Sockets = detail::EditVolumeSockets, .Group = KindGroup::Volumes, .Help = "Makes the voxels around the active ones active, with the values they have. Fields are evaluated at active voxels only."};
+template<> inline constexpr KindSpec Kind<DeactivateVoxels>{.Sockets = detail::EditVolumeSockets, .Group = KindGroup::Volumes, .Help = "Makes the voxels with values close to the background value inactive and gives them that value"};
+template<> inline constexpr KindSpec Kind<AdvectVolume>{.Sockets = detail::EditVolumeSockets, .Group = KindGroup::Volumes, .Help = "Moves grids along a velocity grid of the same volume"};
+template<> inline constexpr KindSpec Kind<OffsetLevelSet>{.Sockets = detail::EditVolumeSockets, .Group = KindGroup::Volumes, .Help = "Moves the surface of a level set outward or inward"};
+template<> inline constexpr KindSpec Kind<CombineVolumes>{.Sockets = detail::CombineVolumesSockets, .Group = KindGroup::Volumes, .Help = "Combines a grid of Volume 1 with a grid of Volume 2 at the voxels of the first. Union, Intersection and Difference need level sets."};
+template<> inline constexpr KindSpec Kind<DifferentiateVolume>{.Sockets = detail::EditVolumeSockets, .Group = KindGroup::Volumes, .Help = "Stores a derivative of a grid as a new grid. Gradient needs a grid of numbers, Divergence and Curl need a grid of vectors, and Laplacian takes both."};
+template<> inline constexpr KindSpec Kind<SampleVolume>{.Sockets = detail::SampleVolumeSockets, .Group = KindGroup::Volumes, .Help = "Stores the value of a volume's grid at each element's position, or at the Position input, as an attribute"};
 template<> inline constexpr KindSpec Kind<action::mesh::Delete>{.Help = "Deletes the selected vertices, edges, or faces"};
 template<> inline constexpr KindSpec Kind<action::mesh::Merge>{.Help = "Merges the selected vertices into one, or merges nearby pairs"};
 template<> inline constexpr KindSpec Kind<Extrude>{.Sockets = detail::ExtrudeSockets, .Help = "Extrudes the selected elements in steps, rotating about an axis and moving by the offset, joined to the geometry they came from"};
@@ -715,6 +820,7 @@ template<> inline constexpr field::Table<action::mesh::Randomize, DataTypes> Per
 // Position edits can evaluate varying inputs directly at moved vertices.
 template<typename K>
 concept EditsPositions = InTypeList<K, TypeList<SetPosition, TransformElements, ToSphere, PushPull, Shear, Warp, Bend, VertexSlide, EdgeSlide, Flatten, action::mesh::SmoothVertices, action::mesh::ShrinkFatten, action::mesh::Randomize, action::mesh::SpaceEvenly, action::mesh::RelaxEdgeLoops, action::mesh::CurveBetweenSelected, action::mesh::Circularize, action::mesh::MakePlanarFaces, action::mesh::SnapSymmetry>>;
+template<> inline constexpr field::Table<VolumeBox, DataTypes> PerElement<VolumeBox>{{&VolumeBox::Density, Float}};
 template<> inline constexpr field::Table<InstanceOnPoints, DataTypes> PerElement<InstanceOnPoints>{
     {&InstanceOnPoints::Scale, Vec3},
     {&InstanceOnPoints::Rotation, Vec4},
@@ -1258,8 +1364,15 @@ enum class NodeFault : uint8_t {
     Ambiguous, // Ambiguous source across multiple domains
     Unstored, // Missing attribute storage type on the consumer domain
     OutputLimit, // Too many outputs for one evaluation
+    GridLimit, // Too many grids for one field
     Mismatch, // Incompatible type or varying output connected to a scalar input
     NeedsMesh,
+    NeedsPoints,
+    NeedsVolume, // The input has no grid of numbers with the given name
+    NeedsLevelSet,
+    NeedsVectors, // The input has no grid of vectors with the given name
+    Domain, // Volumes have voxels, and other geometry has the other domains
+    JoinedGrids, // A volume is joined with a mesh, or two volumes have grids of one name
     NotFound, // Use the default for a missing or mistyped geompropvalue attribute
     Model, // Model not installed or failed
 };
@@ -1281,6 +1394,7 @@ struct NodeResult {
     uint32_t StoreId{InvalidOffset};
     store::Hash128 Outputs{};
     bool Room{};
+    std::vector<store::Hash128> Voxels{}; // Reuse needs the volume store to hold these contents
     bool operator==(const NodeResult &) const = default;
 };
 // Cache topology before applying scalar offsets and key it by selection, other topology parameters and hidden outputs.
@@ -1432,17 +1546,95 @@ template<> inline constexpr field::SpecTable<graph::SceneFromImages> Specs<graph
 template<> inline constexpr field::SpecTable<graph::Parts> Specs<graph::Parts>{{&graph::Parts::Count, {.Min = 1, .SoftMax = 32, .Help = "Number of parts, at most one per face"}}};
 template<> inline constexpr field::SpecTable<graph::QuadLayout> Specs<graph::QuadLayout>{{&graph::QuadLayout::Seed, {.Help = "Each seed makes another layout"}}};
 template<> inline constexpr field::SpecTable<graph::MeshFromImage> Specs<graph::MeshFromImage>{{&graph::MeshFromImage::Seed, {.Help = "Each seed makes another mesh"}}};
+inline constexpr FieldSpec VoxelSizeSpec{.Min = 0, .Speed = .001f, .Unit = FieldUnit::Meters, .Help = "Width of a voxel in local space. Zero puts 64 voxels along the longest side."};
 template<> inline constexpr field::SpecTable<graph::LevelSet> Specs<graph::LevelSet>{
-    {&graph::LevelSet::Min, {.Speed = 0.01f, .Help = "Lower corner of the box the surface is marched over, in local space"}},
+    {&graph::LevelSet::Min, {.Speed = 0.01f, .Help = "Lower corner of the box, in local space. The surface closes at its sides."}},
     {&graph::LevelSet::Max, {.Speed = 0.01f, .Help = "Upper corner of the box, in local space"}},
-    {&graph::LevelSet::EdgeLength, {.Min = 1e-4f, .Speed = 0.001f, .Help = "Largest spacing of the lattice the Value field is read on, which bounds the triangles' edge lengths"}},
+    {&graph::LevelSet::VoxelSize, VoxelSizeSpec},
     {&graph::LevelSet::Level, {.Speed = 0.01f, .Help = "Value the surface is extracted at, with larger values inside"}},
+};
+inline constexpr FieldSpec GridNameSpec{.Help = "Name of the grid to read. Without a name, the first grid of numbers is read."};
+inline constexpr FieldSpec GridThresholdSpec{.Speed = .01f, .Help = "Values above this are inside the volume. The surface of a level set is always at zero."};
+template<> inline constexpr field::SpecTable<graph::VolumeBox> Specs<graph::VolumeBox>{
+    {&graph::VolumeBox::Density, {.Min = 0, .Speed = .01f, .Help = "Density of the fog"}},
+    {&graph::VolumeBox::Min, {.Speed = .01f, .Unit = FieldUnit::Meters, .Help = "Lower corner of the box, in local space"}},
+    {&graph::VolumeBox::Max, {.Speed = .01f, .Unit = FieldUnit::Meters, .Help = "Upper corner of the box, in local space"}},
+    {&graph::VolumeBox::VoxelSize, VoxelSizeSpec},
+};
+template<typename Node> inline constexpr field::SpecTable<Node> ToVolumeSpecs{
+    {&Node::Type, {.Help = "Store fog in the grid `density`, or the distance to the surface in the grid `surface`"}},
+    {&Node::VoxelSize, VoxelSizeSpec},
+    {&Node::Density, {.Min = 0, .Speed = .01f, .Help = "Density of the fog, away from its edge"}},
+    {&Node::Falloff, {.Min = 0, .Speed = .001f, .Unit = FieldUnit::Meters, .Help = "Distance from the surface over which the fog's density rises from zero"}},
+};
+template<> inline constexpr auto Specs<graph::MeshToVolume> = ToVolumeSpecs<graph::MeshToVolume>;
+template<> inline constexpr auto Specs<graph::PointsToVolume> = ToVolumeSpecs<graph::PointsToVolume>;
+template<> inline constexpr field::SpecTable<graph::VolumeToMesh> Specs<graph::VolumeToMesh>{
+    {&graph::VolumeToMesh::Grid, GridNameSpec},
+    {&graph::VolumeToMesh::Threshold, GridThresholdSpec},
+};
+template<> inline constexpr field::SpecTable<graph::VolumeToPoints> Specs<graph::VolumeToPoints>{
+    {&graph::VolumeToPoints::Mode, {.Help = "Place points at random, or at multiples of Spacing"}},
+    {&graph::VolumeToPoints::Grid, GridNameSpec},
+    {&graph::VolumeToPoints::Density, {.Min = 0, .Speed = 1, .Help = "Number of random points per cubic metre where the grid's value is one. A level set has the value one inside."}},
+    {&graph::VolumeToPoints::Seed, {.Help = "Each seed places other random points"}},
+    {&graph::VolumeToPoints::Spacing, {.Min = 1e-4f, .Speed = .001f, .Unit = FieldUnit::Meters, .Help = "Distance between the points of a regular grid"}},
+    {&graph::VolumeToPoints::Threshold, {.Speed = .01f, .Help = "A regular grid has points where the values are above this, or inside a level set"}},
+    {&graph::VolumeToPoints::Radius, {.Min = 0, .Speed = .001f, .Unit = FieldUnit::Meters, .Help = "Radius of each point"}},
+};
+inline constexpr FieldSpec EditedGridSpec{.Help = "Name of the grid to edit. Without a name, every grid that the node takes is edited."};
+template<> inline constexpr field::SpecTable<graph::ResampleVolume> Specs<graph::ResampleVolume>{
+    {&graph::ResampleVolume::Grid, EditedGridSpec},
+    {&graph::ResampleVolume::VoxelSize, VoxelSizeSpec},
+};
+template<> inline constexpr field::SpecTable<graph::SmoothVolume> Specs<graph::SmoothVolume>{
+    {&graph::SmoothVolume::Grid, EditedGridSpec},
+    {&graph::SmoothVolume::Radius, {.Min = 0, .Speed = .001f, .Unit = FieldUnit::Meters, .Help = "Largest distance along each axis of the voxels that are averaged. A radius below the voxel size changes nothing."}},
+};
+template<> inline constexpr field::SpecTable<graph::ClipVolume> Specs<graph::ClipVolume>{
+    {&graph::ClipVolume::Grid, EditedGridSpec},
+    {&graph::ClipVolume::Min, {.Speed = .01f, .Unit = FieldUnit::Meters, .Help = "Lower corner of the box, in local space"}},
+    {&graph::ClipVolume::Max, {.Speed = .01f, .Unit = FieldUnit::Meters, .Help = "Upper corner of the box, in local space"}},
+    {&graph::ClipVolume::Invert, {.Help = "Remove the part inside the box"}},
+};
+template<> inline constexpr field::SpecTable<graph::ActivateVoxels> Specs<graph::ActivateVoxels>{
+    {&graph::ActivateVoxels::Grid, EditedGridSpec},
+    {&graph::ActivateVoxels::Voxels, {.Min = 0, .Max = 256, .Help = "Largest distance along each axis from an active voxel, in voxels"}},
+};
+template<> inline constexpr field::SpecTable<graph::DeactivateVoxels> Specs<graph::DeactivateVoxels>{
+    {&graph::DeactivateVoxels::Grid, EditedGridSpec},
+    {&graph::DeactivateVoxels::Tolerance, {.Min = 0, .Speed = .001f, .Help = "Largest difference from the background value"}},
+};
+template<> inline constexpr field::SpecTable<graph::AdvectVolume> Specs<graph::AdvectVolume>{
+    {&graph::AdvectVolume::Grid, EditedGridSpec},
+    {&graph::AdvectVolume::Velocity, {.Help = "Name of the grid of vectors to move along, in metres per second. Without a name, the grid `velocity` or `vel` is read."}},
+    {&graph::AdvectVolume::Time, {.Speed = .001f, .Unit = FieldUnit::Seconds, .Help = "Time to move for. A negative time moves against the velocity."}},
+    {&graph::AdvectVolume::Steps, {.Min = 1, .Max = 256, .Help = "Number of equal steps in time. More steps follow curved paths more closely."}},
+};
+template<> inline constexpr field::SpecTable<graph::OffsetLevelSet> Specs<graph::OffsetLevelSet>{
+    {&graph::OffsetLevelSet::Grid, EditedGridSpec},
+    {&graph::OffsetLevelSet::Distance, {.Speed = .001f, .Unit = FieldUnit::Meters, .Help = "Distance to move the surface outward. A negative distance moves it inward."}},
+};
+template<> inline constexpr field::SpecTable<graph::CombineVolumes> Specs<graph::CombineVolumes>{
+    {&graph::CombineVolumes::Operation, {.Help = "Set operation on two level sets, or arithmetic on the values of two grids"}},
+    {&graph::CombineVolumes::Grid, {.Help = "Name of the grid of Volume 1 to replace with the result. Without a name, the first grid that the operation takes is replaced."}},
+    {&graph::CombineVolumes::OtherGrid, {.Help = "Name of the grid of Volume 2 to read. Without a name, the grid with the first one's name is read, or else the first that the operation takes."}},
+};
+template<> inline constexpr field::SpecTable<graph::DifferentiateVolume> Specs<graph::DifferentiateVolume>{
+    {&graph::DifferentiateVolume::Operation, {.Help = "Derivative to store, in units of the grid's values per metre, or per square metre for Laplacian"}},
+    {&graph::DifferentiateVolume::Grid, {.Help = "Name of the grid to read. Without a name, the first grid that has this derivative is read."}},
+    {&graph::DifferentiateVolume::Name, {.Help = "Name of the grid to write. Without a name, the grid is named after the operation."}},
+};
+template<> inline constexpr field::SpecTable<graph::SampleVolume> Specs<graph::SampleVolume>{
+    {&graph::SampleVolume::Grid, {.Help = "Name of the grid to read. Without a name, the volume's first grid is read."}},
+    {&graph::SampleVolume::Name, {.Help = "Name of the attribute to write. Without a name, the attribute has the grid's name."}},
+    {&graph::SampleVolume::Domain, {.Help = "Element domain the values are stored on. The voxels of a volume are the Voxel domain."}},
 };
 template<> inline constexpr field::SpecTable<graph::StoreNamedAttribute> Specs<graph::StoreNamedAttribute>{
     {&graph::StoreNamedAttribute::Name, {.Help = "Name of the attribute to write. An existing attribute with this name is replaced."}},
-    {&graph::StoreNamedAttribute::Domain, {.Help = "Element domain the value is evaluated on and stored on. A field of another domain converts to it."}},
+    {&graph::StoreNamedAttribute::Domain, {.Help = "Element domain the value is evaluated on and stored on. A field of another domain converts to it. On the Voxel domain of a volume, the attribute is a grid."}},
 };
-template<> inline constexpr field::SpecTable<graph::Capture> Specs<graph::Capture>{{&graph::Capture::Domain, {.Help = "Element domain the value is evaluated on and held on. A field of another domain converts to it."}}};
+template<> inline constexpr field::SpecTable<graph::Capture> Specs<graph::Capture>{{&graph::Capture::Domain, {.Help = "Element domain the value is evaluated on and held on. A field of another domain converts to it. Voxel is the domain of volumes."}}};
 template<> inline constexpr field::SpecTable<graph::StoreSelection> Specs<graph::StoreSelection>{{&graph::StoreSelection::Name, {.Help = "Name of the Boolean attribute to write. An existing attribute with this name is replaced."}}};
 template<> inline constexpr field::SpecTable<graph::Bake> Specs<graph::Bake>{
     {&graph::Bake::UvMap, {.Label = "UV map", .Help = "Name of the texture coordinates whose layout places the texels on the geometry"}},

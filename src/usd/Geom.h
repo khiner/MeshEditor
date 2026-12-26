@@ -45,6 +45,8 @@ inline constexpr std::array<std::string_view, 3> SubdivisionSchemeTokens{"catmul
 inline constexpr std::array<std::string_view, 3> BoundaryTokens{"none", "edgeOnly", "edgeAndCorner"};
 inline constexpr std::array<std::string_view, 6> FaceVaryingTokens{"none", "cornersOnly", "cornersPlus1", "cornersPlus2", "boundaries", "all"};
 inline constexpr std::array<std::string_view, 2> TriangleSubdivisionTokens{"catmullClark", "smooth"};
+// The vectorDataRoleHint of each vdb::VectorType. Reading takes the first type of a role.
+inline constexpr std::array<std::string_view, 6> VectorRoleTokens{"None", "Color", "Normal", "Normal", "Vector", "Point"};
 
 // Hydra defaults for unauthored display color and opacity.
 inline constexpr vec4 DisplayColorFallback{0.5f, 0.5f, 0.5f, 1.f};

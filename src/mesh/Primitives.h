@@ -5,6 +5,7 @@
 namespace primitive {
 // Return flat-shaded polygons with optional corner texture coordinates.
 MeshSource CreateMesh(const PrimitiveParameters &, bool texcoords = false);
+MeshSource PointSource(std::vector<vec3> positions, float radius, PointBasis, bool cyclic);
 // Return face handles or uncapped endpoint vertex handles in cylinder creation order.
 struct CylinderPart {
     Element Domain;

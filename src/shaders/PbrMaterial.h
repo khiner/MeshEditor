@@ -370,6 +370,7 @@ struct SurfaceTerms {
     float3 V, N, T, B;
     float Distance, Scale;
     bool Spatial;
+    bool Filled; // A volume replaces the surface's medium.
     SurfaceTerms(const thread PbrClosure &cl) {
         const thread auto &ctx = *cl.Surface;
         const auto p = BindlessBuffer(MaterialPattern, ctx.S.B, ctx.S.View.PatternSlot)[ctx.In.MaterialIndex].Program;
@@ -380,6 +381,7 @@ struct SurfaceTerms {
         V = cl.V;
         Distance = cl.Thickness;
         Spatial = cl.Spatial;
+        Filled = cl.Material->GraphInputs & GraphVolume;
         Scale = ctx.In.WorldScale;
         N = cl.Normal.ng;
         T = cl.Normal.t;
@@ -462,7 +464,7 @@ struct SurfaceTerms {
         const float3 base = (t.Glossy() ? max(color, 0.f) : color) * max(*Read(l.Weight), 0.f);
         t.Color = base;
         if (l.Factor != InvalidOffset) t.Color *= l.Factor & SurfaceHit ? Vector(l.Factor) : float3(Hit[l.Factor]);
-        if (t.Refract && Header->Extinction != InvalidOffset) t.Color *= exp(-Vector(Header->Extinction) * Distance);
+        if (t.Refract && !Filled && Header->Extinction != InvalidOffset) t.Color *= exp(-Vector(Header->Extinction) * Distance);
         if (l.Kind == SurfaceLobeKind::Subsurface) {
             const float3 radius = Radius(l);
             if (Spatial) t.Color = select(float3(0), t.Color, (radius > 0.f) == bool3(spatial));
@@ -586,6 +588,12 @@ __attribute__((always_inline)) inline bool ShadeUnlit(const thread Scene &scene,
         return true;
     }
     return false;
+}
+
+// The light that glTF's medium passes. A linked volume replaces the medium, and rays march through it.
+inline float3 MediumAttenuation(const thread PbrContext &ctx, device const PBRMaterial &m, float distance) {
+    if (m.GraphInputs & GraphVolume) return float3(1);
+    return Beam(Absorption(ctx.Value(PbrInput::AttenuationColor, float3(m.Volume.AttenuationColor)), ctx.Value(PbrInput::AttenuationDistance, m.Volume.AttenuationDistance)), distance);
 }
 
 // Use raster gradients for fragment evaluation.
@@ -730,8 +738,10 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     }
     const float3 emission = ctx.Value(PbrInput::Emissive, float3(material.EmissiveFactor), material.EmissiveTexture);
     if (open_pbr) {
-        cl.VolumeDistance = Glass ? 0.f : cl.Thickness;
+        const bool filled = material.GraphInputs & GraphVolume;
+        cl.VolumeDistance = Glass || filled ? 0.f : cl.Thickness;
         surfaces::open_pbr_surface(cl, ctx, emission);
+        if (filled) cl.Medium = {};
         cl.Roughness = sqrt(pbrlib::mx_average_alpha(cl.AnisotropicAlpha));
         if (!Glass && EnableDiffuseTrans && cl.Transmission > 0.f && cl.Thickness > 0.f) {
             const float3 remaining = Beam(cl.Medium.Scattering, cl.Thickness);
@@ -747,7 +757,7 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     } else {
         surfaces::gltf_pbr(cl, ctx, emission);
         if (!Glass && (cl.Transmission > 0.f || cl.DiffuseTransmission > 0.f)) {
-            const auto attenuation = applyVolumeAttenuation(float3(1), cl.Thickness, ctx.Value(PbrInput::AttenuationColor, float3(material.Volume.AttenuationColor)), ctx.Value(PbrInput::AttenuationDistance, material.Volume.AttenuationDistance));
+            const auto attenuation = MediumAttenuation(ctx, material, cl.Thickness);
             cl.DiffuseTransmissionWeight *= attenuation;
             cl.TransmissionWeight *= attenuation;
         }

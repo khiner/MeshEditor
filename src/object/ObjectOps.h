@@ -30,6 +30,7 @@ std::pair<state::Entity, state::Entity> AddMesh(state::Registry &, uint32_t stor
 // Return the mesh and object with the primitive generator at the graph root.
 // Default to the primitive name.
 std::pair<state::Entity, state::Entity> AddMeshPrimitive(state::Registry &, const PrimitiveParameters &, const MeshObjectCreateInfo &);
+std::pair<state::Entity, state::Entity> AddVolumeBox(state::Registry &, const MeshObjectCreateInfo &);
 state::Entity AddMeshObject(state::Registry &, state::Entity mesh_entity, const MeshObjectCreateInfo &);
 
 state::Entity CreateExtrasObject(state::Registry &, ObjectType, const ObjectCreateInfo &, std::string_view default_name);

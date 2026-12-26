@@ -1,4 +1,5 @@
 #include "ops/Evaluate.h"
+#include "TransformMath.h"
 #include "Variant.h"
 #include "gpu/BakeJob.h"
 #include "gpu/ImageFilterPushConstants.h"
@@ -141,6 +142,7 @@ AttributeDomain AttributeDomainOf(Domain domain) {
         case Domain::Edge: return AttributeDomain::Edge;
         case Domain::Face: return AttributeDomain::Face;
         case Domain::Corner: return AttributeDomain::Corner;
+        case Domain::Voxel: return AttributeDomain::Voxel;
         case Domain::Point:
         case Domain::Texel:
         case Domain::Uv:
@@ -154,6 +156,7 @@ Domain DomainOf(AttributeDomain domain) {
         case AttributeDomain::Edge: return Domain::Edge;
         case AttributeDomain::Face: return Domain::Face;
         case AttributeDomain::Corner: return Domain::Corner;
+        case AttributeDomain::Voxel: return Domain::Voxel;
     }
     std::unreachable();
 }
@@ -197,15 +200,20 @@ PositionProgram PositionInput(const Drivers &drivers, const MeshStore &meshes, u
 Range RecordPoint(mtl::ComputeChain &chain, const Drivers &drivers, const Compiled &compiled, SlotOffset values, std::span<const OpImageTexture> images, float frame, float time) {
     uint32_t words = 0;
     for (const auto type : compiled.Program->Outputs) words += mx::Words(type);
-    const auto result = chain.Scratch.Allocate(words);
+    return RecordPoints(chain, drivers, {.Index = *compiled.Index, .Needs = compiled.Program->Needs, .Values = values}, images, 0u, words, 1u, frame, time);
+}
+Range RecordPoints(mtl::ComputeChain &chain, const Drivers &drivers, OpProgramRef program, std::span<const OpImageTexture> images, uint32_t attributes, uint32_t words, uint32_t points, float frame, float time) {
+    const auto result = chain.Scratch.Allocate(points * words);
+    program.Images = UploadTable(chain, images);
     const OpPointPushConstants pc{
-        .Program = {.Index = *compiled.Index, .Needs = compiled.Program->Needs, .Values = values, .Images = UploadTable(chain, images)},
+        .Program = program,
         .Result = {chain.Scratch.Buffer.Slot, result.Offset},
         .Frame = frame,
         .Time = time,
+        .Attributes = attributes,
         .Words = words,
     };
-    chain.Threads(drivers.Point, pc, 1u, 1u);
+    chain.Threads(drivers.Point, pc, points);
     return result;
 }
 
@@ -279,6 +287,20 @@ void RecordGrid(mtl::ComputeChain &chain, Drivers &drivers, const Compiled &comp
         .Tile = grid.Tile,
     };
     chain.Threads(Registered(drivers, drivers.Grid, MeshPass::OpGrid), pc, GridTexels(grid));
+}
+
+void RecordVoxels(mtl::ComputeChain &chain, Drivers &drivers, const VolumeStore &store, std::span<const std::optional<GridSource>> reads, std::span<const OpImageTexture> images, const numeric::Matrix4 &object_from_voxel, OpVoxelsPushConstants pc) {
+    std::vector<VolumeRead> grids;
+    for (const auto &read : reads) {
+        if (!read) pc.Missing |= 1u << grids.size();
+        grids.push_back(ReadOf(read.value_or(GridSource{}), object_from_voxel));
+    }
+    pc.Program.Images = UploadTable(chain, images);
+    pc.Reads = UploadTable(chain, std::span<const VolumeRead>{grids});
+    pc.Store = BuffersOf(store);
+    pc.ObjectFromVoxel = ToAffine(object_from_voxel);
+    pc.Attributes = uint32_t(reads.size());
+    chain.Threads(Registered(drivers, drivers.Voxels, MeshPass::OpVoxels), pc, (pc.BrickCount << 3u * VolumeBrickLog2) + pc.TileCount);
 }
 
 void RecordBlur(mtl::ComputeChain &chain, const MeshPipelines &pipelines, UvGrid grid, SlotOffset texels, uint32_t stride, float size, bool gaussian, SlotOffset output) {

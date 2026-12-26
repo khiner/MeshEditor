@@ -49,6 +49,8 @@
     X(GraphCoverage, EnableGraphCoverage)                                                                                                      \
     X(LayeredBase, EnableLayeredBase)                                                                                                          \
     X(DomeSampling, DomeSampling)                                                                                                              \
+    X(Volumes, EnableVolumes) /* Volumes shade themselves and cast shadows on surfaces. */                                                     \
+    X(Interiors, EnableInteriors) /* Some volumes fill closed meshes. */                                                                       \
     X(Debug, EnableDebug)
 
 enum class PbrFeature : uint32_t {

@@ -202,7 +202,8 @@ SlotStateWrites WriteSlotStates(state::Registry &r, std::span<const state::Entit
 
 bool IsSilhouetteEligible(const state::Registry &r, state::Entity mesh_entity) {
     if (!r.valid(mesh_entity) || r.any_of<ObjectExtrasTag, ArmatureObject, BoneJoint>(mesh_entity) || !DrawsMesh(r, mesh_entity)) return false;
-    return RecordOf(r, mesh_entity).FaceData.Count > 0u;
+    const auto &record = RecordOf(r, mesh_entity);
+    return record.FaceData.Count > 0u || !record.Grids.empty();
 }
 
 void RetallyMesh(state::Registry &r, state::Entity mesh_entity) {

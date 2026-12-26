@@ -24,6 +24,7 @@
 #include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
+#include "graph/MeshVolumes.h"
 #include "graph/ModelResults.h"
 #include "mesh/MeshChanges.h"
 #include "mesh/Primitives.h"
@@ -56,6 +57,7 @@
 #include "viewport/ViewportChanges.h"
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportEvents.h"
+#include "volume/FogVoxels.h"
 
 using state::On;
 
@@ -646,7 +648,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (std::exchange(frame_state.ShaderEpoch, libraries.Epoch) != libraries.Epoch) {
         for (const auto [_, viewport] : r.view<Viewport>().each()) {
             if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
-            if (viewport.Targets.Shadows) viewport.Targets.Shadows->Frames = 0;
+            viewport.Targets.Refinement.Frames = 0;
         }
         graph::ResetPrograms(r);
         if (owns_shading) RebuildStudioEnvironments(r);
@@ -1261,7 +1263,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (scene_state.EditSelectionDirty) {
         for (auto [_, viewport] : r.view<Viewport>().each()) {
             if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
-            if (viewport.Targets.Shadows) viewport.Targets.Shadows->Frames = 0;
+            viewport.Targets.Refinement.Frames = 0;
         }
         for (auto [_, work] : r.view<MeshEditWork>().each()) work.CandidateReady = false;
         scene_state.EditPositionsPending = is_edit_mode;
@@ -1313,6 +1315,11 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const bool rate_changed = animation_changes.KeyframeSources.contains(state::Document);
     if (!bindings_changed && (patterns_changed || rate_changed)) redraw();
     SyncDisplacement(r, bindings_changed || mode_changed, patterns_changed, advance || rendering || rate_changed, !scene_changes.WorldTransform.empty());
+    // Volumes keep the voxels and materials of their frame through a shutter, and a velocity grid moves them.
+    // Fog inside a mesh follows the shape of each sample.
+    if (!sampling && (patterns_changed || advance || rate_changed)) graph::SettleMaterialVolumes(r, playback.CurrentFrame);
+    const bool refill = bindings_changed || patterns_changed || AnyChanged(render_changes.Materials, render_changes.FogVoxels, render_changes.InstanceDestroyed);
+    if (pass != EventPass::Sample && (refill || advance || rate_changed)) graph::SyncMeshVolumes(r, playback.CurrentFrame, refill);
     const bool mesh_layout = !r.view<const MeshLayoutDirty>().empty();
     if (mesh_layout) {
         LayOutMeshes(r);
@@ -1393,6 +1400,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.InstanceDestroyed.bind(r).on<RenderInstance>(On::Destroy);
     render.Materials.bind(r).on<Material>(On::Create);
     render.ObjectMaterials.bind(r).on<ObjectMaterialVariants>(On::Create | On::Update | On::Destroy);
+    render.FogVoxels.bind(r).on<FogVoxels>(On::Create | On::Update | On::Destroy);
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
     render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Udim>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);
     render.SceneLight.bind(r).on<SceneLight>(On::Update).on<LightAssets>(On::Create | On::Update | On::Destroy);

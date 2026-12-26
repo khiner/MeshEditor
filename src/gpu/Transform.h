@@ -14,6 +14,18 @@ struct Affine {
 };
 static_assert(sizeof(Affine) == 48 && __builtin_offsetof(Affine, Linear) == 0 && __builtin_offsetof(Affine, P) == 36);
 
+// From the vectors of one space to those of another. A normalized result has unit length, except for a zero vector.
+enum class VectorChange : uint32_t { None,
+                                     Transform,
+                                     Normalize };
+struct VectorTransform {
+    Affine Matrix DEFAULT();
+    VectorChange Change DEFAULT();
+#ifndef __METAL_VERSION__
+    bool operator==(const VectorTransform &) const = default;
+#endif
+};
+
 struct Transform {
     vec3 P DEFAULT();
     quat R DEFAULT(1, 0, 0, 0);

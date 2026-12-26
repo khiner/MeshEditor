@@ -556,4 +556,116 @@
     <output name="out" type="color4" nodename="asColor4" />
   </nodegraph>
 
+  <nodegraph name="NG_standard_volume" nodedef="ND_standard_volume">
+    <geompropvalue name="density_value" type="float">
+      <input name="geomprop" type="string" interfacename="density_field" />
+      <input name="default" type="float" value="1.0" />
+    </geompropvalue>
+    <multiply name="amount" type="float">
+      <input name="in1" type="float" nodename="density_value" />
+      <input name="in2" type="float" interfacename="density" />
+    </multiply>
+    <multiply name="scattering" type="color3">
+      <input name="in1" type="color3" interfacename="color" />
+      <input name="in2" type="float" nodename="amount" />
+    </multiply>
+    <invert name="unscattered" type="color3">
+      <input name="in" type="color3" interfacename="color" />
+    </invert>
+    <max name="kept" type="color3">
+      <input name="in1" type="color3" nodename="unscattered" />
+      <input name="in2" type="float" value="0.0" />
+    </max>
+    <power name="absorption_root" type="color3">
+      <input name="in1" type="color3" interfacename="absorption_color" />
+      <input name="in2" type="float" value="0.5" />
+    </power>
+    <invert name="absorbed" type="color3">
+      <input name="in" type="color3" nodename="absorption_root" />
+    </invert>
+    <max name="lost" type="color3">
+      <input name="in1" type="color3" nodename="absorbed" />
+      <input name="in2" type="float" value="0.0" />
+    </max>
+    <multiply name="absorption_ratio" type="color3">
+      <input name="in1" type="color3" nodename="kept" />
+      <input name="in2" type="color3" nodename="lost" />
+    </multiply>
+    <multiply name="absorption" type="color3">
+      <input name="in1" type="color3" nodename="absorption_ratio" />
+      <input name="in2" type="float" nodename="amount" />
+    </multiply>
+    <convert name="absorption_vector" type="vector3">
+      <input name="in" type="color3" nodename="absorption" />
+    </convert>
+    <convert name="scattering_vector" type="vector3">
+      <input name="in" type="color3" nodename="scattering" />
+    </convert>
+    <anisotropic_vdf name="vdf" type="VDF">
+      <input name="absorption" type="vector3" nodename="absorption_vector" />
+      <input name="scattering" type="vector3" nodename="scattering_vector" />
+      <input name="anisotropy" type="float" interfacename="anisotropy" />
+    </anisotropic_vdf>
+    <geompropvalue name="emission_value" type="color3">
+      <input name="geomprop" type="string" interfacename="emission_field" />
+      <input name="default" type="color3" value="1.0, 1.0, 1.0" />
+    </geompropvalue>
+    <multiply name="emission_scale" type="color3">
+      <input name="in1" type="color3" interfacename="emission_color" />
+      <input name="in2" type="float" interfacename="emission" />
+    </multiply>
+    <multiply name="emitted" type="color3">
+      <input name="in1" type="color3" nodename="emission_value" />
+      <input name="in2" type="color3" nodename="emission_scale" />
+    </multiply>
+    <geompropvalue name="temperature_value" type="float">
+      <input name="geomprop" type="string" interfacename="temperature_field" />
+      <input name="default" type="float" value="1.0" />
+    </geompropvalue>
+    <multiply name="kelvins" type="float">
+      <input name="in1" type="float" nodename="temperature_value" />
+      <input name="in2" type="float" interfacename="temperature" />
+    </multiply>
+    <blackbody name="blackbody_color" type="color3">
+      <input name="temperature" type="float" nodename="kelvins" />
+    </blackbody>
+    <!-- The radiance of a black body is the Stefan-Boltzmann constant over pi times the fourth power of its temperature, here in megawatts. -->
+    <multiply name="square" type="float">
+      <input name="in1" type="float" nodename="kelvins" />
+      <input name="in2" type="float" nodename="kelvins" />
+    </multiply>
+    <multiply name="fourth" type="float">
+      <input name="in1" type="float" nodename="square" />
+      <input name="in2" type="float" nodename="square" />
+    </multiply>
+    <multiply name="radiance" type="float">
+      <input name="in1" type="float" nodename="fourth" />
+      <input name="in2" type="float" value="1.804935e-14" />
+    </multiply>
+    <multiply name="blackbody_scale" type="color3">
+      <input name="in1" type="color3" interfacename="blackbody_tint" />
+      <input name="in2" type="float" interfacename="blackbody_intensity" />
+    </multiply>
+    <multiply name="blackbody_light" type="color3">
+      <input name="in1" type="color3" nodename="blackbody_color" />
+      <input name="in2" type="float" nodename="radiance" />
+    </multiply>
+    <multiply name="glow" type="color3">
+      <input name="in1" type="color3" nodename="blackbody_light" />
+      <input name="in2" type="color3" nodename="blackbody_scale" />
+    </multiply>
+    <add name="light" type="color3">
+      <input name="in1" type="color3" nodename="emitted" />
+      <input name="in2" type="color3" nodename="glow" />
+    </add>
+    <uniform_edf name="edf" type="EDF">
+      <input name="color" type="color3" nodename="light" />
+    </uniform_edf>
+    <volume name="volume" type="volumeshader">
+      <input name="vdf" type="VDF" nodename="vdf" />
+      <input name="edf" type="EDF" nodename="edf" />
+    </volume>
+    <output name="out" type="volumeshader" nodename="volume" />
+  </nodegraph>
+
 </materialx>

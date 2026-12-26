@@ -1080,8 +1080,8 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Regis
                         auto sets = binding.Sets;
                         const auto content = [&](std::string &asset) {
                             const auto path = project::ResolveAsset(r, asset);
-                            if (auto member = usd::MapPackageMember(path.string())) asset.assign(reinterpret_cast<const char *>(member->Bytes.data()), member->Bytes.size());
-                            else asset = File::ReadAsString(path).value();
+                            const auto held = usd::MapAsset(path.string()).value();
+                            asset.assign(reinterpret_cast<const char *>(held.Bytes.data()), held.Bytes.size());
                         };
                         for (auto &set : sets) {
                             set.ForEachAsset(content);

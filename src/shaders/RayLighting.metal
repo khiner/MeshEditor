@@ -61,7 +61,7 @@ __attribute__((always_inline)) inline eevee_glass::Closure PrepareGlass(const th
                 cl.Transmission *= remaining;
             }
         } else {
-            cl.Transmission = applyVolumeAttenuation(cl.Transmission, distance, ctx.Value(PbrInput::AttenuationColor, float3(m.Volume.AttenuationColor)), ctx.Value(PbrInput::AttenuationDistance, m.Volume.AttenuationDistance));
+            cl.Transmission *= MediumAttenuation(ctx, m, distance);
         }
     }
     if (lighting) {
@@ -87,6 +87,32 @@ inline RayClosureWeights GlassWeights(const thread eevee_glass::Closure &cl) {
     return {float4(cl.Reflection, cl.Roughness), float4(cl.Transmission, cl.roughness(1u)), float4(EncodeRayNormal(cl.N), cl.Roughness, cl.Thickness)};
 }
 
+// Return the light of volumes along a stretch of a ray and the part of the light from its end that they pass.
+__attribute__((noinline)) VolumeLightSum CrossVolumes(const thread Scene &scene, float3 origin, float3 direction, float end, bool domes) {
+    constant SceneViewUBO &view = scene.View;
+    const bool perspective = view.ScreenPixelScale > 0.f;
+    VolumeMarchInput in{};
+    in.Ray = {origin, direction, 0.f, end, perspective ? view.ScreenPixelScale * distance(float3(view.CameraPosition), origin) : -view.ScreenPixelScale, perspective ? view.ScreenPixelScale : 0.f};
+    uint rng = VolumeSeed(in.Ray, view.RayFrame);
+    in.Jitter = RayRandom(rng);
+    in.Moment = RayRandom(rng);
+    VolumeLightSum sum;
+    MarchVolumes(scene, in, sum, rng);
+    ScatterBackground(scene, direction, end < VolumeFar, sum, domes);
+    return sum;
+}
+// Return the light from the end of a stretch of a ray after the volumes along it.
+inline float3 ThroughVolumes(const thread Scene &scene, float3 origin, float3 direction, float end, float3 light, bool domes = true) {
+    if (!EnableVolumes || !scene.View.Volumes.Count || end <= 0.f) return light;
+    const auto crossed = CrossVolumes(scene, origin, direction, end, domes);
+    return crossed.Light + crossed.Transmittance * light;
+}
+// Glass bends a ray toward its assumed exit.
+inline float3 ThroughGlass(const thread Scene &scene, float3 position, float3 exit, float3 light) {
+    const float inside = distance(position, exit);
+    return inside > 0.f ? ThroughVolumes(scene, position, (exit - position) / inside, inside, light) : light;
+}
+
 // Inlining breaks GPU compilation of PbrRaySpecial with transmission, alpha blending and no scene lights.
 __attribute__((noinline)) float3 ShadeCoverageLayer(const thread Scene &scene, const thread RayScene &rt, const thread DecodedSurface &surface, float3 direction, float footprint, float coverage, bool allow_feedback, uint pattern_word) {
     device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
@@ -100,11 +126,14 @@ __attribute__((noinline)) float3 ShadeCoverageLayer(const thread Scene &scene, c
     if (EnableTransmission && DeferredGlass(m)) {
         // Secondary deferred glass uses the environment probe, as EEVEE's probe fallback does.
         const auto cl = PrepareGlass(ctx, rt, &color);
-        float3 origin;
+        float3 origin, exit;
         const float4 reflected = eevee_glass::generate(cl, 0u, float2(0), origin);
-        const float4 refracted = eevee_glass::generate(cl, 1u, float2(0), origin);
-        color += cl.Reflection * getSpecularSample(scene, reflected.xyz, cl.Roughness * float(max(scene.View.Ibl.SpecularEnvMipCount, 1u) - 1u)).rgb;
-        if (dot(refracted.xyz, refracted.xyz) > 0.0f) color += cl.Transmission * (getSpecularSample(scene, refracted.xyz, cl.roughness(1u) * float(max(scene.View.Ibl.SpecularEnvMipCount, 1u) - 1u)).rgb + DomeBackground(scene, refracted.xyz, cl.roughness(1u), surface.InstanceSlot));
+        const float4 refracted = eevee_glass::generate(cl, 1u, float2(0), exit);
+        color += cl.Reflection * ThroughVolumes(scene, origin, reflected.xyz, VolumeFar, getSpecularSample(scene, reflected.xyz, cl.Roughness * float(max(scene.View.Ibl.SpecularEnvMipCount, 1u) - 1u)).rgb, false);
+        if (dot(refracted.xyz, refracted.xyz) > 0.0f) {
+            const float3 light = getSpecularSample(scene, refracted.xyz, cl.roughness(1u) * float(max(scene.View.Ibl.SpecularEnvMipCount, 1u) - 1u)).rgb + DomeBackground(scene, refracted.xyz, cl.roughness(1u), surface.InstanceSlot, true);
+            color += cl.Transmission * ThroughGlass(scene, origin, exit, ThroughVolumes(scene, exit, refracted.xyz, VolumeFar, light));
+        }
     } else if (coverage > 0.0f || (EnableUsdPreview && TransparentSurface(m))) {
         const bool cached = rt.HistoryValid && allow_feedback && RayCameraState(rt).Count == 0u && dot(surface.GeometricNormal, -direction) * dot(surface.GeometricNormal, float3(scene.View.CameraPosition) - surface.V.WorldPosition) > 0.0f && coverage >= 1.0f &&
             RayFeedback(rt.Feedback, rt.HistoryGeometry, rt.HistoryNormal, rt.HistoryMaterial, rt.Motion, rt.PreviousViewProj, rt.PreviousClipToWorld, rt.ApplyMotion,
@@ -148,7 +177,7 @@ inline uint LayerPatternWord(const thread Scene &scene, const thread RayScene &r
 // Secondary lighting uses native shading at the Metal geometry hit.
 // Use pattern_word for first-surface inputs and data reads for deeper surfaces.
 // Read computed inputs for all camera hits including identity from the pixel fragment list.
-inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread float *camera_hole = nullptr, uint pattern_word = 0u, const thread RayCameraPixel *camera = nullptr, uint4 identity = uint4(InvalidOffset), uint transmission_receiver = InvalidOffset) {
+inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 origin, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread float *camera_hole = nullptr, uint pattern_word = 0u, const thread RayCameraPixel *camera = nullptr, uint4 identity = uint4(InvalidOffset), uint transmission_receiver = InvalidOffset) {
     float3 result(0), throughput = initial_media ? RayMediumAttenuation(*initial_media, initial_distance) : float3(1);
     float uncovered = 1.0f, continued_alpha = 1.0f;
     // Camera rays have the pixel's fragment list. Deeper secondary hits have no
@@ -156,11 +185,17 @@ inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene 
     const bool continue_coverage = !camera && (GraphCoverage || EnableTiledAlpha);
     if (camera_hole) *camera_hole = 0.0f;
     for (uint depth = 0u; depth < 64u; ++depth) {
+        if (const float end = surface.Valid ? distance(origin, surface.V.WorldPosition) : VolumeFar; EnableVolumes && scene.View.Volumes.Count && end > 0.f) {
+            const auto crossed = CrossVolumes(scene, origin, direction, end, camera_hole || transmission_receiver != InvalidOffset);
+            result += throughput * crossed.Light;
+            throughput *= crossed.Transmittance;
+            uncovered *= dot(crossed.Transmittance, float3(1.f / 3.f));
+        }
         if (!surface.Valid) {
             if (camera_hole) *camera_hole = uncovered;
             else {
                 result += throughput * getSpecularSample(scene, direction, 0.0f).rgb;
-                if (transmission_receiver != InvalidOffset) result += throughput * DomeBackground(scene, direction, 0.f, transmission_receiver);
+                if (transmission_receiver != InvalidOffset) result += throughput * DomeBackground(scene, direction, 0.f, transmission_receiver, true);
             }
             break;
         }
@@ -178,7 +213,8 @@ inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene 
         throughput *= 1.0f - coverage;
         uncovered *= 1.0f - coverage;
         const float3 position = surface.V.WorldPosition;
-        const RayHit next = TraceRayHit(scene, rt, RayOrigin(position, surface.GeometricNormal, direction), direction, false, continue_coverage ? &continued_alpha : nullptr);
+        origin = RayOrigin(position, surface.GeometricNormal, direction);
+        const RayHit next = TraceRayHit(scene, rt, origin, direction, false, continue_coverage ? &continued_alpha : nullptr);
         surface = next.Surface;
         identity = next.Identity;
     }
@@ -513,10 +549,11 @@ inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &ra
     if (coverage >= 1.0f) return float4(color, coverage);
     // Continue through the uncovered fraction from the next surface.
     const float3 direction = -ctx.ViewDirection();
-    const RayHit behind = TraceRayHit(scene, rays, RayOrigin(position, decoded.GeometricNormal, direction), direction);
+    const float3 origin = RayOrigin(position, decoded.GeometricNormal, direction);
+    const RayHit behind = TraceRayHit(scene, rays, origin, direction);
     const RayCameraPixel camera{uint2(decoded.V.Position.xy), pc.Visibility};
     float hole;
-    const float3 walked = scene.View.Exposure * TraceRayRadiance(scene, rays, behind.Surface, direction, max(length(decoded.PositionDx), length(decoded.PositionDy)), &camera_media, distance(float3(scene.View.CameraPosition), position), &hole, 0u, &camera, behind.Identity);
+    const float3 walked = scene.View.Exposure * TraceRayRadiance(scene, rays, behind.Surface, origin, direction, max(length(decoded.PositionDx), length(decoded.PositionDy)), &camera_media, distance(float3(scene.View.CameraPosition), position), &hole, 0u, &camera, behind.Identity);
     return float4(color * foreground + walked * (1.0f - coverage), 1.0f - hole * (1.0f - coverage));
 }
 
@@ -723,7 +760,7 @@ kernel void PbrRaySpecial(
     const RayMediumState media = RayCameraState(rays);
     const float3 position = decoded.V.WorldPosition;
     float hole = 0;
-    const float3 radiance = view.Exposure * TraceRayRadiance(scene, rays, decoded, -normalize(TowardViewer(view, position)), max(length(decoded.PositionDx), length(decoded.PositionDy)), &media, distance(float3(view.CameraPosition), position), &hole, PixelPatternWord(view, decoded.Topology, pixel), &camera);
+    const float3 radiance = view.Exposure * TraceRayRadiance(scene, rays, decoded, position, -normalize(TowardViewer(view, position)), max(length(decoded.PositionDx), length(decoded.PositionDy)), &media, distance(float3(view.CameraPosition), position), &hole, PixelPatternWord(view, decoded.Topology, pixel), &camera);
     radiance_image.write(float4(radiance, 1.0f + hole), pixel);
 }
 
@@ -860,6 +897,10 @@ kernel void PbrRayShade(
             position.xyz = PatternResume ? DecodeVisibility(float2(pixel) + .5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures).V.WorldPosition : origin.xyz;
             if (!PatternResume) origin.xyz = RayOrigin(position.xyz, DecodeRayNormal(guide.xy), ray.xyz);
         }
+        // Resumed rays keep their position in place of their origin, which is close to it. For a ray through glass it is the exit.
+        const float3 resumed = position.xyz;
+        const bool exits = EnableVolumes && glass && lobe != 0u;
+        if (PatternResume && exits) position.xyz = DecodeVisibility(float2(pixel) + .5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures).V.WorldPosition;
         const RayHit traced = PatternResume ? RayHit{PatternHitSurface(scene, rays.Geometry(), sample, entry.y), uint4(0u)} : EnableOpaqueReceiver ? TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u, nullptr, opaque_cache ? &incoming : nullptr, &cached) :
                                                                                                                                                      TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u);
         const DecodedSurface hit = traced.Surface;
@@ -868,15 +909,20 @@ kernel void PbrRayShade(
             if (directional) origin.w = distance / max(view.ViewportSize.y, 1.f);
         }
         if (EnablePatterns && !PatternResume && !cached && hit.Valid && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[hit.V.MaterialIndex].Program.Index != InvalidOffset) {
+            // The identity of the hit replaces the ray's origin.
+            if (exits) pattern_queue[queue_index].PositionFlags.xyz = origin.xyz;
             return DeferPatternHit(pattern_hits, pattern_queue[queue_index], queue_index, traced.Identity, origin.w);
         }
+        const float3 start = PatternResume ? resumed : origin.xyz;
+        if (cached) incoming = ThroughVolumes(scene, start, ray.xyz, metal::distance(start, hit.V.WorldPosition), incoming);
         if (!cached) {
             // Reflection already samples the sky with the direct lights. Glass transmission follows the refracted path.
             const uint receiver = glass && lobe && view.LightCount > view.DomeStart ?
                 DecodeVisibility(float2(pixel) + .5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures).InstanceSlot :
                 InvalidOffset;
-            incoming = TraceRayRadiance(scene, rays, hit, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? distance : INFINITY, nullptr, PatternResume ? PatternRingWord(view, listed) : 0u, nullptr, uint4(InvalidOffset), receiver);
+            incoming = TraceRayRadiance(scene, rays, hit, start, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? distance : INFINITY, nullptr, PatternResume ? PatternRingWord(view, listed) : 0u, nullptr, uint4(InvalidOffset), receiver);
         }
+        if (exits) incoming = ThroughGlass(scene, position.xyz, start, incoming);
         incoming *= view.Exposure;
         if (!glass) incoming *= RayMediumAttenuation(camera_media, length(float3(view.CameraPosition) - position.xyz));
     }

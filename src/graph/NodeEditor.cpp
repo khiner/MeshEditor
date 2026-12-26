@@ -46,9 +46,11 @@ constexpr float MinZoom{.25f}, MaxZoom{3.f};
 constexpr float TrackpadPoints{10.f}; // Trackpad points per scroll unit
 constexpr float ZoomStep{1.1f}, TrackpadStepPoints{100.f}; // One wheel notch or 100 trackpad points per step.
 
-constexpr const char *GroupNames[]{"Sources", "Operators", "Combine", "Attributes", "Math", "Generators", "Instances", "Audio"};
+constexpr const char *GroupNames[]{"Sources", "Operators", "Combine", "Attributes", "Math", "Generators", "Instances", "Volumes", "Audio"};
+static_assert(std::size(GroupNames) == size_t(KindGroup::Audio) + 1);
 using C = NodeThemeColors;
-constexpr vec4 C::*GroupColors[]{&C::SourcesTitle, &C::OperatorsTitle, &C::CombineTitle, &C::AttributesTitle, &C::MathTitle, &C::GeneratorsTitle, &C::InstancesTitle, &C::AudioTitle};
+constexpr vec4 C::*GroupColors[]{&C::SourcesTitle, &C::OperatorsTitle, &C::CombineTitle, &C::AttributesTitle, &C::MathTitle, &C::GeneratorsTitle, &C::InstancesTitle, &C::VolumesTitle, &C::AudioTitle};
+static_assert(std::size(GroupColors) == std::size(GroupNames));
 constexpr auto KindTitles{[]<typename... Ks>(TypeList<Ks...>) { return std::array{field::TypeLabel<Ks>.c_str()...}; }(NodeKinds{})};
 static_assert(!std::ranges::contains(KindSpecs, nullptr, &KindSpec::Help), "Every node kind needs a Help sentence.");
 
@@ -57,10 +59,10 @@ constexpr const char *FaultTexts[]{
     "A parameter is invalid.",
     "An attribute input is missing or has the wrong type or domain.",
     "Loop requires triangular faces. Triangulate the input first.",
-    "This subdivision level exceeds the geometry budget. Choose a lower level.",
+    "The result exceeds the geometry budget. Choose a lower subdivision level or a larger voxel size.",
     "An input mesh is not a closed surface.",
     "A region input leaves the first region's plane.",
-    "The boolean produced no geometry.",
+    "The node produced no geometry.",
     "The node reads no mesh: the Object Info object has none, or the Instance input is unlinked.",
     "No declaration of this node takes its input types.",
     "The node's output is not a value.",
@@ -69,8 +71,15 @@ constexpr const char *FaultTexts[]{
     "The node reads what several domains store, none of them its consumer's. Add a Convert Domain node to choose the domain it reads on.",
     "The output has no attribute type on its consumer's domain.",
     "The consumer reads more outputs than one evaluation writes.",
+    "The field or the material's volume reads more than 16 grids.",
     "A consumer input does not take the output's type.",
-    "This operation requires a polygon mesh. Use Curve to Mesh first.",
+    "This operation requires a polygon mesh. Use Curve to Mesh or Volume to Mesh first.",
+    "This operation requires points. Use Mesh to Points first.",
+    "The input has no grid of numbers with this name.",
+    "The input has no level set with this name. Use Mesh to Volume first.",
+    "The input has no grid of vectors with this name.",
+    "The input has no elements of this domain. Volumes have the Voxel domain, and other geometry has the others.",
+    "Volumes join only with volumes, and each grid needs its own name.",
     "No attribute of this name and type. The node outputs its default.",
     "The node's model is not installed, or it failed.",
 };
@@ -83,7 +92,7 @@ std::string FaultText(const state::Registry &a, state::Entity node, NodeFault fa
     return std::format("No attribute \"{}\" of this type. The node outputs its default.", name != op->Texts.end() ? name->second : std::string{});
 }
 
-constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF", "VDF", "String", "Audio", "Clip"};
+constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF", "VDF", "Volume", "String", "Audio", "Clip"};
 static_assert(std::size(DataTypeNames) == field::EnumCount<DataType>);
 const char *LabelOf(Socket socket) {
     if (socket.Name) return socket.Name;
@@ -91,7 +100,7 @@ const char *LabelOf(Socket socket) {
     if (socket.Types & NumericTypes) return socket.Varies ? "Attribute" : "Value";
     return DataTypeNames[std::countr_zero(socket.Types)];
 }
-constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket, &C::GeometrySocket, &C::ColorSocket, &C::VectorSocket, &C::StringSocket, &C::AudioSocket, &C::ClipSocket};
+constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket, &C::GeometrySocket, &C::ColorSocket, &C::VectorSocket, &C::VectorSocket, &C::StringSocket, &C::AudioSocket, &C::ClipSocket};
 static_assert(std::size(TypeColors) == field::EnumCount<DataType>);
 vec4 SocketColor(const C &colors, DataTypes types) { return std::has_single_bit(types) ? colors.*TypeColors[std::countr_zero(types)] : colors.MixedSocket; }
 
@@ -2346,12 +2355,7 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
     void Leaf() {
         using F = field::Type<M>;
         const char *label = field::ChainLabel<Prefix..., M>.c_str();
-        if constexpr (std::same_as<F, AttributeName>) {
-            Status = nullptr;
-            TextField(Panel, label, field::Get<Prefix..., M>(Value).data(), [&](std::string name) {
-                if (Interactive) action::Emit(action::nodes::SetAttributeName{Node, std::move(name)});
-            });
-        } else if constexpr (std::same_as<F, mat3>) {
+        if constexpr (std::same_as<F, mat3>) {
             for (unsigned i = 0; i < 3; ++i) {
                 PushID(i);
                 ui::detail::RunField(R, Node, ChannelTarget{}, Read<M>()[i], [&](vec3 &v) { return DragFloat3(i ? "##axis" : label, &v.x, .01f); }, false, false, [&](action::Target, const vec3 &v) { action::Emit(action::Update<vec3>{Node, state::Key<K>(), uint16_t(action::detail::FieldOffset<Prefix..., M>() + i * sizeof(vec3)), v}, action::Phase::Stage); });
@@ -2366,14 +2370,14 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
                 InputFloat4(row == 0 ? label : "##row", values.data(), "%.3f", ImGuiInputTextFlags_ReadOnly);
                 PopID();
             }
-        } else if constexpr (TextParameter<F>) {
-            static_assert(sizeof...(Prefix) == 0u, "A string or file path parameter is a field of its node kind");
+        } else if constexpr (std::same_as<F, AttributeName> || TextParameter<F>) {
+            static_assert(sizeof...(Prefix) == 0u, "A text parameter is a field of its node kind");
             const bool reads_link = ReadsLink<M>(Linked);
             Status = reads_link ? "Linked" : nullptr;
             BeginDisabled(reads_link);
-            if constexpr (std::same_as<F, std::string>) {
-                TextField(Panel, label, reads_link ? std::string_view{} : std::string_view{field::Get<M>(Value)}, [&](std::string edited) {
-                    if (Interactive) action::Emit(action::nodes::TextParameterOf<M>(Node, std::move(edited)));
+            if constexpr (!std::same_as<F, std::filesystem::path>) {
+                TextField(Panel, label, reads_link ? std::string_view{} : std::string_view{field::Get<M>(Value).data()}, [&](std::string edited) {
+                    if (Interactive) action::Emit(action::nodes::SetTextParameter{Node, uint8_t(field::IndexOf<M>), std::move(edited)});
                 });
             } else {
                 static_assert(field::ChainSpecOf<M>.Files, "A file path parameter's spec names the picker's extensions");
@@ -2889,13 +2893,15 @@ void DrawCache(state::Registry &r, NodesPanel &panel, state::Entity active, stat
         TextWrapped("%s", link->File.c_str());
         TextUnformatted(link->Prim.c_str());
     }
-    if ((!link || !link->File.empty()) && Button(link ? "Relink" : "Link USD mesh")) {
+    if ((!link || !link->File.empty()) && Button(link ? "Relink" : "Link File")) {
         draft = {.File = link ? link->File : "", .Prim = link ? link->Prim : ""};
-        OpenPopup("USD source");
+        OpenPopup("Source File");
     }
-    if (BeginPopup("USD source")) {
+    if (BeginPopup("Source File")) {
         InputText("File", &draft.File);
-        InputTextWithHint("Prim", "First mesh", &draft.Prim);
+        SameLine();
+        if (Button("Browse")) FileDialog::ShowOpen("usd;usda;usdc;usdz;vdb", [&draft](const auto &file) { draft.File = file.string(); });
+        InputTextWithHint("Prim", "First geometry", &draft.Prim);
         if (Button("Link") && !draft.File.empty()) {
             send(draft);
             CloseCurrentPopup();
@@ -3118,8 +3124,11 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
                                                                                                                                                                                                          "The image appears once the node reads an image.");
     }
     if (editable && r.all_of<MaterialGraph>(page.Root) && (kind == KindOf<Surface> || kind == KindOf<Op>)) {
-        auto path = page.Path;
-        if (kind == KindOf<Op>) path.push_back(active);
+        // Distributions and matrices have no color to show, so their nodes preview the material.
+        const auto *definition = kind == KindOf<Op> ? DefinitionOf(r.get<const Op>(active).Node) : nullptr;
+        const bool previews_value = kind == KindOf<Op> && (!definition || (definition->Sockets[definition->Inputs].Types & NumericTypes));
+        auto path = previews_value || kind == KindOf<Surface> ? page.Path : std::vector<state::Entity>{};
+        if (previews_value) path.push_back(active);
         DrawMaterialPreview(r, page.Root, path);
         if (kind == KindOf<Surface>) DrawSurfaceInputs(r, panel, page.Root);
     }
@@ -3155,7 +3164,7 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
     using M = PBRMaterial;
     if (!custom) {
         edit.Draw<&M::Model>([&](const char *, SurfaceModel &selected) {
-            constexpr const char *names[]{"glTF PBR", "OpenPBR", "USD Preview Surface"};
+            constexpr const char *names[]{"glTF PBR", "OpenPBR", "USD Preview Surface", "None"};
             bool changed = false;
             if (BeginCombo("Surface", names[size_t(selected)])) {
                 for (uint32_t i = 0; i < std::size(names); ++i) {
@@ -3175,21 +3184,24 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
         });
         if (preview) edit.Draw<&M::SpecularWorkflow>();
     }
+    const auto draw_source = [&](const char *label, PbrInput input, state::Entity from) {
+        TextUnformatted(label);
+        SameLine();
+        if (SmallButton(NodeTitle(r, from).c_str())) {
+            EnterGraph(panel, material);
+            action::Emit(action::nodes::SelectItems{material, from, {from}});
+        }
+        ui::Describe("Source", "Select the node that supplies this input.");
+        SameLine();
+        if (SmallButton("X")) action::Emit(action::nodes::Unlink{material, surface, uint16_t(input)});
+        ui::Describe("Disconnect", "Remove this connection and use the material's own value.");
+    };
     std::vector<const ::Image *> images;
     const auto draw = [&](PbrInput input, const mx::Port &port) {
         const auto from = linked(input);
         const char *label = port.UiName.empty() ? port.Name.c_str() : port.UiName.c_str();
         if (from != state::Null) {
-            TextUnformatted(label);
-            SameLine();
-            if (SmallButton(NodeTitle(r, from).c_str())) {
-                EnterGraph(panel, material);
-                action::Emit(action::nodes::SelectItems{material, from, {from}});
-            }
-            ui::Describe("Source", "Select the node that supplies this input.");
-            SameLine();
-            if (SmallButton("X")) action::Emit(action::nodes::Unlink{material, surface, uint16_t(input)});
-            ui::Describe("Disconnect", "Remove this connection and use the material's own value.");
+            draw_source(label, input, from);
             return;
         }
         if (input == PbrInput::Displacement) {
@@ -3229,7 +3241,7 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
         std::vector<PbrInput> Inputs;
     };
     static const auto groups = [] {
-        std::array<std::vector<Group>, mx::SurfaceShaders.size()> result;
+        std::array<std::vector<Group>, size_t(SurfaceModel::None) + 1> result;
         for (size_t m = 0; m < result.size(); ++m)
             for (uint32_t i = 0; i < uint32_t(PbrInput::Count); ++i) {
                 const auto *port = SurfacePort(SurfaceModel(m), PbrInput(i));
@@ -3276,8 +3288,17 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
             edit.Draw<&M::Volume, &Volume::Shape>();
             edit.Draw<&M::Unlit>();
         }
-    } else edit.Draw<&M::Volume, &Volume::ThicknessFactor>("Thickness");
-    edit.Draw<&M::DoubleSided>();
+    } else if (model == SurfaceModel::OpenPbr) edit.Draw<&M::Volume, &Volume::ThicknessFactor>("Thickness");
+    if (model != SurfaceModel::None || custom) edit.Draw<&M::DoubleSided>();
+    constexpr const char *volume_help{"Scattering, absorption and emission inside a volume or a closed mesh."};
+    if (const auto from = linked(PbrInput(detail::VolumeSocket)); from != state::Null) draw_source("Volume", PbrInput(detail::VolumeSocket), from);
+    else {
+        if (Button("Add volume")) {
+            action::Emit(action::nodes::AddMaterialVolume{material});
+            EnterGraph(panel, material);
+        }
+        ui::Describe("Volume", volume_help);
+    }
 }
 
 void DrawMaterialPreview(state::Registry &r, state::Entity material, std::span<const state::Entity> path) {

@@ -241,12 +241,6 @@ struct EditCache {
 };
 void Apply(state::Registry &, const EditCache &);
 
-// Names starting with a period are reserved for internal attributes.
-struct SetAttributeName {
-    state::Entity Node;
-    std::string Name;
-};
-
 struct SetInlineSelection {
     state::Entity Node;
     std::unique_ptr<graph::InlineSelection> Selection;
@@ -304,8 +298,12 @@ struct ChangeOp {
 struct AddMaterialGraph {
     state::Entity Material;
 };
+// Link a new standard volume node to the material's volume input and add its node graph first if it has none.
+struct AddMaterialVolume {
+    state::Entity Material;
+};
 struct AddAudioGraph {};
-// Field indexes a file path or string field of the node's kind, and the project stores a path's file as an asset.
+// Field indexes a file path, string or attribute name field of the node's kind, and the project stores a path's file as an asset.
 struct SetTextParameter {
     state::Entity Node;
     uint8_t Field;
@@ -331,7 +329,7 @@ struct FailModelResult {
 struct RetryModelResults {
     state::Entity Node;
 };
-using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetAttributeName, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, EditCache, ApplyModelResult, FailModelResult, RetryModelResults, AddAudioGraph, SetTextParameter, SetPortText>;
+using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, AddMaterialVolume, EditCache, ApplyModelResult, FailModelResult, RetryModelResults, AddAudioGraph, SetTextParameter, SetPortText>;
 
 void Apply(state::Registry &, const Action &);
 

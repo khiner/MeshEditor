@@ -54,8 +54,6 @@ struct MeshTopologyJob {
     vec2 Extent DEFAULT();
     vec2 KnifeStart DEFAULT();
     vec2 KnifeEnd DEFAULT();
-    // List level set lattice points in vertex order with grid points before body centers.
-    GpuArray<uint32_t, 3> LatticeSize DEFAULT();
     ConnectivityRef SrcConnectivity DEFAULT();
     uint32_t SrcVertexCount DEFAULT();
     uint32_t SrcHalfedgeCount DEFAULT();

@@ -556,9 +556,11 @@ void DrawSceneAddMenu(const state::Registry &r, state::Entity graph) {
         if (MenuItem("Collision filter")) action::Emit(action::physics::AddCollisionFilter{});
         if (MenuItem("Joint description")) action::Emit(action::physics::AddJointDescription{});
     } else {
+        const auto mesh_info = [&] { return std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Scene = root, .BeginTranslate = false, .Graph = container}); };
         for (const auto &[label, primitive] : primitive::Presets) {
-            if (MenuItem(label)) action::Emit(action::object::AddMeshPrimitive{primitive, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Scene = root, .BeginTranslate = false, .Graph = container})});
+            if (MenuItem(label)) action::Emit(action::object::AddMeshPrimitive{primitive, mesh_info()});
         }
+        if (MenuItem("Volume Box")) action::Emit(action::object::AddVolumeBox{mesh_info()});
         Separator();
         const auto info = [&] { return std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Scene = root, .BeginTranslate = false, .Graph = container}); };
         if (BeginMenu("Subgraphs")) {

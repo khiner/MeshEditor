@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <format>
 #include <fstream>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace File {
@@ -53,6 +55,20 @@ std::expected<std::vector<std::byte>, std::string> ReadHead(const std::filesyste
     f.read(reinterpret_cast<char *>(head.data()), std::streamsize(size));
     head.resize(size_t(f.gcount()));
     return head;
+}
+
+std::expected<Mapping, std::string> Map(const std::filesystem::path &path) {
+    const auto failed = [&] { return std::unexpected{std::format("Failed to open '{}'.", path.string())}; };
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return failed();
+    struct stat status{};
+    const bool found = !::fstat(fd, &status) && S_ISREG(status.st_mode);
+    const auto size = found ? size_t(status.st_size) : 0;
+    auto *bytes = size ? ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0) : nullptr;
+    ::close(fd);
+    if (!found || bytes == MAP_FAILED) return failed();
+    if (!size) return Mapping{};
+    return Mapping{{bytes, [size](const void *held) { ::munmap(const_cast<void *>(held), size); }}, {static_cast<const std::byte *>(bytes), size}};
 }
 
 std::expected<void, std::string> WriteAtomic(const std::filesystem::path &path, const std::function<bool(std::ostream &)> &write) {

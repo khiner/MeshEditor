@@ -126,7 +126,7 @@ void Apply(state::Registry &r, const Action &action) {
                                        });
                     if (keyed || HasDisplacementValue(m) || (program && program->Displacement))
                         Fail(r, std::format("Saved glTF file '{}'. Material '{}' lost its displacement, which glTF does not hold", a.Path.string(), material.Name));
-                    for (const auto &input : GltfModelOf(m).Lost) Fail(r, std::format("Saved glTF file '{}': material '{}' has input '{}', which glTF holds only approximately", a.Path.string(), material.Name, input));
+                    for (const auto &input : GltfModelOf(m).Lost) Fail(r, std::format("Saved glTF file '{}': material '{}' has input '{}', which glTF can't hold exactly", a.Path.string(), material.Name, input));
                 }
             },
             [&](const SaveUsd &a) {

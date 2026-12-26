@@ -16,7 +16,8 @@ GPU_CONSTANT uint32_t OpNeedsWorld = 1u << 9;
 GPU_CONSTANT uint32_t OpNeedsTime = 1u << 10;
 
 // The element drivers use a fixed temporary. Surface programs write directly into their hit.
-GPU_CONSTANT uint32_t OpMaxOutputs = 8u;
+GPU_CONSTANT uint32_t OpMaxOutputs = 10u;
+GPU_CONSTANT uint32_t OpMaxGrids = 16u; // Grids that one voxel program reads
 GPU_CONSTANT uint32_t OpMaxOutputWords = 32u;
 
 // Read attributes on the element, a corner's vertex or face, or a weighted point's corners or vertices.
@@ -73,5 +74,7 @@ struct OpPoint {
     thread const OpPoint *Neighbors;
     device uint *SurfaceOutput;
     float3 ViewDirection;
+    thread const uint4 *Grids; // The words of a voxel program's named values in its order, and then of the number as an integer
+    uint GridMask; // A bit for each of them that the volume has
 };
 #endif

@@ -40,8 +40,9 @@ struct MaterialImport {
     std::map<std::string, ImportedImage, std::less<>> Images; // By resolved file
     std::map<std::string, std::shared_ptr<ShadeNetwork>, std::less<>> Networks; // By Material prim path
 };
+// The name of every frame of a numbered file, whose sequence is among `files` or beside it.
+std::expected<std::filesystem::path, std::string> SequencePattern(const std::filesystem::path &, bool tiled, std::span<const std::string> files = {});
 // Discover sibling tiles from one numbered file. Keep existing readers of a relinked set.
-std::expected<std::filesystem::path, std::string> SequencePattern(const std::filesystem::path &, bool tiled);
 std::expected<state::Entity, std::string> LinkUdim(state::Registry &, const std::filesystem::path &, state::Entity set);
 // Reuse images and header decoding across imports in the same context.
 // Copy package members and embedded images into the document and reference other files externally.

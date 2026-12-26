@@ -7,6 +7,23 @@
 
 // Write shortest round-trip numerals per AOUSD Core 1.0.1 §16.2.
 namespace usd {
+void AppendQuoted(std::string &out, std::string_view s) {
+    out.push_back('"');
+    for (const auto c : s) {
+        switch (c) {
+            case '"': out.append("\\\""); break;
+            case '\\': out.append("\\\\"); break;
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
+            default:
+                if (uint8_t(c) < 0x20) out.append(std::format("\\x{:02x}", uint8_t(c)));
+                else out.push_back(c);
+        }
+    }
+    out.push_back('"');
+}
+
 namespace {
 struct Printer {
     std::ostream &Stream;
@@ -28,22 +45,7 @@ struct Printer {
         const auto end = std::to_chars(buffer, buffer + sizeof buffer, v).ptr;
         Out.append(buffer, end);
     }
-    void Quoted(std::string_view s) {
-        Out.push_back('"');
-        for (const auto c : s) {
-            switch (c) {
-                case '"': Out.append("\\\""); break;
-                case '\\': Out.append("\\\\"); break;
-                case '\n': Out.append("\\n"); break;
-                case '\r': Out.append("\\r"); break;
-                case '\t': Out.append("\\t"); break;
-                default:
-                    if (uint8_t(c) < 0x20) Out.append(std::format("\\x{:02x}", uint8_t(c)));
-                    else Out.push_back(c);
-            }
-        }
-        Out.push_back('"');
-    }
+    void Quoted(std::string_view s) { AppendQuoted(Out, s); }
     // Triple-delimit paths containing @ and escape each embedded @@@.
     void Asset(std::string_view s) {
         if (!s.contains('@')) return Out.append("@").append(s).append("@"), void();

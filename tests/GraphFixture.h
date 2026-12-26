@@ -200,8 +200,9 @@ inline action::nodes::SetOpInput OpInputOf(state::Entity node, std::string_view 
 template<auto... Ms> NodeUpdate Set(action::detail::last_field<Ms...> value) {
     return [value](GraphFixture &f, state::Entity node) { f.Do(action::UpdateOf<Ms...>(node, value)); };
 }
-inline NodeUpdate Named(std::string name) {
-    return [name = std::move(name)](GraphFixture &f, state::Entity node) { f.Do(action::nodes::SetAttributeName{node, name}); };
+// Set the attribute name in a field of a node.
+inline NodeUpdate Named(std::string name, uint8_t field = 0u) {
+    return [name = std::move(name), field](GraphFixture &f, state::Entity node) { f.Do(action::nodes::SetTextParameter{node, field, name}); };
 }
 inline void SetLiteral(GraphFixture &f, state::Entity node, std::string_view input, const OpLiteral &value) {
     const auto word = [](float v) { return std::bit_cast<uint32_t>(v); };

@@ -32,7 +32,7 @@ enum class Type : uint8_t {
     Vdf,
     MultiOutput,
 };
-constexpr bool Distribution(Type type) { return type == Type::Bsdf || type == Type::Edf || type == Type::Vdf; }
+constexpr bool Distribution(Type type) { return type == Type::Bsdf || type == Type::Edf || type == Type::Vdf || type == Type::VolumeShader; }
 std::string_view Name(Type);
 // Return the 32-bit word count or zero for types without Metal values.
 uint32_t Words(Type);
@@ -60,6 +60,7 @@ struct Port {
 struct Declaration {
     std::string Name, Node, NodeGroup, Doc, Version;
     std::vector<Port> Inputs, Outputs;
+    bool Own; // Defined outside MaterialX's libraries, so other readers lack it
 };
 
 // Substitute input values for {{input}}.
@@ -152,6 +153,8 @@ struct TypedInput {
     mx::Type Type;
 };
 std::span<const uint32_t> NodeDeclarations(const Library &, std::string_view node);
+// Return the MaterialX nodes that implement one of MeshEditor's own nodes, or null for other declarations.
+const Graph *OwnGraph(const Library &, uint32_t declaration);
 // Return the input index or input count when absent.
 uint32_t PortOf(const Declaration &, std::string_view input);
 // Match the specified type, multiple outputs for MultiOutput or any outputs when unspecified.
@@ -168,11 +171,12 @@ struct SurfaceInput {
 };
 struct MaterialDocument {
     std::string Name;
-    std::string Shader{"ND_gltf_pbr_surfaceshader"};
+    std::string Shader{"ND_gltf_pbr_surfaceshader"}; // Empty without a surface
     mx::Graph Graph;
     std::vector<std::pair<std::string, Type>> Outputs;
     std::vector<SurfaceInput> Surface;
     std::vector<SurfaceInput> Displacement;
+    std::optional<uint32_t> Volume{}; // The output that holds the volume shader
     std::vector<SurfaceInput> Extensions; // MaterialX omits these shader extension values.
     bool operator==(const MaterialDocument &) const = default;
 };

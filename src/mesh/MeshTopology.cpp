@@ -5,7 +5,6 @@
 #include "Profile.h"
 #include "gpu/ConnectivityEditJob.h"
 #include "gpu/ElementRepairJob.h"
-#include "gpu/LevelSetCountJob.h"
 #include "gpu/MeshClosureJob.h"
 #include "gpu/MeshTopologyPushConstants.h"
 #include "gpu/MeshletBoundsJob.h"
@@ -257,7 +256,6 @@ MeshTopologyJob TopologyJob(const MeshStore &meshes, const MeshTopologyTask &tas
         .Extent = task.Extent,
         .KnifeStart = task.KnifeStart,
         .KnifeEnd = task.KnifeEnd,
-        .LatticeSize = task.LatticeSize,
         .SrcVertexCount = source.Counts[0],
         .SrcHalfedgeCount = source.Counts[1],
         .SrcFaceCount = source.Counts[2],
@@ -435,13 +433,12 @@ std::optional<LocalPolicy> TopologyPolicy(MeshTopologyOp op) {
         case MeshTopologyOp::Solidify: return LocalPolicy{RetireNone, Element::Face};
         case MeshTopologyOp::KeepSelectedFaces: return LocalPolicy{RetireNone, Element::Face, true};
         case MeshTopologyOp::Boolean: return LocalPolicy{RetireNone, Element::Face};
-        case MeshTopologyOp::LevelSet: return LocalPolicy{RetireNone, Element::Vertex, true};
         default: return std::nullopt;
     }
 }
 
 bool RetainsSeedVertices(MeshTopologyOp op) {
-    return TopologyIsMerge(op) || op == MeshTopologyOp::DissolveVertices || op == MeshTopologyOp::DissolveLimited || op == MeshTopologyOp::ExtrudeRegion || TopologyCopiesSelection(op) || op == MeshTopologyOp::AddPrimitives || op == MeshTopologyOp::ExtrudeVertices || op == MeshTopologyOp::DeleteVertices || TopologyDeletesEdges(op) || op == MeshTopologyOp::KeepSelectedFaces || op == MeshTopologyOp::LevelSet;
+    return TopologyIsMerge(op) || op == MeshTopologyOp::DissolveVertices || op == MeshTopologyOp::DissolveLimited || op == MeshTopologyOp::ExtrudeRegion || TopologyCopiesSelection(op) || op == MeshTopologyOp::AddPrimitives || op == MeshTopologyOp::ExtrudeVertices || op == MeshTopologyOp::DeleteVertices || TopologyDeletesEdges(op) || op == MeshTopologyOp::KeepSelectedFaces;
 }
 
 std::vector<uint32_t> Union(std::vector<uint32_t> a, std::span<const uint32_t> b) {
@@ -563,28 +560,6 @@ bool SelectsSpatialFaces(const MeshTopologyTask &task) {
     return task.Op == MeshTopologyOp::Subdivide && (task.Flags & (TopologyFlagPlaneCuts | TopologyFlagScreenCuts));
 }
 
-std::vector<MeshTopologyTask> MeasureLevelSets(state::Registry &r, std::span<const MeshTopologyTask> tasks) {
-    if (std::ranges::none_of(tasks, [](const MeshTopologyTask &task) { return task.Op == MeshTopologyOp::LevelSet; })) return {};
-    const auto &meshes = r.Resources.get<const MeshStore>();
-    mtl::ComputeChain chain{meshes.BufferContext()};
-    std::vector<LevelSetCountJob> jobs;
-    std::vector<uint32_t> tiles;
-    for (const auto &task : tasks) {
-        if (task.Op != MeshTopologyOp::LevelSet) continue;
-        const auto points = Mesh{meshes, task.SourceId}.VertexCount();
-        jobs.push_back({.Values = task.Param0Attribute, .Size = task.LatticeSize, .Level = task.Param1, .Points = points, .Counts = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(2u).Offset}});
-        tiles.push_back(TileCount(points, JobTileThreads));
-    }
-    mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::LevelSetCount], std::span{jobs}, tiles, JobTileThreads);
-    chain.Submit();
-    std::vector<MeshTopologyTask> measured{tasks.begin(), tasks.end()};
-    for (uint32_t k = 0u; auto &task : measured) {
-        if (task.Op != MeshTopologyOp::LevelSet) continue;
-        const auto counts = chain.Scratch.Get({jobs[k++].Counts.Offset, 2u});
-        task.Outputs = uvec3{counts[0], 3u * counts[1], counts[1]};
-    }
-    return measured;
-}
 } // namespace
 
 std::optional<MeshTopologyEdit::Closures> MeshTopologyEdit::RecordClosures(state::Registry &r, const MeshTopologyTask &task, std::optional<PrimitiveListReferences> face_list, const SpatialFaceWork *spatial_faces) {
@@ -799,9 +774,7 @@ void MeshTopologyEdit::PrepareCounts(state::Registry &r, const MeshTopologyTask 
     profile::RecordCounter("TopologySourceFaces", source_counts.Faces);
     ElementWork primitive_work{};
     std::vector<uint32_t> output_materials;
-    if (task.Op == MeshTopologyOp::LevelSet) {
-        output_materials = {0u};
-    } else if (fresh && !boolean) {
+    if (fresh && !boolean) {
         const auto palette = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(StoreId).PrimitiveMaterials);
         std::vector<uint32_t> primitives;
         primitives.reserve(core.Counts[2] ? core.Counts[2] : core.Counts[0]);
@@ -1333,9 +1306,7 @@ void MeshTopologyEdit::FinishAll(state::Registry &r, std::span<MeshTopologyEdit 
     if (!updates.empty()) meshes.UpdateSelection(r, edits.front()->Chain, updates);
 }
 
-std::vector<GeometryTopologyResult> ExecuteGeometryTopology(state::Registry &r, std::span<const MeshTopologyTask> listed, const std::function<void(mtl::ComputeChain &, std::span<MeshTopologyEdit>, uint32_t first)> &finish, const std::function<void(std::span<const MeshTopologyEdit>, uint32_t first)> &constructed) {
-    const auto measured = MeasureLevelSets(r, listed);
-    const auto tasks = measured.empty() ? listed : std::span<const MeshTopologyTask>{measured};
+std::vector<GeometryTopologyResult> ExecuteGeometryTopology(state::Registry &r, std::span<const MeshTopologyTask> tasks, const std::function<void(mtl::ComputeChain &, std::span<MeshTopologyEdit>, uint32_t first)> &finish, const std::function<void(std::span<const MeshTopologyEdit>, uint32_t first)> &constructed) {
     // Emit copies before overwriting canonical source values.
     std::set<uint32_t> mutated;
     for (const auto &task : tasks) {

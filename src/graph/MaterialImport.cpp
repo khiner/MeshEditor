@@ -37,8 +37,9 @@ struct ShadeNetwork {
     std::vector<mx::GraphNode> Nodes; // Each named by its prim's path
     std::vector<bool> Inlined; // By node
     uint32_t Surface;
-    std::optional<uint32_t> Displacement;
-    std::string DisplacementError;
+    std::optional<uint32_t> Displacement, Volume;
+    std::string DisplacementError, VolumeError;
+    bool HasSurface{true}; // Otherwise Surface is a default that nothing authors.
     std::map<std::string, SampledInput> Sampled; // By attribute path
     std::map<std::pair<uint32_t, uint32_t>, std::string> SampledPorts;
     bool Animated(uint32_t node) const {
@@ -245,7 +246,7 @@ struct NetworkReader {
     std::optional<uint32_t> Node(usd::Prim shader, std::optional<mx::Type> terminal = {}) {
         auto path = usd::Path(shader);
         if (const auto found = Nodes.find(path); found != Nodes.end()) return found->second;
-        const auto id_attribute = usd::AttributeOf(shader, "info:id");
+        const auto id_attribute = usd::AttributeOf(shader, "info:id").or_else([&] { return usd::AttributeOf(shader, usd::OwnNodeName); });
         const auto id = id_attribute ? usd::Get<usd::Token>(*id_attribute) : std::nullopt;
         const auto declaration = id ? DeclarationOf(Lib, id->Text) : std::nullopt;
         if (!declaration) {
@@ -394,23 +395,33 @@ struct NetworkReader {
 
 std::expected<ShadeNetwork, std::string> ReadNetwork(usd::Prim material, std::string_view document_color_space, const usd::StageTime &time) {
     NetworkReader reader{mx::Libraries(), document_color_space, {.Name = usd::DisplayName(material), .Time = time}};
-    // Resolve displacement first. A broken branch must not discard the surface or block a usable universal output.
-    for (const std::string_view name : {"outputs:mtlx:displacement", "outputs:displacement"}) {
-        const auto source = usd::SourceOf(material, name);
-        const auto *output = std::get_if<usd::ShaderOutput>(&source);
-        if (!output) continue;
-        reader.Net.Displacement = reader.Node(output->Owner, mx::Type::DisplacementShader);
-        if (reader.Net.Displacement) break;
-        reader.Nodes.clear();
-        reader.Net = {.Name = usd::DisplayName(material), .Time = time, .DisplacementError = std::move(reader.Error)};
-    }
+    // A broken branch must not discard the surface or block a usable universal output.
+    const auto resolve = [&](std::array<std::string_view, 2> names, mx::Type type, std::string ShadeNetwork::*problem) -> std::optional<uint32_t> {
+        for (const auto name : names) {
+            const auto source = usd::SourceOf(material, name);
+            const auto *output = std::get_if<usd::ShaderOutput>(&source);
+            if (!output) continue;
+            const auto net = reader.Net;
+            const auto nodes = reader.Nodes;
+            const auto node = reader.Node(output->Owner, type);
+            const bool wrong = node && type == mx::Type::VolumeShader && reader.Lib.Declarations[reader.Net.Nodes[*node].Declaration].Outputs.front().Type != type;
+            if (node && !wrong) return node;
+            reader.Net = net;
+            reader.Nodes = nodes;
+            reader.Net.*problem = wrong ? std::format("Shader '{}' is not a volume shader", usd::Path(output->Owner)) : std::move(reader.Error);
+        }
+        return {};
+    };
+    reader.Net.Displacement = resolve({"outputs:mtlx:displacement", "outputs:displacement"}, mx::Type::DisplacementShader, &ShadeNetwork::DisplacementError);
+    reader.Net.Volume = resolve({"outputs:mtlx:volume", "outputs:volume"}, mx::Type::VolumeShader, &ShadeNetwork::VolumeError);
     if (const auto surface = usd::SurfaceOf(material)) {
         const auto node = reader.Node(surface->Owner, mx::Type::SurfaceShader);
         if (!node) return std::unexpected{std::move(reader.Error)};
         reader.Net.Surface = *node;
     } else {
-        if (!reader.Net.Displacement) return std::unexpected{std::format("Material '{}' has no surface shader", usd::Path(material))};
-        // A displacement-only material gets the default preview surface.
+        if (!reader.Net.Displacement && !reader.Net.Volume) return std::unexpected{std::format("Material '{}' has no surface shader", usd::Path(material))};
+        // A material without a surface shader gets the default preview surface, or none for only a volume.
+        reader.Net.HasSurface = !reader.Net.Volume;
         reader.Net.Surface = uint32_t(reader.Net.Nodes.size());
         reader.Net.Nodes.push_back({.Name = "surface", .Declaration = *DeclarationOf(reader.Lib, "UsdPreviewSurface")});
         reader.Net.Inlined.push_back(false);
@@ -973,9 +984,8 @@ std::string Filename(const std::string &file) { return std::filesystem::path{usd
 
 state::Entity ReadImage(state::Registry &r, const std::string &file, MimeType type, const std::string &name, bool embedded, bool tile) {
     auto source = [&]() -> std::variant<std::string, std::vector<std::byte>> {
-        if (const auto member = usd::MapPackageMember(file)) return std::vector<std::byte>{member->Bytes.begin(), member->Bytes.end()};
-        if (embedded) {
-            if (auto bytes = File::Read(file)) return std::move(*bytes);
+        if (embedded || file.ends_with(']')) {
+            if (const auto asset = usd::MapAsset(file)) return std::vector<std::byte>{asset->Bytes.begin(), asset->Bytes.end()};
         }
         return project::AssetReference(r, file).string();
     }();
@@ -991,35 +1001,61 @@ state::Entity ReadTiles(state::Registry &r, const std::string &file, const std::
     r.emplace_or_replace<Udim>(entity, std::move(set));
     return entity;
 }
+
+constexpr std::string_view Digits{"0123456789"};
+
+// Replace the last tile number in a name with the token. Return the number, or nothing without one.
+std::string SubstituteTile(std::string &name) {
+    for (auto end = name.size(); end;) {
+        const auto last = name.find_last_of(Digits, end - 1);
+        if (last == std::string::npos) break;
+        end = name.find_last_not_of(Digits, last) + 1;
+        if (last + 1 - end != 4) continue;
+        const auto tile = name.substr(end, 4);
+        if (const auto number = std::stoul(tile); number < UdimFirst || number >= UdimFirst + UdimCount) continue;
+        name.replace(end, 4, UdimToken);
+        return tile;
+    }
+    return {};
+}
 } // namespace
 
-static bool SubstituteNumber(std::string &name, bool tile) {
-    for (auto end = name.size(); end;) {
-        const auto pos = name.find_last_of("0123456789", end - 1);
-        if (pos == std::string::npos) break;
-        end = name.find_last_not_of("0123456789", pos) + 1;
-        const auto width = pos + 1 - end;
-        if (!tile) {
-            name.replace(end, width, width == 1 ? "{frame}" : std::format("{{0{}frame}}", width));
-            return true;
-        }
-        if (width != 4) continue;
-        const auto number = std::stoul(name.substr(end, 4));
-        if (number < UdimFirst || number >= UdimFirst + UdimCount) continue;
-        name.replace(end, 4, UdimToken);
-        return true;
-    }
-    return false;
-}
-std::expected<std::filesystem::path, std::string> SequencePattern(const std::filesystem::path &path, bool tiled) {
+std::expected<std::filesystem::path, std::string> SequencePattern(const std::filesystem::path &path, bool tiled, std::span<const std::string> files) {
     auto name = path.stem().string();
-    if (tiled && !name.contains(UdimToken) && !SubstituteNumber(name, true)) return std::unexpected{"Choose a frame with a UDIM number from 1001 to 1100"};
-    if (!IsSequence(name) && !SubstituteNumber(name, false)) return std::unexpected{"Choose a numbered image sequence"};
-    return path.parent_path() / (name + path.extension().string());
+    std::string tile{UdimToken};
+    if (tiled && !name.contains(UdimToken) && (tile = SubstituteTile(name)).empty()) return std::unexpected{"Choose a frame with a UDIM number from 1001 to 1100"};
+    const auto extension = path.extension().string();
+    if (!IsSequence(name)) {
+        const auto last = name.find_last_of(Digits);
+        if (last == std::string::npos) return std::unexpected{"Choose a numbered image sequence"};
+        const auto first = name.find_last_not_of(Digits, last) + 1;
+        const auto part = [&](size_t from, size_t to) {
+            auto text = name.substr(from, to - from);
+            if (const auto at = text.find(UdimToken); at != std::string::npos) text.replace(at, UdimToken.size(), tile);
+            return text;
+        };
+        const auto before = part(0, first), after = part(last + 1, name.size()) + extension;
+        // Numbers have as many digits as the shortest one. A leading zero shows that this one has no more.
+        auto width = last + 1 - first;
+        const auto compare = [&](const std::filesystem::path &file) {
+            const auto other = file.filename().string();
+            if (other.size() <= before.size() + after.size() || !other.starts_with(before) || !other.ends_with(after)) return;
+            const auto digits = std::string_view{other}.substr(before.size(), other.size() - before.size() - after.size());
+            if (digits.find_first_not_of(Digits) == digits.npos) width = std::min(width, digits.size());
+        };
+        std::error_code error;
+        if (name[first] != '0') {
+            std::ranges::for_each(files, compare);
+            if (files.empty())
+                for (const auto &entry : std::filesystem::directory_iterator{path.parent_path(), error}) compare(entry.path());
+        }
+        name.replace(first, last + 1 - first, width == 1 ? "{frame}" : std::format("{{0{}frame}}", width));
+    }
+    return path.parent_path() / (name + extension);
 }
 std::expected<state::Entity, std::string> LinkUdim(state::Registry &r, const std::filesystem::path &path, state::Entity set) {
     auto name = path.filename().string();
-    if (SubstituteNumber(name, true)) {
+    if (!SubstituteTile(name).empty()) {
         const auto file = project::ResolveAsset(r, path.parent_path() / name).string();
         ImportedImage image;
         ReadHeads(image, file);
@@ -1910,6 +1946,7 @@ std::expected<PBRMaterial, std::string> Record(Builder &b) {
     }
     m.MeshColor = (factors | ~replaced) & usd::DisplayColorBit ? 1u : 0u;
     m.MeshOpacity = m.AlphaMode == MaterialAlphaMode::Opaque || ((factors | ~replaced) & usd::DisplayOpacityBit) ? 1u : 0u;
+    if (!b.Net.HasSurface) m.Model = SurfaceModel::None;
     return m;
 }
 
@@ -2090,6 +2127,10 @@ std::expected<ImportedMaterial, std::string> Build(state::Registry &r, MaterialI
                 SetInput(r, b.SurfaceNode, socket, b.OpOutput(Network, link->Node, link->Output).From);
         }
     }
+    if (const auto &volume = b.Net.Volume) {
+        b.EnsureSurface();
+        SetInput(r, b.SurfaceNode, detail::VolumeSocket, b.OpOutput(Network, *volume, 0u).From);
+    }
     for (const auto &[input, name] : b.Computed) b.LinkSurface(input, name);
     if (b.SurfaceNode != state::Null) {
         LayoutGraphValues(r, b.Material);
@@ -2098,6 +2139,8 @@ std::expected<ImportedMaterial, std::string> Build(state::Registry &r, MaterialI
     if (!b.Unmapped.empty()) r.emplace<MaterialSource>(b.Material, b.Lib.Declarations[surface.Declaration].Name, b.Unmapped);
     if (!b.Net.Displacement && !b.Net.DisplacementError.empty())
         action::Warn(r, std::format("Material '{}' imports without displacement. {}", b.Net.Name, b.Net.DisplacementError));
+    if (!b.Net.Volume && !b.Net.VolumeError.empty())
+        action::Warn(r, std::format("Material '{}' imports without its volume. {}", b.Net.Name, b.Net.VolumeError));
     for (const auto &kept : b.Unmapped)
         action::Warn(r, std::format("Material '{}' has input '{}', which it does not compute", b.Net.Name, kept.Name));
     for (const auto &file : b.A.MissingFiles) action::Warn(r, std::format("Material '{}' reads the missing texture '{}', which reads as its default", b.Net.Name, file));

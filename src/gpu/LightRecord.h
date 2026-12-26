@@ -32,8 +32,8 @@ struct LightSource {
 
 #ifdef __METAL_VERSION__
 struct LightRecord {
-    LightBinding Instance;
-    LightSource Source;
+    device const LightBinding &Instance;
+    device const LightSource &Source;
 };
 #endif
 

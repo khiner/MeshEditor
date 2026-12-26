@@ -8,8 +8,7 @@
 
 namespace {
 std::expected<std::string, std::string> Read(const std::filesystem::path &path) {
-    if (auto member = usd::MapPackageMember(path.native())) return std::string(reinterpret_cast<const char *>(member->Bytes.data()), member->Bytes.size());
-    return File::ReadAsString(path);
+    return usd::MapAsset(path.native()).transform([](const auto &asset) { return std::string(reinterpret_cast<const char *>(asset.Bytes.data()), asset.Bytes.size()); });
 }
 
 // Exact integral of a linearly interpolated column with the spherical area measure.

@@ -1,5 +1,5 @@
 #pragma once
-// Every kernel using these declares ScanSimdGroups + 1 threadgroup words for the scratch.
+// Every kernel using these declares one threadgroup word per SIMD group and one more for the scratch.
 
 #include "gpu/Types.h"
 
@@ -8,21 +8,21 @@ constant uint ScanPerThread = 4u;
 constant uint ScanBlockElements = ScanTileSize * ScanPerThread;
 constant uint ScanSimdGroups = ScanTileSize / 32u;
 
-// Returns the exclusive prefix of `value` and writes the group total to sums[ScanSimdGroups].
+// Returns the exclusive prefix of `value` and writes the group total to sums[SimdGroups].
 // The caller may reuse `sums` after another threadgroup barrier.
-inline uint ThreadgroupExclusiveScan(uint value, uint lane, uint simd_lane, uint simd_group, threadgroup uint *sums) {
+template<uint SimdGroups = ScanSimdGroups> inline uint ThreadgroupExclusiveScan(uint value, uint lane, uint simd_lane, uint simd_group, threadgroup uint *sums) {
     const uint rank = simd_prefix_exclusive_sum(value);
     const uint simd_total = simd_sum(value);
     if (simd_lane == 0u) sums[simd_group] = simd_total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0u) {
         uint acc = 0u;
-        for (uint group = 0u; group < ScanSimdGroups; ++group) {
+        for (uint group = 0u; group < SimdGroups; ++group) {
             const uint total = sums[group];
             sums[group] = acc;
             acc += total;
         }
-        sums[ScanSimdGroups] = acc;
+        sums[SimdGroups] = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return sums[simd_group] + rank;

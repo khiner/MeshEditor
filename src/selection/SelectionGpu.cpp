@@ -26,6 +26,7 @@
 #include "selection/SelectionComponents.h"
 #include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
+#include "viewport/VolumeRender.h"
 
 namespace {
 bool ElementQuery(const state::Registry &r) {
@@ -318,6 +319,7 @@ void RecordVisibilityObjectSelection(
         MTL::Size((rect->Extent.x + 15u) / 16u, (rect->Extent.y + 15u) / 16u, 1u),
         ThreadgroupSize::Tile16
     );
+    PickVolumes(r, chain, viewport, query, rect->Origin, rect->Extent, true);
 }
 
 // Include every covered surface in through mode.
@@ -330,6 +332,7 @@ void RenderSelectionPickPass(state::Registry &r, const Viewport &viewport, mtl::
     if (object) {
         if (raster_all) {
             RecordMeshletCull(chain, r.Resources.get<const mtl::BindlessSet>(), pipelines, buffers, viewport, {.Mode = MeshletRouteMode::Selection});
+            if (const auto rect = ObjectQueryRect(*object, viewport.Targets.Screen->ScratchDepth.Extent)) PickVolumes(r, chain, viewport, *object, rect->Origin, rect->Extent, false);
         } else {
             RecordVisibilityObjectSelection(r, viewport, chain, *object);
         }

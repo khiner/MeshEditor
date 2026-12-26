@@ -40,7 +40,7 @@ inline std::vector<std::filesystem::path> UsdDocumentStages(const std::filesyste
         const auto references = [&](const std::string &text) { return text.contains("/" + name) || text.contains("@" + name); };
         if (std::ranges::none_of(texts, [&](const auto &other) { return other.first != path && references(other.second); })) stages.push_back(path);
     }
-    for (const auto *stage : {"external/usd-assets/test_assets/USDZ/RiggedSimple/RiggedSimple.usdz", "external/usd-museum/animation/characters/skinning/skinning.usda", "external/usd-museum/animation/keys/keys/keys.usda", "external/usd-museum/physics/motion/machine/parts/physics.usda", "external/usd-museum/lights/environment/dome/dome.usda"}) {
+    for (const auto *stage : {"external/usd-assets/test_assets/USDZ/RiggedSimple/RiggedSimple.usdz", "external/usd-museum/animation/characters/skinning/skinning.usda", "external/usd-museum/animation/keys/keys/keys.usda", "external/usd-museum/physics/motion/machine/parts/physics.usda", "external/usd-museum/lights/environment/dome/dome.usda", "external/usd-museum/geometry/volumes/volumes/volumes.usda"}) {
         stages.push_back(root / stage);
     }
     return stages;

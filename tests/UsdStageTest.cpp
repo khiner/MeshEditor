@@ -451,7 +451,7 @@ std::vector<Entry> Manifest() {
     std::vector<Entry> entries;
     for (const auto *corpus : {"tests/fixtures/usd", "external/usd-assets", "external/usd-museum"}) {
         for (const auto &file : std::filesystem::recursive_directory_iterator{SourceDir / corpus}) {
-            if (const auto extension = file.path().extension().string(); !std::ranges::contains(usd::StageExtensions, extension) && extension != ".mtlx") continue;
+            if (const auto extension = file.path().extension().string(); (!std::ranges::contains(usd::StageExtensions, extension) && extension != ".mtlx") || extension == ".vdb") continue;
             auto &entry = entries.emplace_back(file.path().lexically_relative(SourceDir).string());
             for (const auto *status : {"ok", "unopened", "error", "crash", "excluded"}) {
                 if (std::filesystem::exists(OracleDir / std::format("{}.{}", entry.Path, status))) entry.Status = status;
@@ -979,6 +979,14 @@ std::string CoverageDifference(const usd::Stage &stage, const usd::Scene &scene)
     const auto reported = [&](std::string_view type, std::string_view path) {
         return std::ranges::any_of(scene.Problems, [&](const std::string &problem) { return (!type.empty() && problem.contains(type)) || problem.contains(path); });
     };
+    // Volumes keep the data of the prims they read below their own path.
+    std::map<std::string, std::string, std::less<>> fields;
+    for (const auto &node : scene.Nodes) {
+        const auto *mesh = std::get_if<uint32_t>(&node.Content);
+        const auto volume = mesh && !scene.Meshes[*mesh].Fields.empty() ? usd::PrimAt(stage, node.Path) : std::nullopt;
+        if (!volume) continue;
+        for (const auto &field : scene.Meshes[*mesh].Fields) fields.emplace(usd::Targets(*usd::RelationshipOf(*volume, "field:" + field.Name)).front(), std::format("{}/{}", node.Path, usd::PrimName(field.Name)));
+    }
     std::string failure;
     // Map prototype paths to the first instance path.
     using Proxy = std::pair<std::string, std::string>;
@@ -990,6 +998,8 @@ std::string CoverageDifference(const usd::Stage &stage, const usd::Scene &scene)
         const auto names = usd::PropertyNames(prim);
         const auto *kept = KeptOf(scene, path);
         if (!kept) kept = KeptOf(scene, read_path);
+        const auto field = fields.find(read_path);
+        if (!kept && field != fields.end()) kept = KeptOf(scene, field->second);
         const bool network = type == "Material" || type == "Shader" || type == "NodeGraph";
         const bool skeletal = type == "SkelAnimation" || type == "BlendShape";
         if (skeletal) {
@@ -1003,7 +1013,7 @@ std::string CoverageDifference(const usd::Stage &stage, const usd::Scene &scene)
         }
         const auto part_of_parent = usd::AttributeOf(prim, usd::PartOfParentName);
         const bool folded = part_of_parent && usd::Get<bool>(*part_of_parent).value_or(false);
-        const bool mapped = network || skeletal || node_paths.contains(path) || node_paths.contains(read_path) || kept || (parent_mapped && (type == "GeomSubset" || folded));
+        const bool mapped = network || skeletal || node_paths.contains(path) || node_paths.contains(read_path) || field != fields.end() || kept || (parent_mapped && (type == "GeomSubset" || folded));
         if (!mapped) {
             if (reported(type, path)) return;
             if ((type.empty() || type == "Scope") && !usd::HoldsData(usd::Keep(prim, names))) {
@@ -1140,6 +1150,16 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
         const auto &mesh = scene->Meshes[*mesh_index];
         const auto &material = usd::FullMaterialPath(usd::MaterialSlotsOf(*scene, node).front());
         if (bound != "<none>" && DumpPath(prims, stage, material) != bound) return fail(std::format("binds {} where the dump binds {}", material, bound));
+        if (!mesh.Fields.empty()) {
+            for (const auto &[path, field] : prims) {
+                if (field.Type != "OpenVDBAsset" || !path.starts_with(found->first + "/")) continue;
+                const auto first = field.FirstSamples.find("filePath");
+                const std::string_view file{first == field.FirstSamples.end() ? field.Defaults.at("filePath") : first->second};
+                const auto reads = [&](const VoxelGrid &grid) { return field.Defaults.at("fieldName") == std::format("\"{}\"", grid.Grid) && file.ends_with(std::filesystem::path{grid.File}.filename().string()); };
+                if (std::ranges::none_of(mesh.Fields, reads)) return fail(std::format("reads no grid from {}", path));
+            }
+            continue;
+        }
         // Use the first sample of each mesh array for animated points.
         const bool sampled = prim.FirstSamples.contains("points");
         const auto defaults = [&](std::string_view name) {

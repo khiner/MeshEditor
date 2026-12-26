@@ -12,10 +12,13 @@
 #include "usd/Physics.h"
 #include "usd/Skel.h"
 #include "usd/Variants.h"
+#include "volume/VoxelGrid.h"
 
 // For meter scale and Y-up rotation combined as C, import transforms as C M C⁻¹ and points as C p.
 namespace usd {
 using numeric::vec2, numeric::vec3, numeric::vec4;
+
+using numeric::Matrix4;
 
 inline constexpr uint32_t NoIndex{~0u};
 
@@ -27,8 +30,10 @@ struct MaterialSlot {
     uint8_t InstanceReads{};
     uint8_t HeldDisplay{}; // The primvars that a bound gprim keeps
     bool Translucent{false}; // At least one vertex of an unbound gprim has opacity below one.
+    // Of a volume, and whether it has an emission field.
+    bool Volume{false}, Emission{false};
 
-    auto DisplayKey() const { return std::tuple{std::array{DisplayColor.x, DisplayColor.y, DisplayColor.z, DisplayColor.w}, DoubleSided, Translucent, HeldDisplay, InstanceReads}; }
+    auto DisplayKey() const { return std::tuple{std::array{DisplayColor.x, DisplayColor.y, DisplayColor.z, DisplayColor.w}, DoubleSided, Translucent, HeldDisplay, InstanceReads, Volume, Emission}; }
 };
 
 inline const std::string &AllMaterialPath(const MaterialSlot &slot) {
@@ -44,6 +49,7 @@ enum class MeshKind : uint8_t {
     Polygons,
     Curves,
     Points,
+    Volume,
 };
 struct Subdivision {
     SubdivisionRules Rules;
@@ -66,6 +72,8 @@ struct SceneMesh {
     std::optional<Subdivision> Subdivision;
     uint32_t Skin{NoIndex}, BlendShapes{NoIndex}; // In the scene's animation
     MeshKind Kind{MeshKind::Polygons};
+    std::vector<VoxelGrid> Fields; // Without contents
+    std::set<std::string> FieldFiles; // At every time sample
     bool Faceted{false}; // Polygons without authored normals shade flat
 };
 
@@ -141,6 +149,7 @@ struct SceneNode {
     uint32_t Prototype{NoIndex}; // NoIndex outside prototypes
     mat4 Transform; // Local, in its parent's space
     bool Invisible{false}; // Hide descendants too.
+    float FogVoxelSize{}; // Zero if unauthored
     bool Dropped{false}; // Skip imported ancestors and weight-only skeletons during object creation.
     NodeContent Content;
     LocalTransformData Local;

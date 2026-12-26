@@ -23,6 +23,9 @@ inline DictionaryTree TreeOf(const std::map<std::string, Value> &entries) {
     return root;
 }
 
+// Add a string in double quotes with the escapes of a .usda file.
+void AppendQuoted(std::string &out, std::string_view);
+
 // Use crate 0.8.0, 0.9.0 for time codes or 0.10.0 for path expressions.
 // Return ordered spans over buffer and layer arrays or an empty result on compression failure.
 std::optional<std::vector<std::span<const std::byte>>> CrateRuns(const Layer &, std::vector<std::byte> &buffer);

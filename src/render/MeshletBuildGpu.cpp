@@ -484,6 +484,8 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
 void AppendRecordSources(std::vector<MeshletBuildSource> &sources, MeshStore &meshes, uint32_t store_id) {
     const Mesh mesh{meshes, store_id};
     auto &mb = meshes.WriteRecord(store_id);
+    // A mesh without elements, such as a volume, only releases what it drew before.
+    if (mesh.VertexCount() == 0u && mb.PrimitiveData.Count == 0u && mb.MeshletData.Count == 0u) return;
     if (mesh.FaceCount()) sources.push_back({.Destination = &mb, .Topology = 0u, .ElementCount = mesh.TriangleIndexCount() / 3u});
     if (mesh.EdgeCount()) sources.push_back({.Destination = &mb, .Topology = 1u, .ElementCount = mesh.EdgeCount()});
     sources.push_back({.Destination = &mb, .Topology = 2u, .ElementCount = mesh.VertexCount()});

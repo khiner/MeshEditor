@@ -7,7 +7,7 @@
 #include "state/Registry.h"
 #include <format>
 
-std::string_view SurfaceInputName(PbrInput input, SurfaceModel model) { return mx::SurfaceInputs[size_t(input)].Names[size_t(model)]; }
+std::string_view SurfaceInputName(PbrInput input, SurfaceModel model) { return model == SurfaceModel::None ? std::string_view{} : mx::SurfaceInputs[size_t(input)].Names[size_t(model)]; }
 
 const mx::Declaration &SurfaceDeclaration(SurfaceModel model) {
     const auto &lib = mx::Libraries();
@@ -34,15 +34,17 @@ const mx::Port *SurfacePort(SurfaceModel model, PbrInput input) {
         }
         return result;
     }();
-    return ports[size_t(input == PbrInput::Displacement ? SurfaceModel::UsdPreview : model)][size_t(input)];
+    if (input == PbrInput::Displacement) model = SurfaceModel::UsdPreview;
+    return model == SurfaceModel::None ? nullptr : ports[size_t(model)][size_t(input)];
 }
 
 PbrFeatureMask PbrFeaturesOf(const PBRMaterial &mat, uint64_t connections) {
+    if (!HasSurface(mat)) return 0;
     if (connections & LayeredInputs) return FeatureBit(PbrFeature::LayeredBase);
     PbrFeatureMask mask{};
     constexpr auto optical_depth = PbrInputBit(PbrInput::AttenuationColor) | PbrInputBit(PbrInput::AttenuationDistance) | PbrInputBit(PbrInput::Scatter);
     const bool volume = SolidMedium(mat) || ((Transmissive(mat) || (connections & PbrInputBit(PbrInput::Transmission))) && (mat.Volume.ThicknessFactor > 0.f || (connections & PbrInputBit(PbrInput::Thickness))));
-    if (volume && ((mat.GraphInputs & GraphDistribution) || (connections & optical_depth) || (mat.Volume.AttenuationDistance > 0 && (mat.Volume.AttenuationColor != vec3{1} || mat.OpenPbr.TransmissionScatter != vec3{}))))
+    if (volume && !FillsMesh(mat) && ((mat.GraphInputs & GraphDistribution) || (connections & optical_depth) || (mat.Volume.AttenuationDistance > 0 && (mat.Volume.AttenuationColor != vec3{1} || mat.OpenPbr.TransmissionScatter != vec3{}))))
         mask |= PbrFeature::Extinction;
     if (Transmissive(mat)) mask |= PbrFeature::Transmission;
     if (connections & DistributionInputs) {
@@ -76,17 +78,23 @@ PbrFeatureMask PbrFeaturesOf(const PBRMaterial &mat, uint64_t connections) {
 }
 
 GltfModel GltfModelOf(const PBRMaterial &m) {
-    if (m.Model == SurfaceModel::Gltf) return {m, {}};
     const auto &o = m.OpenPbr;
     GltfModel gltf{m, {}};
     auto &g = gltf.Record;
     const auto lost = [&](bool when, const char *input) {
         if (when) gltf.Lost.emplace_back(input);
     };
+    lost(m.GraphInputs & GraphVolume, "volume");
+    if (m.Model == SurfaceModel::Gltf) return gltf;
     g.Model = SurfaceModel::Gltf;
     g.OpenPbr = {};
     g.Unlit = 0;
     g.DiffuseTransmission = {};
+    if (m.Model == SurfaceModel::None) {
+        g.BaseColorFactor.w = 0.f;
+        g.AlphaMode = MaterialAlphaMode::Blend;
+        return gltf;
+    }
     if (m.Model == SurfaceModel::UsdPreview) {
         g.Transmission = {};
         g.Sheen = {};

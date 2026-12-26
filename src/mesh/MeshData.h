@@ -38,15 +38,18 @@ struct MeshData {
         if (!FaceOffsets.empty()) FaceOffsets.emplace_back(uint32_t(FaceCorners.size()));
         ++Faces;
     }
-    std::span<uint32_t> AddTriangleCorners(uint32_t corner_count) {
+    // Append faces with the same number of corners and return their corners.
+    std::span<uint32_t> AddFaces(uint32_t faces, uint32_t size) {
+        if (size != 3 && FaceOffsets.empty()) SpellOutFaceOffsets();
         const auto first = uint32_t(FaceCorners.size());
-        FaceCorners.resize(first + corner_count);
+        FaceCorners.resize(first + faces * size);
         if (!FaceOffsets.empty()) {
-            for (uint32_t c = first + 3u; c <= first + corner_count; c += 3u) FaceOffsets.emplace_back(c);
+            for (uint32_t f = 1; f <= faces; ++f) FaceOffsets.emplace_back(first + f * size);
         }
-        Faces += corner_count / 3u;
-        return std::span{FaceCorners}.subspan(first, corner_count);
+        Faces += faces;
+        return std::span{FaceCorners}.subspan(first);
     }
+    std::span<uint32_t> AddTriangleCorners(uint32_t corner_count) { return AddFaces(corner_count / 3u, 3u); }
     void ReserveFaces(uint32_t faces, uint32_t corners_per_face) {
         FaceCorners.reserve(FaceCorners.size() + size_t(faces) * corners_per_face);
         if (!FaceOffsets.empty()) FaceOffsets.reserve(FaceOffsets.size() + faces);

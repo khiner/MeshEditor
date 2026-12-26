@@ -34,6 +34,8 @@ public:
     uint32_t UpdateCameraMedia(const SceneViewUBO &, bool shading_changed);
     bool PreviousCameraInsideMedium() const;
     uint32_t InstanceCount() const;
+    // The acceleration structure of an instance's mesh in its pose, in object space, or none for an instance outside the scene.
+    MTL::ResourceID StructureOf(uint32_t instance_slot) const;
     uint64_t Revision() const;
     uint64_t GeometryRevision() const;
 

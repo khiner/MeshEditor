@@ -37,6 +37,7 @@ struct NodeThemeColors {
     vec4 MathTitle{Rgba8(53, 96, 131)};
     vec4 GeneratorsTitle{Rgba8(50, 110, 60)};
     vec4 InstancesTitle{Rgba8(40, 80, 140)};
+    vec4 VolumesTitle{Rgba8(100, 95, 45)};
     vec4 AudioTitle{Rgba8(130, 80, 40)};
     vec4 DisplayedTitle{Rgba8(170, 80, 70)};
 

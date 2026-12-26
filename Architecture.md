@@ -21,6 +21,10 @@
 
 - Derive each mesh's geometry by evaluating its `GeometryGraph`.
   Operators edit meshes only by appending or changing nodes.
+- Store a volume's named grids in its mesh record as references to `.vdb` files or to cooked voxels.
+  Keep voxels in Derived storage outside history and saved files.
+  Read or cook missing voxels again after undoing an edit or opening a file.
+  Write the voxels of a Source node to a project asset that its grids reference.
 - Use Instance to place a scene subgraph and Instance on Points to place a subgraph or mesh at each point.
   Store Instance on Points placements as a Persistent record on the mesh.
   Use each placement's transform as the local transform of its placement entity.

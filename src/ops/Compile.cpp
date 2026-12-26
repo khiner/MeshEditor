@@ -24,15 +24,16 @@ struct NativeSource {
     std::string_view Code{};
 };
 constexpr Domains WeightedDomains{DomainBit(Domain::Texel) | DomainBit(Domain::Surface)};
+constexpr Domains VoxelDomain{DomainBit(Domain::Voxel)};
 constexpr std::array<NativeSource, 19> NativeSources{{
     {"elementindex", MeshDomains, {}, OpNeedsIndex, "{}.Index"},
-    {"position", DomainBit(Domain::Vertex), WeightedDomains, OpNeedsPosition, "{}.Position"},
+    {"position", DomainBit(Domain::Vertex), WeightedDomains | VoxelDomain, OpNeedsPosition, "{}.Position"},
     {"normal", DomainBit(Domain::Vertex) | DomainBit(Domain::Face) | DomainBit(Domain::Corner), WeightedDomains, OpNeedsNormal, "normalize({}.Normal)"},
     {"tangent", DomainBit(Domain::Corner), WeightedDomains, OpNeedsTangent, "normalize({}.Tangent.xyz)"},
     {"bitangent", DomainBit(Domain::Corner), WeightedDomains, OpNeedsTangent | OpNeedsNormal, "OpTangent({}, false, true)"},
     {"texcoord", MeshDomains, WeightedDomains},
     {"geomcolor", MeshDomains, WeightedDomains},
-    {"geompropvalue", MeshDomains, WeightedDomains},
+    {"geompropvalue", MeshDomains, WeightedDomains | VoxelDomain},
     {"frame", AllDomains, {}, OpNeedsTime, "{}.Frame"},
     {"time", AllDomains, {}, OpNeedsTime, "{}.Time"},
     {"transformpoint", AllDomains},
@@ -344,9 +345,10 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
     const std::string_view node{d.Node};
     // Read integer and Boolean fields from the corner of greatest weight.
     const bool texel = e.Domain == Domain::Texel || e.Domain == Domain::Uv;
-    const auto read = !texel ? "OpAttribute" : type == mx::Type::Integer || type == mx::Type::Boolean ? "OpLargestAttribute" :
-        type == mx::Type::Vector2 || node == "texcoord"                                               ? "OpTexelAttribute" :
-                                                                                                        "OpAttribute";
+    const auto read = e.Domain == Domain::Voxel ? "OpVoxelAttribute" : !texel ? "OpAttribute" :
+        type == mx::Type::Integer || type == mx::Type::Boolean                ? "OpLargestAttribute" :
+        type == mx::Type::Vector2 || node == "texcoord"                       ? "OpTexelAttribute" :
+                                                                                "OpAttribute";
     if (!(Availability(e.Lib, declaration) & DomainBit(e.Domain))) {
         const auto stored = StoredDomains(e.Lib, declaration);
         if (!ReadsFields(e.Domain) || !std::has_single_bit(stored)) {
@@ -449,6 +451,71 @@ Arg GeomProp(Emitter &e, const mx::GraphNode &property) {
     for (const auto &input : property.Inputs) args[input.Input] = LiteralArg(ports[input.Input].Type, std::get<mx::Value>(input.Source));
     auto outputs = Instantiate(e, property.Declaration, args);
     return e.Failed ? Arg{} : std::move(outputs.front());
+}
+// Return a bit for each output that is a sum of attributes times values that are the same at every point.
+// Each channel of a sum depends only on that channel of attributes with several.
+uint32_t SumsOf(const Emitter &e, std::span<const Source> outputs) {
+    enum class Form : uint8_t {
+        Uniform,
+        Scalars, // A sum of attributes with one channel
+        Sum,
+        Other,
+    };
+    const auto &nodes = e.Recipe.Nodes;
+    std::vector<Form> forms(nodes.size());
+    const auto link_of = [&](size_t n, std::string_view name) -> const Link * {
+        const auto input = std::ranges::find(nodes[n].Inputs, name, &Input::Name);
+        return input == nodes[n].Inputs.end() ? nullptr : std::get_if<Link>(&input->Source);
+    };
+    const auto declaration = [&](size_t n) -> const mx::Declaration & { return e.Lib.Declarations[std::get<uint32_t>(nodes[n].Op)]; };
+    // The value whose channels a combine node puts back in order.
+    const auto recombined = [&](size_t n) -> const Link * {
+        const Link *whole = nullptr;
+        for (uint32_t c = 0; c < nodes[n].Inputs.size(); ++c) {
+            const auto *channel = std::get_if<Link>(&nodes[n].Inputs[c].Source);
+            if (!channel || declaration(channel->Node).Node != "extract") return nullptr;
+            const auto *source = link_of(channel->Node, "in");
+            const auto index = std::ranges::find(nodes[channel->Node].Inputs, "index", &Input::Name);
+            const auto *literal = index == nodes[channel->Node].Inputs.end() ? nullptr : std::get_if<Literal>(&index->Source);
+            if (!source || (whole && !(*source == *whole)) || !literal || literal->Binding != ~0u || std::get<std::vector<uint32_t>>(literal->Value)[0] != c) return nullptr;
+            whole = source;
+        }
+        return whole;
+    };
+    for (size_t n = 0; n < nodes.size(); ++n) {
+        if (!e.RecipeVaries[n]) continue;
+        const auto form = [&](std::string_view name) {
+            const auto *link = link_of(n, name);
+            return link ? forms[link->Node] : Form::Uniform;
+        };
+        const auto scaled = [](Form sum, Form factor) { return factor == Form::Uniform ? sum : Form::Other; };
+        const auto &d = declaration(n);
+        const auto &node = d.Node;
+        if (node.starts_with("combine")) {
+            const auto *whole = recombined(n);
+            auto parts = Form::Uniform;
+            for (const auto &input : nodes[n].Inputs) parts = std::max(parts, form(input.Name));
+            forms[n] = parts <= Form::Scalars ? parts : whole ? forms[whole->Node] :
+                                                                Form::Other;
+            continue;
+        }
+        const auto type = d.Outputs.front().Type;
+        forms[n] = node == "geompropvalue"      ? (type == mx::Type::Float ? Form::Scalars : mx::Words(type) > 1u ? Form::Sum :
+                                                                                                                    Form::Other) :
+            node == "dot" || node == "convert"  ? form("in") :
+            node == "extract"                   ? (form("in") <= Form::Scalars ? form("in") : Form::Other) :
+            node == "add" || node == "subtract" ? std::max(form("in1"), form("in2")) :
+            node == "multiply"                  ? (form("in1") == Form::Uniform ? form("in2") : scaled(form("in1"), form("in2"))) :
+            node == "divide"                    ? scaled(form("in1"), form("in2")) :
+            node == "mix"                       ? (std::max(form("bg"), form("fg")) == Form::Uniform ? form("mix") : scaled(std::max(form("bg"), form("fg")), form("mix"))) :
+                                                  Form::Other;
+    }
+    uint32_t sums = 0;
+    for (size_t o = 0; o < outputs.size(); ++o) {
+        const auto *link = std::get_if<Link>(&outputs[o]);
+        if (!link || forms[link->Node] != Form::Other) sums |= 1u << o;
+    }
+    return sums;
 }
 } // namespace
 
@@ -602,6 +669,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
     }
     const auto &scattering = graph.Surface;
     uint32_t output_words = 0, output_index = 0;
+    std::vector<Source> recipes; // By output
     std::string writes;
     const auto write = [&](mx::Type type, const std::string &value) {
         writes += WriteCode(type, value, output_words);
@@ -624,6 +692,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
             const auto name = std::format("o{}", output_index++);
             writes += std::format("    const {} {} = {};\n", mx::MetalType(type), name, (*node_outputs[node])[output].Code);
             if (!scattering || output_index <= scattering->FirstLocal) write(type, name);
+            recipes.push_back((*node_outputs[node])[output].Recipe);
         }
     }
     if (scattering) {
@@ -633,7 +702,9 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
         writes += scattering->Body;
         for (const auto &[type, value] : scattering->Results) write(type, value);
     }
+    if (domain == Domain::Voxel && e.Attributes.size() > OpMaxGrids) faults.push_back({graph.Outputs.front().Node, Fault::GridLimit});
     if (!faults.empty()) return std::unexpected{std::move(faults)};
+    program.Sums = domain == Domain::Voxel ? SumsOf(e, recipes) : 0u;
     program.Attributes = std::move(e.Attributes);
     program.Needs = e.Needs;
     const auto *images = e.Needs & OpNeedsImages ? &ImagePrelude() : nullptr;

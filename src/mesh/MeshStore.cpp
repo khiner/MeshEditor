@@ -2313,6 +2313,7 @@ uint32_t MeshStore::BeginTopologyOutput(uint32_t source, std::span<const uint32_
         .DefaultMorphWeights = src.DefaultMorphWeights,
         .Shapes = src.Shapes,
         .NextShape = src.NextShape,
+        .Grids = src.Grids,
         .Alive = true,
     };
     std::ranges::copy(materials, Buffers.PrimitiveMaterials.GetMutable(record.PrimitiveMaterials).begin());
@@ -3121,6 +3122,7 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
         put(shape.Inbetweens.size());
         for (const auto &layer : shape.Inbetweens) put_layer(layer);
     }
+    for (const auto &grid : r.Grids) put_all(grid.Name), put(grid.Content), put(grid.Transform), put_all(grid.File), put_all(grid.Grid), put(grid.Index), put(grid.Vectors);
     const LiveElements elements{Buffers, r};
     const auto put_live = [&](Domain domain) {
         const auto live = WithDomain(Buffers, domain, [&](const auto &arena) { return arena.LiveWords(DomainRange(r, domain)); });

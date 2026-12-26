@@ -21,6 +21,7 @@ enum class FixtureScene { Studio,
                           Skin,
                           Patterns,
                           Features,
+                          Volumes,
                           NormalTangent };
 constexpr auto StudioPath = "res/examples/RayTracing/RayTracing.gltf", GlassPath = "res/examples/RayTracingGlass/RayTracingGlass.gltf", AreaPath = "tests/fixtures/RayTracingArea.gltf";
 struct Then {
@@ -44,6 +45,8 @@ constexpr SceneRow Scenes[]{
     // Exclude the left cube from all shadows and light the right cube only with sun and sky.
     // Check continuous and masked UDIM opacity in sunlight and transparent black outside [0, 1] on the emitter spanning [-0.5, 1.5].
     {FixtureScene::Features, "tests/fixtures/usd/ray_features.usda", "ray-features", {.Diffuse = true, .Raster = true}},
+    // Check fog inside glass, which bends the view of it, and fog that casts patchy shadows and hides the red cube.
+    {FixtureScene::Volumes, "tests/fixtures/usd/ray_volumes.usda", "volumes", {.Diffuse = true, .Raster = true}},
     // Use UV-derived tangent frames for raster normal maps on meshes without tangents.
     {FixtureScene::NormalTangent, "external/glTF-Sample-Assets/Models/NormalTangentTest/glTF/NormalTangentTest.gltf", "normal-tangent"},
 };
@@ -194,6 +197,9 @@ void CheckStability(Fixture &f, const char *path, mtl::Extent2D extent) {
     const size_t channels = size_t(extent.Width) * extent.Height * 4;
     mtl::ResidentBuffer readback{ctx, channels * sizeof(_Float16)};
     std::vector<_Float16> first;
+    // Volumes average their refinement frames without denoising too.
+    Draw(f, 1);
+    ConvergeViewportImages(f.R);
     for (unsigned frame = 0; frame < 32; ++frame) {
         const auto &image = Draw(f, 1).Targets.Screen->SceneColorImage;
         if (image.Extent != extent || !mtl::CopyTextureRegion(ctx, image, 0, 0, extent, *readback, extent.Width * 4 * sizeof(_Float16)))

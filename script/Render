@@ -44,6 +44,7 @@ UsdStages = [
     (Path("external/usd-museum/geometry/curves/curves/curves.usda"), []),
     (Path("external/usd-museum/geometry/meshes/subdivision/subdivision.usda"), []),
     (Path("external/usd-museum/geometry/meshes/boundaries/boundaries.usda"), []),
+    (Path("external/usd-museum/geometry/volumes/volumes/volumes.usda"), ["--timeline-end", "4"]),
     (Path("external/usd-museum/animation/motion/motion/motion.usda"), ["--timeline-end", "3"]),
 ]
 

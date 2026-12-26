@@ -35,6 +35,8 @@
 #include "usd/CameraFields.h"
 #include "usd/LightFields.h"
 #include "usd/ShapeFields.h"
+#include "volume/FogVoxels.h"
+#include "volume/VolumeEdit.h"
 
 namespace usd {
 namespace {
@@ -42,6 +44,10 @@ Float3 ToFloat3(vec3 v) { return {v.x, v.y, v.z}; }
 Quatf ToQuatf(quat q) { return {{q.x, q.y, q.z}, q.w}; }
 
 constexpr std::array ShadeStorages{UsdStorageBool, UsdStorageInt, UsdStorageFloat, UsdStorageFloat2, UsdStorageFloat3, UsdStorageFloat4, UsdStorageFloat3, UsdStorageFloat4, UsdStorageMatrix3d, UsdStorageMatrix4d, UsdStorageString, UsdStorageAsset};
+
+// The fieldDataType of each vdb::Scalar and the fieldClass of each vdb::GridClass.
+constexpr std::array<std::string_view, 6> ScalarTokens{"half", "float", "double", "int", "int64", "bool"};
+constexpr std::array<std::string_view, 4> ClassTokens{"unknown", "levelSet", "fogVolume", "staggered"};
 
 std::string_view ShadeTypeName(mx::Type type) {
     if (type == mx::Type::Color3 || type == mx::Type::Color4) return type == mx::Type::Color3 ? "color3f" : "color4f";
@@ -161,6 +167,7 @@ std::string_view ExtensionOf(MimeType type) {
 
 struct Writer {
     const state::Registry &R;
+    state::Registry &Mutable; // The same registry, for GPU work
     Layer &S;
     std::filesystem::path Dir;
     const std::filesystem::path &Destination;
@@ -293,7 +300,7 @@ struct Writer {
     std::string WriteAsset(std::string_view name, std::span<const std::byte> bytes) {
         const auto asset = Images.WriteAsset(name, bytes);
         if (asset) return *asset;
-        Error = std::format("Cannot write image {}: {}", name, asset.error());
+        Error = std::format("Cannot write {}: {}", name, asset.error());
         return {};
     }
 
@@ -311,8 +318,7 @@ struct Writer {
         const auto copy = [&](const std::string &source, uint32_t tile = 0) {
             auto target = FrameFile(sequence.Pattern, frame);
             if (tile) target.replace(target.find(UdimToken), UdimToken.size(), std::to_string(tile));
-            if (auto part = MapPackageMember(source)) WriteAsset(target, part->Bytes);
-            else if (auto bytes = File::Read(source)) WriteAsset(target, std::as_bytes(std::span{*bytes}));
+            if (const auto asset = MapAsset(source)) WriteAsset(target, asset->Bytes);
             else Problem("Missing sequence member " + source);
         };
         if (!concrete.contains(UdimToken)) return copy(concrete);
@@ -766,7 +772,7 @@ struct Writer {
             if (std::ranges::any_of(authoring.Samples, [](const auto &entry) { return !entry.second.Read; })) Problem(std::format("Preview Surface bakes animated graph inputs of '{}' at the current frame", m.Name));
             const auto &d = document->Displacement;
             if (!d.empty() && d.front().Type == mx::Type::Vector3 && std::holds_alternative<mx::Value>(d.front().Source)) Problem(std::format("Preview Surface omits vector displacement on '{}'", m.Name));
-            Previews.emplace(path, Preview{material, !d.empty() && d.front().Type == mx::Type::Float});
+            if (!document->Shader.empty()) Previews.emplace(path, Preview{material, !d.empty() && d.front().Type == mx::Type::Float});
         }
         return path;
     }
@@ -774,6 +780,40 @@ struct Writer {
     PrimSpec Shader(std::string_view path, std::string_view id) const {
         const auto prim = DefinePrim(S, path, "Shader");
         Put(prim, "info:id", "token", Token{std::string{id}}, true);
+        return prim;
+    }
+
+    // Write an own node as a node graph of the MaterialX nodes that implement it.
+    PrimSpec OwnNode(const std::string &path, uint32_t declaration, const mx::Graph &graph) const {
+        const auto &lib = mx::Libraries();
+        const auto &d = lib.Declarations[declaration];
+        const auto holder = DefinePrim(S, path, "NodeGraph");
+        Set(MakeAttribute(holder, OwnNodeName, "token", true, true), Token{d.Name});
+        for (const auto &port : d.Inputs) SetValue(Attr(holder, std::format("inputs:{}", port.Name), ShadeTypeName(port.Type)), *ShadeValue(port.Type, port.Default));
+        const auto node_path = [&](uint32_t n) { return std::format("{}/{}", path, PrimName(graph.Nodes[n].Name)); };
+        const auto put = [&](PrimSpec prim, std::string_view name, mx::Type type, const mx::Source &source) {
+            const auto attribute = Attr(prim, name, ShadeTypeName(type));
+            if (const auto *value = std::get_if<mx::Value>(&source)) SetValue(attribute, *ShadeValue(type, *value));
+            else if (const auto *from = std::get_if<mx::NodeOutput>(&source)) SetConnections(attribute, std::array{std::format("{}.outputs:{}", node_path(from->Node), lib.Declarations[graph.Nodes[from->Node].Declaration].Outputs[from->Output].Name)});
+            else SetConnections(attribute, std::array{std::format("{}.inputs:{}", path, d.Inputs[std::get<mx::InterfaceInput>(source).Input].Name)});
+        };
+        for (uint32_t n = 0; n < graph.Nodes.size(); ++n) {
+            const auto &node = graph.Nodes[n];
+            const auto prim = Node(node_path(n), node.Declaration);
+            for (const auto &input : node.Inputs) {
+                const auto &port = lib.Declarations[node.Declaration].Inputs[input.Input];
+                put(prim, std::format("inputs:{}", port.Name), port.Type, input.Source);
+            }
+        }
+        for (uint32_t o = 0; o < d.Outputs.size(); ++o) put(holder, std::format("outputs:{}", d.Outputs[o].Name), d.Outputs[o].Type, graph.Outputs[o]);
+        return holder;
+    }
+
+    PrimSpec Node(const std::string &path, uint32_t declaration) const {
+        const auto &lib = mx::Libraries();
+        if (const auto *graph = mx::OwnGraph(lib, declaration)) return OwnNode(path, declaration, *graph);
+        const auto prim = Shader(path, lib.Declarations[declaration].Name);
+        for (const auto &output : lib.Declarations[declaration].Outputs) Attr(prim, std::format("outputs:{}", output.Name), ShadeTypeName(output.Type));
         return prim;
     }
 
@@ -910,6 +950,7 @@ struct Writer {
                         SetConnections(attribute, std::array{graph_path + "." + target});
                     } else animate(attribute, type, sample->second, n, name);
                 } else if (auto shade = ShadeValue(type, *value)) {
+                    if (type == mx::Type::String && !shade->Texts.front().empty() && (name == "geomprop" || name == "varname" || name.ends_with("_field"))) shade->Texts.front() = PropertyName(shade->Texts.front());
                     if (type == mx::Type::Filename) {
                         PutHeldImage(prim, shade->Texts.front());
                         write_file(attribute, shade->Texts.front(), n);
@@ -923,9 +964,8 @@ struct Writer {
         for (uint32_t n = 0; n < graph.Nodes.size(); ++n) {
             const auto &node = graph.Nodes[n];
             const auto &d = lib.Declarations[node.Declaration];
-            const auto prim = Shader(node_path(n), d.Name);
+            const auto prim = Node(node_path(n), node.Declaration);
             if (const auto metadata = authoring.ShaderMetadata.find(n); metadata != authoring.ShaderMetadata.end()) WritePrimMetadata(prim, metadata->second);
-            for (const auto &output : d.Outputs) Attr(prim, std::format("outputs:{}", output.Name), ShadeTypeName(output.Type));
             // The first exported time code opens at display frame one. Keep the sequence on its original member.
             const auto reader = authoring.Readers.find(n);
             const bool shift = range.StartFrame != 1 && (d.Node == "image" || d.Node == "tiledimage") &&
@@ -960,12 +1000,6 @@ struct Writer {
             outputs[o] = std::format("{}.outputs:{}", graph_path, name);
             SetConnections(attribute, std::array{output_of(std::get<mx::NodeOutput>(graph.Outputs[o]))});
         }
-        const auto surface_path = path + "/Surface";
-        const auto surface = Shader(surface_path, document.Shader);
-        WritePrimMetadata(surface, kept(SurfaceShaderKey));
-        Attr(surface, "outputs:out", "token");
-        for (const auto &s : document.Surface) write(surface, InvalidOffset, s.Name, s.Type, s.Source, nullptr);
-        for (const auto &s : document.Extensions) write(surface, InvalidOffset, s.Name, s.Type, s.Source, nullptr, {}, true);
         if (!document.Displacement.empty()) {
             const auto disp_path = path + "/Displacement";
             const auto disp = Shader(disp_path, document.Displacement.front().Type == mx::Type::Float ? "ND_displacement_float" : "ND_displacement_vector3");
@@ -973,6 +1007,14 @@ struct Writer {
             Attr(disp, "outputs:displacement", "token");
             SetConnections(Attr(material, "outputs:mtlx:displacement", "token"), std::array{disp_path + ".outputs:displacement"});
         }
+        if (document.Volume) SetConnections(Attr(material, "outputs:mtlx:volume", "token"), std::array{outputs[*document.Volume]});
+        if (document.Shader.empty()) return;
+        const auto surface_path = path + "/Surface";
+        const auto surface = Shader(surface_path, document.Shader);
+        WritePrimMetadata(surface, kept(SurfaceShaderKey));
+        Attr(surface, "outputs:out", "token");
+        for (const auto &s : document.Surface) write(surface, InvalidOffset, s.Name, s.Type, s.Source, nullptr);
+        for (const auto &s : document.Extensions) write(surface, InvalidOffset, s.Name, s.Type, s.Source, nullptr, {}, true);
         // Preserve uncomputed shader values without their connections.
         if (source && source->Shader == document.Shader) {
             for (const auto &kept : source->Inputs) {
@@ -1024,7 +1066,7 @@ struct Writer {
         const auto uvs = TextureUvNames(R);
         const auto primvar = [&](const std::string &reader_path, std::string_view type, const std::string &property, std::optional<Value> fallback = {}) {
             const auto prim = Shader(reader_path, std::format("UsdPrimvarReader_{}", type));
-            Put(prim, "inputs:varname", "string", property);
+            Put(prim, "inputs:varname", "string", PropertyName(property));
             if (fallback) SetValue(Attr(prim, "inputs:fallback", type), *fallback);
             Attr(prim, "outputs:result", type);
             return reader_path + ".outputs:result";
@@ -1264,7 +1306,7 @@ struct Writer {
         const auto material = binding.Material;
         if (material == state::Null) return Bind(prim, relationship, {});
         Bind(prim, relationship, std::array{MaterialPath(material)});
-        if (PreviewSize && (ColoredMaterials.contains(material) || R.all_of<graph::MaterialProgram>(material))) PreviewBindings[{prim.Index, relationship}] = binding;
+        if (PreviewSize && Previews.contains(MaterialPaths.at(material)) && (ColoredMaterials.contains(material) || R.all_of<graph::MaterialProgram>(material))) PreviewBindings[{prim.Index, relationship}] = binding;
     }
 
     void BindMaterial(PrimSpec prim, state::Entity material, state::Entity mesh, uint32_t slot = 0) {
@@ -1313,7 +1355,7 @@ struct Writer {
     }
 
     AttributeSpec PrimvarAttribute(PrimSpec prim, std::string_view name, std::string_view type, std::string_view interpolation) const {
-        const auto attribute = Attr(prim, std::format("primvars:{}", name), type);
+        const auto attribute = Attr(prim, std::format("primvars:{}", PropertyName(name)), type);
         SetMetadata(attribute, "interpolation", ScalarValue(Token{std::string{interpolation}}));
         return attribute;
     }
@@ -1378,7 +1420,7 @@ struct Writer {
                 WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
                     auto value = AttributeValueOf(store.AttributeView<T>(index)[*Mesh{store, id}.VertexAt(0)]);
                     const auto type = AttributeArrayType(StorageOf<decltype(value)>, name);
-                    PutArray<decltype(value)>(*geometry, std::format("primvars:{}", name), type, {value});
+                    PutArray<decltype(value)>(*geometry, std::format("primvars:{}", PropertyName(name)), type, {value});
                 });
             });
         }
@@ -1428,6 +1470,7 @@ struct Writer {
     };
     struct SampleBatch {
         std::map<state::Entity, PrimSpec> Meshes;
+        std::map<state::Entity, std::pair<PrimSpec, std::string>> Volumes; // With their paths
         std::vector<InstancerSample> Instancers;
     } Frozen, Animated;
     std::map<state::Entity, std::vector<std::pair<PrimSpec, uint32_t>>> AnimatedSubsets;
@@ -1439,6 +1482,7 @@ struct Writer {
         uint32_t Slot{UINT32_MAX};
     };
     std::map<state::Entity, Cache> Caches;
+    std::map<state::Entity, std::vector<VoxelGrid>> CachedFields; // Fields at the current frame of each volume that draws a cache's grids unedited
 
     Cache CacheOf(state::Entity mesh) const {
         const auto it = Caches.find(mesh);
@@ -1722,6 +1766,7 @@ struct Writer {
             WriteTransform(object_prim, e, R.get<const Transform>(e), stack, R.all_of<ResetTransform>(e));
         }
         WriteVisibility(object_prim, e);
+        if (const auto *voxels = R.try_get<const FogVoxels>(e); voxels && voxels->Size > 0) PutCustom(object_prim, "fogVoxelSize", "float", voxels->Size);
         const auto prim = split ? DefinePrim(S, job.Geometry, type) : object_prim;
         if (split) PutCustom(prim, "partOfParent", "bool", true);
         switch (job.Kind) {
@@ -1768,7 +1813,10 @@ struct Writer {
         }
     }
 
+    void LeaveVolumeOut(const std::string &path) { Problem(std::format("The volume {} is left out because a USDZ package cannot hold volume files. Save a .usd file to export it.", path)); }
+    bool IsVolume(state::Entity mesh_entity) const { return CachedFields.contains(mesh_entity) || !R.Resources.get<const MeshStore>().Get(MeshRecordOf(mesh_entity)).Grids.empty(); }
     std::string GeometryType(state::Entity mesh_entity) const {
+        if (IsVolume(mesh_entity)) return Package ? "Xform" : "Volume";
         const Mesh mesh{R.Resources.get<const MeshStore>(), MeshRecordOf(mesh_entity)};
         const auto &store = R.Resources.get<const MeshStore>();
         if (const auto shape = store.Points(mesh.GetStoreId())) {
@@ -1780,6 +1828,8 @@ struct Writer {
     }
 
     void WriteGeometry(PrimSpec prim, const std::string &path, const std::string &type, state::Entity mesh_entity, const std::optional<GprimShape> &generator, state::Entity object = state::Null) {
+        const bool volume = IsVolume(mesh_entity);
+        if (volume && Package) return LeaveVolumeOut(path);
         std::optional<PrimSpec> geometry = prim;
         const auto &source = Geometries.at(mesh_entity).Source;
         if (!source.empty()) {
@@ -1790,6 +1840,14 @@ struct Writer {
         if (generator) return WriteShape(prim, geometry, mesh_entity, *generator);
         const bool cage = Cages.contains(mesh_entity);
         const auto store_id = MeshRecordOf(mesh_entity);
+        if (volume) {
+            const auto &fields_path = source.empty() ? path : source;
+            const auto cached = CachedFields.find(mesh_entity);
+            if (geometry && Timed.contains(mesh_entity)) Animated.Volumes.emplace(mesh_entity, std::pair{*geometry, fields_path});
+            else if (geometry) WriteFields(*geometry, fields_path, mesh_entity, std::array{SampleFields({}, cached == CachedFields.end() ? R.Resources.get<const MeshStore>().Get(store_id).Grids : cached->second, fields_path)});
+            const auto materials = MaterialsOf(mesh_entity, store_id);
+            return BindMaterial(prim, materials.empty() ? state::Null : materials.front(), mesh_entity);
+        }
         if (geometry) {
             const auto *link = DirectClipSource(mesh_entity, path);
             if (!R.view<const ValueClips>().empty()) ClipGeometry[path] = link != nullptr;
@@ -1879,6 +1937,150 @@ struct Writer {
                 ++i;
             }
             if (!holes.empty()) PutArray(prim, "holeIndices", "int[]", std::span<const int32_t>{holes});
+        }
+    }
+
+    struct WrittenGrid : VoxelGrid {
+        std::string DataType{}, Class{}; // Tokens of the schema, or empty for a grid that can't be read
+    };
+    struct FieldSample {
+        Time At;
+        std::vector<WrittenGrid> Grids; // With the asset paths of their files
+        std::array<Float3, 2> Extent;
+    };
+    struct VolumeFile {
+        vdb::File Contents; // Without topologies
+        std::vector<std::pair<vdb::Coord, vdb::Coord>> Bounds; // By topology
+    };
+    std::map<std::string, VolumeFile> VolumeFiles;
+    std::unordered_map<store::Hash128, std::string, store::Hash128Hasher> VoxelFiles; // Assets written for grids without files
+    std::map<std::pair<state::Entity, std::string>, std::string> FieldPaths; // By volume mesh and field prim name
+    // Read the bounds, type and class of an external grid.
+    AABB ReadHeader(WrittenGrid &grid) {
+        const auto file = project::ResolveAsset(R, grid.File).string();
+        auto [it, added] = VolumeFiles.try_emplace(file);
+        auto &[contents, bounds] = it->second;
+        if (added) {
+            const auto mapping = MapAsset(file);
+            if (!mapping) return {};
+            contents = vdb::Read(mapping->Bytes).value_or(vdb::File{});
+            bounds = std::exchange(contents.Topologies, {}) | std::views::transform([](const auto &topology) { return vdb::BoundsOf(topology.Bricks, topology.Tiles); }) | std::ranges::to<std::vector>();
+        }
+        const auto found = vdb::FindGrid(contents, grid.Grid, grid.Index);
+        if (!found) return {};
+        const auto &held = contents.Grids[*found];
+        const auto &encoding = held.Encoding;
+        grid.DataType = encoding.MaskOnly ? "mask" : std::format("{}{}", ScalarTokens[size_t(encoding.Value)], encoding.Components == 3 ? "3" : "");
+        grid.Class = ClassTokens[size_t(held.Class)];
+        return ::BoundsOf(bounds[held.Topology], numeric::Multiply(grid.Transform, held.Transform));
+    }
+    // Reference an external file. Write a project's file beside the stage.
+    std::string VolumeAsset(const std::string &file, std::string_view name) {
+        const auto path = project::ResolveAsset(R, file).string();
+        std::error_code ec;
+        if (!file.starts_with("asset:/")) return std::filesystem::exists(PackageOf(path), ec) ? AssetOf(path) : file;
+        const auto [asset, added] = Files.try_emplace(path);
+        if (!added) return asset->second;
+        const auto bytes = File::Read(path);
+        if (!bytes) return Error = std::format("Cannot read {}: {}", path, bytes.error()), std::string{};
+        return asset->second = WriteAsset(std::format("{}.vdb", name), *bytes);
+    }
+    // Write voxels without a file beside the stage, transformed as their grids are.
+    std::string WriteVoxels(std::span<const VoxelGrid> grids, std::string_view name) {
+        const auto [asset, added] = VoxelFiles.try_emplace(HashOf(grids | std::views::transform(GridKey) | std::ranges::to<std::vector>()));
+        if (!added) return asset->second;
+        const auto voxels = WriteVolume(Mutable, {std::from_range, grids});
+        if (!voxels) return Error = std::format("Cannot write the voxels of {}", name), std::string{};
+        return asset->second = WriteAsset(std::format("{}.vdb", name), *voxels);
+    }
+    FieldSample SampleFields(Time at, std::vector<VoxelGrid> grids, std::string_view path) {
+        const auto name = path.substr(path.rfind('/') + 1);
+        const auto &volumes = R.Resources.get<const VolumeStore>();
+        std::erase_if(grids, [&](const auto &grid) {
+            const bool leaves = grid.File.empty() && !HoldsTransform(volumes, grid);
+            if (leaves) Problem(std::format("The volume {} leaves out {} because its scale is too small for a volume file", path, grid.Name));
+            return leaves;
+        });
+        const auto cooked = grids | std::views::filter([](const auto &grid) { return grid.File.empty(); }) | std::ranges::to<std::vector>();
+        const auto voxels = cooked.empty() ? std::string{} : WriteVoxels(cooked, at ? std::format("{}.{:04}", name, int64_t(std::floor(*at))) : std::string{name});
+        AABB box;
+        std::vector<WrittenGrid> written;
+        for (const auto &grid : grids) {
+            auto &made = written.emplace_back(grid);
+            const auto *stored = grid.File.empty() ? FindGrid(volumes, grid.Content) : nullptr;
+            Include(box, stored ? ::BoundsOf(volumes, *stored, grid.Transform) : ReadHeader(made));
+            if (stored) {
+                const auto type = stored->Type;
+                made = {{.Name = grid.Name, .File = voxels, .Grid = grid.Name, .Vectors = VectorsOf(volumes, grid)}, type == AttributeType::Vec3 ? "float3" : type == AttributeType::Int ? "int" :
+                            type == AttributeType::Bool                                                                                                                                  ? "bool" :
+                                                                                                                                                                                           "float",
+                        std::string{ClassTokens[size_t(stored->Class)]}};
+            } else made.File = VolumeAsset(grid.File, name);
+        }
+        return {at, std::move(written), {ToFloat3(box.Min), ToFloat3(box.Max)}};
+    }
+    // Write one prim per field below the volume.
+    void WriteFields(PrimSpec prim, const std::string &path, state::Entity mesh_entity, std::span<const FieldSample> samples) {
+        // Constant values need no samples. A field blocks its values at samples without it.
+        const auto write = [&](PrimSpec site, std::string_view name, std::string_view type, const auto &values, bool held, auto &&set) {
+            const auto attr = Attr(site, name, type);
+            if (std::ranges::all_of(values, [&](const auto &value) { return value == values.front(); })) return set(attr, *values.front(), Time{});
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (held && i && values[i] == values[i - 1]) continue;
+                if (values[i]) set(attr, *values[i], samples[i].At);
+                else detail::Put(attr, Value{}, samples[i].At);
+            }
+        };
+        const auto boxes = samples | std::views::transform([](const FieldSample &sample) { return std::optional{sample.Extent}; }) | std::ranges::to<std::vector>();
+        if (std::ranges::any_of(boxes, [](const auto &box) { return (*box)[0][0] <= (*box)[1][0]; }))
+            write(prim, "extent", "float3[]", boxes, false, [](auto attr, const auto &box, Time time) { SetArray(attr, std::span<const Float3>{box}, time); });
+
+        std::vector<std::string> names;
+        for (const auto &sample : samples)
+            for (const auto &grid : sample.Grids)
+                if (!std::ranges::contains(names, grid.Name)) names.push_back(grid.Name);
+        std::set<std::string> relationships;
+        for (const auto &name : names) {
+            const auto relationship = std::format("field:{}", PropertyName(name));
+            if (!relationships.insert(relationship).second) {
+                Problem(std::format("The volume {} leaves out {} because another field is written with its name", path, name));
+                continue;
+            }
+            const auto field_path = UniquePath(path, name);
+            FieldPaths.emplace(std::pair{mesh_entity, PrimName(name)}, field_path);
+            const auto field = DefinePrim(S, field_path, "OpenVDBAsset");
+            Bind(prim, relationship, std::array{field_path});
+            const auto read = [&](auto member) {
+                return samples | std::views::transform([&](const FieldSample &sample) {
+                           const auto grid = std::ranges::find(sample.Grids, name, &VoxelGrid::Name);
+                           return grid == sample.Grids.end() ? std::nullopt : std::optional{(*grid).*member};
+                       }) |
+                    std::ranges::to<std::vector>();
+            };
+            write(field, "filePath", "asset", read(&VoxelGrid::File), true, [](auto attr, const auto &file, Time time) { Set(attr, AssetPath{file, ""}, time); });
+            // Leave out an attribute that has its default value in every grid.
+            const auto write_set = [&](std::string_view attribute, std::string_view type, auto member, const auto &unset, bool held, auto &&set) {
+                const auto values = read(member);
+                const bool any = std::ranges::any_of(values, [&](const auto &value) { return value && *value != unset; });
+                if (any) write(field, attribute, type, values, held, set);
+                return any;
+            };
+            write_set("fieldName", "token", &VoxelGrid::Grid, "", true, [](auto attr, const auto &grid, Time time) { Set(attr, Token{grid}, time); });
+            write_set("fieldIndex", "int", &VoxelGrid::Index, 0u, true, [](auto attr, uint32_t index, Time time) { Set(attr, int32_t(index), time); });
+            for (const auto &[token, member] : {std::pair{"fieldDataType", &WrittenGrid::DataType}, std::pair{"fieldClass", &WrittenGrid::Class}}) {
+                // A frame without the grid keeps the type of the others.
+                auto values = read(member);
+                const auto known = [](const auto &value) { return value && !value->empty(); };
+                const auto first = std::ranges::find_if(values, known);
+                if (first == values.end()) continue;
+                const auto type = *first;
+                std::ranges::replace_if(values, std::not_fn(known), type);
+                write(field, token, "token", values, true, [](auto attr, const auto &value, Time time) { Set(attr, Token{value}, time); });
+            }
+            write_set("vectorDataRoleHint", "token", &VoxelGrid::Vectors, vdb::VectorType::Unset, true, [](auto attr, vdb::VectorType type, Time time) { Set(attr, Token{std::string{VectorRoleTokens[size_t(type)]}}, time); });
+            if (write_set("xformOp:transform", "matrix4d", &VoxelGrid::Transform, numeric::Identity4, false, [](auto attr, const auto &transform, Time time) { Set(attr, std::bit_cast<Matrix4d>(transform), time); })) {
+                PutArray<Token>(field, "xformOpOrder", "token[]", {Token{"xformOp:transform"}}, true);
+            }
         }
     }
 
@@ -3105,8 +3307,7 @@ struct Writer {
         const bool replacing = std::filesystem::exists(Destination, ec);
         const auto source = [&](const std::string &file) {
             if (!replacing || file.empty()) return false;
-            const auto outer = file.ends_with(']') ? file.substr(0, file.find('[')) : file;
-            return std::filesystem::equivalent(Destination, outer, ec);
+            return std::filesystem::equivalent(Destination, PackageOf(file), ec);
         };
         for (auto &set : sets) {
             if (source(set.Manifest) || std::ranges::any_of(set.Files, source)) {
@@ -3557,6 +3758,12 @@ struct Writer {
             const auto prototype = found == prototype_of.end() ? std::string_view{} : found->second;
             for (const auto &[path, prim] : kept.Prims) {
                 if (R.all_of<::Instance>(entity) && path.starts_with(PrimPathOf(R, entity) + "/")) continue;
+                if (prim.Type == "OpenVDBAsset") {
+                    const auto *geometry = R.try_get<const ObjectGeometry>(entity);
+                    const auto field = FieldPaths.find({geometry ? geometry->Entity : state::Null, path.substr(path.rfind('/') + 1)});
+                    if (field != FieldPaths.end()) entries.push_back({field->second, prototype, &prim});
+                    continue;
+                }
                 if (const auto held = DormantPaths.find(entity); held != DormantPaths.end()) {
                     entries.push_back({held->second, prototype, &prim});
                 } else entries.push_back({Rebased(path, prototype), prototype, &prim});
@@ -3571,10 +3778,16 @@ struct Writer {
                 Problem(std::format("The kept prim {} has no parent prim and is left out", path));
                 continue;
             }
+            if (Package && kept->Type == "Volume") LeaveVolumeOut(path);
+            if (Package && (kept->Type == "Volume" || kept->Type == "Field3DAsset")) continue;
             const auto found = PrimAt(S, path);
             const auto prim = found && !TypeName(*found).empty() ? *found : DefinePrim(S, path, kept->Type);
             WritePrimMetadata(prim, kept);
-            for (const auto &[name, property] : kept->Properties) WriteProperty(prim, name, property, rebased);
+            for (const auto &[name, property] : kept->Properties) {
+                // The type and class of a field are those of its grid.
+                if (kept->Type == "OpenVDBAsset" && AttributeOf(prim, name)) continue;
+                WriteProperty(prim, name, property, rebased);
+            }
         }
     }
     // Resolve prototype-relative paths beneath the class prim.
@@ -3986,7 +4199,7 @@ struct Writer {
             using Bits = std::array<std::byte, sizeof(get(0))>;
             std::map<std::pair<uint32_t, Bits>, int32_t> ids;
             std::vector<uint32_t> representatives;
-            WriteArray(Attr(prim, std::format("primvars:{}:indices", name), "int[]"), halfedges, [&](uint32_t h) {
+            WriteArray(Attr(prim, std::format("primvars:{}:indices", PropertyName(name)), "int[]"), halfedges, [&](uint32_t h) {
                 const uint32_t key = i == InvalidOffset ? corners[h] : uint32_t(indices[h]);
                 const auto [it, added] = ids.try_emplace(std::pair{key, std::bit_cast<Bits>(get(h))}, int32_t(ids.size()));
                 if (added) representatives.push_back(h);
@@ -4038,7 +4251,7 @@ struct Writer {
                 PutArray(subset, "indices", "int[]", std::span<const int32_t>{indices});
                 return;
             }
-            if (edge) edge_primvars.push_back({std::string{name}});
+            if (edge) edge_primvars.push_back({PropertyName(name)});
             WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
                 const auto values = meshes.AttributeView<T>(attribute);
                 const auto get = [&](uint32_t h) { return AttributeValueOf(values[h]); };
@@ -4049,7 +4262,7 @@ struct Writer {
                 const auto attr = primvar(name, type, vertex ? (entry.Interpolation == SurfaceInterpolation::Varying ? "varying" : "vertex") : face ? "uniform" :
                                                                                                                                                       "faceVarying");
                 WriteArray(attr, handles, [&](uint32_t h) { return get(edge ? *c.Edge(he::HH{h}) : h); });
-                if (edge && !loose_edges.empty()) WriteArray(Custom(prim, std::format("looseEdges:{}", name), type), loose_edges, get);
+                if (edge && !loose_edges.empty()) WriteArray(Custom(prim, std::format("looseEdges:{}", PropertyName(name)), type), loose_edges, get);
             });
         });
         if (!edge_primvars.empty()) SetArray(Custom(prim, "edgePrimvars", "token[]"), std::span<const Token>{edge_primvars});
@@ -4272,22 +4485,23 @@ void ScheduleRetime(const AnimationChannel &channel, const graph::CacheLink &lin
 
 std::expected<void, std::string> Writer::WriteGeometrySamples(state::Registry &r, bool timed) {
     auto &batch = timed ? Animated : Frozen;
-    if (batch.Meshes.empty() && batch.Instancers.empty()) return {};
+    if (batch.Meshes.empty() && batch.Volumes.empty() && batch.Instancers.empty()) return {};
     auto range = R.get<const TimelineRange>(state::Document);
-    std::vector<state::Entity> meshes, cages;
+    std::vector<state::Entity> meshes, cages, cached;
     for (const auto &[mesh, prim] : batch.Meshes) {
         meshes.push_back(mesh);
         if (Cages.contains(mesh)) cages.push_back(mesh);
     }
     for (const auto &job : batch.Instancers)
         for (auto e : job.Plan.Parts) meshes.push_back(R.get<const ObjectGeometry>(e).Entity);
+    for (const auto e : batch.Volumes | std::views::keys) (CachedFields.contains(e) ? cached : meshes).push_back(e);
     if (!timed) range.EndFrame = range.StartFrame;
     std::set<double> times;
     for (int64_t f = range.StartFrame; f < range.EndFrame; ++f)
         for (uint32_t i = 0; i < SamplesPerFrame; ++i) times.insert(double(f) + double(i) / SamplesPerFrame);
     times.insert(range.EndFrame);
     std::set<state::Entity> scheduled;
-    for (auto e : meshes) {
+    for (auto e : std::array{std::span{meshes}, std::span{cached}} | std::views::join) {
         const auto node = CacheOf(e).Node;
         if (!timed || node == state::Null) continue;
         const auto owner = graph::CacheController(R, node);
@@ -4325,12 +4539,21 @@ std::expected<void, std::string> Writer::WriteGeometrySamples(state::Registry &r
                 knot(link.FrameAt(p, t, range.Fps), p.Speed < 0, t);
         }
     }
+    // Read cached fields without decoding their files.
+    std::map<state::Entity, std::vector<FieldSample>> fields;
+    for (const auto e : cached) {
+        for (const auto frame : times) {
+            auto sample = graph::FieldsAt(r, CacheOf(e).Node, frame);
+            if (!sample) return std::unexpected{sample.error()};
+            fields[e].push_back(SampleFields(frame, std::move(*sample), batch.Volumes.at(e).second));
+        }
+    }
     SparseArrays arrays;
     std::string failure;
     const auto &store = R.Resources.get<const MeshStore>();
     const auto &errors = R.Resources.get<const graph::CacheReaders>().Errors;
     const FrameReader reader{r, meshes, cages};
-    for (const auto frame : times) {
+    for (const auto frame : meshes.empty() ? std::set<double>{} : times) {
         reader.Read(frame, [&](std::span<const uint32_t> records) {
             for (size_t i = 0; i < records.size(); ++i) {
                 if (auto it = errors.find(CacheOf(meshes[i]).Node); it != errors.end()) {
@@ -4433,10 +4656,12 @@ std::expected<void, std::string> Writer::WriteGeometrySamples(state::Registry &r
                 if (!preserve && !ClipGeometry.empty()) ClipGeometry[job.Path] = false;
                 WritePlacements(timed ? arrays.At(destination) : destination, rows, parts, source);
             }
+            for (; cursor < records.size(); ++cursor) fields[meshes[cursor]].push_back(SampleFields(frame, store.Get(records[cursor]).Grids, batch.Volumes.at(meshes[cursor]).second));
             arrays.FinishFrame(frame); });
         if (arrays.Failed) return std::unexpected{"Unable to spool animated USD arrays. Check temporary disk space."};
         if (!failure.empty()) return std::unexpected{failure};
     }
+    for (const auto &[e, destination] : batch.Volumes) WriteFields(destination.first, destination.second, e, fields.at(e));
     if (!timed) return {};
     for (const auto &[mesh, prim] : batch.Meshes) {
         const auto node = CacheOf(mesh).Node;
@@ -4459,7 +4684,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     if (package && staging.emplace(std::filesystem::temp_directory_path()).Path.empty()) return std::unexpected{"Cannot create USDZ staging directory"};
     const auto dir = package ? staging->Path : path.parent_path();
     Layer stage;
-    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Destination = path, .Package = package, .PreviewSize = preview_size, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Unmapped = unmapped};
+    Writer w{.R = r, .Mutable = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Destination = path, .Package = package, .PreviewSize = preview_size, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Unmapped = unmapped};
     for (const auto [e, image] : r.view<const Image>().each())
         if (!image.Tile) w.Images.ByFile.try_emplace(ImageFile(r, e), e);
     for (const auto part : unmapped) w.Problem(std::format("Baked placements for {} because its point edits removed source row keys", GetName(r, part)));
@@ -4473,6 +4698,9 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
             const auto &link = r.get<const graph::CacheLink>(node);
             if (auto status = graph::CheckCache(r, link); !status) return std::unexpected{std::format("{}: {}", link.Prim, status.error())};
             w.Caches.try_emplace(mesh, node, link.Slot);
+            if (link.Slot != UINT32_MAX || plan.ResultNode == graph::NoNode || plan.Nodes[plan.ResultNode].Entity != node) continue;
+            if (const auto &record = r.Resources.get<const MeshStore>().Get(*DrawnStoreId(r, mesh)); record.Vertices.Count && record.Grids.empty()) continue;
+            if (auto fields = graph::FieldsAt(r, node, r.get<const TimelinePlayback>(state::Document).CurrentFrame); fields && !fields->empty()) w.CachedFields.emplace(mesh, std::move(*fields));
         }
     }
     w.SamplesPerFrame = std::max(1u, samples_per_frame);

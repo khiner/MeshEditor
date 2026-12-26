@@ -58,14 +58,8 @@ Matrix4 Operation(OpKind k, std::span<const double> v, bool inv, bool *singular 
     return inv ? InverseAffine(m, singular) : m;
 }
 Affine MatrixAffine(const Matrix4 &m) {
-    Affine result;
-    for (int i = 0; i < 12; ++i) {
-        const float x = float(m[i + i / 3]);
-        if (!std::isfinite(x)) return {};
-        if (i < 9) result.Linear[i / 3][i % 3] = x;
-        else result.P[i - 9] = x;
-    }
-    return result;
+    const auto a = ToAffine(m);
+    return Finite(a.Linear[0]) && Finite(a.Linear[1]) && Finite(a.Linear[2]) && Finite(a.P) ? a : Affine{};
 }
 } // namespace
 

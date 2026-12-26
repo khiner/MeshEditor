@@ -54,7 +54,7 @@ constexpr std::array Families{
     PassFamily{MeshPass::PlanarFacePlanes, MeshPass::ListEditedVertices, "VertexPositionEdit.metal"},
     PassFamily{MeshPass::EditFaceAttribute, MeshPass::EditFaceAttribute, "FaceAttributeEdit.metal"},
     PassFamily{MeshPass::AttributeSelectionMasks, MeshPass::AttributeSelectionMasks, "AttributeField.metal"},
-    PassFamily{MeshPass::OpElements, MeshPass::OpGrid, "OpDrivers.metal", "", "Driver", true},
+    PassFamily{MeshPass::OpElements, MeshPass::OpVoxels, "OpDrivers.metal", "", "Driver", true},
     PassFamily{MeshPass::OpPositions, MeshPass::OpPositions, "VertexPositionEdit.metal", "", "Driver", true},
     PassFamily{MeshPass::BakeTriangleCounts, MeshPass::BakeMarginJump, "Bake.metal"},
     PassFamily{MeshPass::BlurRows, MeshPass::BlurColumns, "ImageFilter.metal", "Image"},
@@ -62,13 +62,15 @@ constexpr std::array Families{
     PassFamily{MeshPass::SimplifyVertexSetup, MeshPass::SimplifyTrim, "Simplify.metal"},
     PassFamily{MeshPass::MeshletBoundsRefit, MeshPass::MeshletBoundsRefit, "MeshletBoundsRefit.metal"},
     PassFamily{MeshPass::TopologyGatherCorners, MeshPass::TopologyEdgeAttributes, "MeshTopology.metal"},
-    PassFamily{MeshPass::LevelSetCount, MeshPass::LevelSetCount, "LevelSetCount.metal"},
     PassFamily{MeshPass::LodNodeRefit, MeshPass::LodNodeRefit, "LodNodeRefit.metal"},
     PassFamily{MeshPass::MeshletOwners, MeshPass::MeshletOwners, "MeshletOwners.metal"},
     PassFamily{MeshPass::MeshletBuildElements, MeshPass::MeshletBuildPrimitives, "MeshletBuild.metal"},
     PassFamily{MeshPass::CloneCopyByteRuns, MeshPass::CloneOffsetHandles, "MeshClone.metal"},
     PassFamily{MeshPass::PointClassify, MeshPass::PointSweep, "PointEdit.metal"},
     PassFamily{MeshPass::InstanceTransforms, MeshPass::PlaceCopies, "Instances.metal"},
+    PassFamily{MeshPass::VoxelizeNearest, MeshPass::VoxelizeValues, "Voxelize.metal"},
+    PassFamily{MeshPass::SurfaceCubes, MeshPass::ScatterPoints, "VolumeSurface.metal"},
+    PassFamily{MeshPass::EditVoxels, MeshPass::SampleElements, "VolumeEdit.metal"},
 };
 constexpr const PassFamily &FamilyOf(MeshPass pass) {
     for (const auto &family : Families) {

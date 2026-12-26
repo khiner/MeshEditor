@@ -218,7 +218,7 @@ const boost::ut::suite ActionSerialize = [] {
         };
         std::apply(
             [&](auto... schemas) { (ForEachType(schemas, check), ...); },
-            std::tuple<action::ActionSchema, AnimationSchema, ArmatureSchema, AudioSchema, GltfSchema, GpuSchema, MeshSchema, PhysicsSchema, GraphSchema, RenderSchema, SceneSchema, SelectionSchema, TimelineSchema, UiSchema, UsdSchema, ViewportSchema>{}
+            std::tuple<action::ActionSchema, AnimationSchema, ArmatureSchema, AudioSchema, GltfSchema, GpuSchema, MeshSchema, PhysicsSchema, GraphSchema, RenderSchema, SceneSchema, SelectionSchema, TimelineSchema, UiSchema, UsdSchema, ViewportSchema, VolumeSchema>{}
         );
         expect(checked == snapshot::TypesOf(snapshot::Role::Persistent).size() + snapshot::TypesOf(snapshot::Role::Workspace).size()) << "a domain schema with recorded types is missing from the list";
     };

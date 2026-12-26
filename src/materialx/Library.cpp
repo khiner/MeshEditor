@@ -774,7 +774,13 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
         "ND_generalized_schlick_bsdf",
         "ND_subsurface_bsdf",
         "ND_sheen_bsdf",
+        "ND_absorption_vdf",
         "ND_anisotropic_vdf",
+        "ND_mix_vdf",
+        "ND_add_vdf",
+        "ND_multiply_vdfC",
+        "ND_multiply_vdfF",
+        "ND_volume",
         "ND_layer_vdf",
         "ND_layer_bsdf",
         "ND_mix_bsdf",
@@ -801,6 +807,7 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
             }
             auto declaration = ParseDeclaration(e, geomprop_indices);
             if (!declaration) return Fail(std::format("{}: {}", document.Path.string(), declaration.error()));
+            declaration->Own = !document.Path.string().starts_with(Paths::MaterialX().string());
             const auto index = uint32_t(lib.Declarations.size());
             if (const auto inherit = xml::Find(e, "inherit"); !inherit.empty()) inherits.emplace_back(index, inherit);
             // Order default versions first for implicit declaration lookup.
@@ -953,6 +960,10 @@ std::span<const uint32_t> NodeDeclarations(const Library &lib, std::string_view 
     return it == lib.DeclarationsByNode.end() ? std::span<const uint32_t>{} : std::span{it->second};
 }
 
+const Graph *OwnGraph(const Library &lib, uint32_t declaration) {
+    return lib.Declarations[declaration].Own ? std::get_if<Graph>(&lib.Implementations[declaration]) : nullptr;
+}
+
 std::vector<uint32_t> LoadShaderFunctions(Library &lib, const fs::path &libraries, std::span<const std::string_view> functions) {
     Loaded loaded;
     const auto load = [&](const fs::path &path) {
@@ -1032,17 +1043,18 @@ std::string WriteMaterial(const Library &lib, const MaterialDocument &material, 
     }
     root.Children.push_back(std::move(nodegraph));
     const auto shader_name = "SR_" + material.Name;
-    const auto declaration = std::ranges::find(lib.Declarations, material.Shader, &Declaration::Name);
-    xml::Element shader{.Name = declaration->Node, .Attributes = {{"name", shader_name}, {"type", "surfaceshader"}, {"nodedef", material.Shader}}};
     const auto terminal = [&](const SurfaceInput &input) {
         if (const auto *value = std::get_if<Value>(&input.Source))
             return InputElement(input.Name, input.Type, {{"value", FormatValue(input.Type, *value)}});
         return InputElement(input.Name, input.Type, {{"nodegraph", graph.Name}, {"output", material.Outputs[std::get<uint32_t>(input.Source)].first}});
     };
-    for (const auto &input : material.Surface) shader.Children.push_back(terminal(input));
-    root.Children.push_back(std::move(shader));
     xml::Element surface_material{.Name = "surfacematerial", .Attributes = {{"name", material.Name}, {"type", "material"}, {"nodedef", "ND_surfacematerial"}}};
-    surface_material.Children.push_back(InputElement("surfaceshader", Type::SurfaceShader, {{"nodename", shader_name}}));
+    if (const auto declaration = std::ranges::find(lib.Declarations, material.Shader, &Declaration::Name); declaration != lib.Declarations.end()) {
+        xml::Element shader{.Name = declaration->Node, .Attributes = {{"name", shader_name}, {"type", "surfaceshader"}, {"nodedef", material.Shader}}};
+        for (const auto &input : material.Surface) shader.Children.push_back(terminal(input));
+        root.Children.push_back(std::move(shader));
+        surface_material.Children.push_back(InputElement("surfaceshader", Type::SurfaceShader, {{"nodename", shader_name}}));
+    }
     if (!material.Displacement.empty()) {
         const auto name = "DS_" + material.Name;
         xml::Element node{.Name = "displacement", .Attributes = {{"name", name}, {"type", "displacementshader"}}};
@@ -1050,7 +1062,13 @@ std::string WriteMaterial(const Library &lib, const MaterialDocument &material, 
         root.Children.push_back(std::move(node));
         surface_material.Children.push_back(InputElement("displacementshader", Type::DisplacementShader, {{"nodename", name}}));
     }
-    root.Children.push_back(std::move(surface_material));
+    if (!surface_material.Children.empty()) root.Children.push_back(std::move(surface_material));
+    // MaterialX has no material node for both a surface and a volume.
+    if (material.Volume) {
+        xml::Element volume_material{.Name = "volumematerial", .Attributes = {{"name", material.Name + "_volume"}, {"type", "material"}, {"nodedef", "ND_volumematerial"}}};
+        volume_material.Children.push_back(terminal({"volumeshader", Type::VolumeShader, *material.Volume}));
+        root.Children.push_back(std::move(volume_material));
+    }
     return xml::Write(root);
 }
 
@@ -1072,10 +1090,10 @@ std::expected<std::vector<xml::Element>, std::string> OwnDefinitions(const Libra
         if (std::ranges::contains(written, declaration)) continue;
         written.push_back(declaration);
         const auto &d = lib.Declarations[declaration];
-        const auto *definition = element("nodedef", "name", d.Name);
+        const auto *definition = d.Own ? element("nodedef", "name", d.Name) : nullptr;
         if (!definition) continue;
         const auto *graph = element("nodegraph", "nodedef", d.Name);
-        const auto *implementation = std::get_if<Graph>(&lib.Implementations[declaration]);
+        const auto *implementation = OwnGraph(lib, declaration);
         if (!graph || !implementation) return Fail(std::format("MeshEditor implements node '{}' in its own code, which other MaterialX readers lack", d.Node));
         definitions.push_back(*definition);
         definitions.push_back(*graph);

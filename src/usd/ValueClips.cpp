@@ -10,6 +10,7 @@
 #include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
 #include "usd/SceneImport.h"
+#include "usd/VolumeLayer.h"
 
 #include <zpp_bits.h>
 
@@ -145,7 +146,7 @@ void ImportValueClips(state::Registry &r, Scene &scene, std::span<const Entity> 
 
 std::optional<Stage> OpenClips(const state::Registry &r, const std::filesystem::path &file, std::span<const VariantChoice> choices, std::span<const Entity> owners, bool reload, const ValueClips *edit) {
     std::optional<Stage> stage;
-    if (!file.empty()) stage = Open(file, true, choices);
+    if (!file.empty()) stage = OpenAsset(file, r.get<const TimelineRange>(state::Document).Fps, choices);
     const auto apply = [&](const ValueClips &b) {
         auto sets = ResolveClips(r, b.Sets);
         if (file.empty() && !stage && !sets.empty()) stage = ClipStage(sets, b.Prim, b.Rate);

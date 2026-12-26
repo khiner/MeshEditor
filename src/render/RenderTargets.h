@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/VolumeDraw.h"
 #include "metal/Buffer.h"
 #include "metal/Mipmaps.h"
 #include "project/store/Hash.h"
@@ -124,13 +125,40 @@ struct RenderTargets {
         mtl::Texture Shadowed, Unshadowed;
         // Average transparent layer lighting over refinement frames while drawing transparency.
         std::optional<mtl::Texture> Transparent;
-        // Count frames since restart and average only the first RefinementFrames.
-        uint32_t Frames{};
-        bool Refining{true};
-        // Track shading and light hashes, scene and geometry revisions and the camera for these means.
-        std::tuple<std::pair<store::Hash128, store::Hash128>, uint64_t, uint64_t, mat4> Shaded{};
     };
     std::unique_ptr<ShadowResourcesT> Shadows;
+    // Mean light and transmittance of volumes over refinement frames.
+    struct VolumeResourcesT {
+        VolumeResourcesT(const mtl::Context &, mtl::BufferContext &, mtl::Extent2D);
+        mtl::Texture Light, Transmittance;
+        mtl::Buffer Draws, Terms, Views, Worlds, Tiles, Cells, Gather, Sources, Dots;
+        std::unique_ptr<mtl::Buffer> Hits; // Allocated for ray tracing
+        std::unique_ptr<mtl::Buffer> Shapes; // Allocated for volumes inside meshes
+        std::unique_ptr<mtl::Buffer> Refractions; // Allocated for glass in raster views
+        uint32_t GatherCells{}, StepsLeft{}; // The number of cells, and the solver steps until their light is final
+        // What the current frame computes again, with its solver steps.
+        struct FrameWork {
+            bool Means{}, Coefficients{}, Direct{}, Cells{};
+            uint32_t Steps{};
+            bool Relit{}; // The light that surfaces get through and from volumes changes
+        };
+        FrameWork Work{};
+        VolumeSlots Slots{};
+        VolumePushConstants Constants{};
+        bool Motion{}; // The volumes move during the frame's shutter
+        store::Hash128 Values{}; // Of the volumes shown
+        // Inputs of the mean extinctions, gather coefficients, light in gather cells and light cells.
+        store::Hash128 Means{}, Coefficients{}, Direct{}, Lit{};
+        store::Hash128 Gathered{}; // The draws with the gather cells that the solver filled
+    };
+    std::unique_ptr<VolumeResourcesT> Volumes;
+    // The means of filtered shadows and volumes average the same refinement frames.
+    struct RefinementT {
+        store::Hash128 Inputs{};
+        uint32_t Frames{}; // Since the inputs changed
+        bool Active{}; // A later frame of the same scene changes the image
+    };
+    RefinementT Refinement;
     // Allocate light tiles and prepared area lights for shadow ray tracing.
     std::unique_ptr<mtl::Buffer> LightTiles, PreparedAreaLights;
 
