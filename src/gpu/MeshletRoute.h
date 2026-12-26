@@ -13,6 +13,7 @@ enum class MeshletRoute : uint32_t {
     EditOverlay = 6,
     Wire = 7,
     Overlay = 8,
-    Count = 9,
+    Splat = 9,
+    Count = 10,
 };
 constexpr uint32_t AllMeshletRoutes() { return (1u << uint32_t(MeshletRoute::Count)) - 1u; }

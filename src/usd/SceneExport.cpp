@@ -24,6 +24,7 @@
 #include "graph/MaterialImport.h"
 #include "image/ImageEncode.h"
 #include "mesh/MeshComponents.h"
+#include "mesh/Splats.h"
 #include "project/Assets.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
@@ -1821,6 +1822,7 @@ struct Writer {
         const auto &store = R.Resources.get<const MeshStore>();
         if (const auto shape = store.Points(mesh.GetStoreId())) {
             if (shape->Basis == PointBasis::Points) return "Points";
+            if (shape->Basis == PointBasis::Gaussians) return "ParticleField3DGaussianSplat";
             return shape->Basis == PointBasis::Hermite ? "HermiteCurves" : "BasisCurves";
         }
         return mesh.FaceCount() || Caches.contains(mesh_entity) ? "Mesh" : mesh.EdgeCount() ? "BasisCurves" :
@@ -1857,7 +1859,11 @@ struct Writer {
         }
         const auto &store = R.Resources.get<const MeshStore>();
         const auto shape = store.Points(store_id);
-        if (shape && geometry && shape->Basis != PointBasis::Points && shape->Basis != PointBasis::Hermite) {
+        const bool splats = store.HasSplats(store_id);
+        if (splats && geometry) {
+            if (const auto count = store.Splats(store_id).HarmonicCount) Put(*geometry, "radiance:sphericalHarmonicsDegree", "int", int32_t(std::sqrt(count)) - 1, true);
+            if (shape->SplatFlags & SplatByDistance) PutToken(*geometry, "sortingModeHint", "cameraDistance");
+        } else if (shape && geometry && shape->Basis != PointBasis::Points && shape->Basis != PointBasis::Hermite) {
             const auto basis = shape->Basis;
             PutToken(*geometry, "type", basis == PointBasis::Linear ? "linear" : "cubic");
             if (basis != PointBasis::Linear) PutToken(*geometry, "basis", basis == PointBasis::Bezier ? "bezier" : basis == PointBasis::BSpline ? "bspline" :
@@ -1865,6 +1871,7 @@ struct Writer {
             PutToken(*geometry, "wrap", shape->Wrap == CurveWrap::Periodic ? "periodic" : shape->Wrap == CurveWrap::Pinned ? "pinned" :
                                                                                                                              "nonperiodic");
         }
+        if (shape && !splats) return WriteSubsets(prim, path, mesh_entity, store_id);
         if (shape || (!Mesh{store, store_id}.FaceCount() && !Caches.contains(mesh_entity))) {
             const auto materials = MaterialsOf(mesh_entity, store_id);
             BindMaterial(prim, materials.empty() ? state::Null : materials.front(), mesh_entity);
@@ -3369,6 +3376,8 @@ struct Writer {
     }
     const graph::CacheLink *DirectClipSource(state::Entity mesh, const std::string &path) const {
         const auto node = CacheOf(mesh).Node;
+        // A cloud's splats are in another order than its clips.
+        if (R.Resources.get<const MeshStore>().HasSplats(MeshRecordOf(mesh))) return nullptr;
         if (node == state::Null || !DirectTiming(node, path)) return nullptr;
         const auto &plan = R.get<const graph::CookPlan>(mesh);
         const auto output = Cages.contains(mesh) ? graph::SurfaceInput(plan) : plan.ResultNode;
@@ -3407,6 +3416,43 @@ struct Writer {
         return root;
     }
 
+    static void ConvertSplats(Prim prim, KeptPrim &data, const Conversion &conversion) {
+        // Values that hold for all time convert with the first positions, which give their count.
+        const Time rest = [&]() -> Time {
+            for (const auto name : {"positions", "positionsh"})
+                if (const auto held = data.Properties.find(name); held != data.Properties.end() && !held->second.Samples.empty()) return held->second.Samples.begin()->first;
+            return {};
+        }();
+        const auto convert = [&](const std::string &name, std::string_view type, auto read) {
+            auto half = data.Properties.extract(name + "h");
+            auto &held = half && !data.Properties.contains(name) ? data.Properties.emplace(name, std::move(half.mapped())).first->second : data.Properties[name];
+            const auto value = [&](Time time) -> std::optional<Value> {
+                const auto splats = ReadSplats(prim, conversion, time, [](std::string) {});
+                if (!splats) return {};
+                const auto values = read(*splats);
+                if (values.empty()) return {};
+                return detail::ValueOf(std::span{values}, true);
+            };
+            held.TypeName = type;
+            // The conversion adds a rotation or scale to splats without one.
+            if (held.Default || held.Samples.empty()) held.Default = value(held.Samples.empty() ? rest : Time{});
+            for (auto &[time, sample] : held.Samples) sample = value(time).value_or(Value{});
+            if (!held.Default && held.Samples.empty()) data.Properties.erase(name);
+        };
+        const auto each = [](const auto &read, uint32_t count, auto project) {
+            return std::views::iota(0u, read ? count : 0u) | std::views::transform([&](uint32_t i) { return project(read(i)); }) | std::ranges::to<std::vector>();
+        };
+        convert("positions", "point3f[]", [&](const SplatSource &s) { return each(s.Position, s.Count, ToFloat3); });
+        convert("orientations", "quatf[]", [&](const SplatSource &s) { return each(s.Rotation, s.Count, ToQuatf); });
+        convert("scales", "float3[]", [&](const SplatSource &s) { return each(s.Scale, s.Count, ToFloat3); });
+        convert("radiance:sphericalHarmonicsCoefficients", "float3[]", [](const SplatSource &s) {
+            std::vector<vec3> values(size_t(s.Count) * s.HarmonicCount);
+            for (uint32_t i = 0; i < s.Count && s.HarmonicCount; ++i) s.Harmonics(i, std::span{values}.subspan(size_t(i) * s.HarmonicCount, s.HarmonicCount));
+            return values | std::views::transform(ToFloat3) | std::ranges::to<std::vector>();
+        });
+        if (const auto degree = data.Properties.find("radiance:sphericalHarmonicsDegree"); degree != data.Properties.end()) degree->second.Default = ScalarValue(std::min(Get<int32_t>(prim, degree->first).value_or(3), 3));
+    }
+
     static void ConvertBranchPrim(Prim prim, KeptPrim &data, const Conversion &conversion) {
         if (auto order = data.Properties.find("xformOpOrder"); order != data.Properties.end() && order->second.Default) {
             auto &names = order->second.Default->Texts;
@@ -3440,9 +3486,11 @@ struct Writer {
             }
             data.Properties.merge(converted);
         }
+        constexpr std::array<std::string_view, 9> Vectors{"points", "normals", "positions", "primvars:normals", "velocities", "accelerations", "angularVelocities", "scales", "extent"};
+        const bool splats = IsSplatCloud(prim);
+        if (splats) ConvertSplats(prim, data, conversion);
         for (auto &[name, property] : data.Properties) {
-            if (name != "points" && name != "normals" && name != "positions" && name != "primvars:normals" &&
-                name != "velocities" && name != "accelerations" && name != "angularVelocities" && name != "scales") continue;
+            if (splats ? name != "extent" : !std::ranges::contains(Vectors, name)) continue;
             const auto convert = [&](Value &v) {
                 if (v.Type != StorageOf<Float3>) return;
                 for (size_t i = 0; i + sizeof(Float3) <= v.Bytes.size(); i += sizeof(Float3)) {
@@ -3451,6 +3499,11 @@ struct Writer {
                     p = ToFloat3(name == "scales" ? conversion.ScaleFactors(p) : name.ends_with("normals") || name == "angularVelocities" ? conversion.Direction(p) :
                                                                                                                                             conversion.Point(p));
                     std::memcpy(v.Bytes.data() + i, &p, sizeof p);
+                }
+                if (std::array<vec3, 2> ends; name == "extent" && v.Bytes.size() == sizeof ends) {
+                    std::memcpy(&ends, v.Bytes.data(), sizeof ends);
+                    ends = {Min(ends[0], ends[1]), Max(ends[0], ends[1])};
+                    std::memcpy(v.Bytes.data(), &ends, sizeof ends);
                 }
             };
             if (property.Default) convert(*property.Default);
@@ -3617,7 +3670,9 @@ struct Writer {
                     if (proxy && stored) continue;
                     const auto child_path = path + suffix;
                     const auto original = base.find(suffix);
-                    const bool fresh = proxy || original == base.end();
+                    // A selection made for a nested set leaves an undefined prim where only this set's variants define one.
+                    const auto defined = [&](const Stage &in) { const auto prim = PrimAt(in, child_path); return prim && IsDefined(*prim); };
+                    const bool fresh = proxy || original == base.end() || (defined(*stage) && !defined(*source));
                     const bool cached_geometry = !fresh && edits.Subgraphs.contains(child_path);
                     if (!cached_geometry && std::ranges::any_of(edits.Subgraphs, [&](const auto &entry) { return HasPrefix(child_path, entry.first); })) continue;
                     if (fresh && selected) {
@@ -4024,6 +4079,36 @@ struct Writer {
         }
     }
 
+    void WriteSplats(PrimSpec prim, uint32_t store_id, std::span<const uint32_t> splats, auto position, vec3 &lo, vec3 &hi) {
+        const auto &meshes = R.Resources.get<const MeshStore>();
+        const auto rotations = meshes.VertexAttribute<vec4>(store_id, RotationName);
+        const auto scales = meshes.VertexAttribute<vec3>(store_id, ScaleName);
+        const auto opacities = meshes.VertexAttribute<float>(store_id, OpacityName);
+        const auto rotation = [&](uint32_t v) { return std::bit_cast<quat>(rotations[v]); };
+        WriteArray(Attr(prim, "orientations", "quatf[]"), splats, [&](uint32_t v) { return ToQuatf(rotation(v)); });
+        WriteArray(Attr(prim, "scales", "float3[]"), splats, [&](uint32_t v) { return ToFloat3(scales[v]); });
+        if (!opacities.empty()) WriteArray(Attr(prim, "opacities", "float[]"), splats, [&](uint32_t v) { return opacities[v]; });
+        if (const size_t count = meshes.Splats(store_id).HarmonicCount) {
+            const auto attribute = Attr(prim, "radiance:sphericalHarmonicsCoefficients", "float3[]");
+            if (meshes.Points(store_id)->SplatFlags & SplatLinear) SetMetadata(attribute, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
+            FillArray<Float3>(attribute, splats.size() * count, [&](std::span<Float3> out) {
+                for (uint32_t k = 0; k < count; ++k) {
+                    const auto values = meshes.VertexAttribute<vec3>(store_id, HarmonicName(k));
+                    for (size_t i = 0; i < splats.size(); ++i) out[i * count + k] = ToFloat3(values[splats[i]]);
+                }
+            });
+        }
+        for (const auto v : splats) {
+            const auto s = scales[v];
+            const auto r = rotation(v);
+            const auto x = numeric::Rotate(r, vec3{s.x, 0, 0}), y = numeric::Rotate(r, vec3{0, s.y, 0}), z = numeric::Rotate(r, vec3{0, 0, s.z});
+            const auto squares = x * x + y * y + z * z;
+            const vec3 reach = vec3{std::sqrt(squares.x), std::sqrt(squares.y), std::sqrt(squares.z)} * SplatExtent;
+            lo = Min(lo, position(v) - reach);
+            hi = Max(hi, position(v) + reach);
+        }
+    }
+
     void WriteMeshData(PrimSpec prim, state::Entity mesh_entity, uint32_t store_id, bool cage, bool clips_only = false) {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &arenas = meshes.Arenas();
@@ -4052,15 +4137,17 @@ struct Writer {
         const auto vertices = mesh.VertexValues();
         const auto corners = meshes.GetHandleValues(store_id, MeshStore::ElementDomain::Halfedge, arenas.FaceCorners);
         vec3 lo{std::numeric_limits<float>::max()}, hi{-std::numeric_limits<float>::max()};
-        const auto points = Attr(prim, "points", "point3f[]");
+        const auto shape = meshes.Points(store_id);
+        const bool cloud = meshes.HasSplats(store_id);
+        const auto points = Attr(prim, cloud ? "positions" : "points", "point3f[]");
         WriteArray(points, point_vertices, [&](uint32_t v) {
             const auto p = vertices[v].Position;
             lo = Min(lo, p);
             hi = Max(hi, p);
             return ToFloat3(p);
         });
-        const auto shape = meshes.Points(store_id);
-        if (shape) WritePointData(prim, shape, [&](uint32_t i) { return vertices[point_vertices[i]].Position; }, lo, hi);
+        if (cloud) WriteSplats(prim, store_id, point_vertices, [&](uint32_t v) { return vertices[v].Position; }, lo, hi);
+        else if (shape) WritePointData(prim, shape, [&](uint32_t i) { return vertices[point_vertices[i]].Position; }, lo, hi);
         if (!clips_only) {
             if (vertex_count) PutArray<Float3>(prim, "extent", "float3[]", {ToFloat3(lo), ToFloat3(hi)});
             else if (shape) PutArray<Float3>(prim, "extent", "float3[]", {});
@@ -4230,7 +4317,7 @@ struct Writer {
         const auto *element_sets = plan != Geometries.end() ? &plan->second.ElementSets : nullptr;
         meshes.ForEachNamedAttribute(store_id, [&](uint32_t attribute, const NamedAttribute &entry) {
             const auto name = entry.NameView();
-            if (name.starts_with('.') || (cage && IsSubdivisionAttribute(entry))) return;
+            if (name.starts_with('.') || (cloud && name == OpacityName) || (cage && IsSubdivisionAttribute(entry))) return;
             if (entry.Domain == AttributeDomain::Edge && face_count == 0) return Problem("Edge attributes of meshes without faces are left out");
             const bool edge = entry.Domain == AttributeDomain::Edge, vertex = entry.Domain == AttributeDomain::Vertex, face = entry.Domain == AttributeDomain::Face;
             const auto &handles = vertex ? point_vertices : face ? faces :
@@ -4350,6 +4437,8 @@ bool Writer::WriteSourceMotion(state::Registry &r, PrimSpec destination, state::
     const auto &stage = (*reader)->Stage;
     const auto prim = PrimAt(stage, link.Prim);
     if (!prim) return false;
+    // A cloud's splats are in another order than its source.
+    if (IsSplatCloud(*prim)) return true;
     const Conversion c{.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"};
     const auto copy = [&]<class T>(std::string_view name, std::string_view output, std::string_view type, auto convert) {
         const auto input = AttributeOf(*prim, name);

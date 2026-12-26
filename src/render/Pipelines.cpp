@@ -234,6 +234,7 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       SilhouetteEdgeColor{mtl::MakeRenderPipeline(libraries, {"TexQuad.metal", "TexQuadVertex"}, FunctionRef{"SilhouetteEdgeColor.metal", "SilhouetteEdgeColorFragment"}, OverlayFormats(), {NoBlend}, DepthState{.Test = false})},
       PrepassBackground{CreateBackgroundPipeline(libraries, SceneFormats(), {Blend}, true)},
       ViewportComposite{CreateQuadPipeline(libraries, {{Format::Color}, MTL::PixelFormatInvalid}, "ViewportComposite.metal", "ViewportCompositeFragment", NoBlend)},
+      ViewportCompositeSplats{CreateQuadPipeline(libraries, {{Format::Color}, MTL::PixelFormatInvalid}, "ViewportComposite.metal", "ViewportCompositeSplatsFragment", NoBlend)},
       MotionBlurAccumulate{CreateQuadPipeline(libraries, {{MTL::PixelFormatRGBA32Float}, MTL::PixelFormatInvalid}, "MotionBlurAccumulate.metal", "MotionBlurAccumulateFragment", AdditiveBlend)},
       MotionBlurGather{CreateQuadPipeline(libraries, {{Format::HdrColor}, MTL::PixelFormatInvalid}, "MotionBlurGather.metal", "MotionBlurGatherFragment", NoBlend)},
       FastGiDepth{libraries, {"FastGI.metal", "FastGiDepth"}},

@@ -31,7 +31,9 @@ enum class MeshletInstanceFlag : uint32_t {
     MaterialWire = 16384u,
     // Draw vertex normals on selected meshes from original geometry.
     VertexNormal = 32768u,
-    Surface = 65536u,
-    SurfacePreview = 131072u,
-    Displaced = 262144u,
+    // Blend a Gaussian cloud in depth order.
+    Splats = 65536u,
+    Surface = 131072u,
+    SurfacePreview = 262144u,
+    Displaced = 524288u,
 };

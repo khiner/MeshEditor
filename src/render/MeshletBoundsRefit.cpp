@@ -43,6 +43,7 @@ void RefitCanonicalMeshletBounds(state::Registry &r, mtl::ComputeChain &chain, s
             .VertexBase = job.Owner->MeshletVertices.Values.Offset,
             .LocalTriangleBase = job.Owner->MeshletLocalTriangles.Values.Offset,
             .PointData = meshes.PointBinding(*job.Owner),
+            .Splats = meshes.Splats(job.Owner->StoreId).Shape,
             .FirstVertex = meshes.Arenas().Vertices.Base(job.Owner->Vertices),
             .FirstCorner = meshes.Arenas().FaceCorners.Base(job.Owner->FaceCorners),
             .MeshletSlot = render.Meshlets.Buffer.Slot,

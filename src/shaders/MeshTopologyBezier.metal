@@ -2,6 +2,7 @@
 // Manifold's smooth patches over the source mesh.
 // Derive circular start tangents from corner normals and crease at discontinuities.
 #include "MeshTopologyContext.metal"
+#include "Quaternion.metal"
 
 constant float BezierMissingNormal = -3.f;
 constant float BezierRelativePrecision = 1e-12f;
@@ -12,9 +13,11 @@ inline float3 BezierSafeNormalize(float3 v) {
 }
 inline float BezierAngle(float3 a, float3 b) {
     const float d = dot(a, b);
-    return d >= 1.f ? 0.f : d <= -1.f ? M_PI_F : acos(d);
+    return d >= 1.f ? 0.f : d <= -1.f ? M_PI_F :
+                                        acos(d);
 }
-inline float BezierWrap(float radians) { return radians < -M_PI_F ? radians + 2.f * M_PI_F : radians > M_PI_F ? radians - 2.f * M_PI_F : radians; }
+inline float BezierWrap(float radians) { return radians < -M_PI_F ? radians + 2.f * M_PI_F : radians > M_PI_F ? radians - 2.f * M_PI_F :
+                                                                                                                radians; }
 // A unit vector orthogonal to `ref` in the plane of `ref` and `in`, or of `ref` and `alt` when `in` is colinear with it.
 inline float3 BezierOrthogonalTo(float3 in, float3 alt, float3 ref) {
     float3 out = in - ref * dot(in, ref);
@@ -41,17 +44,6 @@ inline float4 BezierRotation(float3 a, float3 b) {
     return normalize(float4(cross(a, b), 1.f + d));
 }
 inline float4 BezierAngleAxis(float angle, float3 axis) { return float4(axis * sin(.5f * angle), cos(.5f * angle)); }
-inline float4 BezierFromColumns(float3 x, float3 y, float3 z) {
-    const float4 q = float4(x.x - y.y - z.z, y.y - x.x - z.z, z.z - x.x - y.y, x.x + y.y + z.z);
-    const float4 s[4] = {float4(1.f, x.y + y.x, z.x + x.z, y.z - z.y), float4(x.y + y.x, 1.f, y.z + z.y, z.x - x.z), float4(x.z + z.x, y.z + z.y, 1.f, x.y - y.x), float4(y.z - z.y, z.x - x.z, x.y - y.x, 1.f)};
-    uint largest = 0u;
-    for (uint i = 1u; i < 4u; ++i) largest = q[i] > q[largest] ? i : largest;
-    float4 r;
-    for (uint i = 0u; i < 4u; ++i) r[i] = sqrt(max(0.f, 1.f + q[i]));
-    r = normalize(r);
-    for (uint i = 0u; i < 4u; ++i) r[i] = copysign(r[i], s[largest][i]);
-    return r;
-}
 inline float4 BezierSlerpWay(float4 x, float4 y, float a, bool long_way) {
     float4 z = y;
     float cosine = dot(x, y);
@@ -84,8 +76,8 @@ inline BezierLinear Bezier2Bezier(float3 corner0, float3 corner1, float4 tangent
     const float3 tangent = BezierTangent(bez);
     const float3 n_tangent_x0 = BezierSafeNormalize(tangent_x0.xyz), n_tangent_x1 = -BezierSafeNormalize(tangent_x1.xyz);
     const float3 bi_tangent0 = BezierOrthogonalTo(tangent_y0.xyz, anchor - corner0, n_tangent_x0), bi_tangent1 = BezierOrthogonalTo(tangent_y1.xyz, anchor - corner1, n_tangent_x1);
-    const float4 q0 = BezierFromColumns(n_tangent_x0, bi_tangent0, cross(n_tangent_x0, bi_tangent0));
-    const float4 q1 = BezierFromColumns(n_tangent_x1, bi_tangent1, cross(n_tangent_x1, bi_tangent1));
+    const float4 q0 = QuaternionFromColumns(n_tangent_x0, bi_tangent0, cross(n_tangent_x0, bi_tangent0));
+    const float4 q1 = QuaternionFromColumns(n_tangent_x1, bi_tangent1, cross(n_tangent_x1, bi_tangent1));
     const float3 edge = corner1 - corner0;
     const bool long_way = dot(n_tangent_x0, edge) + dot(n_tangent_x1, edge) < 0.f;
     const float4 q_tmp = BezierSlerpWay(q0, q1, x, long_way);

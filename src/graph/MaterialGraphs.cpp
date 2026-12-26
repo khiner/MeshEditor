@@ -1989,11 +1989,13 @@ void NoteMaterialValues(state::Registry &r, state::Entity node, uint16_t input) 
     if (changes.Displacement.contains({node, input})) r.Resources.get<MaterialPatterns>().DisplacementEdited = true;
     ++changes.Revision;
 }
-void NoteAttributeName(state::Registry &r) {
-    auto &changes = r.Resources.get<MaterialGraphChanges>();
-    changes.Meshes.emplace(state::Document);
-    ++changes.Revision;
+void NoteAllMaterialValues(state::Registry &r) {
+    ++r.Resources.get<MaterialGraphChanges>().Revision;
     r.Resources.get<MaterialPatterns>().DisplacementEdited = true;
+}
+void NoteAttributeName(state::Registry &r) {
+    r.Resources.get<MaterialGraphChanges>().Meshes.emplace(state::Document);
+    NoteAllMaterialValues(r);
 }
 void UpdateFrameImages(state::Registry &r) {
     auto &changes = r.Resources.get<MaterialGraphChanges>();

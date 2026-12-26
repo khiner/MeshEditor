@@ -4,6 +4,18 @@
 #include "SelectionObjectQuery.metal"
 #include "VolumeMarch.h"
 #include "gpu/FragmentList.h"
+#include "tonemapping.metal"
+
+// The layers of splats in the view: none, a front one, or one on each side of the nearest transparent surface.
+constant uint SplatLayers [[function_constant(VolumeSplatsConstant)]];
+constant bool HasSplats = SplatLayers > 0u;
+constant bool HasBackSplats = SplatLayers > 1u;
+#define SPLAT_LAYER_ARGS texture2d<float, access::read> front_splats [[texture(3), function_constant(HasSplats)]], texture2d<float, access::read> back_splats [[texture(4), function_constant(HasBackSplats)]], texture2d<float, access::read> splat_distance [[texture(5), function_constant(HasSplats)]]
+
+// The distance along a ray to a layer's mean distance along the view direction, which `weighted` holds times the opacity.
+inline float LayerDistance(const thread Scene &scene, VolumeRay ray, float weighted, float alpha) {
+    return weighted / (alpha * -(scene.View.ViewRotation.Unpack() * ray.Direction).z);
+}
 
 constant uint GatherTracks = 8u;
 
@@ -169,12 +181,12 @@ kernel void VolumePrepare(SCENE_ARGS, device uint *tiles [[buffer(6)]], uint i [
     BindlessBufferMutable(AABB, bindless, view.Volumes.Worlds)[i] = world;
 }
 
-// List the tiles that a volume or a transparent surface covers, and the volumes of each tile.
+// List the tiles that a volume or a transparent surface covers, or all of them with splats, and the volumes of each tile.
 kernel void VolumeTiles(SCENE_ARGS, device uint *tiles [[buffer(6)]], uint2 at [[thread_position_in_grid]], uint2 count [[threads_per_grid]]) {
     const uint2 lo = at * VolumeTileSize, hi = lo + VolumeTileSize;
     const uint tile = at.x + at.y * count.x;
     device uint *mask = tiles + TileMask(view, tile);
-    bool covered = false;
+    bool covered = HasSplats;
     for (uint w = 0; w * 32u < view.Volumes.Count; ++w) {
         uint bits = 0;
         for (uint i = w * 32u; i < min(view.Volumes.Count, w * 32u + 32u); ++i) {
@@ -359,7 +371,7 @@ inline uint SortSurfaces(device uint *words, constant SceneViewUBO &view, uint h
 // Each ray refracts through one microfacet, which averages to the blur of the background.
 kernel void VolumeRefract(
     SCENE_ARGS, constant VolumePushConstants &pc [[buffer(BufferIndex_PushConstants)]],
-    texture2d_array<float> lut [[texture(15)]], uint entry [[thread_position_in_grid]]
+    SPLAT_LAYER_ARGS, texture2d_array<float> lut [[texture(15)]], uint entry [[thread_position_in_grid]]
 ) {
     device uint *words = BindlessBufferMutable(uint, bindless, view.FragmentListSlot);
     if (entry >= min(words[0], view.FragmentCapacity)) return;
@@ -392,20 +404,29 @@ kernel void VolumeRefract(
         const float4 clip = scene.ViewProj() * float4(position + refracted * glass.Thickness, 1.f);
         const float2 shown = clamp(ndc_to_uv(clip.xy / clip.w) * size, float2(0), size - 1.f);
         const float depth = scene.FetchTex(view.SceneDepthSamplerSlot, int2(shown), 0u).r;
-        const auto ray = VolumeViewRay(scene, uint2(shown), depth);
+        auto ray = VolumeViewRay(scene, uint2(shown), depth);
+        bool stops = depth > 0.f;
+        if (HasBackSplats) {
+            const float alpha = back_splats.read(uint2(shown)).a;
+            if (alpha > .5f) {
+                ray.End = min(ray.End, LayerDistance(scene, ray, splat_distance.read(uint2(shown)).y, alpha));
+                stops = true;
+            }
+        }
         const float3 surface = ray.Origin + ray.Direction * ray.End;
         VolumeLightSum sum;
         // March through the glass, and then straight to the surface behind it that the background shows.
-        const float reach = depth > 0.f ? max(dot(surface - position, refracted), 0.f) : VolumeFar;
+        const float reach = stops ? max(dot(surface - position, refracted), 0.f) : VolumeFar;
         const float inside = Interiors ? InteriorExit(scene, glass.Instance, position, refracted, glass.Thickness) : glass.Thickness;
-        const float3 exit = position + refracted * inside, along = depth > 0.f ? surface - exit : refracted;
+        const float3 exit = position + refracted * inside, along = stops ? surface - exit : refracted;
         for (uint part = 0; part < (reach > inside ? 2u : 1u); ++part, FinishStackWrites()) {
             const float3 from = part ? exit : position;
-            const float end = !part ? min(inside, reach) : depth > 0.f ? length(along) : VolumeFar;
+            const float end = !part ? min(inside, reach) : stops ? length(along) :
+                                                                   VolumeFar;
             in.Ray = {from, part ? normalize(along) : refracted, 0.f, end, ray.Pixel + ray.PixelSlope * distance(ray.Origin, from), ray.PixelSlope};
             MarchVolumes(scene, in, sum, rng);
         }
-        ScatterBackground(scene, in.Ray.Direction, depth > 0.f, sum);
+        ScatterBackground(scene, in.Ray.Direction, stops, sum);
         light += sum.Light + sum.Transmittance * background;
     }
     half4 color = as_type<half4>(uint2(listed[2], listed[3]));
@@ -422,7 +443,7 @@ kernel void VolumeShade(
     depth2d<float, access::read> depth [[texture(0)]],
     texture2d<float, access::read_write> light [[texture(1)]],
     texture2d<float, access::read_write> transmittance [[texture(2)]],
-    texture2d_array<float> lut [[texture(15)]],
+    SPLAT_LAYER_ARGS, texture2d_array<float> lut [[texture(15)]],
     uint3 group [[threadgroup_position_in_grid]], uint3 local [[thread_position_in_threadgroup]]
 ) {
     const uint tile = tiles[VolumeTileHeader + group.x / VolumeTileGroups], quadrant = group.x % VolumeTileGroups;
@@ -441,6 +462,16 @@ kernel void VolumeShade(
     const uint nearest = !view.RayActive && view.FragmentListSlot != InvalidSlot ? SortSurfaces(BindlessBufferMutable(uint, bindless, view.FragmentListSlot), view, FragmentHead(view, pixel)) : FragmentListEnd;
     uint rng = VolumeSeed(ray, pc.Frame);
     const bool studio = pc.KeyLight != InvalidOffset;
+    float4 front(0), back(0);
+    float2 layer_distance(0);
+    if (HasSplats) {
+        front = front_splats.read(pixel);
+        if (HasBackSplats) back = back_splats.read(pixel);
+        const float2 weighted = splat_distance.read(pixel).xy;
+        layer_distance = {front.a > 0.f ? LayerDistance(scene, ray, weighted.x, front.a) : 0.f, back.a > 0.f ? LayerDistance(scene, ray, weighted.y, back.a) : 0.f};
+        front.rgb = LayerLight(front, !studio);
+        back.rgb = LayerLight(back, !studio);
+    }
     VolumeLightSum sum;
     float3 light_sum(0), transmittance_sum(0);
     for (uint k = 0; k < pc.Rays; ++k, FinishStackWrites()) {
@@ -449,12 +480,18 @@ kernel void VolumeShade(
         in.Jitter = offset.x;
         in.Moment = (float(k) + offset.y) / float(pc.Rays);
         sum = {};
+        bool front_left = front.a > 0.f, back_left = back.a > 0.f;
         for (uint entry = nearest;; FinishStackWrites()) {
             // March to the next surface, or to the end of the ray behind the last one.
             float4 color(0);
             in.Ray.End = ray.End;
-            bool last = entry == FragmentListEnd;
-            if (!last) {
+            bool last = entry == FragmentListEnd && !front_left && !back_left;
+            const float listed_at = entry == FragmentListEnd ? VolumeFar : as_type<float>(BindlessBuffer(uint, bindless, view.FragmentListSlot)[FragmentEntryWord(view, entry)]);
+            if (front_left || (back_left && layer_distance.y < listed_at)) {
+                in.Ray.End = min(front_left ? layer_distance.x : layer_distance.y, ray.End);
+                color = front_left ? front : back;
+                (front_left ? front_left : back_left) = false;
+            } else if (!last) {
                 device const uint *listed = BindlessBuffer(uint, bindless, view.FragmentListSlot) + FragmentEntryWord(view, entry);
                 entry = listed[1];
                 color = float4(as_type<half4>(uint2(listed[2], listed[3]))); // With the exposure

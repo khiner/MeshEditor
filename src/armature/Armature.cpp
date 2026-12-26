@@ -181,14 +181,7 @@ static mat4 DualJoint(mat4 m) {
     const mat3 linear = ToMat3(m);
     const float det = Determinant(linear);
     if (!(std::abs(det) > 1e-10f)) return {{}, {}, {1, 1, 1, 0}, {}};
-    mat3 rotation = det < 0 ? linear * (-1.f) : linear;
-    for (int i = 0; i < 32; ++i) {
-        const auto inv = Transpose(Inverse(rotation));
-        const auto next = (rotation + inv) * .5f;
-        const auto delta = next - rotation;
-        rotation = next;
-        if (Dot(delta[0], delta[0]) + Dot(delta[1], delta[1]) + Dot(delta[2], delta[2]) < 1e-13f) break;
-    }
+    const mat3 rotation = OrthogonalPart(det < 0 ? linear * (-1.f) : linear);
     const auto real = Normalize(ToQuat(rotation));
     const auto dual = quat{0, m[3].x, m[3].y, m[3].z} * real;
     const auto s = Transpose(rotation) * linear;

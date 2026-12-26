@@ -501,6 +501,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         auto &descriptor = native.emplace_back();
         descriptor.transformationMatrix = std::bit_cast<decltype(descriptor.transformationMatrix)>(transform);
         const auto [surface, volume, opaque, cull] = instance_options.Get(instance, [&] {
+            if (points && meshes.HasSplats(instance.Mesh)) return InstanceOptions{.Surface = true};
             bool surface = false, volume = false;
             // Edit-mode hidden faces need `RayHitAccepted` to reject them.
             // Opaque instances require uniform sidedness for hardware culling.

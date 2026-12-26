@@ -5,6 +5,7 @@
 #include "SurfacePoint.metal"
 #include "TextureCoordinates.h"
 #include "TiledAlpha.h"
+#include "tonemapping.metal"
 using namespace raytracing;
 
 // Enable separate channels and metallic and opacity textures with TextureChannels or unspecialized pipelines.
@@ -107,6 +108,22 @@ inline float3 RayGeometricNormal(const thread Scene &scene, DrawData draw, float
 // words used for barycentrics by the deferred material and ray queues.
 inline float2 PointCoordinates(PointHit hit) {
     return float2(hit.Parameter, as_type<float>(half2(EncodeRayNormal(hit.Normal))));
+}
+// The topology of a splat hit, whose vertex color is the light toward the ray's origin.
+constant uint RadiantTopology = 3u;
+inline bool IsSplat(const thread Scene &scene, const thread DrawData &draw) { return PointShape(scene, draw).Basis == PointBasis::Gaussians; }
+inline DecodedSurface RaySplatSurface(const thread Scene &scene, RayTriangle hit, float3 direction) {
+    const auto draw = hit.Draw;
+    float3 color = SplatColor(scene, scene.SplatsOf(draw), MeshletWorld(scene, draw).Linear.Unpack(), hit.Triangle, direction);
+    if (PointShape(scene, draw).SplatFlags & SplatLinear) color = EncodeSrgb(color);
+    DecodedSurface result{};
+    result.Valid = true;
+    result.ObjectId = hit.ObjectId;
+    result.InstanceSlot = draw.FirstInstance;
+    result.Topology = RadiantTopology;
+    result.GeometricNormal = -direction;
+    result.V.VertexColor = float4(DisplayToScene(color, true) / max(scene.View.Exposure, 1e-8f), 1.f);
+    return result;
 }
 inline DecodedSurface RayPointSurface(const thread Scene &scene, RayTriangle hit, float2 coords) {
     const auto draw = hit.Draw;
@@ -240,6 +257,11 @@ inline float RayCoverage(OpPrograms programs, const thread Scene &scene, const t
     const float alpha = RayBoundaryProgram(programs, scene, hit, bary, pattern, {pattern.Alpha ^ ProceduralAlpha, pattern.AlphaNeeds | OpNeedsColor}, 0, &value);
     return saturate(as_type<float>(value) * (m.MeshOpacity ? alpha : 1.f));
 }
+// Add optical depths so the product of uncovered fractions is independent of hit order.
+inline bool RayGather(ray_data RayHitFilter &filter, float alpha) {
+    filter.Depth = alpha >= 1.f ? RayOpaqueDepth : min(filter.Depth + uint(rint(-log2(1.f - alpha) / RayDepthUnit)), RayOpaqueDepth);
+    return filter.Depth >= RayOpaqueDepth;
+}
 inline bool RayAcceptLayer(OpPrograms programs, const thread Scene &scene, const thread RayTriangle &triangle, float2 bary, uint index, device const PBRMaterial &m, ray_data RayHitFilter &filter) {
     const auto mode = filter.Mode;
     if (mode == RayHitMode::SkipTransmission && Transmissive(m)) return false;
@@ -251,11 +273,7 @@ inline bool RayAcceptLayer(OpPrograms programs, const thread Scene &scene, const
     // Defer texture reads to the nearest boundary. Only intersections can call the coverage program.
     if ((mode == RayHitMode::Shadow || mode == RayHitMode::Glass) && !ProceduralCoverage(m)) return true;
     const float alpha = saturate(RayCoverage(programs, scene, triangle, bary, index, m));
-    if (mode == RayHitMode::Gather || mode == RayHitMode::GatherPastGlass) {
-        // Add optical depths so the product of uncovered fractions is independent of hit order.
-        filter.Depth = alpha >= 1.f ? RayOpaqueDepth : min(filter.Depth + uint(rint(-log2(1.f - alpha) / RayDepthUnit)), RayOpaqueDepth);
-        return filter.Depth >= RayOpaqueDepth;
-    }
+    if (mode == RayHitMode::Gather || mode == RayHitMode::GatherPastGlass) return RayGather(filter, alpha);
     filter.Depth = as_type<uint>(alpha);
     return true;
 }
@@ -277,6 +295,21 @@ struct PointIntersection {
     bool Accepted [[accept_intersection]];
     float Distance [[distance]];
 };
+// Meet a splat where its Gaussian peaks along the ray.
+// Accept it with a probability of its opacity there, so that the nearest accepted splats average to blended ones.
+inline PointIntersection RaySplatAccepted(const thread Scene &scene, const thread RayTriangle &hit, float3 origin, float3 direction, float minimum, float maximum, ray_data RayHitFilter &filter) {
+    if (filter.Mode == RayHitMode::Glass) return {};
+    device const auto &layers = scene.SplatsOf(hit.Draw);
+    const auto splat = ToSplat(origin, direction, scene.GetLocalPosition(hit.Draw, hit.Triangle), ReadSplatAxes(scene.B, layers.Shape, hit.Triangle));
+    const float t = splat.Middle;
+    if (!(t >= minimum && t <= maximum)) return {};
+    const float opacity = SplatOpacity(scene.B, layers.Opacities, hit.Triangle) * exp(-.5f * length_squared(splat.At(t)));
+    if (opacity < LeastRayOpacity) return {};
+    if (filter.Mode == RayHitMode::Gather || filter.Mode == RayHitMode::GatherPastGlass) return {RayGather(filter, opacity), t};
+    const uint3 bits = as_type<uint3>(origin) * 0x9e3779b1u ^ as_type<uint3>(direction);
+    uint rng = RayHash(bits.x ^ RayHash(bits.y ^ RayHash(bits.z ^ RayHash(hit.Triangle ^ RayHash(hit.Draw.FirstInstance ^ RayHash(scene.View.RayFrame))))));
+    return {RayRandom(rng) < opacity, t};
+}
 [[intersection(bounding_box, triangle_data, instancing)]]
 PointIntersection RayPointAccepted(uint instance [[instance_id]], uint primitive [[primitive_id]], float3 origin [[origin]], float3 direction [[direction]], float minimum [[min_distance]], float maximum [[max_distance]], ray_data RayHitFilter &filter [[payload]], OpPrograms programs [[buffer(0)]]) {
     if (all(filter.Passed == uint2(instance, primitive))) return {};
@@ -285,6 +318,7 @@ PointIntersection RayPointAccepted(uint instance [[instance_id]], uint primitive
     if (!scene.Includes(geometry.Casters, geometry.Instances[instance].InstanceSlot)) return {};
     const auto surface = ResolveRayTriangle(scene, geometry, instance, primitive);
     if (RayElementHidden(scene, surface)) return {};
+    if (IsSplat(scene, surface.Draw)) return RaySplatAccepted(scene, surface, origin, direction, minimum, maximum, filter);
     const auto span = ReadPoint(scene, surface.Draw, primitive);
     const float scale = length(direction);
     const float tolerance = max(1.e-8f, .02f * max(max(span.Radius.A, span.Radius.B), max(span.Radius.C, span.Radius.D)));
@@ -317,7 +351,8 @@ inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, 
     if (coverage) *coverage = as_type<float>(filter.Depth);
     if (hit.type == intersection_type::bounding_box) {
         const float2 coords = filter.PointCoordinates;
-        auto decoded = RayPointSurface(scene, ResolveRayTriangle(scene, geometry, hit.instance_id, hit.primitive_id), coords);
+        const auto point = ResolveRayTriangle(scene, geometry, hit.instance_id, hit.primitive_id);
+        auto decoded = IsSplat(scene, point.Draw) ? RaySplatSurface(scene, point, direction) : RayPointSurface(scene, point, coords);
         decoded.V.WorldPosition = origin + hit.distance * direction;
         return {decoded, uint4(hit.instance_id, hit.primitive_id, as_type<uint2>(coords))};
     }
@@ -519,10 +554,12 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
         const auto triangle = ResolveRayTriangle(scene, rt, hit.instance_id, hit.primitive_id);
         const uint material_index = triangle.Material(scene);
         device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[material_index];
-        const bool glass = walk_glass && Transmissive(material);
+        // An accepted splat hides everything behind it.
+        const bool splat = hit.type == intersection_type::bounding_box && IsSplat(scene, triangle.Draw);
+        const bool glass = walk_glass && !splat && Transmissive(material);
         const auto coordinates = hit.type == intersection_type::bounding_box ? filter.PointCoordinates : hit.triangle_barycentric_coord;
         float alpha = 1.f;
-        if (material.AlphaMode == MaterialAlphaMode::Blend)
+        if (material.AlphaMode == MaterialAlphaMode::Blend && !splat)
             alpha = ProceduralCoverage(material) ? as_type<float>(filter.Depth) : saturate(RayLayerAlpha(scene, triangle, coordinates, material_index, material));
         if (alpha == 0.f) continue;
         const float segment = hit.distance - previous;

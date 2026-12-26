@@ -68,6 +68,7 @@ constexpr std::array Families{
     PassFamily{MeshPass::CloneCopyByteRuns, MeshPass::CloneOffsetHandles, "MeshClone.metal"},
     PassFamily{MeshPass::PointClassify, MeshPass::PointSweep, "PointEdit.metal"},
     PassFamily{MeshPass::InstanceTransforms, MeshPass::PlaceCopies, "Instances.metal"},
+    PassFamily{MeshPass::TransformSplats, MeshPass::TransformSplats, "SplatTransform.metal"},
     PassFamily{MeshPass::VoxelizeNearest, MeshPass::VoxelizeValues, "Voxelize.metal"},
     PassFamily{MeshPass::SurfaceCubes, MeshPass::ScatterPoints, "VolumeSurface.metal"},
     PassFamily{MeshPass::EditVoxels, MeshPass::SampleElements, "VolumeEdit.metal"},

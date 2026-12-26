@@ -9,6 +9,7 @@
 
 #include "Parallel.h"
 #include "TransformMath.h"
+#include "gpu/SphericalHarmonics.h"
 #include "materialx/Library.h"
 
 namespace usd {
@@ -214,7 +215,7 @@ GeometrySamples SamplesOf(Prim prim, std::span<const Primvar> primvars = {}) {
     };
     for (const auto &name : PropertyNames(prim)) {
         static constexpr std::string_view streams[]{"points", "curveVertexCounts", "tangents", "widths", "faceVertexCounts", "faceVertexIndices", "normals", "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "holeIndices", "creaseIndices", "creaseLengths", "creaseSharpnesses", "cornerIndices", "cornerSharpnesses", "velocities", "accelerations", "positions", "orientations", "orientationsf", "scales", "angularVelocities", "ids", "protoIndices", "invisibleIds"};
-        if (!std::ranges::contains(streams, name) && !name.starts_with("mesheditor:")) continue;
+        if (!std::ranges::contains(streams, name) && !std::ranges::contains(SplatNames, name) && !name.starts_with("mesheditor:")) continue;
         add(AttributeOf(prim, name), name == "points" || name == "velocities" || name == "accelerations", name == "widths");
     }
     for (const auto &pv : primvars) {
@@ -229,9 +230,24 @@ GeometrySamples SamplesOf(Prim prim, std::span<const Primvar> primvars = {}) {
     return result;
 }
 
+// A particle field holds each array in float or in half.
+template<typename Full, typename Reduced> using Precise = std::variant<Array<Full>, Array<Reduced>>;
+size_t SizeOf(const auto &values) {
+    return std::visit([](const auto &array) { return array.Elements.size(); }, values);
+}
+// Prefer a float array with values to a half array, as OpenUSD does.
+template<typename Full, typename Reduced> std::optional<Precise<Full, Reduced>> PreciseArray(Prim prim, const std::string &name, Time time) {
+    auto full = GetArray<Full>(prim, name, time);
+    if (!full || full->Elements.empty())
+        if (auto reduced = GetArray<Reduced>(prim, name + "h", time)) return std::move(*reduced);
+    if (!full) return {};
+    return std::move(*full);
+}
+
 struct MeshJob {
     uint32_t Mesh;
     Array<Float3> Points;
+    std::optional<SplatSource> Splats{};
     Motion Movement{};
     std::optional<Array<int32_t>> Counts, Indices;
     bool LeftHanded{false};
@@ -539,14 +555,14 @@ struct Reader {
     bool SameGeometry(std::span<const Prim> source, std::span<const Prim> target) {
         const auto same_attribute = [&](std::optional<Attribute> a, std::optional<Attribute> b) {
             if (!a || !b) return !a && !b;
-            if (TypeName(*a) != TypeName(*b) || MetadataToken(*a, "interpolation") != MetadataToken(*b, "interpolation")) return false;
+            if (TypeName(*a) != TypeName(*b) || MetadataToken(*a, "interpolation") != MetadataToken(*b, "interpolation") || MetadataToken(*a, "colorSpace") != MetadataToken(*b, "colorSpace")) return false;
             if (HasSpline(*a) || HasSpline(*b)) return ReadCurve(*a, 0, 1) == ReadCurve(*b, 0, 1) && ValuesEqual(*a, *b);
             const auto times = TimeSamples(*a);
             if (times != TimeSamples(*b) || !ValuesEqual(*a, *b)) return false;
             return std::ranges::all_of(times, [&](Time time) { return ValuesEqual(*a, *b, time); });
         };
         const auto a = source.back(), b = target.back();
-        if (TypeName(a) != TypeName(b)) return false;
+        if (TypeName(a) != TypeName(b) || HasApiSchema(a, SurfletKernel) != HasApiSchema(b, SurfletKernel)) return false;
         const auto shape_targets = [](Prim p) {
             const auto rel = RelationshipOf(p, "skel:blendShapeTargets");
             return rel ? Targets(*rel) : std::vector<std::string>{};
@@ -562,6 +578,7 @@ struct Reader {
         for (const auto name : attributes) {
             if (!same_attribute(AttributeOf(a, name), AttributeOf(b, name))) return false;
         }
+        if (!std::ranges::all_of(SplatNames, [&](auto name) { return same_attribute(AttributeOf(a, name), AttributeOf(b, name)); })) return false;
         const auto primvars = PrimvarsOf(source, NamesOf(source)), other_primvars = PrimvarsOf(target, NamesOf(target));
         // Store bind transforms per placement and joint indices and weights per geometry.
         const auto geometry_primvar = [](const Primvar &p) { return p.Name != "skel:geomBindTransform" && p.Name != "skel:skinningMethod"; };
@@ -723,7 +740,8 @@ struct Reader {
         if (!time && !samples.Times.empty()) time = Timing.HasRange ? Timing.Start : samples.Times.front();
         Motion movement;
         auto anchor = time;
-        auto points = MeshPoints(prim, anchor, UseMotion, Base, movement);
+        auto splats = kind == MeshKind::Splats ? ReadSplats(prim, C, time, [&](std::string text) { Problem(std::move(text)); }) : std::nullopt;
+        auto points = splats ? Array<Float3>{} : MeshPoints(prim, anchor, UseMotion, Base, movement);
         if (kind == MeshKind::Polygons) time = anchor;
         if (!points || (kind == MeshKind::Polygons && points->Elements.empty() && samples.Times.empty() && !Sample)) {
             Problem(std::format("{} prims without points are left out", TypeName(prim)));
@@ -734,7 +752,7 @@ struct Reader {
         mesh.Path = path;
         mesh.Samples = std::move(samples);
         mesh.Kind = kind;
-        MeshJob job{.Mesh = mesh_index, .Points = std::move(*points), .Movement = std::move(movement)};
+        MeshJob job{.Mesh = mesh_index, .Points = std::move(*points), .Splats = std::move(splats), .Movement = std::move(movement)};
         if (const auto attr = AttributeOf(prim, "normals"); (attr && IsAuthored(*attr)) || std::ranges::contains(primvars, std::string_view{"normals"}, &Primvar::Name)) mesh.Samples.PointsOnly = false;
         job.LeftHanded = AuthoredToken(prim, "orientation") == "leftHanded";
         const bool double_sided = Read<bool>(prim, "doubleSided", false);
@@ -800,7 +818,7 @@ struct Reader {
                     mesh.Faceted = !job.Normals;
                 }
             }
-        } else {
+        } else if (kind != MeshKind::Splats) {
             job.Normals = field("normals");
             job.Widths = field("widths");
             if (kind == MeshKind::Points) job.Ids = GetArray<int64_t>(prim, "ids", time);
@@ -853,7 +871,8 @@ struct Reader {
             mesh.SubsetNames.push_back(PrimIdentifier(child));
             job.SubsetFaces.emplace_back(uint32_t(mesh.Slots.size() - 1u), std::move(*faces));
         });
-        ReadGprimColors(job, primvars, mesh.Slots, time);
+        // Only the harmonics color a splat.
+        ReadGprimColors(job, kind == MeshKind::Splats ? std::span<const Primvar>{} : primvars, mesh.Slots, time);
         for (const auto &primvar : primvars) {
             if ((kind != MeshKind::Polygons && primvar.Name == "widths") || primvar.Name == "normals" || IsDisplayName(primvar.Name)) continue;
             if (primvar.Name.starts_with("skel:")) continue;
@@ -1206,7 +1225,7 @@ struct Reader {
             node_here();
             Out.Nodes[Stack.back().Node].FogVoxelSize = Read<float>(prim, "mesheditor:fogVoxelSize", 0) * float(C.Scale);
         }
-        const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "HermiteCurves" || type == "Points" || type == "Volume" || type == "Camera" || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
+        const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "HermiteCurves" || type == "Points" || type == "Volume" || type == "Camera" || IsSplatCloud(prim) || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
         if (!VariantSets(prim).empty()) {
             auto path = PrototypeInstancePath(ProxyPath(Path(prim)));
             node_here();
@@ -1337,6 +1356,8 @@ struct Reader {
             unread = !ReadMesh(prim, node_here(), MeshKind::Curves);
         } else if (type == "Points") {
             unread = !ReadMesh(prim, node_here(), MeshKind::Points);
+        } else if (IsSplatCloud(prim)) {
+            unread = !ReadMesh(prim, node_here(), MeshKind::Splats);
         } else if (type == "Volume") {
             unread = !ReadVolume(prim, node_here());
         } else if (type == "OpenVDBAsset" || type == "Field3DAsset") {
@@ -1426,11 +1447,12 @@ struct Reader {
 };
 
 std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Conversion &C) {
-    if (job.Points.Elements.size() > UINT32_MAX) return std::unexpected{"has too many points"};
-    const auto point_count = uint32_t(job.Points.Elements.size());
+    const auto size = job.Splats ? job.Splats->Count : job.Points.Elements.size();
+    if (size > UINT32_MAX) return std::unexpected{"has too many points"};
+    const auto point_count = uint32_t(size);
     auto &data = mesh.Data;
-    data.Positions.resize(point_count);
-    for (uint32_t i = 0; i < point_count; ++i) data.Positions[i] = job.Movement.Point(C, job.Points.Elements[i], i);
+    data.Positions.resize(job.Points.Elements.size());
+    for (uint32_t i = 0; i < data.Positions.size(); ++i) data.Positions[i] = job.Movement.Point(C, job.Points.Elements[i], i);
 
     std::vector<uint32_t> face_starts;
     uint32_t face_count = 0, corner_count = 0;
@@ -1470,7 +1492,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             if (ends.size() % 2u || std::ranges::any_of(ends, [&](int32_t v) { return v < 0 || uint32_t(v) >= point_count; })) return std::unexpected{"has a loose edge past its points"};
             for (size_t k = 0; k < ends.size(); k += 2u) data.Edges.push_back({uint32_t(ends[k]), uint32_t(ends[k + 1u])});
         }
-    } else {
+    } else if (!job.Splats) {
         PointBuilder builder;
         auto &g = builder.Geometry;
         if (auto made = builder.Topology(job.Basis, job.Wrap, point_count, job.Counts ? job.Counts->Elements : std::span<const int32_t>{}); !made) return made;
@@ -1739,6 +1761,10 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             }
         }
     }
+    if (job.Splats) {
+        mesh.Splats = std::move(job.Splats);
+        mesh.Splats->Attributes = std::move(mesh.Attrs.Custom);
+    }
     if (!left_out.empty()) {
         std::string text;
         for (const auto &line : left_out) text += (text.empty() ? "" : ", ") + line;
@@ -1747,6 +1773,71 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
     return {};
 }
 } // namespace
+
+bool IsSplatCloud(Prim prim) {
+    const auto type = TypeName(prim);
+    const bool splats = type == "ParticleField3DGaussianSplat";
+    return (splats || type == "ParticleField") && !HasApiSchema(prim, "ParticleFieldKernelConstantSurfletAPI") &&
+        (splats || HasApiSchema(prim, "ParticleFieldKernelGaussianEllipsoidAPI") || HasApiSchema(prim, SurfletKernel));
+}
+
+std::optional<SplatSource> ReadSplats(Prim prim, const Conversion &C, Time time, const std::function<void(std::string)> &problem) {
+    const auto positions = PreciseArray<Float3, Half3>(prim, "positions", time);
+    if (!positions) return {};
+    const auto count = SizeOf(*positions);
+    // Ignore an array shorter than the positions and the end of a longer one.
+    const auto read = [&]<typename Full, typename Reduced>(std::type_identity<Precise<Full, Reduced>>, const std::string &name, size_t stride = 1) {
+        auto values = PreciseArray<Full, Reduced>(prim, name, time);
+        if (values && SizeOf(*values) / stride < count) values.reset();
+        return values;
+    };
+    using Vectors = std::type_identity<Precise<Float3, Half3>>;
+    // Resolve the array type once for all splats.
+    const auto each = [](const auto &values, auto convert) {
+        return std::visit([&](const auto &array) -> std::function<decltype(convert(array.Elements[0]))(uint32_t)> { return [array, convert](uint32_t i) { return convert(array.Elements[i]); }; }, values);
+    };
+    const auto held = [&](const std::string &name, const Precise<Float3, Half3> &values) { return *AttributeOf(prim, std::holds_alternative<Array<Float3>>(values) ? name : name + "h"); };
+    const auto point = [C](const auto &p) { return C.Point({float(p[0]), float(p[1]), float(p[2])}); };
+    const auto scale = float(C.Scale);
+    const vec3 scales{scale, scale, HasApiSchema(prim, SurfletKernel) ? 0.f : scale};
+
+    SplatSource source{.Count = uint32_t(count), .Position = each(*positions, point)};
+    if (TokenOf(prim, "sortingModeHint", "zDepth") != "zDepth") source.Flags |= SplatByDistance;
+    // The first sample orders the splats of every sample.
+    if (const auto times = TimeSamples(held("positions", *positions)); !times.empty() && time != times.front()) {
+        if (const auto places = PreciseArray<Float3, Half3>(prim, "positions", times.front()); places && SizeOf(*places) == count) source.Place = each(*places, point);
+    }
+    if (const auto values = read(std::type_identity<Precise<Quatf, Quath>>{}, "orientations")) source.Rotation = each(*values, [C](const auto &q) { return C.FrameRotation({float(q.Real), float(q.Imaginary[0]), float(q.Imaginary[1]), float(q.Imaginary[2])}); });
+    else if (C.ZUp) source.Rotation = [C](uint32_t) { return C.FrameRotation({}); };
+    if (const auto values = read(Vectors{}, "scales")) source.Scale = each(*values, [scales](const auto &s) { return vec3{float(s[0]), float(s[1]), float(s[2])} * scales; });
+    else if (scales != vec3{1}) source.Scale = [scales](uint32_t) { return scales; };
+    if (const auto values = read(std::type_identity<Precise<float, Half>>{}, "opacities")) source.Opacity = each(*values, [](auto a) { return float(a); });
+
+    const auto degree = Read<int32_t>(prim, "radiance:sphericalHarmonicsDegree", 3);
+    if (degree < 0) return source;
+    const std::string harmonics{"radiance:sphericalHarmonicsCoefficients"};
+    const auto stride = (size_t(degree) + 1u) * (size_t(degree) + 1u);
+    const auto values = read(Vectors{}, harmonics, stride);
+    if (!values) return source;
+    const auto space = mx::SpaceName(MetadataToken(held(harmonics, *values), "colorSpace").value_or("sRGB"));
+    if (space == mx::SpaceName("lin_rec709_scene")) source.Flags |= SplatLinear;
+    else if (space != mx::SrgbTexture) problem(std::format("Splat colors in color space '{}' read as sRGB", space));
+    source.HarmonicCount = uint32_t(std::min(stride, size_t(MaxHarmonics)));
+    source.Harmonics = std::visit(
+        [&](const auto &array) -> decltype(source.Harmonics) {
+            return [array, stride, turned = C.ZUp](uint32_t i, std::span<vec3> out) {
+                std::ranges::transform(array.Elements.subspan(i * stride, out.size()), out.begin(), [](const auto &c) { return vec3{float(c[0]), float(c[1]), float(c[2])}; });
+                if (!turned) return;
+                GpuArray<vec3, MaxHarmonics> coefficients{};
+                std::ranges::copy(out, &coefficients[0]);
+                coefficients = RotateHarmonics(coefficients, uint32_t(out.size()), [](float x, float y, float z) { return vec3{x, -z, y}; });
+                std::copy_n(&coefficients[0], out.size(), out.begin());
+            };
+        },
+        *values
+    );
+    return source;
+}
 
 std::optional<CustomAttribute> ShapeAttribute(const Primvar &pv) {
     if (pv.Interpolation != "constant" || !TimeSamples(pv.Value).empty() || (pv.Indices && !TimeSamples(*pv.Indices).empty())) return {};
@@ -1860,6 +1951,7 @@ std::expected<SceneMesh, std::string> SampleMesh(const Stage &stage, std::string
         return std::move(reader.Out.Meshes.front());
     }
     const auto kind = type == "Mesh" ? MeshKind::Polygons : type == "Points" ? MeshKind::Points :
+        IsSplatCloud(reader.Chain.back())                                    ? MeshKind::Splats :
                                                                                MeshKind::Curves;
     if ((kind == MeshKind::Curves && type != "BasisCurves" && type != "HermiteCurves") || !reader.ReadMesh(reader.Chain.back(), reader.Out.Nodes.front(), kind)) return std::unexpected{"Expected a point-based prim"};
     auto &mesh = reader.Out.Meshes.front();

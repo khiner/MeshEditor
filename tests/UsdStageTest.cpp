@@ -7,6 +7,7 @@
 #include "animation/Evaluate.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
+#include "gpu/SphericalHarmonics.h"
 #include "usd/Layer.h"
 #include "usd/Package.h"
 #include "usd/Scene.h"
@@ -1046,6 +1047,32 @@ std::string CoverageDifference(const usd::Stage &stage, const usd::Scene &scene)
     return failure;
 }
 
+// Whether converted splats keep their places, their reach and their colors in every direction.
+bool SameSplats(const SplatSource &stage, const SplatSource &converted, const usd::Conversion &conversion) {
+    using namespace numeric;
+    const auto reach = [](const SplatSource &splats, uint32_t i, vec3 d) {
+        return Length(Rotate(Conjugate(UnitRotation(splats.Rotation ? splats.Rotation(i) : quat{})), d) * (splats.Scale ? splats.Scale(i) : vec3{1}));
+    };
+    const auto color = [](const SplatSource &splats, uint32_t i, vec3 d) {
+        std::array<vec3, MaxHarmonics> harmonics{};
+        if (splats.Harmonics) splats.Harmonics(i, std::span{harmonics}.first(splats.HarmonicCount));
+        const auto weights = HarmonicsAt(d.x, d.y, d.z);
+        vec3 sum{};
+        for (uint32_t k = 0; k < MaxHarmonics; ++k) sum += harmonics[k] * weights[k];
+        return sum;
+    };
+    for (uint32_t i = 0; i < stage.Count; ++i) {
+        const auto p = stage.Position(i);
+        if (converted.Position(i) != conversion.Point({p.x, p.y, p.z})) return false;
+        for (const auto direction : {vec3{1, 2, 3}, vec3{-3, 1, 2}, vec3{2, -3, 1}, vec3{-1, -1, -4}, vec3{0, 1, 0}}) {
+            const auto d = Normalize(direction), turned = conversion.Direction({d.x, d.y, d.z});
+            if (std::abs(reach(stage, i, d) * conversion.Scale - reach(converted, i, turned)) > 1e-6) return false;
+            if (Length(color(stage, i, d) - color(converted, i, turned)) > 1e-5) return false;
+        }
+    }
+    return true;
+}
+
 // Compare local transforms, mesh counts and index hashes with the dump, including point hashes for exact conversions.
 // Check material bindings and computed visibility and require imported primvars or diagnostics.
 // Account for every prototype through native or point instances.
@@ -1160,6 +1187,11 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
             }
             continue;
         }
+        if (mesh.Splats) {
+            const auto time = mesh.Samples.Times.empty() ? usd::Time{} : mesh.Samples.Times.front();
+            const auto splats = usd::ReadSplats(*usd::PrimAt(stage, node.Path), {}, time, [](std::string) {});
+            if (!splats || !SameSplats(*splats, *mesh.Splats, {scale, z_up})) return fail("converts its splats otherwise than its axes");
+        }
         // Use the first sample of each mesh array for animated points.
         const bool sampled = prim.FirstSamples.contains("points");
         const auto defaults = [&](std::string_view name) {
@@ -1169,7 +1201,7 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
         };
         const auto [point_count, point_hash] = CountAndHash(defaults("points"));
         if (point_count != mesh.Data.Positions.size()) return fail(std::format("has {} points where the dump has {}", mesh.Data.Positions.size(), point_count));
-        if (scale == 1.0) {
+        if (scale == 1.0 && !mesh.Splats) {
             std::vector<float> points;
             for (const auto p : mesh.Data.Positions)
                 for (const auto x : unconvert(p)) points.push_back(x + 0.f);
@@ -1191,7 +1223,7 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
             if (!line.starts_with("~ primvar ")) continue;
             const auto name = line.substr(10u, line.find(' ', 10u) - 10u);
             if (name == "normals" || IsDisplayName(name) || name.starts_with("skel:")) continue;
-            const bool held = std::ranges::any_of(mesh.Attrs.Custom, [&](const CustomAttribute &a) { return NameView(a.Name) == name; });
+            const bool held = std::ranges::any_of(mesh.Splats ? mesh.Splats->Attributes : mesh.Attrs.Custom, [&](const CustomAttribute &a) { return NameView(a.Name) == name; });
             const bool reported = std::ranges::any_of(scene->Problems, [&](const std::string &problem) { return problem.contains(node.Path) || problem.starts_with("Primvars of type"); });
             // Preserve string and token primvars on their authoring prims.
             const auto owner = line.substr(line.rfind(' ') + 1u);

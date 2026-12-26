@@ -17,11 +17,6 @@ using numeric::vec3;
 
 // Runs, one per thread, of a pass over many elements
 inline constexpr uint32_t Runs{64u};
-inline void ParallelEach(size_t count, auto &&body) {
-    ParallelRanges(count, Runs, [&](size_t first, size_t last) {
-        for (size_t at = first; at < last; ++at) body(at);
-    });
-}
 
 // Union-find
 struct Sets {
@@ -42,7 +37,8 @@ struct Sets {
 inline std::span<const vec3> Points(std::span<const float> floats) { return {reinterpret_cast<const vec3 *>(floats.data()), floats.size() / 3u}; }
 inline std::span<const float> Floats(std::span<const vec3> points) { return {reinterpret_cast<const float *>(points.data()), points.size() * 3u}; }
 
-uint32_t LongestAxis(auto size) { return size[0] >= size[1] && size[0] >= size[2] ? 0u : size[1] >= size[2] ? 1u : 2u; }
+uint32_t LongestAxis(auto size) { return size[0] >= size[1] && size[0] >= size[2] ? 0u : size[1] >= size[2] ? 1u :
+                                                                                                              2u; }
 // Requires at least one point.
 inline std::array<vec3, 2> Bounds(std::span<const vec3> points) {
     std::array box{points[0], points[0]};

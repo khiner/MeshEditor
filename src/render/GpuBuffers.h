@@ -49,6 +49,7 @@ struct MaterialUsage {
     // Only changes in intersection behavior require updating the instance descriptors.
     std::vector<uint8_t> Intersection;
     bool Coverage{}, BlendedTransmission{}, Opaque{}, Traceable{};
+    bool Splats{}; // Rays meet splats, but none start at them.
     bool OpaqueShadows{}, GlassDirect{};
     // The other casters share one opaque triangle culling policy.
     std::vector<uint32_t> ComplexCasterSlots;
@@ -144,6 +145,12 @@ struct GpuBuffers {
     MeshletCullOutput SceneCull{Ctx}, EditCull{Ctx};
     mtl::Buffer MeshletClassifications, MeshletCullBlocks;
     MeshletCullOutput SilhouetteCull{Ctx};
+    // The splats of one view from near to far, for views that show any.
+    struct SplatList {
+        mtl::Buffer State, Splats, Values, Order, Temporary, Histogram;
+        uint32_t Flags{}; // The SplatFlags that all of its clouds have
+    };
+    std::optional<SplatList> Splats;
     mtl::Buffer OverlayJobs, OverlayJobBlocks, VisibleOverlayJobs, OverlayJobDispatchArgs;
     uint64_t LodNodeCount{0};
     uint64_t MeshletInstanceCount{0};
@@ -157,7 +164,7 @@ struct GpuBuffers {
         uint64_t Nodes{0}, Meshlets{0};
     };
     // One entry per MeshletInstanceFlag bit, indexed by that bit's position.
-    static constexpr size_t MeshletInstanceFlagCount = std::bit_width(uint32_t(MeshletInstanceFlag::VertexNormal));
+    static constexpr size_t MeshletInstanceFlagCount = std::bit_width(uint32_t(MeshletInstanceFlag::Splats));
     std::array<MeshletFlagWork, MeshletInstanceFlagCount> MeshletFlagWorkByBit{};
 
     MeshletFlagWork &FlagWork(uint32_t flag) { return MeshletFlagWorkByBit[std::countr_zero(flag)]; }

@@ -203,7 +203,7 @@ SlotStateWrites WriteSlotStates(state::Registry &r, std::span<const state::Entit
 bool IsSilhouetteEligible(const state::Registry &r, state::Entity mesh_entity) {
     if (!r.valid(mesh_entity) || r.any_of<ObjectExtrasTag, ArmatureObject, BoneJoint>(mesh_entity) || !DrawsMesh(r, mesh_entity)) return false;
     const auto &record = RecordOf(r, mesh_entity);
-    return record.FaceData.Count > 0u || !record.Grids.empty();
+    return record.FaceData.Count > 0u || !record.Grids.empty() || r.Resources.get<const MeshStore>().HasSplats(record.StoreId);
 }
 
 void RetallyMesh(state::Registry &r, state::Entity mesh_entity) {
@@ -532,7 +532,7 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
     for (const auto entity : mesh_entities) {
         const auto *owner = TryRecordOf(r, entity);
         if (!owner) continue;
-        if (!ClusterLodApplies((owner->RenderTopologies & 1u) != 0u, owner->Level0Count)) continue;
+        if (!ClusterLodApplies(meshes, *owner)) continue;
         const auto assignments = meshes.Arenas().PrimitiveMaterials.Get(owner->PrimitiveMaterials);
         const bool coarse = owner->GroupData.Count != 0u;
         const auto placement = placement_attributes.find(entity);
@@ -600,7 +600,7 @@ bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
     std::vector<state::Entity> demanded;
     for (const auto entity : r.view<const ClusterLodDemand>() | std::ranges::to<std::vector>()) {
         const auto *mb = DrawsMesh(r, entity) ? TryRecordOf(r, entity) : nullptr;
-        if (!mb || mb->GroupData.Count != 0u || !ClusterLodApplies(Mesh{meshes, mb->StoreId}.FaceCount() > 0u, mb->MeshletData.Count)) r.remove<ClusterLodDemand>(entity);
+        if (!mb || mb->GroupData.Count != 0u || !ClusterLodApplies(meshes, *mb)) r.remove<ClusterLodDemand>(entity);
         else demanded.push_back(entity);
     }
     if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit && !demanded.empty()) {
@@ -621,6 +621,10 @@ bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
         const auto &mb = RecordOf(r, entity);
         const auto mesh = GetMesh(r, entity);
         primitives.push_back(LodPrimitives(meshes, mb));
+        if (meshes.HasSplats(mb.StoreId)) {
+            inputs.emplace_back();
+            continue;
+        }
         const auto triangle_ids = render.MeshletTriangleIds.Get(mb.MeshletTriangles.Values);
         auto corners = meshes.GetTriangleCorners(mesh.GetStoreId());
         // A first build of faces alone stores its triangles in meshlet order.

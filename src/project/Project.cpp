@@ -9,6 +9,7 @@
 #include "gizmo/GizmoInteraction.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
+#include "graph/MaterialGraphs.h"
 #include "graph/ModelResults.h"
 #include "mesh/MeshStores.h"
 #include "project/Assets.h"
@@ -409,6 +410,7 @@ void Project::AfterRestore() {
         if (const auto *geometry = R.valid(e) ? R.try_get<const ObjectGeometry>(e) : nullptr) R.emplace_or_replace<MeshLayoutDirty>(geometry->Entity);
     }
     if (!buffers.MorphWeightBuffer.Buffer.History()->Trie.TakeChanged().empty()) R.Resources.get<RenderChanges>().MorphWeights.emplace(state::Document);
+    if (!buffers.OpValues.Buffer.History()->Trie.TakeChanged().empty()) graph::NoteAllMaterialValues(R);
     Settle(EventPass::Restore);
 }
 } // namespace project

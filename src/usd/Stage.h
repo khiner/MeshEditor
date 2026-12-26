@@ -195,6 +195,7 @@ std::string PrimIdentifier(Prim);
 std::string TypeName(Prim);
 Specifier SpecifierOf(Prim);
 bool IsActive(Prim);
+bool IsDefined(Prim);
 std::optional<Prim> Prototype(Prim);
 std::string GeometrySource(const Stage &, std::string_view path);
 bool IsSchema(Prim, std::string_view schema);

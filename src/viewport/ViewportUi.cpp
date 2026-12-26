@@ -301,7 +301,7 @@ void DrawMeshOperatorMenus(state::Registry &r, std::optional<ImVec2> anchor) {
                 if (points->Basis == PointBasis::Linear || points->Basis == PointBasis::Bezier) op("Split Spans", SubdivideCurve{});
                 if (points->Basis == PointBasis::Hermite) op("Set Tangent", SetCurveTangent{});
             }
-            op("Set Radius", SetRadius{});
+            if (points->Basis != PointBasis::Gaussians) op("Set Radius", SetRadius{});
             op("Duplicate", action::mesh::Duplicate{}, action::Phase::Stage);
             delete_items();
             return;

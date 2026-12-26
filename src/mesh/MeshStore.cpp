@@ -1,6 +1,7 @@
 #include "MeshStore.h"
 #include "gpu/InstanceJob.h"
 #include "gpu/PointEdit.h"
+#include "gpu/SplatTransform.h"
 #include "mesh/MeshClone.h"
 #include "mesh/PageFootprint.h"
 #include "mesh/ScratchPasses.h"
@@ -402,6 +403,8 @@ struct MeshStore::HistoryState {
     std::vector<AttributeStream> AttributeStreams;
     std::vector<IndexedRecord> Indexed;
     std::vector<uint32_t> Dirty;
+    // Records whose attributes a restore added, removed or replaced. Their values can move without a page change.
+    std::vector<uint32_t> Rebound;
     bool AllDirty{true};
 
     HistoryState(MeshStore &mesh, store::History &history) : Entries(mesh.Records), Free(mesh.FreeIds), Attributes(mesh.NamedAttributes) {
@@ -1010,16 +1013,15 @@ std::optional<MeshStore::Change> MeshStore::RestoreStored(StoredState &reader, c
         const auto same = [](const NamedAttribute &a, const NamedAttribute &b) { return a.Name == b.Name && a.Domain == b.Domain && a.Type == b.Type; };
         return std::ranges::is_permutation(reader.StoredAttributesOf(stored.StoreId), reader.LiveAttributesOf(id), same, stored_attribute, live_attribute);
     };
-    // Clusters bake the hidden attributes' primitives, sharpness and custom normals.
-    const auto hidden_match = [&] {
+    const auto cluster_values_match = [&] {
         return std::ranges::all_of(reader.StoredAttributesOf(stored.StoreId), [&](uint32_t attribute) {
             const auto entry = reader.StoredAttribute(attribute);
-            return entry.Name[0] != '.' || WithAttributeValues(Buffers.Named, entry.Type, [&](const auto &values) { return !values_differ(values, entry.Values, NamedAttributes[FindAttribute(id, entry.NameView())].Values); });
+            return !IsClusterName(entry.NameView()) || WithAttributeValues(Buffers.Named, entry.Type, [&](const auto &values) { return !values_differ(values, entry.Values, NamedAttributes[FindAttribute(id, entry.NameView())].Values); });
         });
     };
     // Retain live triangulation and render data if only positions changed among render inputs.
     const bool live_render = mode == RestoreMode::ReplacePositions && live.RenderTopologies != 0u && !(change.Bits & TopologyChanged) && stored.Classification == live.Classification && attributes_match() &&
-        hidden_match() && !values_differ(Buffers.PrimitiveMaterials, stored.PrimitiveMaterials, live.PrimitiveMaterials);
+        cluster_values_match() && !values_differ(Buffers.PrimitiveMaterials, stored.PrimitiveMaterials, live.PrimitiveMaterials);
     change.LiveRender = live_render;
     if (!live_render) restore_domain(Domain::Triangle);
     // A clone keeps its empty render data.
@@ -1072,7 +1074,9 @@ std::optional<MeshStore::Change> MeshStore::RestoreStored(StoredState &reader, c
             found->second = {};
         }
         Range values = reuse ? found->second.Values : Range{};
-        WithAttributeValues(Buffers.Named, entry.Type, [&](auto &arena) { restore_range(arena, entry.Values, values, entry.Values.Count); });
+        const bool differs = WithAttributeValues(Buffers.Named, entry.Type, [&](auto &arena) { return restore_range(arena, entry.Values, values, entry.Values.Count); });
+        // The bounds of clusters and rays contain the extents of splats.
+        if (differs && (entry.NameView() == RotationName || entry.NameView() == ScaleName || entry.NameView() == OpacityName)) change.VertexRanges.assign(1u, {0u, entry.Values.Count * MeshElementBlockSize});
         auto restored = entry.WithStorage(id, values);
         if (reuse) {
             if (found->second.Values.Offset != values.Offset || found->second.Values.Count != values.Count || found->second.Default != entry.Default || found->second.Interpolation != entry.Interpolation) WriteAttribute(found->first) = restored;
@@ -1166,6 +1170,7 @@ std::vector<MeshStore::Change> MeshStore::TakeChanges() {
     };
     std::vector<ChangedRange> changed;
     for (const auto id : Tracked->Entries.TakeChanged()) changed.push_back({id, EntryChanged});
+    for (const auto id : std::exchange(Tracked->Rebound, {})) changed.push_back({id, AttributesChanged});
     for (const auto &[buffer, ranges] : Tracked->Ranges) {
         // Use byte extents to exclude unchanged records sharing a page.
         for (const auto [begin, end] : buffer->History()->TakeChangedExtents()) {
@@ -1239,7 +1244,9 @@ void MeshStore::FinishRestore() {
         ForEachDomain([&](Domain domain) { MirrorDomain(domain); });
         Buffers.Render.MeshRecords.Mirror({0, uint32_t(Records.size())});
     }
+    const auto noted = Restructured.size();
     for (const auto attribute : Tracked->Attributes.TakeChanged()) IndexAttribute(attribute);
+    Tracked->Rebound.append_range(Restructured | std::views::drop(noted));
     IndexedAttributes.resize(NamedAttributes.size());
 }
 
@@ -1553,15 +1560,17 @@ void MeshStore::SetCustomCornerNormals(uint32_t id, std::span<const vec2> offset
     else SetAttribute<vec2>(EnsureAttribute(id, AttributeDomain::Corner, AttributeType::Vec2, CustomNormalName, Words(DerivedNormalOffset)), 0u, offsets);
 }
 
+SlotOffset MeshStore::AttributeValues(uint32_t id, std::string_view name) const {
+    const auto attribute = FindAttribute(id, name);
+    if (attribute == InvalidOffset) return {};
+    const auto ref = AttributeRef(attribute);
+    return {ref.ValuesSlot, ref.Offset};
+}
+
 ElementLayers MeshStore::Layers(uint32_t id) const {
     const auto &r = Records.at(id);
     const auto &b = Buffers;
-    const auto values_of = [&](std::string_view name) {
-        const auto attribute = FindAttribute(id, name);
-        if (attribute == InvalidOffset) return SlotOffset{};
-        const auto ref = AttributeRef(attribute);
-        return SlotOffset{ref.ValuesSlot, ref.Offset};
-    };
+    const auto values_of = [&](std::string_view name) { return AttributeValues(id, name); };
     return {
         .FacePrimitives = values_of(FacePrimitiveName),
         .VertexPrimitives = values_of(VertexPrimitiveName),
@@ -1573,6 +1582,26 @@ ElementLayers MeshStore::Layers(uint32_t id) const {
         .CornerSectors = b.CornerSectors.Ref(r.CornerSectors),
         .NormalSectors = b.NormalSectors.Ref(r.NormalSectors),
     };
+}
+
+bool MeshStore::HasSplats(uint32_t id) const {
+    const auto points = Points(id);
+    return points && points->Basis == PointBasis::Gaussians;
+}
+
+SplatLayers MeshStore::Splats(uint32_t id) const {
+    if (!HasSplats(id)) return {};
+    SplatLayers splats{
+        .Shape = {AttributeValues(id, RotationName), AttributeValues(id, ScaleName)},
+        .Opacities = AttributeValues(id, OpacityName),
+    };
+    for (; splats.HarmonicCount < MaxHarmonics; ++splats.HarmonicCount) {
+        const auto values = AttributeValues(id, HarmonicName(splats.HarmonicCount));
+        if (values.Slot == InvalidSlot) break;
+        splats.HarmonicSlot = values.Slot;
+        splats.Harmonics[splats.HarmonicCount] = values.Offset;
+    }
+    return splats;
 }
 
 void MeshStore::SetMorphShadingAuthored(uint32_t id, bool authored) { WriteRecord(id).MorphShadingAuthored = authored; }
@@ -2162,9 +2191,10 @@ void MeshStore::PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t halfedg
     Buffers.PrimitiveMaterials.PlanAdditional(materials);
 }
 
+// The attributes that a generating pass copies. It writes primitives separately.
 static void GeneratedAttributes(const MeshStore &store, uint32_t source, auto &&visit) {
     store.ForEachNamedAttribute(source, [&](uint32_t index, const NamedAttribute &entry) {
-        if (entry.Domain == AttributeDomain::Vertex && !entry.NameView().starts_with('.')) visit(index, entry);
+        if (entry.Domain == AttributeDomain::Vertex && entry.NameView() != VertexPrimitiveName) visit(index, entry);
     });
 }
 
@@ -2494,15 +2524,17 @@ static std::optional<PointLayout> JoinPoints(const MeshStore &store, std::span<c
         if (std::ranges::any_of(parts.subspan(1), [&](auto &p) { return store.Get(p.StoreId).PointData.Count != 0; })) return {};
         return PointLayout{.Words = 0};
     }
-    const bool points = first->Basis == PointBasis::Points;
+    const bool points = CloudBasis(first->Basis);
     PointLayout layout;
     auto &out = layout.Geometry;
     out.Basis = first->Basis;
     out.Wrap = first->Wrap;
+    out.SplatFlags = first->SplatFlags;
     bool identified = false;
     for (const auto &part : parts) {
         const auto v = shape(part);
-        if (!v || v->Basis != out.Basis || v->Wrap != out.Wrap || bool(v->Orientation.Offset) != bool(first->Orientation.Offset)) return {};
+        if (!v || v->Basis != out.Basis || v->Wrap != out.Wrap || bool(v->Orientation.Offset) != bool(first->Orientation.Offset) || (v->SplatFlags ^ first->SplatFlags) & SplatLinear) return {};
+        out.SplatFlags &= v->SplatFlags;
         if (uint64_t(v->Controls) * part.Copies > UINT32_MAX - out.Controls) return {};
         out.Controls += v->Controls * part.Copies;
         out.Curves += v->Curves * part.Copies;
@@ -2737,6 +2769,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
     }
     CloneCopies copies;
     std::vector<PlaceCopiesJob> placements;
+    std::vector<SplatTransformJob> placed_splats;
     std::vector<SelectionUpdate> updates;
     for (uint32_t o = 0u; o < outputs.size(); ++o) {
         const auto &parts = concatenations[o];
@@ -2836,6 +2869,9 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
                 copies.Copy(Buffers.VertexCorners.Buffer, {.Source = uint64_t(at) * sizeof(uvec2), .Destination = uint64_t(at + bound[V]) * sizeof(uvec2), .Bytes = uint64_t(bound[V]) * sizeof(uvec2), .Step = uint64_t(bound[V]) * sizeof(uvec2), .Copies = n - 1u});
                 copies.Offset(Buffers.VertexCorners.Buffer, {.ByteOffset = uint64_t(at + bound[V]) * sizeof(uvec2), .Count = bound[V], .Stride = 2u, .Shift = items, .Copies = n - 1u, .Step = uint64_t(bound[V]) * sizeof(uvec2), .ShiftStep = items});
             }
+            if (transforms.Slot != InvalidSlot && HasSplats(id)) {
+                placed_splats.push_back({.Splats = Splats(id), .First = placed.First[V], .Count = bound[V] * n, .Transforms = transforms, .Bound = bound[V]});
+            }
             if (transforms.Slot != InvalidSlot && bound[V]) placements.push_back({.PointData = PointBinding(Records[id]), .Transforms = transforms, .First = address(Records[id], Domain::Vertex) + placed.First[V], .Bound = bound[V], .Count = bound[V] * n, .VertexSlot = Buffers.Vertices.Buffer.Slot, .LiveSlot = Buffers.Vertices.Live.Buffer.Slot});
         }
         auto &update = updates.emplace_back(SelectionUpdate{.StoreId = id});
@@ -2858,6 +2894,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         mtl::GatherPass(chain, pipelines[MeshPass::PointDuplicateIds], std::span{ids}, &PointEdit::ResultCount);
     }
     if (!placements.empty()) mtl::GatherPass(chain, pipelines[MeshPass::PlaceCopies], std::span{placements}, &PlaceCopiesJob::Count);
+    if (!placed_splats.empty()) mtl::GatherPass(chain, pipelines[MeshPass::TransformSplats], std::span{placed_splats}, &SplatTransformJob::Count);
     UpdateSelection(r, chain, updates);
     return outputs | std::views::transform(&Output::Id) | std::ranges::to<std::vector>();
 }

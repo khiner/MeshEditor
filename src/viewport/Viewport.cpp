@@ -699,6 +699,7 @@ void DropCompiledShaders(mtl::Gpu &gpu) {
     gpu.get<mtl::LibraryCache>().Clear();
     gpu.erase<ops::Drivers>();
     gpu.erase<PatternPasses>();
+    gpu.erase<SplatPasses>();
     gpu.erase<VolumePasses>();
     gpu.erase<mtl::ProgramRegistry>();
     gpu.erase<Pipelines>();

@@ -192,9 +192,14 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
         std::map<uint32_t, PoolBuild> Pools;
     };
     std::vector<OwnerRepair> repairs;
+    std::vector<state::Entity> clouds;
     for (const auto entity : entities) {
-        if (meshes.HasDirtyGroups(RecordOf(r, entity))) repairs.push_back({.Entity = entity});
+        if (!meshes.HasDirtyGroups(RecordOf(r, entity))) continue;
+        if (meshes.HasSplats(RecordOf(r, entity).StoreId)) clouds.push_back(entity);
+        else repairs.push_back({.Entity = entity});
     }
+    // Every level of a cloud depends on its spatial order.
+    BuildMeshlets(r, chain, clouds, {});
     if (repairs.empty()) return;
     const profile::CpuScope scope{"ClusterLodRepair"};
     {

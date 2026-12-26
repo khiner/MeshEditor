@@ -2,6 +2,7 @@
 #include "Profile.h"
 #include "TransformMath.h"
 #include "gpu/FaceAttributeEditPushConstants.h"
+#include "gpu/SplatTransform.h"
 #include "mesh/EdgeChains.h"
 #include "mesh/EdgeSlide.h"
 #include "mesh/Flatten.h"
@@ -16,6 +17,34 @@ namespace {
 bool ValidPlane(quat orientation, vec3 center, float roll) {
     const float norm = orientation.x * orientation.x + orientation.y * orientation.y + orientation.z * orientation.z + orientation.w * orientation.w;
     return norm > 0.f && std::isfinite(norm) && Finite(center) && std::isfinite(roll);
+}
+
+// Turn and stretch the splats in `runs` with their positions.
+void TransformSplats(MeshStore &meshes, const MeshPipelines &pipelines, mtl::ComputeChain &chain, uint32_t id, const PositionTransform &transform, const mat3 &frame, SlotOffset mask, std::span<const Range> runs) {
+    const auto n = transform.Mirror;
+    const mat3 mirror{vec3{1, 0, 0} - 2.f * n.x * n, vec3{0, 1, 0} - 2.f * n.y * n, vec3{0, 0, 1} - 2.f * n.z * n};
+    const auto rotation = ToMat3(Normalize(transform.Delta.R));
+    const auto map = [&](vec3 s) { return Inverse(frame) * mat3{rotation[0] * s.x, rotation[1] * s.y, rotation[2] * s.z} * mirror * frame; };
+    const auto s = transform.Delta.S;
+    const bool rigid = transform.Delta.R == quat{1, 0, 0, 0} && n == vec3{};
+    if (rigid && s == vec3{1.f}) return;
+    SplatTransformJob job{.Splats = meshes.Splats(id), .Mask = mask, .Linear = map(s)};
+    // An even scale keeps every direction.
+    if (rigid && s.x == s.y && s.y == s.z && s.x > 0.f) job.Splats.HarmonicCount = 0u;
+    else job.Turn = OrthogonalPart(map({std::copysign(1.f, s.x), std::copysign(1.f, s.y), std::copysign(1.f, s.z)}));
+    std::vector<std::string> names{std::string{RotationName}, std::string{ScaleName}};
+    for (uint32_t k = 1u; k < job.Splats.HarmonicCount; ++k) names.push_back(HarmonicName(k));
+    for (const auto &name : names) {
+        const auto attribute = meshes.FindAttribute(id, name);
+        for (const auto run : runs) meshes.CaptureAttributeWrite(attribute, run);
+    }
+    const auto jobs = runs | std::views::transform([&](Range run) {
+                          auto part = job;
+                          part.First = run.Offset, part.Count = run.Count;
+                          return part;
+                      }) |
+        std::ranges::to<std::vector>();
+    mtl::GatherPass(chain, pipelines[MeshPass::TransformSplats], std::span{jobs}, &SplatTransformJob::Count);
 }
 } // namespace
 
@@ -385,6 +414,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
         for (const auto run : runs) meshes.Arenas().Morph.Capture(meshes.Get(id).Morph, run, pc.Shape.Count);
     } else
         for (const auto run : runs) vertex_arena.Buffer.CaptureWrite(uint64_t(vertex_arena.Base(vertex_set) + run.Offset) * sizeof(Vertex), uint64_t(run.Count) * sizeof(Vertex));
+    if (transform && !destination && meshes.HasSplats(id)) TransformSplats(meshes, pipelines, chain, id, *transform, target.World.Linear, point_mask, runs);
     PositionOperationChange change{std::move(vertices), std::move(runs), !listed || point_transform};
     profile::RecordCounter("PositionEditVertices", pc.Count);
     profile::RecordCounter("PositionEditPlanes", pc.PlaneCount);

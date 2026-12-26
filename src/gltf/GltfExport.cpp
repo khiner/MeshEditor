@@ -524,6 +524,26 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         mesh_entity_to_index[e] = layout.Index;
         mesh_count = std::max(mesh_count, layout.Index + 1u);
     }
+    // One glTF mesh holds all parts of a source mesh while each object of its first part has the others in place below it.
+    // The node of that object replaces theirs, and any other part exports as its own mesh.
+    std::set<state::Entity> replaced;
+    {
+        std::unordered_map<state::Entity, std::vector<state::Entity>> objects;
+        for (const auto [e, geometry, _] : r.view<const ObjectGeometry, const ObjectKind>(state::Documents).each()) objects[geometry.Entity].push_back(e);
+        std::unordered_map<uint32_t, state::Entity> firsts;
+        for (const auto part : SortedEntities(r.view<const EvaluatedMesh, const MeshSourceLayout>())) {
+            const auto first = firsts.try_emplace(mesh_entity_to_index.at(part), part).first->second;
+            if (first == part) continue;
+            const auto in_place = [&](state::Entity e) {
+                const auto parent = ParentOrNull(r, e);
+                const auto *shown = parent != state::Null ? r.try_get<const ObjectGeometry>(parent) : nullptr;
+                const Children children{&r, e};
+                return shown && shown->Entity == first && !r.any_of<GltfNode, AnimationClips>(e) && children.begin() == children.end() && authored(e) == Transform{};
+            };
+            if (objects[part].size() == objects[first].size() && std::ranges::all_of(objects[part], in_place)) replaced.insert_range(objects[part]);
+            else mesh_entity_to_index[part] = mesh_count++;
+        }
+    }
     for (const auto e : r.view<const EvaluatedMesh>()) {
         if (!mesh_entity_to_index.contains(e)) mesh_entity_to_index[e] = mesh_count++;
     }
@@ -541,13 +561,11 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         auto &g = mesh_groups[idx];
         const auto *layout = r.try_get<const MeshSourceLayout>(entity);
         const auto mesh = mesh_of(entity);
-        const auto k = mesh.FaceCount() ? MeshKind::Triangles : mesh.EdgeCount() ? MeshKind::Lines :
-                                                                                   MeshKind::Points;
-        if (k == MeshKind::Triangles) {
+        if (mesh.FaceCount()) {
             g.Triangles.push_back(surfaces.contains(entity) ? entity : SurfaceMesh(r, entity));
             if (r.Resources.get<const MeshStore>().Get(mesh.GetStoreId()).SkinGroups && graph::TerminalSurface(r, entity) != state::Null)
                 std::println(stderr, "Warning: glTF applies skinning to the refined vertices. Bends may differ from skinning the subdivision cage.");
-        } else if (k == MeshKind::Lines) g.Lines.push_back(entity);
+        } else if (mesh.EdgeCount()) g.Lines.push_back(entity);
         else g.Points.push_back(entity);
         if (g.Name.empty() && layout) g.Name = layout->Name;
     }
@@ -609,7 +627,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             }
         }
         for (const auto [e, kind] : r.view<const ObjectKind>(state::Documents).each()) {
-            if (!r.all_of<Transform>(e)) continue;
+            if (!r.all_of<Transform>(e) || replaced.contains(e)) continue;
             if (node_index_of.contains(e)) continue;
             if (kind.Value == ObjectType::Armature) {
                 const auto &arm = r.get<const ArmatureObject>(e);
@@ -641,6 +659,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                     const auto parent = node.Parent == InvalidOffset ? owner_node->second : node_of[node.Parent];
                     const auto e = r.BlockEntity(block, k, p);
                     if (parent == InvalidOffset) continue;
+                    if (replaced.contains(node.Source) && node.Parent != InvalidOffset && placed.Nodes[node.Parent].Source == ParentOrNull(r, node.Source)) continue;
                     if (node.At != InvalidOffset) {
                         if (const auto *geometry = r.try_get<const ObjectGeometry>(node.Source); geometry && SurfaceMesh(r, geometry->Entity) != geometry->Entity) continue;
                         nodes.push_back({.Entity = e, .Parent = parent, .Placed = &node});
@@ -1565,9 +1584,22 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         }
         const auto color = written_attribute(store_id, ColorName, AttributeType::Vec3, false), opacity = written_attribute(store_id, OpacityName, AttributeType::Float, false);
         if (color != InvalidOffset || opacity != InvalidOffset) EmitColor(out, color, opacity, mesh.vertices(), [](uint32_t, Mesh::VH v) { return *v; });
-        for (const auto attribute : ExportedAttributes(meshes, store_id, false)) {
-            EmitCustom(out, attribute, mesh.vertices(), [](Mesh::VH v) { return *v; });
-        }
+    };
+    bool uses_gaussian_splatting = false;
+    // The opacity and the first harmonic are required, and a cloud can lack them.
+    const auto emit_splat_attrs = [&](std::vector<fastgltf::Attribute> &out, const Mesh &mesh) {
+        const auto store_id = mesh.GetStoreId();
+        const auto emit = [&]<typename T>(std::string name, std::string_view held, T missing) {
+            const auto values = meshes.VertexAttribute<T>(store_id, held);
+            std::vector<T> splats;
+            splats.reserve(mesh.VertexCount());
+            for (const auto v : mesh.vertices()) splats.push_back(values.GetOr(*v, missing));
+            out.emplace_back(fastgltf::Attribute{std::move(name), AddDataAccessor(std::span<const T>{splats}, fastgltf::BufferTarget::ArrayBuffer)});
+        };
+        emit(std::string{SplatRotation}, RotationName, vec4{});
+        emit(std::string{SplatScale}, ScaleName, vec3{});
+        emit(std::string{SplatOpacity}, OpacityName, 1.f);
+        for (uint32_t k = 0; k < std::max(meshes.Splats(store_id).HarmonicCount, 1u); ++k) emit(SplatHarmonic(k), HarmonicName(k), vec3{});
     };
     for (const auto &group : mesh_groups) {
         fastgltf::small_vector<fastgltf::Primitive, 1> primitives;
@@ -1832,7 +1864,9 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 const auto read = read_of.at(entity);
                 const auto &positions = loose_positions[read];
                 if (positions.empty() || (lines && mesh.EdgeCount() == 0)) continue;
-                if (const auto shape = meshes.Points(mesh.GetStoreId())) {
+                const auto shape = meshes.Points(mesh.GetStoreId());
+                const bool splats = meshes.HasSplats(mesh.GetStoreId());
+                if (shape && !splats) {
                     if (shape->Curves) std::println(stderr, "Warning: glTF exports curve controls as points. Use Curve to Mesh to export the surface.");
                     else if (shape->Radius.Offset || shape->Ids) std::println(stderr, "Warning: glTF points omit physical widths and particle IDs.");
                 }
@@ -1850,7 +1884,9 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 }
                 std::vector<fastgltf::Attribute> attrs;
                 attrs.emplace_back(fastgltf::Attribute{"POSITION", AddPositionAccessor(positions)});
-                emit_non_triangle_attrs(attrs, mesh, loose_normals[read]);
+                if (splats) emit_splat_attrs(attrs, mesh);
+                else emit_non_triangle_attrs(attrs, mesh, loose_normals[read]);
+                for (const auto attribute : ExportedAttributes(meshes, mesh.GetStoreId(), false)) EmitCustom(attrs, attribute, mesh.vertices(), [](Mesh::VH v) { return *v; });
                 // Emit one primitive per source material assignment using shared vertex accessors.
                 // Whole-mesh point primitives use implicit indices.
                 const auto materials = arenas.PrimitiveMaterials.Get(meshes.Get(mesh.GetStoreId()).PrimitiveMaterials);
@@ -1859,6 +1895,9 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                     if (primitive < materials.size() && materials[primitive] < material_indices.size()) material = material_indices[materials[primitive]];
                     const bool whole = !lines && by_primitive.size() == 1u;
                     push_prim(lines ? fastgltf::PrimitiveType::Lines : fastgltf::PrimitiveType::Points, std::vector{attrs}, whole ? fastgltf::optional<size_t>{} : AddDataAccessor(std::span<const uint32_t>(indices), fastgltf::BufferTarget::ElementArrayBuffer), material);
+                    if (!splats) continue;
+                    uses_gaussian_splatting = true;
+                    primitives.back().gaussianSplatting = fastgltf::GaussianSplatting{.kernel = fastgltf::GaussianKernel::Ellipse, .colorSpace = shape->SplatFlags & SplatLinear ? fastgltf::ColorSpace::lin_rec709_display : fastgltf::ColorSpace::srgb_rec709_display};
                 }
             }
         }
@@ -2369,10 +2408,14 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         for (auto &i : scene.nodeIndices) i = nodes[i].Root;
     asset.nodes.append_range(transforms.Parents | std::views::as_rvalue);
     if (options.Warnings) {
-        std::set<state::Entity> volumes;
-        for (const auto [e, geometry] : r.view<const ObjectGeometry>().each())
-            if (const auto id = DrawnStoreId(r, geometry.Entity); id && IsFog(meshes.Get(*id)) && volumes.insert(geometry.Entity).second)
-                options.Warnings->emplace_back(std::format("The volume {} is left out because glTF has no volumes. Save a USD file to export it.", GetName(r, e)));
+        std::set<state::Entity> reported;
+        for (const auto [e, geometry] : r.view<const ObjectGeometry>().each()) {
+            const auto id = DrawnStoreId(r, geometry.Entity);
+            if (!id) continue;
+            const bool fog = IsFog(meshes.Get(*id)), by_depth = meshes.HasSplats(*id) && !(meshes.Points(*id)->SplatFlags & SplatByDistance);
+            if ((!fog && !by_depth) || !reported.insert(geometry.Entity).second) continue;
+            options.Warnings->emplace_back(fog ? std::format("The volume {} is left out because glTF has no volumes. Save a USD file to export it.", GetName(r, e)) : std::format("The splats of {} export ordered by distance from the camera because glTF has no order by depth. Save a USD file to keep it.", GetName(r, e)));
+        }
         if (transforms.Sampled) options.Warnings->emplace_back("glTF samples complex transform animation. Motion between samples may differ.");
         if (transforms.Projective) options.Warnings->emplace_back("glTF saves only the affine part of projective transforms.");
     }
@@ -2383,6 +2426,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
     if (std::ranges::any_of(asset.nodes, [](const auto &n) { return !n.visible; })) asset.extensionsUsed.emplace_back("KHR_node_visibility");
     if (!asset.lights.empty()) asset.extensionsUsed.emplace_back("KHR_lights_punctual");
     if (uses_animation_pointer) asset.extensionsUsed.emplace_back("KHR_animation_pointer");
+    if (uses_gaussian_splatting) asset.extensionsUsed.emplace_back("KHR_gaussian_splatting");
     if (uses_gpu_instancing) asset.extensionsUsed.emplace_back("EXT_mesh_gpu_instancing");
     if (uses_physics_rigid_bodies || !asset.physicsMaterials.empty() || !asset.collisionFilters.empty() || !asset.physicsJoints.empty()) {
         asset.extensionsUsed.emplace_back("KHR_physics_rigid_bodies");

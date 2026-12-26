@@ -6,6 +6,8 @@
 #include "render/MaterialTextureSchema.h"
 #include <fastgltf/types.hpp>
 
+#include <format>
+
 namespace gltf::detail {
 using ExtrasMap = std::map<uint64_t, std::string>;
 
@@ -14,6 +16,12 @@ inline uint64_t ExtrasKey(uint32_t category, size_t idx) { return (uint64_t(cate
 // Import explicit shading attributes before deriving shading from normals.
 // Each corner records face flatness, incoming edge sharpness and a custom normal offset.
 inline constexpr std::string_view HeldSharpnessAttribute{"_MESHEDITOR_SHARPNESS"}, HeldNormalOffsetAttribute{"_MESHEDITOR_NORMAL_OFFSET"};
+
+inline constexpr std::string_view SplatRotation{"KHR_gaussian_splatting:ROTATION"}, SplatScale{"KHR_gaussian_splatting:SCALE"}, SplatOpacity{"KHR_gaussian_splatting:OPACITY"};
+inline std::string SplatHarmonic(uint32_t index) {
+    const auto degree = uint32_t(std::sqrt(float(index)));
+    return std::format("KHR_gaussian_splatting:SH_DEGREE_{}_COEF_{}", degree, index - degree * degree);
+}
 
 inline MimeType ToMimeType(fastgltf::MimeType m) {
     switch (m) {

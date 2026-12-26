@@ -223,7 +223,7 @@ template<class Job> struct PointOutput {
         const uint v = row.Source;
         const bool sweep = J.Op == PointOp::Sweep;
         const auto position = [&](uint k) { return Position(k); };
-        const float3 p = row.Anchor == InvalidOffset ? Position(v) : row.Eval(ReadSpan(B, J.Src, row.Anchor, position).Position);
+        const float3 p = row.Anchor == InvalidOffset ? Position(v) : row.Eval(ReadSpan(B, J.Src, {}, row.Anchor, position).Position);
         if (sweep) {
             reinterpret_cast<device packed_float3 *>(X + J.Centers)[at] = p;
         } else {
@@ -231,7 +231,7 @@ template<class Job> struct PointOutput {
             BindlessBufferMutable(uint, B, J.Outgoing)[J.Target + at] = InvalidOffset;
             if (Out.Curves) Dst[Out.Owners + at] = owner;
             Fields(row, PointDomain::Vertex, at);
-            if (!Out.Curves && Out.Basis == PointBasis::Points) Fields(row, PointDomain::Varying, at);
+            if (!Out.Curves && CloudBasis(Out.Basis)) Fields(row, PointDomain::Varying, at);
             if (Out.Tangents) {
                 const float3 t = reinterpret_cast<device const packed_float3 *>(W + G.Tangents)[v];
                 reinterpret_cast<device packed_float3 *>(Dst + Out.Tangents)[at] = flip ? -t : t;
@@ -294,7 +294,7 @@ kernel void PointEmit(JOB_TABLE_ARGS(PointEdit)) {
     const auto g = p.G;
     if (i == 0 && p.Dst) {
         p.Fields(Direct(0), PointDomain::Constant, 0);
-        if (g.Basis == PointBasis::Points && j.Op != PointOp::Connect) p.Fields(Direct(0), PointDomain::Uniform, 0);
+        if (CloudBasis(g.Basis) && j.Op != PointOp::Connect) p.Fields(Direct(0), PointDomain::Uniform, 0);
     }
     if (!j.Count) return;
     if (sample) {
@@ -309,7 +309,7 @@ kernel void PointEmit(JOB_TABLE_ARGS(PointEdit)) {
         return;
     }
     const bool erase = j.Op == PointOp::Delete;
-    if (g.Basis == PointBasis::Points) {
+    if (CloudBasis(g.Basis)) {
         const uint rank = x[j.Prefix + i];
         const bool picked = x[j.Prefix + i + 1] != rank;
         if (!erase || !picked) p.Emit(erase ? i - rank : i, Direct(i));

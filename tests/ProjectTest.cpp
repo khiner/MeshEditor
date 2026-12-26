@@ -5,6 +5,7 @@
 #include "animation/Fields.h"
 #include "armature/Armature.h"
 #include "gltf/GltfScene.h"
+#include "gpu/SplatList.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/MaterialImport.h"
@@ -13,12 +14,15 @@
 #include "mesh/Neighborhood.h"
 #include "project/Assets.h"
 #include "render/GpuBufferOps.h"
+#include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
 #include "selection/SelectionState.h"
 #include "usd/SceneExport.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
 #include "volume/VolumeStore.h"
+
+#include <random>
 
 using boost::ut::expect, boost::ut::fatal;
 
@@ -960,6 +964,109 @@ void Strands(Fixture &f, const std::filesystem::path &file) {
     expect(usd::GetArray<usd::Float3>(*ribbon, "points", 2)->Elements.size() == 2u);
 }
 
+// Splats behind a surface leave the drawn list once its depth is known, which changes no pixel.
+void SplatViews(Fixture &f, const std::filesystem::path &file) {
+    constexpr std::array Properties{"x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"};
+    constexpr uint32_t Before = 3000, Behind = 200, Count = Before + Behind;
+    std::vector<std::array<float, Properties.size()>> splats(Count + 2 * Properties.size());
+    std::mt19937 random{1};
+    for (uint32_t i = 0; i < splats.size(); ++i) {
+        std::array<float, 9> unit;
+        for (auto &value : unit) value = float(random()) / float(random.max());
+        const float x = unit[0] - .5f, z = unit[1] - .5f, depth = unit[2];
+        // One group fits behind the plane in parallel and the farther one in perspective.
+        const bool behind = i >= Before, far = behind && i % 2;
+        const float y = far ? -500.f - 400.f * depth : behind ? -100.f - 300.f * depth :
+                                                                .3f + .3f * depth;
+        const float spread = far ? .12f * (8.f - y) : behind ? 1.2f :
+                                                               3.f,
+                    size = far ? std::log(.004f * (8.f - y)) : behind ? -3.f :
+                                                                        -2.2f;
+        splats[i] = {x * spread, y, z * spread, 3 * unit[3] - 1.5f, 3 * unit[4] - 1.5f, 3 * unit[5] - 1.5f, 4 * unit[6] - 1.f, size, size - .4f, size - .2f, 1.f, unit[7], unit[8], 0.f};
+        // The last splats each have one undefined or infinite value.
+        if (i >= Count) splats[i][(i - Count) / 2] = i % 2 ? NAN : INFINITY;
+    }
+    // An infinite value before the sigmoid is full opacity.
+    splats[Count + 12] = splats[Count + 13];
+    const auto write = [&](const std::filesystem::path &to, size_t count) {
+        std::string text = std::format("ply\nformat binary_little_endian 1.0\nelement vertex {}\n", count);
+        for (const auto *name : Properties) text += std::format("property float {}\n", name);
+        text += "end_header\n";
+        WriteFile(to, text.append(reinterpret_cast<const char *>(splats.data()), count * sizeof(splats[0])));
+    };
+    write(file, splats.size());
+
+    auto &r = f.R;
+    const auto cloud = f.Add(action::object::ImportMesh{file, std::make_unique<MeshObjectCreateInfo>()});
+    const auto mesh = r.get<const ObjectGeometry>(cloud).Entity;
+    expect(GetMesh(r, mesh).VertexCount() == Count);
+    f.Add(action::object::AddMeshPrimitive{primitive::Plane{}, std::make_unique<MeshObjectCreateInfo>()});
+    const auto viewport = FirstViewport(r);
+    constexpr uvec2 Size{256, 256};
+    for (const CameraLens &lens : {CameraLens{Perspective{.FieldOfViewRad = .6f, .FarClip = INFINITY, .NearClip = .01f}}, CameraLens{Orthographic{.Mag = {2, 2}, .FarClip = 450, .NearClip = 0}}}) {
+        r.patch<ViewCameraState>(viewport, [&](auto &v) { v.Active = ViewCamera{vec3{0, 8, .001f}, vec3{}, lens}; });
+        for (const bool selected : {false, true}) {
+            if (selected) f.Do(action::selection::Select{cloud});
+            else f.Do(action::selection::DeselectAll{});
+            for (const auto mode : {ViewportShadingMode::Solid, ViewportShadingMode::MaterialPreview, ViewportShadingMode::Rendered}) {
+                f.Do(action::view::SetViewportShading{viewport, mode});
+                f.Image();
+                const auto listed = [&] { return reinterpret_cast<const SplatListState *>(r.Resources.get<const GpuBuffers>().Splats->State.Contents().data())->Splats; };
+                const auto image = f.Image(Size);
+                const auto all = listed();
+                r.edit<Viewport>(viewport).RenderRequested = true;
+                expect(f.Image(Size) == image) << selected << int(mode);
+                expect(selected || mode == ViewportShadingMode::Rendered || listed() < all) << int(mode) << listed() << all;
+            }
+        }
+    }
+    // Deleting the selected copies leaves the values of the originals.
+    const auto values = [&] {
+        const auto &meshes = f.Store();
+        const auto id = GetMesh(r, mesh).GetStoreId();
+        const auto rotations = meshes.VertexAttribute<vec4>(id, RotationName);
+        const auto scales = meshes.VertexAttribute<vec3>(id, ScaleName), colors = meshes.VertexAttribute<vec3>(id, HarmonicName(0));
+        return std::views::iota(0u, meshes.Get(id).Vertices.Count) | std::views::transform([&](uint32_t i) { return std::tuple{rotations[i], scales[i], colors[i]}; }) | std::ranges::to<std::vector>();
+    };
+    const auto original = values();
+    f.EnterEdit(Element::Vertex);
+    f.Do(action::selection::SelectAll{});
+    f.Do(action::mesh::Duplicate{});
+    expect(values().size() == 2 * Count);
+    f.Do(action::mesh::Delete{});
+    expect(values() == original);
+
+    // Undoing an opacity computed from the old one draws the old one again, without levels of detail to rebuild.
+    f.Do(action::view::SetInteractionMode{InteractionMode::Object});
+    const auto few = file.parent_path() / "few.ply";
+    write(few, 600);
+    const auto small = r.get<const ObjectGeometry>(f.Add(action::object::ImportMesh{few, std::make_unique<MeshObjectCreateInfo>()})).Entity;
+    const auto shown = f.Image(Size);
+    const auto start = *f.P->History.Present;
+    const auto add = [&](auto kind) {
+        f.Do(action::nodes::AddNode{small, std::move(kind)});
+        return graph::NodesOf(r, small).back();
+    };
+    const auto input = [&](state::Entity node, std::string name, action::nodes::OpInputValue value) { f.Do(action::nodes::SetOpInput{node, std::move(name), std::make_unique<action::nodes::OpInputValue>(std::move(value))}); };
+    const auto source = graph::NodesOf(r, small).back();
+    const auto read = add(action::nodes::OpNode{"geompropvalue"}), invert = add(action::nodes::OpNode{"invert"});
+    const auto store = add(action::nodes::KindNode{graph::KindOf<graph::StoreNamedAttribute>});
+    input(read, "geomprop", std::string{OpacityName});
+    input(read, "default", action::nodes::OpLiteral{mx::Type::Float, {0u}});
+    f.Do(action::nodes::SetTextParameter{store, 0u, std::string{OpacityName}});
+    f.Do(action::nodes::Link{small, read, graph::InputCountOf(r, read), invert, 0});
+    f.Do(action::nodes::Link{small, invert, graph::InputCountOf(r, invert), store, 1});
+    f.Do(action::nodes::Link{small, source, *graph::ResultSocket(r, source), store, 0});
+    f.Do(action::nodes::SetDisplay{small, store});
+    const auto inverted = f.Image(Size);
+    expect(inverted != shown);
+    const auto end = *f.P->History.Present;
+    f.Navigate(start);
+    expect(f.Image(Size) == shown);
+    f.Navigate(end);
+    expect(f.Image(Size) == inverted);
+}
+
 void TransformOperations(Fixture &f, const std::filesystem::path &file) {
     const auto source = file.parent_path() / "motion.usda";
     WriteFile(source, R"(#usda 1.0
@@ -1866,6 +1973,7 @@ def Xform "Group" {
         Scenario(f, other, "image sequence", [&](Fixture &f) { ImageSequence(f, package.Path); });
         Scenario(f, other, "animated primitive", [&](Fixture &f) { AnimatedPrimitive(f, package.Path); });
         Scenario(f, other, "camera shot", [&](Fixture &f) { CameraShot(f, package.Path); });
+        Scenario(f, other, "splat views", [&](Fixture &f) { SplatViews(f, package.Path / "splats.ply"); });
         Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });
         Scenario(f, other, "transform operations", [&](Fixture &f) { TransformOperations(f, package.Path / "operations.usdc"); });
         Scenario(f, other, "animated surface", [&](Fixture &f) { AnimatedSurface(f, package.Path); });

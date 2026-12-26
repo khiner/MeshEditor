@@ -3,6 +3,7 @@
 #include "gpu/Types.h"
 
 enum class PointBasis : uint32_t { Points,
+                                   Gaussians,
                                    Linear,
                                    Bezier,
                                    BSpline,
@@ -35,12 +36,17 @@ struct PointGeometry {
     CurveWrap Wrap DEFAULT();
     uint32_t Controls DEFAULT(), Curves DEFAULT();
     uint32_t Owners DEFAULT(), Tangents DEFAULT(), Ids DEFAULT();
+    uint32_t SplatFlags DEFAULT(); // Of a Gaussian cloud
     PointField Radius DEFAULT(), Orientation DEFAULT(), Color DEFAULT(), Opacity DEFAULT();
 };
+GPU_CONSTANT uint32_t SplatLinear = 1u; // The harmonics give linear colors in place of sRGB ones.
+GPU_CONSTANT uint32_t SplatByDistance = 2u; // Blend in order of distance from the camera in place of depth.
 
 GPU_CONSTANT uint32_t PointHeaderWords = sizeof(PointGeometry) / 4;
 GPU_CONSTANT float DefaultPointRadius = 0.0005f;
 
+// Points and Gaussians have no strands.
+inline bool CloudBasis(PointBasis basis) { return basis == PointBasis::Points || basis == PointBasis::Gaussians; }
 inline bool InteriorBasis(PointBasis basis) { return basis == PointBasis::BSpline || basis == PointBasis::CatmullRom; }
 
 inline bool ValidStrand(PointGeometry g, uint32_t n) {
@@ -67,7 +73,7 @@ template<class Words> inline Strand StrandAt(Words words, PointGeometry g, uint3
 inline uint32_t PointFieldSize(PointDomain domain, PointGeometry g) {
     switch (domain) {
         case PointDomain::Constant: return 1u;
-        case PointDomain::Uniform: return g.Basis == PointBasis::Points ? 1u : g.Curves;
+        case PointDomain::Uniform: return CloudBasis(g.Basis) ? 1u : g.Curves;
         case PointDomain::Varying: return BoundaryCount(g, g.Controls, g.Curves);
         default: return g.Controls;
     }
@@ -96,7 +102,7 @@ struct CurveStencil {
     bool PinStart, PinEnd, Valid;
 };
 inline CurveStencil StencilOf(PointBasis basis, CurveWrap wrap, Strand s, uint32_t control_id) {
-    if (basis == PointBasis::Points) return {control_id, control_id, control_id, control_id, control_id, control_id, false, false, true};
+    if (CloudBasis(basis)) return {control_id, control_id, control_id, control_id, control_id, control_id, false, false, true};
     const uint32_t k = control_id - s.First;
     const bool interior = InteriorBasis(basis);
     const bool periodic = wrap == CurveWrap::Periodic;
@@ -139,7 +145,7 @@ template<class T> inline CubicHull<T> HermiteHull(T a, T b, T da, T db) {
     return {a, a + da * (1.f / 3.f), b - db * (1.f / 3.f), b};
 }
 template<class Position, class Tangent> inline auto PositionHull(PointGeometry g, CurveStencil s, Position position, Tangent tangent) {
-    if (g.Basis == PointBasis::Points) {
+    if (CloudBasis(g.Basis)) {
         const auto p = position(s.A);
         return CubicHull<decltype(position(s.A))>{p, p, p, p};
     }

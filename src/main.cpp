@@ -1522,7 +1522,8 @@ struct BenchmarkDriver {
                 break;
             }
         }
-        RequestFrame(r, viewport);
+        // Redraw unchanged views without invalidating their depth pyramid.
+        r.edit<Viewport>(viewport).RenderRequested = true;
         ++Frame;
     }
 };

@@ -3,25 +3,27 @@
 
 // Stable four-bit passes over 256-item tiles.
 // Keys and order are separate so sorting never moves geometry or attribute payloads.
+// Each step takes a view like this one. Items that are not present drop out of the order.
 struct RadixSortView {
     device const uint *Keys;
     device uint *Order, *Temporary, *Histogram, *Totals;
     uint Count, Blocks, KeyStride, KeyWord, Shift;
     bool Odd;
+    bool Present(uint i) const { return i < Count; }
     uint Source(uint i) const { return (Odd ? Temporary : Order)[i]; }
     uint Key(uint source) const { return Keys ? Keys[source * KeyStride + KeyWord] : source; }
 };
 
-inline void RadixHistogram(RadixSortView sort, uint lane, uint group, threadgroup atomic_uint *counts) {
+template<class Sort> inline void RadixHistogram(Sort sort, uint lane, uint group, threadgroup atomic_uint *counts) {
     if (lane < 16u) atomic_store_explicit(&counts[lane], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint i = group * 256u + lane;
-    if (i < sort.Count) atomic_fetch_add_explicit(&counts[(sort.Key(sort.Source(i)) >> sort.Shift) & 15u], 1u, memory_order_relaxed);
+    if (sort.Present(i)) atomic_fetch_add_explicit(&counts[(sort.Key(sort.Source(i)) >> sort.Shift) & 15u], 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane < 16u) sort.Histogram[lane * sort.Blocks + group] = atomic_load_explicit(&counts[lane], memory_order_relaxed);
 }
 
-inline void RadixPrefix(RadixSortView sort, uint lane, uint digit, uint sl, uint sg, threadgroup uint *sums) {
+template<class Sort> inline void RadixPrefix(Sort sort, uint lane, uint digit, uint sl, uint sg, threadgroup uint *sums) {
     uint carry = 0u;
     for (uint base = 0u; base < sort.Blocks; base += 256u) {
         const uint i = base + lane;
@@ -34,9 +36,9 @@ inline void RadixPrefix(RadixSortView sort, uint lane, uint digit, uint sl, uint
     if (lane == 0u) sort.Totals[digit] = carry;
 }
 
-inline void RadixScatter(RadixSortView sort, uint lane, uint group, uint sl, uint sg, threadgroup uint *groups) {
+template<class Sort> inline void RadixScatter(Sort sort, uint lane, uint group, uint sl, uint sg, threadgroup uint *groups) {
     const uint i = group * 256u + lane;
-    const bool present = i < sort.Count;
+    const bool present = sort.Present(i);
     const uint source = present ? sort.Source(i) : 0u;
     const uint digit = present ? (sort.Key(source) >> sort.Shift) & 15u : 0u;
     uint rank = 0u;

@@ -176,7 +176,8 @@ struct Fixture : Engine {
     }
     MeshStore &Store() { return R.Resources.get<MeshStore>(); }
     std::vector<std::byte> Image(uvec2 extent = {64, 64}) {
-        R.replace<ViewportPanel>(FirstViewport(R), ViewportPanel{.Extent = extent});
+        // Keep an unchanged panel so that repeated images cull against the depth pyramid as in the app.
+        if (const auto viewport = FirstViewport(R); R.get<const ViewportPanel>(viewport).Extent != extent) R.replace<ViewportPanel>(viewport, ViewportPanel{.Extent = extent});
         // Process pending restore and workspace changes before rendering as in the app.
         P->Settle();
         SubmitViewports(R);

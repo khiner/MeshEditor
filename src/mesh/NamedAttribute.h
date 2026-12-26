@@ -83,11 +83,18 @@ inline constexpr vec2 DerivedNormalOffset{-1.f, 0.f};
 inline constexpr std::string_view FacePrimitiveName{".face_primitive"}, VertexPrimitiveName{".vertex_primitive"};
 // A Bool per face with flat shading and a Bool per edge that splits its faces' smooth normals. A mesh without one is smooth.
 inline constexpr std::string_view SharpFaceName{".sharp_face"}, SharpEdgeName{".sharp_edge"};
+// The rotation quaternion, with its real part last, and the scale of an instance or splat at each point.
+inline constexpr std::string_view RotationName{".orientations"}, ScaleName{".scales"};
+// A Vec3 per splat that weighs one spherical harmonic of its color.
+inline std::string HarmonicName(uint32_t index) { return std::format(".sh{}", index); }
+// Clusters hold copies of these attributes' values.
+inline bool IsClusterName(std::string_view name) { return name == FacePrimitiveName || name == VertexPrimitiveName || name == SharpFaceName || name == SharpEdgeName || name == CustomNormalName; }
 inline bool IsDisplayName(std::string_view name) { return name == ColorName || name == OpacityName; }
 // The value of elements a source leaves without one.
 inline AttributeValue MissingValue(std::string_view name) {
     constexpr auto One = std::bit_cast<uint32_t>(1.f);
-    return IsDisplayName(name) ? AttributeValue{One, One, One, One} : AttributeValue{};
+    if (name == RotationName) return {0u, 0u, 0u, One};
+    return IsDisplayName(name) || name == ScaleName ? AttributeValue{One, One, One, One} : AttributeValue{};
 }
 inline bool IsTexcoord(const NamedAttribute &a) { return a.Domain == AttributeDomain::Corner && a.Type == AttributeType::Vec2 && a.Name[0] != '.'; }
 

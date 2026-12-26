@@ -148,6 +148,7 @@ mesheditor_library(MeshEditorMesh
     src/mesh/SpatialFaceWork.cpp
     src/mesh/BooleanWork.cpp
     src/mesh/Primitives.cpp
+    src/mesh/Splats.cpp
     src/mesh/VertexWeldGpu.cpp
 )
 
@@ -174,6 +175,7 @@ mesheditor_library(MeshEditorRender
     src/animation/Fields.cpp
     src/render/ClusterLod.cpp
     src/render/ClusterLodRepair.cpp
+    src/render/SplatLod.cpp
     src/render/GpuBufferOps.cpp
     src/render/MaterialPatterns.cpp
     src/render/Materials.cpp
@@ -198,6 +200,7 @@ mesheditor_library(MeshEditorRender
     src/selection/SelectionGpu.cpp
     src/selection/SelectionState.cpp
     src/viewport/ViewportRenderGpu.cpp
+    src/viewport/SplatRender.cpp
     src/viewport/VolumeRender.cpp
 )
 

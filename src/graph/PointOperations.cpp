@@ -12,7 +12,7 @@ bool Field(const PointEdit &j) { return j.Op == PointOp::Radius || j.Op == Point
 std::optional<NodeFault> Prepare(const MeshStore &store, const PointTask &task, PointEdit &j) {
     const auto &r = store.Get(task.Id);
     const auto &g = *store.Points(task.Id);
-    const bool points = g.Basis == PointBasis::Points;
+    const bool points = CloudBasis(g.Basis);
     j.Count = g.Controls;
     j.Curves = g.Curves;
     j.Src = store.PointBinding(r);

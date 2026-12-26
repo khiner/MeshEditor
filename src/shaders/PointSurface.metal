@@ -4,16 +4,35 @@
 #include "PointSpan.metal"
 #include "SceneUBO.metal"
 #include "TransformUtils.metal"
+#include "gpu/SphericalHarmonics.h"
 
 inline PointSpan ReadPoint(const thread Scene &scene, DrawData draw, uint control_id) {
-    return ReadSpan(scene.B, draw.PointData, control_id, [&](uint i) { return scene.GetLocalPosition(draw, i); });
+    return ReadSpan(scene.B, draw.PointData, scene.SplatsOf(draw).Shape, control_id, [&](uint i) { return scene.GetLocalPosition(draw, i); });
+}
+
+inline device const PointGeometry &PointShape(const thread Scene &scene, DrawData draw) {
+    return *reinterpret_cast<device const PointGeometry *>(BindlessBuffer(uint, scene.B, draw.PointData.Slot) + draw.PointData.Offset);
+}
+inline float3 EncodeSrgb(float3 c) { return select(1.055f * pow(max(c, 0.f), 1.f / 2.4f) - .055f, 12.92f * c, c <= .0031308f); }
+// The color of a splat in its cloud's color space along a world direction.
+// Colors turn with the object and ignore its scale.
+inline float3 SplatColor(const thread Scene &scene, device const SplatLayers &layers, float3x3 linear, uint handle, float3 direction) {
+    float3 color(.5f);
+    if (layers.HarmonicCount) {
+        const float3 lengths = float3(length_squared(linear[0]), length_squared(linear[1]), length_squared(linear[2]));
+        const float3 seen = normalize((direction * linear) * rsqrt(max(lengths, FLT_MIN)));
+        const auto basis = HarmonicsAt(seen.x, seen.y, seen.z);
+        const auto coefficients = BindlessBuffer(packed_float3, scene.B, layers.HarmonicSlot);
+        for (uint k = 0; k < layers.HarmonicCount; ++k) color += basis[k] * float3(coefficients[layers.Harmonics[k] + handle]);
+    }
+    return max(color, 0.f);
 }
 
 // Project a radius-expanded Bernstein hull. Crossing the eye requires clipping in the fragment.
 inline float4 PointProxy(const thread Scene &scene, DrawData draw, Affine world, uint control_id, float2 corner) {
     const auto span = ReadPoint(scene, draw, control_id);
     if (!span.Stencil.Valid) return float4(0, 0, -1, 1);
-    const auto bounds = span.Bounds();
+    const auto bounds = span.Bounds(1.f);
     const float3 center = (float3(bounds.Min) + float3(bounds.Max)) * .5f;
     const float3 extent = float3(bounds.Max) - center;
     const auto project = [&](float3 p) { return scene.ViewProj() * float4(TransformPoint(world, p), 1.f); };
@@ -93,6 +112,30 @@ inline void RoundInterval(PointRay ray, float3 a, float3 b, float ra, float rb, 
     if ((k > 0.f || rb > ra) && rb > 0.f) solve(1.f, dot(d, o - axis), dot(o - axis, o - axis) - rb * rb, 1);
 }
 
+// A ray in the space where one standard deviation of a splat is the unit sphere.
+struct SplatRay {
+    float3 Origin, Direction, Scale;
+    float Middle; // The distance to the point nearest to the center
+    float3 At(float t) const { return Origin + Direction * t; }
+};
+inline SplatRay ToSplat(float3 origin, float3 direction, float3 center, SplatAxes axes) {
+    // A flat splat gets a small thickness.
+    const float3 scale = max(axes.Scale, max(1e-4f * max3(axes.Scale.x, axes.Scale.y, axes.Scale.z), FLT_MIN));
+    const float3 o = (origin - center) * axes.Rotation / scale, d = direction * axes.Rotation / scale;
+    return {o, d, scale, -dot(o, d) / dot(d, d)};
+}
+inline void Ellipsoid(PointRay ray, float3 center, SplatAxes axes, thread PointHit &hit) {
+    const auto splat = ToSplat(ray.Origin, ray.Direction, center, axes);
+    const float inside = 1.f - length_squared(splat.At(splat.Middle));
+    if (!(inside >= 0.f)) return;
+    const float half_length = sqrt(inside / length_squared(splat.Direction));
+    for (const float t : {splat.Middle - half_length, splat.Middle + half_length}) {
+        if (!(t >= ray.Near && t < hit.Distance)) continue;
+        hit = {t, 0.f, normalize(axes.Rotation * (splat.At(t) / splat.Scale)), true};
+        return;
+    }
+}
+
 inline void RibbonTriangle(PointRay ray, float3 a, float3 b, float3 c, float3 parameters, thread PointHit &hit) {
     const float3 e = b - a, f = c - a, p = cross(ray.Direction, f);
     const float det = dot(e, p);
@@ -118,6 +161,10 @@ inline PointHit IntersectPoint(PointRay ray, const thread PointSpan &span, float
     const auto f = span.Shape().Orientation;
     if (span.Basis == PointBasis::Points) {
         RoundInterval(ray, h.A, h.A, r.A, r.A, 0.f, 0.f, hit);
+        return hit;
+    }
+    if (span.Basis == PointBasis::Gaussians) {
+        Ellipsoid(ray, h.A, span.Splat, hit);
         return hit;
     }
     const uint steps = SpanSteps(span, tolerance);

@@ -5,6 +5,7 @@
 #include "mesh/MeshAttributes.h"
 #include "mesh/MeshData.h"
 #include "mesh/PrimitiveType.h"
+#include "mesh/Splats.h"
 #include "mesh/Subdivision.h"
 #include "render/LightComponents.h"
 #include "scene/VariantSet.h"
@@ -49,6 +50,7 @@ enum class MeshKind : uint8_t {
     Polygons,
     Curves,
     Points,
+    Splats,
     Volume,
 };
 struct Subdivision {
@@ -66,6 +68,7 @@ struct SceneMesh {
     std::string Path;
     MeshData Data;
     MeshAttributes Attrs;
+    std::optional<SplatSource> Splats; // In place of Data, with every attribute
     std::vector<uint32_t> FaceSlots; // Slot by face, empty with one slot
     std::vector<MaterialSlot> Slots;
     std::vector<std::string> SubsetNames; // Subset bindings follow slot zero for the gprim.
@@ -76,6 +79,12 @@ struct SceneMesh {
     std::set<std::string> FieldFiles; // At every time sample
     bool Faceted{false}; // Polygons without authored normals shade flat
 };
+
+inline constexpr std::string_view SurfletKernel{"ParticleFieldKernelGaussianSurfletAPI"};
+inline constexpr std::string_view SplatNames[]{"positions", "positionsh", "orientations", "orientationsh", "scales", "scalesh", "opacities", "opacitiesh", "radiance:sphericalHarmonicsDegree", "radiance:sphericalHarmonicsCoefficients", "radiance:sphericalHarmonicsCoefficientsh", "sortingModeHint"};
+bool IsSplatCloud(Prim); // Whether the prim is a particle field of Gaussians
+// Read a cloud's splats in meters with Y up, or nothing without positions.
+std::optional<SplatSource> ReadSplats(Prim, const Conversion &, Time, const std::function<void(std::string)> &problem);
 
 inline constexpr std::array ShapeTypes{"Cube", "Sphere", "Cylinder", "Cone", "Capsule", "Plane", "Cylinder_1", "Capsule_1"};
 std::optional<CustomAttribute> ShapeAttribute(const Primvar &);

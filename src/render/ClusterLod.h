@@ -12,8 +12,6 @@ inline constexpr uint32_t ClusterLodMaxTriangles{uint32_t(MeshletLimit::MaxTrian
 // Merge clusters below this triangle count into a neighbor.
 inline constexpr uint32_t ClusterLodMinTriangles{16};
 inline constexpr uint32_t ClusterLodPartitionSize{16};
-// A face mesh with more level-zero clusters than one partition carries a coarser level.
-constexpr bool ClusterLodApplies(bool face_topology, uint32_t level0_count) { return face_topology && level0_count > ClusterLodPartitionSize; }
 inline constexpr uint32_t ClusterLodInvalid{~0u};
 
 struct meshopt_Bounds;
@@ -88,6 +86,8 @@ struct ClusterLodBuild {
     std::vector<ClusterLodCluster> Clusters;
     std::vector<uint32_t> VertexCorners;
     std::vector<uint8_t> LocalTriangles;
+    // The scale of each splat in VertexCorners over the original's, for clusters without triangles
+    std::vector<float> SplatScales;
     std::vector<ClusterLodGroup> Groups;
     std::vector<uint32_t> GroupClusters;
     std::vector<uint32_t> Level0Groups;

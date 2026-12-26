@@ -171,6 +171,8 @@ constexpr Exception ExactExceptions[]{
     {"images[*].mimeType", "omitted for an image written as a file, whose extension gives its type"},
     {"nodes[*].extensions.KHR_node_visibility", "extension block only emitted for visible:false (default true is omitted)"},
     {"meshes[*].primitives[*].mode", "default 4 (triangles) omitted"},
+    {"meshes[*].primitives[*].extensions.KHR_gaussian_splatting.projection", "default 'perspective' omitted"},
+    {"meshes[*].primitives[*].extensions.KHR_gaussian_splatting.sortingMethod", "default 'cameraDistance' omitted"},
     {"nodes[*].translation", "default [0,0,0] omitted"},
     {"nodes[*].rotation", "default [0,0,0,1] omitted"},
     {"nodes[*].scale", "default [1,1,1] omitted"},
@@ -857,6 +859,7 @@ struct MeshContent {
     std::vector<vec4> Weights;
     std::vector<vec3> MorphDeltas; // Each target's position and normal delta
     std::vector<float> MorphWeights;
+    std::vector<uint32_t> PointData;
     bool operator==(const MeshContent &) const = default;
 };
 MeshContent ContentOf(const state::Registry &r, uint32_t store_id) {
@@ -886,18 +889,21 @@ MeshContent ContentOf(const state::Registry &r, uint32_t store_id) {
         }
     }
     meshes.ForEachNamedAttribute(store_id, [&](uint32_t attribute, const NamedAttribute &entry) {
-        if (entry.NameView().starts_with('.')) return;
+        // Hidden attributes shape splats and are derived on meshes.
+        if (entry.NameView().starts_with('.') && mesh.FaceCount()) return;
         auto &[name, domain, bytes] = m.Attributes.emplace_back(std::string{entry.NameView()}, entry.Domain, std::vector<uint8_t>{});
         WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
             const auto values = meshes.AttributeView<T>(attribute);
+            const auto append = [&](T value) { bytes.insert(bytes.end(), reinterpret_cast<const uint8_t *>(&value), reinterpret_cast<const uint8_t *>(&value) + sizeof(T)); };
+            if (!mesh.FaceCount() && domain == AttributeDomain::Vertex)
+                for (const auto v : mesh.vertices()) append(values[*v]);
             for (const auto f : mesh.faces()) {
                 const auto range = c.FaceRange(*f);
                 for (auto corner = range.x; corner < range.y; ++corner) {
                     const auto element = domain == AttributeDomain::Vertex ? corner_vertices[corner] : domain == AttributeDomain::Face ? *f :
                         domain == AttributeDomain::Edge                                                                                ? *c.Edge(he::HH{corner}) :
                                                                                                                                          corner;
-                    const T value = values[element];
-                    bytes.insert(bytes.end(), reinterpret_cast<const uint8_t *>(&value), reinterpret_cast<const uint8_t *>(&value) + sizeof(T));
+                    append(values[element]);
                 }
             }
         });
@@ -928,6 +934,8 @@ MeshContent ContentOf(const state::Registry &r, uint32_t store_id) {
         }
     }
     if (record.MorphTargetCount) m.MorphWeights = record.DefaultMorphWeights;
+    // Points and lines gain point data only on a USD load.
+    if (meshes.HasSplats(store_id)) m.PointData.assign_range(arenas.PointData.Get(record.PointData));
     return m;
 }
 

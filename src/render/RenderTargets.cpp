@@ -76,6 +76,7 @@ void RenderTargets::SetExtent(const mtl::Context &ctx, mtl::Extent2D extent, mtl
     RayTracing.reset();
     Shadows.reset();
     Volumes.reset();
+    Splats.reset();
     Refinement = {};
     Fragments.reset();
     Patterns.reset();

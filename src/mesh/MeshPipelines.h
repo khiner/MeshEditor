@@ -333,6 +333,7 @@ enum class MeshPass : uint16_t {
     InstanceTransforms,
     InstanceAttribute,
     PlaceCopies,
+    TransformSplats,
     PointClassify,
     PointIdSelection,
     PointSelectStrands,

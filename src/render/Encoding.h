@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/MeshletDrawPushConstants.h"
 #include "gpu/VisibilityShadingPushConstants.h"
 #include "render/GpuBuffers.h"
 #include "viewport/Viewport.h"
@@ -15,6 +16,26 @@ inline VisibilityShadingPushConstants MeshletDecodePc(const GpuBuffers &buffers)
         .MeshletSlot = buffers.Render->Meshlets.Buffer.Slot,
         .Payloads = buffers.Render->PayloadSlots(),
         .VisibleMeshletSlot = buffers.SceneCull.Visible.Slot,
+    };
+}
+
+inline MeshletDrawPushConstants MeshletDrawPc(
+    const GpuBuffers &buffers, const MeshletCullOutput &output,
+    uint32_t route, uint32_t required_instance_flags,
+    bool visibility_transmission, uint32_t edit_edge_corner = 0u
+) {
+    return {
+        .PrimitiveSlot = buffers.Render->Primitives.Buffer.Slot,
+        .InstanceSlot = buffers.Instances.RecordBuffer.Slot,
+        .InstanceMapSlot = buffers.GpuInstanceSlots.Slot,
+        .MeshletSlot = buffers.Render->Meshlets.Buffer.Slot,
+        .Payloads = buffers.Render->PayloadSlots(),
+        .VisibleMeshletSlot = output.Visible.Slot,
+        .RouteStateSlot = output.Routes.Slot,
+        .Route = route,
+        .RequiredInstanceFlags = required_instance_flags,
+        .EditEdgeCorner = edit_edge_corner,
+        .VisibilityTransmission = visibility_transmission,
     };
 }
 

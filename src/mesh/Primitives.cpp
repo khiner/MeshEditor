@@ -34,7 +34,7 @@ MeshSource Generate(const Points &p, bool) {
 }
 
 MeshSource Generate(const Curve &p, bool) {
-    const auto basis = PointBasis(uint32_t(p.Basis) + 1);
+    const auto basis = PointBasis(uint32_t(p.Basis) + uint32_t(PointBasis::Linear));
     const bool cyclic = p.Cyclic && basis != PointBasis::Hermite;
     const float w = p.Length * .5f;
     std::vector<vec3> positions{{-w, 0, 0}, {-w * .5f, w, 0}, {w * .5f, -w, 0}, {w, 0, 0}};

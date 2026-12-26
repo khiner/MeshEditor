@@ -1,4 +1,8 @@
 #include "assets/MeshImport.h"
+#include "File.h"
+#include "mesh/MeshCreate.h"
+#include "mesh/Splats.h"
+
 #include <format>
 #include <fstream>
 #include <tiny_obj_loader.h>
@@ -172,12 +176,63 @@ vec3 ComputeAverageVertexColor(tinyply::PlyData &colors) {
     }
 }
 
+// Read the vertices as splats if they have the properties of a trained capture.
+// It stores opacity before its sigmoid, scales as logarithms and rotations with their real part first.
+std::optional<MeshDataWithMaterials> ReadSplatPly(const std::filesystem::path &path, const tinyply::PlyFile &ply, size_t first_byte) {
+    const auto elements = ply.get_elements();
+    if (elements.empty() || elements[0].name != "vertex") return {};
+    std::unordered_map<std::string_view, size_t> offsets;
+    size_t stride = 0;
+    bool floats = true;
+    for (const auto &property : elements[0].properties) {
+        offsets.emplace(property.name, stride);
+        stride += tinyply::PropertyTable[property.propertyType].stride;
+        floats &= property.propertyType == tinyply::Type::FLOAT32 && !property.isList;
+    }
+    constexpr uint32_t Rotation{3}, Scale{7}, Opacity{10}, Color{11}, Rest{14};
+    constexpr std::array<std::string_view, Rest> Required{"x", "y", "z", "rot_0", "rot_1", "rot_2", "rot_3", "scale_0", "scale_1", "scale_2", "opacity", "f_dc_0", "f_dc_1", "f_dc_2"};
+    if (!std::ranges::all_of(Required, [&](auto name) { return offsets.contains(name); })) return {};
+    if (!floats || !ply.is_binary_file() || ply.is_big_endian()) throw std::runtime_error{"Splats need little-endian binary 32-bit float properties."};
+    const auto mapped = File::Map(path);
+    if (!mapped) throw std::runtime_error{mapped.error()};
+    const auto count = elements[0].size;
+    if (count > (mapped->Bytes.size() - first_byte) / stride) throw std::runtime_error{"The file ends before its last splat."};
+
+    auto columns = Required | std::views::transform([&](auto name) { return offsets.at(name); }) | std::ranges::to<std::vector>();
+    for (uint32_t k = 0; offsets.contains(std::format("f_rest_{}", k)); ++k) columns.push_back(offsets.at(std::format("f_rest_{}", k)));
+    // Each color channel stores its harmonics above degree zero together.
+    const auto rest = uint32_t(columns.size() - Rest) / 3u;
+    if (columns.size() != Rest + 3u * rest || !std::ranges::contains(std::array{0u, 3u, 8u, 15u}, rest)) throw std::runtime_error{std::format("The splats have {} color coefficients above degree zero.", columns.size() - Rest)};
+    const auto read = [&, bytes = mapped->Bytes.data() + first_byte](uint32_t splat, uint32_t column) {
+        float value;
+        std::memcpy(&value, bytes + splat * stride + columns[column], sizeof(value));
+        return value;
+    };
+    const auto read3 = [&](uint32_t splat, uint32_t first, uint32_t step = 1u) { return vec3{read(splat, first), read(splat, first + step), read(splat, first + 2u * step)}; };
+    auto cloud = SplatCloud({
+        .Count = uint32_t(count),
+        .HarmonicCount = 1u + rest,
+        .Position = [&](uint32_t i) { return read3(i, 0u); },
+        .Rotation = [&](uint32_t i) { return quat{read(i, Rotation), read(i, Rotation + 1u), read(i, Rotation + 2u), read(i, Rotation + 3u)}; },
+        .Scale = [&](uint32_t i) {
+            const auto s = read3(i, Scale);
+            return vec3{std::exp(s.x), std::exp(s.y), std::exp(s.z)}; },
+        .Opacity = [&](uint32_t i) { return 1.f / (1.f + std::exp(-read(i, Opacity))); },
+        .Harmonics = [&](uint32_t i, std::span<vec3> values) {
+            values[0] = read3(i, Color);
+            for (uint32_t k = 0; k < rest; ++k) values[k + 1u] = read3(i, Rest + k, rest); },
+    });
+    if (cloud.Data.Positions.empty() && count) throw std::runtime_error{"The splats have no finite values."};
+    return MeshDataWithMaterials{.Mesh = std::move(cloud.Data), .Attrs = std::move(cloud.Attrs)};
+}
+
 MeshDataWithMaterials ReadPly(const std::filesystem::path &path) {
     std::ifstream file{path, std::ios::binary};
     if (!file) throw std::runtime_error{"Failed to open: " + path.string()};
 
     tinyply::PlyFile ply_file;
     ply_file.parse_header(file);
+    if (auto splats = ReadSplatPly(path, ply_file, size_t(file.tellg()))) return std::move(*splats);
 
     auto vertices = ply_file.request_properties_from_element("vertex", {"x", "y", "z"});
     std::shared_ptr<tinyply::PlyData> colors;

@@ -1,5 +1,6 @@
 #include "render/LodNodeRefit.h"
 #include "render/MeshletBuild.h"
+#include "render/SplatLod.h"
 #include "state/Registry.h"
 
 using Domain = MeshStore::ElementDomain;
@@ -31,6 +32,7 @@ MeshRecord BuildMeshRecord(const MeshStore &meshes, uint32_t store_id) {
         .PrimitiveMaterialOffset = OffsetOrInvalid(record.PrimitiveMaterials),
         .Layers = meshes.Layers(store_id),
         .PointData = meshes.PointBinding(record),
+        .Splats = meshes.Splats(store_id),
         .SkinShadingAuthored = record.HasAuthoredNormals || meshes.HasCustomNormals(store_id) ? 1u : 0u,
     };
 }
@@ -44,8 +46,6 @@ void RefreshMeshBinding(state::Registry &r, uint32_t store_id) {
 
 MeshletBuildInputs CaptureMeshletInputs(const Mesh &mesh, const MeshStore &meshes, TriangleCorners triangle_corners) {
     const uint32_t store_id = mesh.GetStoreId();
-
-    const bool face_topology = mesh.FaceCount() > 0u;
     const auto &record = meshes.Get(store_id);
     const auto &arenas = meshes.Arenas();
     MeshletBuildInputs inputs{
@@ -61,7 +61,6 @@ MeshletBuildInputs CaptureMeshletInputs(const Mesh &mesh, const MeshStore &meshe
             .CustomNormals = meshes.CustomNormals(store_id),
             .MorphShadingAuthored = meshes.Get(store_id).MorphShadingAuthored,
         },
-        .FaceTopology = face_topology,
     };
     for (const auto attribute : meshes.SurfaceAttributesOf(store_id)) {
         const auto &a = meshes.GetAttribute(attribute);
@@ -73,25 +72,31 @@ MeshletBuildInputs CaptureMeshletInputs(const Mesh &mesh, const MeshStore &meshe
     return inputs;
 }
 
+bool ClusterLodApplies(const MeshStore &meshes, const MeshStore::Record &mb) {
+    return (mb.FaceData.Count || meshes.HasSplats(mb.StoreId)) && mb.Level0Count > ClusterLodPartitionSize;
+}
+
 std::vector<LodPrimitive> LodPrimitives(const MeshStore &meshes, const MeshStore::Record &mb) {
     const auto &meshlets = meshes.Render().Meshlets;
+    const auto topology = mb.FaceData.Count ? 0u : 2u;
     std::vector<LodPrimitive> primitives;
     std::vector<uint32_t> ranks(meshes.Render().Primitives.HandleBound(mb.PrimitiveData));
     meshes.ForEachPrimitive(mb, [&](ElementHandle id, const PrimitiveRecord &primitive) {
-        if (primitive.Topology != 0u) return;
+        if (primitive.Topology != topology) return;
         ranks[id.Value] = uint32_t(primitives.size());
         primitives.push_back({id.Value, {}});
     });
     meshlets.ForEach(mb.MeshletData, [&](ElementHandle id, uint32_t address) {
         const auto &record = meshlets.Get({address, 1u})[0];
-        if (record.Topology == 0u && record.RefinedGroup == InvalidOffset) primitives[ranks[record.Primitive]].Meshlets.push_back(id.Value);
+        if (record.Topology == topology && record.RefinedGroup == InvalidOffset) primitives[ranks[record.Primitive]].Meshlets.push_back(id.Value);
     });
     return primitives;
 }
 
 ClusterLodBuild BuildMeshletClusterLod(const MeshStore &meshes, const MeshStore::Record &mb, const MeshletBuildInputs &in, std::span<const LodPrimitive> lod_primitives) {
-    if (!ClusterLodApplies(in.FaceTopology, mb.Level0Count)) return {};
+    if (!ClusterLodApplies(meshes, mb)) return {};
     assert(!mb.GroupData.Count);
+    if (meshes.HasSplats(mb.StoreId)) return BuildSplatLod(meshes, mb, lod_primitives);
     const auto &render = meshes.Render();
     std::vector<ClusterLodPrimitive> primitives;
     std::vector<ClusterLodSourceCluster> clusters;
@@ -162,25 +167,28 @@ Range PublishClusterLodStorage(MeshStore &meshes, MeshStore::Record &owner, cons
     // The build stores its clusters' corners and triangles in cluster order.
     std::vector<Range> corner_runs, triangle_runs;
     const auto corners = PlaceRuns(meshes, owner, RenderPayload::VertexCorners, freed, build.Clusters | std::views::transform(&ClusterLodCluster::VertexCount) | std::ranges::to<std::vector>(), corner_runs);
-    const auto triangles = PlaceRuns(meshes, owner, RenderPayload::LocalTriangles, freed, build.Clusters | std::views::transform(&ClusterLodCluster::TriangleCount) | std::ranges::to<std::vector>(), triangle_runs);
+    const bool splats = !build.SplatScales.empty();
+    const auto triangles = PlaceRuns(meshes, owner, splats ? RenderPayload::TriangleIds : RenderPayload::LocalTriangles, freed, build.Clusters | std::views::transform(&ClusterLodCluster::TriangleCount) | std::ranges::to<std::vector>(), triangle_runs);
     WriteRuns(buffers.MeshletVertexCorners, corner_runs, build.VertexCorners.data());
-    WriteRuns(buffers.MeshletLocalTriangles, triangle_runs, reinterpret_cast<const MeshletTriangle *>(build.LocalTriangles.data()));
+    if (splats) WriteRuns(buffers.MeshletTriangleIds, triangle_runs, reinterpret_cast<const uint32_t *>(build.SplatScales.data()));
+    else WriteRuns(buffers.MeshletLocalTriangles, triangle_runs, reinterpret_cast<const MeshletTriangle *>(build.LocalTriangles.data()));
     const auto added = meshes.InsertElements(owner.StoreId, Domain::Meshlet, uint32_t(build.Clusters.size()), near);
     const auto records = buffers.Meshlets.GetMutable({buffers.Meshlets.Base(owner.MeshletData) + added.Offset, added.Count});
     for (uint32_t c = 0u; c < build.Clusters.size(); ++c) {
         const auto &cluster = build.Clusters[c];
         records[c] = {
-            .TriangleOffset = InvalidOffset,
+            .TriangleOffset = splats ? triangles[c] : InvalidOffset,
             .TriangleCount = cluster.TriangleCount,
             .VertexOffset = corners[c],
             .VertexCount = cluster.VertexCount,
-            .LocalTriangleOffset = triangles[c],
+            .LocalTriangleOffset = splats ? InvalidOffset : triangles[c],
             .Primitive = primitive_ids[cluster.Primitive],
             .GroupIndex = group_id(cluster.GroupIndex),
             .RefinedGroup = group_id(cluster.RefinedGroup),
             .ConeAxisCutoff = cluster.ConeAxisCutoff,
             .Center = cluster.Center,
             .Radius = cluster.Radius,
+            .Topology = splats ? 2u : 0u,
         };
     }
     const auto links = buffers.GroupLinks.GetMutable({first_group, groups.Count});
@@ -215,13 +223,14 @@ void CommitClusterLods(state::Registry &r, mtl::ComputeChain &chain, std::span<M
     auto &meshes = r.Resources.get<MeshStore>();
     auto &buffers = meshes.Render();
     // Every arena grows once for the whole batch.
-    uint64_t groups = 0u, clusters = 0u, vertex_corners = 0u, local_triangles = 0u, group_ids = 0u;
+    uint64_t groups = 0u, clusters = 0u, vertex_corners = 0u, local_triangles = 0u, splats = 0u, group_ids = 0u;
     for (const auto &build : builds) {
         if (build.Groups.empty()) continue;
         groups += build.Groups.size();
         clusters += build.Clusters.size();
         vertex_corners += build.VertexCorners.size();
         local_triangles += build.LocalTriangles.size();
+        splats += build.SplatScales.size();
         group_ids += build.GroupClusters.size();
         for (const auto &cluster : build.Clusters) group_ids += cluster.RefinedGroup != ClusterLodInvalid;
     }
@@ -231,6 +240,7 @@ void CommitClusterLods(state::Registry &r, mtl::ComputeChain &chain, std::span<M
     buffers.Meshlets.ReserveAdditional(clusters);
     buffers.MeshletVertexCorners.ReserveAdditional(vertex_corners);
     buffers.MeshletLocalTriangles.ReserveAdditional(local_triangles / 3u);
+    buffers.MeshletTriangleIds.ReserveAdditional(splats);
     std::vector<LodNodeChange> changes;
     for (uint32_t i = 0u; i < owners.size(); ++i) {
         auto &mb = *owners[i];

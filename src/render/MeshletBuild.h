@@ -14,16 +14,17 @@ struct MeshletBuildInputs {
     Range DenseVertices{};
     CornerNormalView Normals;
     CornerWeldSource Weld;
-    bool FaceTopology{};
 };
 
 MeshletBuildInputs CaptureMeshletInputs(const Mesh &, const MeshStore &, TriangleCorners);
-// The finest meshlets of one triangle primitive in ascending handle order.
+// A face mesh or Gaussian cloud with more finest clusters than one partition has coarser levels.
+bool ClusterLodApplies(const MeshStore &, const MeshStore::Record &);
+// The finest meshlets of one primitive in ascending handle order.
 struct LodPrimitive {
     uint32_t Primitive;
     std::vector<uint32_t> Meshlets;
 };
-// Return every triangle primitive in ascending handle order.
+// Return every triangle primitive, or every primitive of a Gaussian cloud, in ascending handle order.
 std::vector<LodPrimitive> LodPrimitives(const MeshStore &, const MeshStore::Record &);
 // The inputs' triangles follow the primitives' meshlets.
 // A face-less mesh, and one whose clusters fit a single partition, returns an empty build.

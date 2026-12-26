@@ -52,6 +52,16 @@ inline float Determinant(mat3 m) {
     return m[0][0] * (m[1][1] * m[2][2] - m[2][1] * m[1][2]) - m[1][0] * (m[0][1] * m[2][2] - m[2][1] * m[0][2]) + m[2][0] * (m[0][1] * m[1][2] - m[1][1] * m[0][2]);
 }
 inline mat3 Inverse(mat3 m) { return detail::FromSimd(simd_inverse(detail::ToSimd(m))); }
+// The rotation or reflection nearest to an invertible map.
+inline mat3 OrthogonalPart(mat3 m) {
+    for (int i = 0; i < 32; ++i) {
+        const auto next = (m + Transpose(Inverse(m))) * .5f;
+        const auto delta = next - m;
+        m = next;
+        if (Dot(delta[0], delta[0]) + Dot(delta[1], delta[1]) + Dot(delta[2], delta[2]) < 1e-13f) break;
+    }
+    return m;
+}
 inline mat3 ToMat3(quat q) {
     const float qxx = q.x * q.x, qyy = q.y * q.y, qzz = q.z * q.z;
     const float qxz = q.x * q.z, qxy = q.x * q.y, qyz = q.y * q.z;

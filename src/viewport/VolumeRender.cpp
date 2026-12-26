@@ -24,8 +24,8 @@
 #include <ranges>
 
 struct VolumePasses {
-    // Compiled at their first use, with and without volumes inside meshes and motion.
-    std::map<std::tuple<std::string_view, bool, bool>, mtl::ComputePipeline> Kernels;
+    // Compiled at their first use, with and without volumes inside meshes and motion, by the number of splat layers.
+    std::map<std::tuple<std::string_view, bool, bool, uint32_t>, mtl::ComputePipeline> Kernels;
     std::optional<mtl::RenderPipeline> Composite, Outline, Bricks;
 };
 
@@ -46,12 +46,12 @@ constexpr uint32_t GatherCellSteps = 1u << 18; // Cells times iterations in one 
 
 VolumePasses &PassesOf(state::Registry &r) { return r.Resources.get<mtl::Gpu>().emplace<VolumePasses>(); }
 mtl::LibraryCache &LibrariesOf(state::Registry &r) { return r.Resources.get<mtl::Gpu>().get<mtl::LibraryCache>(); }
-const mtl::ComputePipeline &KernelOf(state::Registry &r, const RenderTargets::VolumeResourcesT &volumes, std::string_view name, bool motion = false) {
+const mtl::ComputePipeline &KernelOf(state::Registry &r, const RenderTargets::VolumeResourcesT &volumes, std::string_view name, bool motion = false, uint32_t splat_layers = 0) {
     auto &kernels = PassesOf(r).Kernels;
     const bool interiors = volumes.Shapes != nullptr;
-    const std::tuple key{name, interiors, motion};
+    const std::tuple key{name, interiors, motion, splat_layers};
     if (const auto found = kernels.find(key); found != kernels.end()) return found->second;
-    const mtl::FunctionRef function{"Volume.metal", name.data(), {{uint32_t(PbrFeature::Interiors), MTL::DataTypeBool, interiors}, {VolumeMotionConstant, MTL::DataTypeBool, motion}}};
+    const mtl::FunctionRef function{"Volume.metal", name.data(), {{uint32_t(PbrFeature::Interiors), MTL::DataTypeBool, interiors}, {VolumeMotionConstant, MTL::DataTypeBool, motion}, {VolumeSplatsConstant, MTL::DataTypeUInt, splat_layers}}};
     return kernels.emplace(key, mtl::ComputePipeline{LibrariesOf(r), function}).first->second;
 }
 
@@ -326,7 +326,7 @@ mtl::ComputeEncoder PlaceVolumes(state::Registry &r, mtl::PassChain &chain, cons
     encoder.Cmd->SetBuffer(*volumes.Tiles, 0, BufferIndex_Tiles);
     encoder->dispatchThreads({volumes.Slots.Count, 1, 1}, ThreadgroupSize::Linear32);
     mtl::ComputeBarrier(encoder);
-    KernelOf(r, volumes, "VolumeTiles").Bind(encoder);
+    KernelOf(r, volumes, "VolumeTiles", false, volumes.SplatLayers).Bind(encoder);
     const auto tiles = viewport.Targets.Screen->SceneColorImage.Extent.Blocks(VolumeTileSize);
     encoder->dispatchThreads({tiles.Width, tiles.Height, 1}, ThreadgroupSize::Linear32);
     return encoder;
@@ -391,12 +391,17 @@ void ShadeVolumes(state::Registry &r, mtl::PassChain &chain, const Viewport &vie
     const auto shade = chain.BeginCompute("VolumeShade", MTL::StageDispatch | MTL::StageFragment);
     encode::BindScene(shade, r.Resources.get<const mtl::BindlessSet>(), r.Resources.get<const GpuBuffers>(), viewport, view_offset);
     encode::SetPushConstants(shade, volumes.Constants);
+    if (const auto *splats = viewport.Targets.Splats.get(); splats && volumes.SplatLayers) {
+        shade.Cmd->SetTexture(*splats->Front, 3);
+        if (splats->Back) shade.Cmd->SetTexture(*splats->Back, 4);
+        shade.Cmd->SetTexture(*splats->Distance, 5);
+    }
     if (volumes.Refractions) {
-        KernelOf(r, volumes, "VolumeRefract", volumes.Motion).Bind(shade);
+        KernelOf(r, volumes, "VolumeRefract", volumes.Motion, volumes.SplatLayers).Bind(shade);
         shade->dispatchThreadgroups(glass_groups, {FragmentThreadgroup, 1, 1});
         mtl::ComputeBarrier(shade);
     }
-    KernelOf(r, volumes, "VolumeShade", volumes.Motion).Bind(shade);
+    KernelOf(r, volumes, "VolumeShade", volumes.Motion, volumes.SplatLayers).Bind(shade);
     shade.Cmd->SetBuffer(*volumes.Tiles, 0, BufferIndex_Tiles);
     shade.Cmd->SetTexture(*viewport.Targets.Screen->VisibilityDepth, 0);
     shade.Cmd->SetTexture(*volumes.Light, 1);

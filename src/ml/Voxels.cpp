@@ -21,15 +21,6 @@ Voxel Child(const Voxel &at, uint32_t child) { return Corner({at[0] * 2, at[1] *
 auto RunsBy(auto &&values, auto member) {
     return values | std::views::chunk_by([=](const auto &a, const auto &b) { return a.*member == b.*member; });
 }
-// `<` must be a total order for the parallel merge to match a single sort.
-template<typename T> void Sort(std::vector<T> &values) {
-    const auto at = [&](uint32_t run) { return values.begin() + ptrdiff_t(values.size() * run / Runs); };
-    ParallelFor(Runs, [&](uint32_t run) { std::sort(at(run), at(run + 1u)); });
-    for (uint32_t width = 1u; width < Runs; width *= 2u) {
-        ParallelFor(Runs / (2u * width), [&](uint32_t pair) { std::inplace_merge(at(2u * pair * width), at((2u * pair + 1u) * width), at((2u * pair + 2u) * width)); });
-    }
-}
-
 struct VoxelRows : FlatKeyMap {
     explicit VoxelRows(std::span<const Voxel> voxels) : Count(uint32_t(voxels.size())) {
         Reset(3u, 0u);
@@ -128,7 +119,7 @@ void KeepClear(std::vector<Quad> &quads, std::span<const uint8_t> flags) {
 void DropDoubling(std::span<const Quad> quads, std::vector<uint8_t> &dropped, std::span<const Voxel> voxels, const QuadGrid &grid) {
     std::vector<Voxel> places(voxels.size() * 8u);
     ParallelEach(places.size(), [&](size_t at) { places[at] = Corner(voxels[at / 8u], at % 8u); });
-    Sort(places);
+    ParallelSort(std::span{places});
     places.erase(std::ranges::unique(places).begin(), places.end());
     // The edge from a point along an axis belongs to the voxel one step back along the other two axes. It joins its ends, or a quad crosses it.
     std::vector<std::array<uint32_t, 2>> ends(quads.size());
@@ -175,12 +166,13 @@ void DropDoubling(std::span<const Quad> quads, std::vector<uint8_t> &dropped, st
             if (regions.Size[pocket] <= MaxPocket) walls.push_back({regions.Size[pocket], pocket, quad});
         }
     }
-    Sort(walls);
+    ParallelSort(std::span{walls});
     ParallelEach(walls.size(), [&](size_t wall) {
         const auto &quad = quads[walls[wall].Quad];
         for (uint32_t corner = 0u; corner < 4u; ++corner) {
             const auto a = voxels[quad[corner]], b = voxels[quad[(corner + 1u) % 4u]];
-            const uint32_t along = a[0] != b[0] ? 0u : a[1] != b[1] ? 1u : 2u;
+            const uint32_t along = a[0] != b[0] ? 0u : a[1] != b[1] ? 1u :
+                                                                      2u;
             for (uint32_t side = 0u; side < 4u; ++side) {
                 const uint32_t across = (along + 1u + side / 2u) % 3u;
                 auto least = std::min(a, b);
@@ -291,7 +283,7 @@ std::vector<Side> SidesOf(std::span<const Quad> quads) {
         const uint32_t next = NextCorner(at), from = quads[at / 4u][at % 4u], to = quads[at / 4u][next % 4u];
         if (from != to) sides.push_back({EdgeKey(from, to), from < to ? at : next, from < to ? next : at});
     }
-    Sort(sides);
+    ParallelSort(std::span{sides});
     return sides;
 }
 
@@ -316,7 +308,8 @@ void OrientPatches(std::vector<Quad> &quads, std::span<const vec3> vertices, con
     std::vector<uint8_t> rim(count, 0u);
     for (const auto around : edges) {
         if (around.size() == 2u) join(around[0], around[1]);
-        else for (const auto &side : around) rim[side.Quad()] = 1u;
+        else
+            for (const auto &side : around) rim[side.Quad()] = 1u;
     }
     std::vector<uint32_t> rims(count, 0u);
     for (uint32_t quad = 0u; quad < count; ++quad) rims[patch_of(quad)] += rim[quad];
@@ -334,7 +327,7 @@ void OrientPatches(std::vector<Quad> &quads, std::span<const vec3> vertices, con
         }
         left.push_back(uint32_t(around.size()));
     }
-    Sort(hangs);
+    ParallelSort(std::span{hangs});
     std::vector<uint8_t> spare(count, 0u), dropped(count);
     for (const auto patch : RunsBy(hangs, &Hang::Patch)) {
         const bool whole = std::ranges::all_of(RunsBy(patch, &Hang::Edge), [&](const auto edge) { return left[edge.front().Edge] - edge.size() != 1u; });
@@ -448,7 +441,7 @@ ColoredMesh DualGridMesh(std::span<const float> features, std::span<const int32_
         ordered[at] = {quad, uint32_t(at)};
         std::ranges::sort(ordered[at].first);
     });
-    Sort(ordered);
+    ParallelSort(std::span{ordered});
     for (size_t at = 1u; at < ordered.size(); ++at) dropped[ordered[at].second] |= ordered[at].first == ordered[at - 1u].first;
     KeepClear(quads, dropped);
     OrientPatches(quads, vertices, occupied);
@@ -569,7 +562,7 @@ void MeshVoxels(std::span<const float> positions, std::span<const uint32_t> tria
         low = VoxelAt(Max(Min(Min(p[0], p[1]), p[2]), 0.)), high = VoxelAt(Min(Max(Max(p[0], p[1]), p[2]), Grid - 1.));
     });
     // An open edge is used by a single triangle.
-    Sort(edges);
+    ParallelSort(std::span{edges});
     std::vector<uint64_t> open;
     for (const auto same : edges | std::views::chunk_by(std::equal_to{})) {
         if (same.size() == 1u) open.push_back(same.front());
@@ -701,7 +694,7 @@ void MeshVoxels(std::span<const float> positions, std::span<const uint32_t> tria
 void VoxelParents(std::span<const int32_t> coords, std::vector<int32_t> &above, std::vector<int32_t> &rows) {
     const auto voxels = Voxels(coords);
     auto parents = voxels | std::views::transform([](const Voxel &at) { return Voxel{at[0] >> 1, at[1] >> 1, at[2] >> 1}; }) | std::ranges::to<std::vector>();
-    Sort(parents);
+    ParallelSort(std::span{parents});
     parents.erase(std::ranges::unique(parents).begin(), parents.end());
     VoxelRows parent_rows{parents};
     rows.resize(voxels.size());

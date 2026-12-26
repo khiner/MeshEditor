@@ -187,12 +187,6 @@ inline float MeshletDiameterPixels(const thread Scene &scene, MeshletBounds boun
     return ProjectedDiameterPixels(scene, bounds.Center, bounds.Sphere ? bounds.Radius : length(bounds.Ax) + length(bounds.Ay) + length(bounds.Az));
 }
 
-inline bool MeshletOccluded(
-    const thread Scene &scene, uint pyramid_slot, float3 center, float3 ax, float3 ay, float3 az, float edge_margin
-) {
-    return BoxPastPyramid(scene, pyramid_slot, center, ax, ay, az, edge_margin);
-}
-
 inline uint ClassifyInstanceRange(
     const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot, CullInstance instance
 ) {
@@ -210,7 +204,7 @@ inline uint ClassifyInstanceRange(
     if (!in_frustum(scene.ViewProj(), bounds.Center, bounds.Ax, bounds.Ay, bounds.Az)) return 0u;
     if ((instance.Flags & uint(MeshletInstanceFlag::OverlayOnly)) != 0u) return 1u;
     if (pc.PyramidSamplerSlot == InvalidSlot ||
-        !MeshletOccluded(scene, pc.PyramidSamplerSlot, bounds.Center, bounds.Ax, bounds.Ay, bounds.Az, EditEdgeMarginPixels(scene, pc))) return 1u;
+        !BoxPastPyramid(scene, pc.PyramidSamplerSlot, bounds.Center, bounds.Ax, bounds.Ay, bounds.Az, EditEdgeMarginPixels(scene, pc))) return 1u;
     return 0u;
 }
 
@@ -239,11 +233,15 @@ inline RoutedMeshlet ClassifyMeshlet(
     const bool cull_backfaces = CullBackfaces(scene.View, VisibilityDoubleSided(scene.View, material));
     const bool cone_visible = mode == MeshletRouteMode::Single || !cull_backfaces ||
         MeshletConeVisible(scene, meshlet, world, instance.Deformed);
-    const bool occluded = !overlay_only && can_occlude && pc.PyramidSamplerSlot != InvalidSlot &&
-        MeshletOccluded(scene, pc.PyramidSamplerSlot, world_center, bounds.Ax, bounds.Ay, bounds.Az, EditEdgeMarginPixels(scene, pc));
+    const bool splats = (instance.Flags & uint(MeshletInstanceFlag::Splats)) != 0u;
+    // Splats test their own footprints once projected.
+    const bool occluded = !overlay_only && !splats && can_occlude && pc.PyramidSamplerSlot != InvalidSlot &&
+        BoxPastPyramid(scene, pc.PyramidSamplerSlot, world_center, bounds.Ax, bounds.Ay, bounds.Az, EditEdgeMarginPixels(scene, pc));
 
     if (overlay_only && !(pc.ExactEditGeometry && (instance.Flags & uint(MeshletInstanceFlag::Surface))) && (pc.RequiredInstanceFlags & uint(MeshletInstanceFlag::ElementSelection)) == 0u) {
         result.Routes = 0u;
+    } else if (splats && mode != MeshletRouteMode::Selection && mode != MeshletRouteMode::Single) {
+        result.Routes = RouteBit(MeshletRoute::Splat);
     } else if (mode == MeshletRouteMode::Visibility && !triangle_topology && !instance.PointSurface) {
         result.Routes = 0u;
     } else if (mode == MeshletRouteMode::Single) {
@@ -547,7 +545,8 @@ kernel void LodFrontierEmit(
             0u,
             display.LodNodes,
             display.LodFirstMeshlet,
-            !InstanceFinestOnly(scene, pc, instance) ? LodCut::Error : instance.Deformed ? LodCut::FinestPosed : LodCut::Finest,
+            !InstanceFinestOnly(scene, pc, instance) ? LodCut::Error : instance.Deformed ? LodCut::FinestPosed :
+                                                                                           LodCut::Finest,
             display.Bases,
         };
         return;

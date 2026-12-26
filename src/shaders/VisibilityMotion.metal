@@ -8,8 +8,8 @@ inline bool SameTransform(Affine a, Affine b) {
 
 inline float3 ShutterLocalPosition(const thread Scene &scene, DrawData draw, uint vertex_id) {
     float3 position = float3(scene.Vertices(draw.VertexSlot)[scene.VertexAddress(draw, vertex_id)].Position);
-    float3 unused=0;
-    return DeformPoint(scene,draw,position,vertex_id,unused);
+    float3 unused = 0;
+    return DeformPoint(scene, draw, position, vertex_id, unused);
 }
 
 inline float3 ShutterPosition(const thread Scene &scene, DrawData draw, uint vertex_id) {
@@ -63,7 +63,7 @@ inline float4 VisibilityMotion(
             const auto local = InverseTransformPoint(current, world);
             const float3 offset = radius > 0.f ? (local - center) / radius : float3(0);
             const auto at = [&](const thread Scene &sample, DrawData d) {
-                const auto other = ReadSpan(sample.B, d.PointData, resolved.Triangle, [&](uint v) { return ShutterLocalPosition(sample, d, v); });
+                const auto other = ReadSpan(sample.B, d.PointData, {}, resolved.Triangle, [&](uint v) { return ShutterLocalPosition(sample, d, v); });
                 const auto p = EvaluateHull(other.Position, hit.Parameter) + offset * max(0.f, EvaluateHull(other.Radius, hit.Parameter));
                 return float4(TransformPoint(MeshletWorld(sample, d), p), 1);
             };

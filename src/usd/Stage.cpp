@@ -215,6 +215,7 @@ std::string DisplayName(Prim prim) {
 std::string TypeName(Prim prim) { return Native(prim).GetTypeName().GetString(); }
 Specifier SpecifierOf(Prim prim) { return Specifier(Native(prim).GetSpecifier()); }
 bool IsActive(Prim prim) { return Native(prim).IsActive(); }
+bool IsDefined(Prim prim) { return Native(prim).IsDefined(); }
 std::optional<Prim> Prototype(Prim prim) { return Append<Prim>(*prim.Owner, prim.Owner->Handle->Prims, Native(prim).GetPrototype()); }
 bool IsSchema(Prim prim, std::string_view schema) { return Native(prim).IsA(Name(schema)); }
 bool HasApiSchema(Prim prim, std::string_view schema) { return Native(prim).HasAPI(Name(schema)); }

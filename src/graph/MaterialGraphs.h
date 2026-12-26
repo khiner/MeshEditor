@@ -70,6 +70,8 @@ std::vector<ops::Attribute> AttributesOf(const state::Registry &shading, const M
 void UpdateSurfaceModes(state::Registry &, state::Entity material);
 // Invalidate previews after changing material or subgraph literals.
 void NoteMaterialValues(state::Registry &, state::Entity, uint16_t);
+// Any stored value may have changed.
+void NoteAllMaterialValues(state::Registry &);
 void NoteSharedInput(state::Registry &, state::Entity, uint16_t);
 // Refresh pattern image tables after texture changes.
 void UpdateFrameImages(state::Registry &);

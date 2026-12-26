@@ -2,6 +2,7 @@
 #include "gpu/ConnectivityRef.h"
 #include "gpu/ElementLayers.h"
 #include "gpu/MeshDisplay.h"
+#include "gpu/SplatLayers.h"
 
 struct MeshRecord {
     MeshDisplay Display DEFAULT();
@@ -16,6 +17,7 @@ struct MeshRecord {
     uint32_t PrimitiveMaterialOffset DEFAULT(InvalidOffset);
     ElementLayers Layers DEFAULT();
     SlotOffset PointData DEFAULT();
+    SplatLayers Splats DEFAULT();
     // Face picks on the shaded preview resolve to the editable cage.
     SlotOffset CageFaces DEFAULT();
     uint32_t CageMesh DEFAULT();

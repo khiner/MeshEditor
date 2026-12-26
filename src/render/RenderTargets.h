@@ -146,13 +146,24 @@ struct RenderTargets {
         VolumeSlots Slots{};
         VolumePushConstants Constants{};
         bool Motion{}; // The volumes move during the frame's shutter
+        uint32_t SplatLayers{}; // In front of and behind the nearest transparent surface
         store::Hash128 Values{}; // Of the volumes shown
         // Inputs of the mean extinctions, gather coefficients, light in gather cells and light cells.
         store::Hash128 Means{}, Coefficients{}, Direct{}, Lit{};
         store::Hash128 Gathered{}; // The draws with the gather cells that the solver filled
     };
     std::unique_ptr<VolumeResourcesT> Volumes;
-    // The means of filtered shadows and volumes average the same refinement frames.
+    // Splats over the opaque scene, as premultiplied display colors.
+    struct SplatResourcesT {
+        mtl::Texture Front, Back; // On either side of the nearest transparent surface
+        mtl::Texture Mean; // Of the front layer over jittered frames or shutter samples, which replaces it
+        mtl::Texture Distance, Ids, Glass;
+        float MeanWeight{}; // Of the shutter samples so far
+        bool Linear{}; // The layers hold linear colors until ResolveSplats.
+        const mtl::Texture &Shown() const { return Mean ? Mean : Front; }
+    };
+    std::unique_ptr<SplatResourcesT> Splats;
+    // The means of filtered shadows, volumes and splats average the same refinement frames.
     struct RefinementT {
         store::Hash128 Inputs{};
         uint32_t Frames{}; // Since the inputs changed

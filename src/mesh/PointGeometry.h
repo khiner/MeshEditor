@@ -113,7 +113,7 @@ struct PointBuilder : PointLayout {
         g.Basis = basis;
         g.Wrap = wrap;
         g.Controls = vertices;
-        if (basis == PointBasis::Points) return {};
+        if (CloudBasis(basis)) return {};
         if (wrap == CurveWrap::Pinned && !InteriorBasis(basis)) return std::unexpected{"requires B-spline or Catmull-Rom for pinned curves"};
         g.Curves = uint32_t(counts.size());
         PointLayout::Topology();

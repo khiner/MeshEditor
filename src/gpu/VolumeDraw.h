@@ -7,6 +7,7 @@
 
 // A function constant outside the feature bits. Shaders that don't set it check the shutter at run time.
 GPU_CONSTANT uint32_t VolumeMotionConstant = 65;
+GPU_CONSTANT uint32_t VolumeSplatsConstant = 66;
 
 // Slots of the volume buffers. Zero Count for a view without volumes.
 struct VolumeSlots {

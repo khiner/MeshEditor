@@ -381,12 +381,13 @@ struct MeshStore {
     // Return clone IDs in source order with original handles in new blocks and optional render sets.
     // Submit queued copies before reading cloned ranges.
     std::vector<uint32_t> CloneMeshes(CloneCopies &, std::span<const uint32_t> source_ids, bool render);
-    // Return concatenated records in part and copy order using current GPU inputs.
-    // Shift handles and references by preceding live bounds and adjust primitive indices.
-    // Use the first part's deformation channels and defaults for missing layers and attributes.
+    bool HasSplats(uint32_t id) const;
     SlotOffset PointBinding(const Record &record) const { return record.PointData.Count ? SlotOffset{Buffers.PointData.Buffer.Slot, record.PointData.Offset} : SlotOffset{}; }
     PointView Points(uint32_t id) const { return {Buffers.PointData.Get(Get(id).PointData)}; }
     void ReplacePointData(uint32_t id, std::span<const uint32_t> data) { Buffers.PointData.Update(WriteRecord(id).PointData, data); }
+    // Return concatenated records in part and copy order using current GPU inputs.
+    // Shift handles and references by preceding live bounds and adjust primitive indices.
+    // Use the first part's deformation channels and defaults for missing layers and attributes.
     // An incompatible set of parts returns InvalidOffset in the corresponding result slot.
     // Appending keeps each first part's record and render data and requires single copies. Point data always joins into a new record.
     std::vector<uint32_t> Concatenate(state::Registry &, mtl::ComputeChain &, std::span<const std::vector<ConcatPart>>, bool append = false);
@@ -460,7 +461,9 @@ struct MeshStore {
     void SetAllSharp(uint32_t id, std::string_view name, bool sharp);
     // Supply offsets in corner handle order and omit the layer for all-empty offsets.
     void SetCustomCornerNormals(uint32_t id, std::span<const vec2> offsets);
+    SlotOffset AttributeValues(uint32_t id, std::string_view name) const;
     ElementLayers Layers(uint32_t id) const;
+    SplatLayers Splats(uint32_t id) const;
     void SetMorphShadingAuthored(uint32_t id, bool);
 
     enum class AttributeError { InvalidName,

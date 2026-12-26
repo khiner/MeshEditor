@@ -21,6 +21,7 @@
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
 #include "mesh/Neighborhood.h"
+#include "mesh/Splats.h"
 #include "ml/Models.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBuffers.h"
@@ -259,6 +260,61 @@ std::expected<void, std::string> AppendAttributes(const fastgltf::Asset &asset, 
     if (attrs.Normals) attrs.Normals->Values.resize(base_vertex + count);
     for (auto &custom : attrs.Custom) extend(custom, base_vertex + count);
     return {};
+}
+
+// Return no values for an attribute that is missing or has another type.
+template<typename T> std::vector<T> AttributeValues(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, std::string_view name) {
+    const auto found = primitive.findAttribute(name);
+    if (found == primitive.attributes.end()) return {};
+    const auto &accessor = asset.accessors[found->accessorIndex];
+    if (accessor.type != fastgltf::ElementTraits<T>::type) return {};
+    std::vector<T> values(accessor.count);
+    fastgltf::copyFromAccessor<T>(asset, accessor, values.data());
+    return values;
+}
+
+// Return nothing for a primitive that shows no splats, or whose splats are invalid.
+std::expected<std::optional<MeshSource>, std::string> ReadSplats(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, std::string_view mesh) {
+    if (!primitive.gaussianSplatting) return {};
+    const auto warn = [&](std::string_view problem) { std::println(stderr, "Warning: glTF mesh '{}' {}.", mesh, problem); };
+    const auto positions = AttributeValues<vec3>(asset, primitive, "POSITION");
+    const auto rotations = AttributeValues<vec4>(asset, primitive, SplatRotation);
+    const auto scales = AttributeValues<vec3>(asset, primitive, SplatScale);
+    const auto opacities = AttributeValues<float>(asset, primitive, SplatOpacity);
+    std::array<std::vector<vec3>, MaxHarmonics> harmonics;
+    ParallelFor(MaxHarmonics, [&](uint32_t k) { harmonics[k] = AttributeValues<vec3>(asset, primitive, SplatHarmonic(k)); });
+    const auto count = positions.size();
+    const auto partial = [&](const auto &values) { return values.size() != count; };
+    // Use the degrees below the first one without all of its coefficients.
+    const auto sides = uint32_t(std::sqrt(float(std::ranges::find_if(harmonics, partial) - harmonics.begin())));
+    const uint32_t harmonic_count = sides * sides;
+    if (primitive.type != fastgltf::PrimitiveType::Points || count == 0 || partial(rotations) || partial(scales) || partial(opacities) || harmonic_count == 0) {
+        warn("has splats without points or required attributes, which load without their splats");
+        return {};
+    }
+    if (std::ranges::any_of(harmonics | std::views::drop(harmonic_count), [](const auto &values) { return !values.empty(); })) warn("has splats with incomplete harmonics, which load without the incomplete degrees");
+    const auto &splatting = *primitive.gaussianSplatting;
+    if (splatting.kernel == fastgltf::GaussianKernel::Unknown) warn("has splats with an unsupported kernel, which load as ellipses");
+    if (splatting.projection == fastgltf::Projection::Unknown) warn("has splats with an unsupported projection, which load with a perspective one");
+    if (splatting.sortingMethod == fastgltf::SortingMethod::Unknown) warn("has splats with an unsupported order, which load ordered by distance from the camera");
+    if (splatting.colorSpace == fastgltf::ColorSpace::Unknown) warn("has splats in an unsupported color space, which load as sRGB");
+
+    fastgltf::Primitive others{.type = primitive.type};
+    std::ranges::copy_if(primitive.attributes, std::back_inserter(others.attributes), [](const auto &attribute) { return attribute.name.starts_with('_'); });
+    ::MeshAttributes attrs;
+    if (auto appended = AppendAttributes(asset, others, attrs, 0u, count); !appended) return std::unexpected{std::move(appended.error())};
+    return SplatCloud({
+        .Count = uint32_t(count),
+        .HarmonicCount = harmonic_count,
+        .Flags = SplatByDistance | (splatting.colorSpace == fastgltf::ColorSpace::lin_rec709_display ? SplatLinear : 0u),
+        .Position = [&](uint32_t i) { return positions[i]; },
+        .Rotation = [&](uint32_t i) { return std::bit_cast<quat>(rotations[i]); },
+        .Scale = [&](uint32_t i) { return scales[i]; },
+        .Opacity = [&](uint32_t i) { return opacities[i]; },
+        .Harmonics = [&](uint32_t i, std::span<vec3> out) {
+            for (uint32_t k = 0; k < out.size(); ++k) out[k] = harmonics[k][i]; },
+        .Attributes = std::move(attrs.Custom),
+    });
 }
 
 std::vector<uint32_t> ReadIndices(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, size_t vertex_count) {
@@ -538,7 +594,7 @@ std::expected<fastgltf::Asset, LoadError> ParseAsset(const std::filesystem::path
     auto gltf_file = fastgltf::MappedGltfFile::FromPath(path);
     if (gltf_file.error() != fastgltf::Error::None) return std::unexpected{LoadError{.Message = std::format("Failed to open glTF: {}", fastgltf::getErrorMessage(gltf_file.error()))}};
 
-    static constexpr auto EnabledExtensions = fastgltf::Extensions::KHR_mesh_quantization | fastgltf::Extensions::EXT_meshopt_compression | fastgltf::Extensions::KHR_meshopt_compression | fastgltf::Extensions::EXT_mesh_gpu_instancing | fastgltf::Extensions::KHR_lights_punctual | fastgltf::Extensions::EXT_lights_image_based | fastgltf::Extensions::KHR_texture_transform | fastgltf::Extensions::KHR_materials_emissive_strength | fastgltf::Extensions::KHR_materials_unlit | fastgltf::Extensions::KHR_texture_basisu | fastgltf::Extensions::EXT_texture_webp | fastgltf::Extensions::KHR_materials_specular | fastgltf::Extensions::KHR_materials_sheen | fastgltf::Extensions::KHR_materials_ior | fastgltf::Extensions::KHR_materials_dispersion | fastgltf::Extensions::KHR_materials_transmission | fastgltf::Extensions::KHR_materials_diffuse_transmission | fastgltf::Extensions::KHR_materials_volume | fastgltf::Extensions::KHR_materials_clearcoat | fastgltf::Extensions::KHR_materials_anisotropy | fastgltf::Extensions::KHR_materials_iridescence | fastgltf::Extensions::KHR_materials_variants | fastgltf::Extensions::KHR_node_visibility | fastgltf::Extensions::KHR_implicit_shapes | fastgltf::Extensions::KHR_physics_rigid_bodies | fastgltf::Extensions::KHR_audio_rigid_bodies | fastgltf::Extensions::KHR_animation_pointer;
+    static constexpr auto EnabledExtensions = fastgltf::Extensions::KHR_mesh_quantization | fastgltf::Extensions::EXT_meshopt_compression | fastgltf::Extensions::KHR_meshopt_compression | fastgltf::Extensions::EXT_mesh_gpu_instancing | fastgltf::Extensions::KHR_lights_punctual | fastgltf::Extensions::EXT_lights_image_based | fastgltf::Extensions::KHR_texture_transform | fastgltf::Extensions::KHR_materials_emissive_strength | fastgltf::Extensions::KHR_materials_unlit | fastgltf::Extensions::KHR_texture_basisu | fastgltf::Extensions::EXT_texture_webp | fastgltf::Extensions::KHR_materials_specular | fastgltf::Extensions::KHR_materials_sheen | fastgltf::Extensions::KHR_materials_ior | fastgltf::Extensions::KHR_materials_dispersion | fastgltf::Extensions::KHR_materials_transmission | fastgltf::Extensions::KHR_materials_diffuse_transmission | fastgltf::Extensions::KHR_materials_volume | fastgltf::Extensions::KHR_materials_clearcoat | fastgltf::Extensions::KHR_materials_anisotropy | fastgltf::Extensions::KHR_materials_iridescence | fastgltf::Extensions::KHR_materials_variants | fastgltf::Extensions::KHR_node_visibility | fastgltf::Extensions::KHR_implicit_shapes | fastgltf::Extensions::KHR_physics_rigid_bodies | fastgltf::Extensions::KHR_audio_rigid_bodies | fastgltf::Extensions::KHR_animation_pointer | fastgltf::Extensions::KHR_gaussian_splatting;
     fastgltf::Parser parser{EnabledExtensions};
     if (extras_out) {
         parser.setUserPointer(extras_out);
@@ -577,11 +633,10 @@ std::expected<fastgltf::Asset, LoadError> ParseAsset(const std::filesystem::path
 }
 
 struct SourceMesh {
-    std::optional<MeshSource> Triangles, Lines, Points;
+    std::vector<MeshSource> Parts; // The triangles, the lines, the points and each primitive with splats
     MeshSourceLayout Layout;
     std::vector<uint32_t> Materials;
     std::vector<std::vector<std::optional<uint32_t>>> Variants;
-    bool HasParts() const { return Triangles || Lines || Points; }
 };
 
 // Material indices include a trailing implicit default after all source materials.
@@ -593,7 +648,6 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
         .AttributeFlags = std::vector<uint32_t>(primitive_count, 0u),
         .HasSourceIndices = std::vector<uint8_t>(primitive_count, 0u),
         .Index = source_mesh_index,
-        .Kind = MeshKind::Triangles,
         .Name = std::string{source_mesh.name},
     };
     std::vector<uint32_t> materials(primitive_count, material_count - 1u);
@@ -606,6 +660,7 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
     }
 
     ::MeshData triangles, lines, points;
+    std::vector<MeshSource> clouds;
     ::MeshAttributes triangle_attrs, line_attrs, point_attrs;
     std::optional<ArmatureDeformData> deform;
     std::optional<MorphTargetData> morph;
@@ -627,6 +682,12 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
             face_primitives.insert(face_primitives.end(), triangles.FaceCount() - prev_face_count, primitive_index);
             continue;
         }
+        auto splats = ReadSplats(asset, primitive, source_mesh.name);
+        if (!splats) return std::unexpected{std::move(splats.error())};
+        if (*splats) {
+            clouds.push_back(std::move(**splats));
+            continue;
+        }
         const bool is_points = primitive.type == fastgltf::PrimitiveType::Points;
         auto &data = is_points ? points : lines;
         auto &element_primitives = is_points ? point_primitives : line_primitives;
@@ -639,10 +700,10 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
         std::copy_n(source_mesh.weights.begin(), std::min(source_mesh.weights.size(), size_t(morph->TargetCount)), morph->DefaultWeights.begin());
     }
 
-    const auto make_source = [&](::MeshData &data, ::MeshAttributes &attrs, std::vector<uint32_t> &element_primitives) {
-        return MeshSource{.Data = std::move(data), .Attrs = std::move(attrs), .Primitives = {std::move(element_primitives), materials, layout.AttributeFlags}};
-    };
     SourceMesh out;
+    const auto add_part = [&](::MeshData &data, ::MeshAttributes &attrs, std::vector<uint32_t> &element_primitives) -> MeshSource & {
+        return out.Parts.emplace_back(MeshSource{.Data = std::move(data), .Attrs = std::move(attrs), .Primitives = {std::move(element_primitives), materials, layout.AttributeFlags}});
+    };
     if (!triangles.Positions.empty() && triangles.FaceCount() > 0) {
         // Explicit shading attributes override normal-based reconstruction.
         const auto take = [&](std::string_view name) -> std::optional<std::vector<uint32_t>> {
@@ -667,15 +728,16 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
             triangle_attrs.Normals.reset();
         }
         const bool any_normals = std::ranges::any_of(layout.AttributeFlags, [](uint32_t f) { return (f & MeshAttributeBit_Normal) != 0; });
-        out.Triangles = make_source(triangles, triangle_attrs, face_primitives);
-        out.Triangles->Deform = std::move(deform);
-        out.Triangles->Morph = std::move(morph);
-        out.Triangles->Weld = true;
-        out.Triangles->KeepLooseVertices = false;
-        out.Triangles->FlatShaded = !any_normals;
+        auto &part = add_part(triangles, triangle_attrs, face_primitives);
+        part.Deform = std::move(deform);
+        part.Morph = std::move(morph);
+        part.Weld = true;
+        part.KeepLooseVertices = false;
+        part.FlatShaded = !any_normals;
     }
-    if (!lines.Positions.empty()) out.Lines = make_source(lines, line_attrs, line_primitives);
-    if (!points.Positions.empty()) out.Points = make_source(points, point_attrs, point_primitives);
+    if (!lines.Positions.empty()) add_part(lines, line_attrs, line_primitives);
+    if (!points.Positions.empty()) add_part(points, point_attrs, point_primitives);
+    out.Parts.append_range(clouds | std::views::as_rvalue);
     out.Layout = std::move(layout);
     out.Materials = std::move(materials);
     out.Variants = std::move(variants);
@@ -1180,7 +1242,7 @@ std::expected<std::vector<ArmaturePlan>, std::string> PlanArmatures(const fastgl
         if (!plan.IsObjectEmitted[node_index]) continue;
         const auto &node = asset.nodes[node_index];
         const auto mesh_index = ToIndex(node.meshIndex, asset.meshes.size());
-        if (const auto skin_index = ToIndex(node.skinIndex, asset.skins.size()); skin_index && mesh_index && source_meshes[*mesh_index].HasParts()) skin_has_object[*skin_index] = true;
+        if (const auto skin_index = ToIndex(node.skinIndex, asset.skins.size()); skin_index && mesh_index && !source_meshes[*mesh_index].Parts.empty()) skin_has_object[*skin_index] = true;
     }
     std::vector<uint32_t> group_stamp(node_count, 0u);
     for (uint32_t group_index = 0; group_index < groups.size(); ++group_index) {
@@ -1315,62 +1377,40 @@ ImportedMaterials ImportMaterials(state::Registry &r, const fastgltf::Asset &ass
     return out;
 }
 
-// Index each source mesh by MeshKind to select triangle, line or point entities.
-using MeshEntities = std::vector<std::array<state::Entity, 3>>;
+// The entities of each source mesh's parts.
+using MeshEntities = std::vector<std::vector<state::Entity>>;
 
 MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshes, const ImportedMaterials &imported) {
     const auto source = [&](uint32_t i) { return std::min(size_t(i), imported.IndexByGltfMaterial.size() - 1u); };
-    struct Part {
-        uint32_t Mesh;
-        MeshKind Kind;
-    };
-    std::vector<Part> parts;
     std::vector<MeshSource> sources;
-    std::vector<MeshSourceLayout> layouts;
-    std::vector<MaterialVariantMappings> part_mappings;
-    for (uint32_t mi = 0; mi < source_meshes.size(); ++mi) {
-        auto &source_mesh = source_meshes[mi];
-        auto &layout = source_mesh.Layout;
-        std::vector<uint32_t> records;
-        MaterialVariantMappings mappings;
-        for (const auto material : source_mesh.Materials) {
-            records.push_back(imported.IndexByGltfMaterial[source(material)]);
-            mappings.DefaultMaterials.push_back(imported.EntityByGltfMaterial[source(material)]);
+    for (auto &mesh : source_meshes) {
+        const auto records = mesh.Materials | std::views::transform([&](uint32_t m) { return imported.IndexByGltfMaterial[source(m)]; }) | std::ranges::to<std::vector>();
+        for (auto &part : mesh.Parts) {
+            // Splats ignore the primitive's material.
+            if (part.Attrs.PointData.empty()) part.Primitives.MaterialIndices = records;
+            sources.push_back(std::move(part));
         }
-        for (const auto &variants : source_mesh.Variants) {
-            auto &mapped = mappings.Mappings.emplace_back();
-            for (const auto &m : variants) mapped.emplace_back(m ? std::optional{imported.EntityByGltfMaterial[source(*m)]} : std::nullopt);
-        }
-        const auto last_kind = source_mesh.Points ? MeshKind::Points : source_mesh.Lines ? MeshKind::Lines :
-                                                                                           MeshKind::Triangles;
-        const auto add_part = [&](std::optional<MeshSource> &source, MeshKind kind) {
-            if (!source) return;
-            source->Primitives.MaterialIndices = records;
-            auto part_layout = kind == last_kind ? std::move(layout) : layout;
-            part_layout.Kind = kind;
-            layouts.emplace_back(std::move(part_layout));
-            part_mappings.emplace_back(mappings);
-            parts.emplace_back(mi, kind);
-            sources.emplace_back(std::move(*source));
-        };
-        add_part(source_mesh.Triangles, MeshKind::Triangles);
-        add_part(source_mesh.Lines, MeshKind::Lines);
-        add_part(source_mesh.Points, MeshKind::Points);
     }
 
     auto created = CreateMeshes(r, sources);
-    MeshEntities entities(source_meshes.size(), {state::Null, state::Null, state::Null});
-    for (uint32_t part = 0; part < parts.size(); ++part) {
-        auto &layout = layouts[part];
-        // Read tangent deltas after welding compacts the mesh.
-        layout.MorphTangentDeltas = std::move(created[part].MorphTangentDeltas);
-        const auto e = AddMeshData(r, created[part].StoreId);
-        if (!created[part].AuthoredCornerNormals.empty() || sources[part].Attrs.Shading) r.emplace<AuthoredCornerNormals>(e, std::move(created[part].AuthoredCornerNormals), std::move(created[part].HeldCornerNormals));
-        r.emplace<MeshSourceLayout>(e, std::move(layout));
-        auto &mappings = part_mappings[part];
-        const bool mapped = std::ranges::any_of(mappings.Mappings, [](const auto &mapping) { return std::ranges::any_of(mapping, [](const auto &m) { return m.has_value(); }); });
-        if (mapped) r.emplace<MaterialVariantMappings>(e, std::move(mappings));
-        entities[parts[part].Mesh][size_t(parts[part].Kind)] = e;
+    MeshEntities entities(source_meshes.size());
+    for (uint32_t mi = 0, part = 0; mi < source_meshes.size(); ++mi) {
+        const auto &mesh = source_meshes[mi];
+        MaterialVariantMappings mappings;
+        for (const auto material : mesh.Materials) mappings.DefaultMaterials.push_back(imported.EntityByGltfMaterial[source(material)]);
+        bool mapped = false;
+        for (const auto &variants : mesh.Variants) {
+            auto &mapping = mappings.Mappings.emplace_back();
+            for (const auto &m : variants) mapping.emplace_back(m ? std::optional{imported.EntityByGltfMaterial[source(*m)]} : std::nullopt);
+            mapped |= std::ranges::any_of(variants, [](const auto &m) { return m.has_value(); });
+        }
+        for (const auto end = part + mesh.Parts.size(); part < end; ++part) {
+            const auto e = entities[mi].emplace_back(AddMeshData(r, created[part].StoreId));
+            if (!created[part].AuthoredCornerNormals.empty() || sources[part].Attrs.Shading) r.emplace<AuthoredCornerNormals>(e, std::move(created[part].AuthoredCornerNormals), std::move(created[part].HeldCornerNormals));
+            // Read tangent deltas after welding compacts the mesh.
+            r.emplace<MeshSourceLayout>(e, mesh.Layout).MorphTangentDeltas = std::move(created[part].MorphTangentDeltas);
+            if (mapped && sources[part].Attrs.PointData.empty()) r.emplace<MaterialVariantMappings>(e, mappings);
+        }
     }
     return entities;
 }
@@ -1394,19 +1434,14 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
     objects.Entities.reserve(emitted_count);
     ReserveEntityNames(r, emitted_count);
     std::vector<bool> instanced(asset.nodes.size(), false);
+    const auto first_part = [&](std::optional<uint32_t> mesh) { return mesh && !mesh_entities[*mesh].empty() ? mesh_entities[*mesh].front() : state::Null; };
     for (uint32_t node_index = 0; node_index < asset.nodes.size(); ++node_index) {
         if (!plan.IsObjectEmitted[node_index]) continue;
         const auto &source_node = asset.nodes[node_index];
         const auto mesh_index = ToIndex(source_node.meshIndex, asset.meshes.size());
         const auto camera_index = ToIndex(source_node.cameraIndex, asset.cameras.size());
         const auto light_index = ToIndex(source_node.lightIndex, asset.lights.size());
-        const auto primary_mesh = [&]() -> state::Entity {
-            if (!mesh_index) return state::Null;
-            for (const auto e : mesh_entities[*mesh_index]) {
-                if (e != state::Null) return e;
-            }
-            return state::Null;
-        }();
+        const auto primary_mesh = first_part(mesh_index);
         const auto instance_transforms = mesh_index ? ReadInstanceTransforms(asset, source_node) : std::vector<Transform>{};
         instanced[node_index] = !instance_transforms.empty();
         const auto base_name = MakeNodeName(asset, node_index, mesh_index);
@@ -1420,8 +1455,7 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
             if (primary_mesh != state::Null) {
                 const MeshObjectCreateInfo info{.Name = std::move(name), .Transform = transform, .Select = MeshObjectCreateInfo::SelectBehavior::None, .Visible = true};
                 e = ::AddMeshObject(r, primary_mesh, info);
-                for (const auto extra : mesh_entities[*mesh_index]) {
-                    if (extra == state::Null || extra == primary_mesh) continue;
+                for (const auto extra : mesh_entities[*mesh_index] | std::views::drop(1)) {
                     const auto extra_object = ::AddMeshObject(r, extra, {.Name = info.Name, .Transform = Transform{}, .Select = MeshObjectCreateInfo::SelectBehavior::None, .Visible = true});
                     SetParent(r, extra_object, e);
                 }
@@ -1472,9 +1506,7 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
         const auto e = r.create();
         auto node = SourceGltfNode(plan, node_index);
         r.emplace<Transform>(e, plan.LocalTransforms[node_index]);
-        if (const auto mesh_index = ToIndex(source_node.meshIndex, asset.meshes.size()); mesh_index && mesh_entities[*mesh_index][size_t(MeshKind::Triangles)] != state::Null) {
-            r.emplace<ObjectGeometry>(e, mesh_entities[*mesh_index][size_t(MeshKind::Triangles)]);
-        }
+        if (const auto mesh = first_part(ToIndex(source_node.meshIndex, asset.meshes.size())); mesh != state::Null) r.emplace<ObjectGeometry>(e, mesh);
         if (source_node.name.empty()) {
             node.EmptyName = true;
         } else {
@@ -1546,7 +1578,7 @@ void ImportNodePhysics(state::Registry &r, const fastgltf::Asset &asset, const I
     };
     const auto triangles_of = [&](const fastgltf::optional<size_t> &mesh) {
         const auto i = ToIndex(mesh, asset.meshes.size());
-        return i ? mesh_entities[*i][size_t(MeshKind::Triangles)] : state::Null;
+        return i && !mesh_entities[*i].empty() && RecordOf(r, mesh_entities[*i].front()).FaceData.Count ? mesh_entities[*i].front() : state::Null;
     };
 
     for (uint32_t node_index = 0; node_index < asset.nodes.size(); ++node_index) {

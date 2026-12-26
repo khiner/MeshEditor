@@ -2,11 +2,14 @@
 #include "ManifoldChecks.h"
 #include "RunSuites.h"
 #include "TopologyCases.h"
+#include "TransformMath.h"
+#include "gpu/SphericalHarmonics.h"
 #include "mesh/MeshClone.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/Primitives.h"
 #include "mesh/SharpnessOperations.h"
 #include "mesh/Simplify.h"
+#include "mesh/Splats.h"
 #include "mesh/Unwrap.h"
 #include "project/store/History.h"
 
@@ -572,6 +575,85 @@ void RegisterGeometryOperationsTests() {
         }
         expect(record.Vertices.Count == total);
         expect(total == 762u * 3u + 101u * 3u);
+    };
+    "an edit or a placement of splats transforms each one's ellipsoid and the directions of its colors"_test = [] {
+        GeometryFixture f;
+        auto &meshes = f.Store();
+        std::mt19937 random{7u};
+        std::normal_distribution<float> normal;
+        const auto unit = [&] { return Normalize(vec3{normal(random), normal(random), normal(random)}); };
+        const auto turn = [&] { return AngleAxis(3.f * normal(random), unit()); };
+        constexpr uint32_t Count = 300u;
+        const auto create = [&] {
+            return f.Create(SplatCloud({
+                .Count = Count,
+                .HarmonicCount = MaxHarmonics,
+                .Position = [&](uint32_t) { return vec3{normal(random), normal(random), normal(random)}; },
+                .Rotation = [&](uint32_t) { return quat{normal(random), normal(random), normal(random), normal(random)}; },
+                .Scale = [&](uint32_t i) { return vec3{std::exp(normal(random)), std::exp(normal(random)), i % 7u ? std::exp(normal(random)) : 0.f}; },
+                .Harmonics = [&](uint32_t, std::span<vec3> values) { for (auto &v : values) v = {normal(random), normal(random), normal(random)}; },
+            }));
+        };
+        struct Splat {
+            mat3 Covariance;
+            std::array<vec3, MaxHarmonics> Harmonics;
+            vec3 Color(vec3 direction) const {
+                const auto weights = HarmonicsAt(direction.x, direction.y, direction.z);
+                vec3 color{};
+                for (uint32_t k = 0u; k < MaxHarmonics; ++k) color += weights[k] * Harmonics[k];
+                return color;
+            }
+        };
+        const auto splat = [&](uint32_t id, uint32_t i) {
+            const auto value = [&]<class T>(std::string_view name, T) { return meshes.AttributeView<T>(meshes.FindAttribute(id, name))[i]; };
+            const auto r = ToMat3(std::bit_cast<quat>(value(RotationName, vec4{})));
+            const auto s = value(ScaleName, vec3{});
+            const mat3 axes{r[0] * s.x, r[1] * s.y, r[2] * s.z};
+            Splat result{.Covariance = axes * Transpose(axes)};
+            for (uint32_t k = 0u; k < MaxHarmonics; ++k) result.Harmonics[k] = value(HarmonicName(k), vec3{});
+            return result;
+        };
+        const auto check = [&](const Splat &from, const Splat &to, const mat3 &linear, const mat3 &orthogonal) {
+            const auto expected = linear * from.Covariance * Transpose(linear);
+            const auto size = Length(expected[0]) + Length(expected[1]) + Length(expected[2]);
+            for (uint32_t c = 0u; c < 3u; ++c) expect(Length(to.Covariance[c] - expected[c]) <= 3e-6f * size);
+            const auto direction = unit();
+            expect(Length(to.Color(orthogonal * direction) - from.Color(direction)) < 2e-5f);
+        };
+        const auto linear = [](const Transform &t, vec3 scale) {
+            const auto r = ToMat3(t.R);
+            return mat3{r[0] * scale.x, r[1] * scale.y, r[2] * scale.z};
+        };
+        const auto signs = [](vec3 s) { return vec3{std::copysign(1.f, s.x), std::copysign(1.f, s.y), std::copysign(1.f, s.z)}; };
+        const std::array<Transform, 5> transforms{{{.R = turn()}, {.S = vec3{3.f}}, {.P = unit(), .R = turn(), .S = {.2f, 1.f, 4.f}}, {.R = turn(), .S = {1.f, -2.f, .5f}}, {.R = turn(), .S = {1.f, 0.f, 1.f}}}};
+        for (const auto &t : transforms) {
+            for (const bool every : {false, true}) {
+                const auto id = create();
+                const auto before = std::views::iota(0u, Count) | std::views::transform([&](uint32_t i) { return splat(id, i); }) | std::ranges::to<std::vector>();
+                const auto axes = ToMat3(turn());
+                const auto mirror = every ? unit() : vec3{};
+                const mat3 frame{2.f * axes[0], 2.f * axes[1], 2.f * axes[2]};
+                const mat3 reflection{vec3{1, 0, 0} - 2.f * mirror.x * mirror, vec3{0, 1, 0} - 2.f * mirror.y * mirror, vec3{0, 0, 1} - 2.f * mirror.z * mirror};
+                PositionOperationTarget target{.StoreId = id, .World = {frame, unit()}, .Every = every};
+                if (!every) target.Selection = GeometrySelection{.Vertices = std::views::iota(100u, 270u) | std::ranges::to<std::vector>()};
+                expect(ExecuteGeometryPositions(f.Scene, target, PositionEditOp::Transform, 1.f, 1u, {.Transform = PositionTransform{.Delta = t, .Mirror = mirror}}).has_value());
+                const auto local = [&](const mat3 &m) { return Inverse(frame) * m * reflection * frame; };
+                for (uint32_t i = 0u; i < Count; ++i) {
+                    if (every || (i >= 100u && i < 270u)) check(before[i], splat(id, i), local(linear(t, t.S)), local(linear(t, signs(t.S))));
+                    else expect(splat(id, i).Harmonics == before[i].Harmonics);
+                }
+            }
+        }
+        const auto source = create();
+        mtl::ComputeChain chain{meshes.BufferContext()};
+        const std::vector<ConcatPart> parts{{source}, {source, uint32_t(transforms.size()), chain.Upload(std::as_bytes(std::span{transforms}))}};
+        const auto id = meshes.Concatenate(f.Scene, chain, std::span{&parts, 1u}).front();
+        chain.Submit();
+        const auto bound = meshes.Arenas().Vertices.LiveBound(meshes.Get(source).Vertices);
+        for (uint32_t c = 0u; c <= transforms.size(); ++c) {
+            const auto t = c ? transforms[c - 1u] : Transform{};
+            for (uint32_t i = 0u; i < Count; ++i) check(splat(source, i), splat(id, c * bound + i), linear(t, t.S), linear(t, signs(t.S)));
+        }
     };
     "appending in place gives the same record as joining into a new one"_test = [] {
         GeometryFixture f;

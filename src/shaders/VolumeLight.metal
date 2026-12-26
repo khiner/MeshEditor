@@ -15,7 +15,8 @@ inline float3 SurfaceVisibility(const thread Scene &scene, RayGeometry rays, Lig
     rays.Casters = light.Instance.Casters;
     const ShadowStyle style = light.Source.Shadow;
     const bool styled = (style.Falloff > 0 && style.Distance > 0) || any(float3(style.Color) != 0);
-    if (EnableTransmission || EnableAlphaBlend || styled) [[clang::always_inline]] return RayTransmittance(scene, rays, position, direction, limit, scene.View.RayTransmissionShadows, {}, styled ? &style : nullptr);
+    if (EnableTransmission || EnableAlphaBlend || styled) [[clang::always_inline]]
+        return RayTransmittance(scene, rays, position, direction, limit, scene.View.RayTransmissionShadows, {}, styled ? &style : nullptr);
     return float3(!RayOccluded(scene, rays, position, direction, limit, OpaqueShadows, CullShadowBackfaces));
 }
 
@@ -113,12 +114,16 @@ kernel void VolumeHits(
     VolumeGatherHit out{VolumeFar, 0u};
     const auto surface = TraceRayHit(scene, rays, point.Position, direction, true).Surface;
     if (surface.Valid) {
-        PbrContext ctx{scene, surface.V};
-        ctx.SetSurface(surface, 0u);
-        ctx.Secondary = ctx.Opaque = true;
-        ctx.Outgoing = -direction;
-        ctx.Footprint = 1.f;
-        out = {distance(point.Position, surface.V.WorldPosition), PackSharedExponent(ShadeSecondary(scene, ctx, NonTriangleTopology ? surface.Topology : uint(MeshPrimitiveTopology::Triangle), surface.PointCoord, rays).rgb)};
+        float3 light = surface.V.VertexColor.rgb;
+        if (surface.Topology != RadiantTopology) {
+            PbrContext ctx{scene, surface.V};
+            ctx.SetSurface(surface, 0u);
+            ctx.Secondary = ctx.Opaque = true;
+            ctx.Outgoing = -direction;
+            ctx.Footprint = 1.f;
+            light = ShadeSecondary(scene, ctx, NonTriangleTopology ? surface.Topology : uint(MeshPrimitiveTopology::Triangle), surface.PointCoord, rays).rgb;
+        }
+        out = {distance(point.Position, surface.V.WorldPosition), PackSharedExponent(light)};
     }
     BindlessBufferMutable(VolumeGatherHit, bindless, view.Volumes.Hits)[at.y * VolumeGatherRays + at.x] = out;
 }

@@ -199,6 +199,10 @@ inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene 
             }
             break;
         }
+        if (surface.Topology == RadiantTopology) {
+            result += throughput * surface.V.VertexColor.rgb;
+            break;
+        }
         device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
         const uint word = depth == 0u && pattern_word != 0u ? pattern_word : camera && identity.x != InvalidOffset ? LayerPatternWord(scene, rt, *camera, identity, surface.V.MaterialIndex) :
                                                                                                                      0u;
@@ -908,7 +912,7 @@ kernel void PbrRayShade(
             distance = hit_distance = length(hit.V.WorldPosition - position.xyz);
             if (directional) origin.w = distance / max(view.ViewportSize.y, 1.f);
         }
-        if (EnablePatterns && !PatternResume && !cached && hit.Valid && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[hit.V.MaterialIndex].Program.Index != InvalidOffset) {
+        if (EnablePatterns && !PatternResume && !cached && hit.Valid && hit.Topology != RadiantTopology && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[hit.V.MaterialIndex].Program.Index != InvalidOffset) {
             // The identity of the hit replaces the ray's origin.
             if (exits) pattern_queue[queue_index].PositionFlags.xyz = origin.xyz;
             return DeferPatternHit(pattern_hits, pattern_queue[queue_index], queue_index, traced.Identity, origin.w);

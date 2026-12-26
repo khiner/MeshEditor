@@ -1313,7 +1313,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const auto revision = graph::MaterialsRevision(r);
     const bool patterns_changed = std::exchange(scene_state.PatternRevision, revision) != revision;
     const bool rate_changed = animation_changes.KeyframeSources.contains(state::Document);
-    if (!bindings_changed && (patterns_changed || rate_changed)) redraw();
+    if (patterns_changed || rate_changed) redraw();
     SyncDisplacement(r, bindings_changed || mode_changed, patterns_changed, advance || rendering || rate_changed, !scene_changes.WorldTransform.empty());
     // Volumes keep the voxels and materials of their frame through a shutter, and a velocity grid moves them.
     // Fog inside a mesh follows the shape of each sample.

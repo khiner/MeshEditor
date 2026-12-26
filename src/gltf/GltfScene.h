@@ -2,6 +2,7 @@
 // Export KHR_mesh_quantization attributes as FLOAT and EXT_meshopt_compression buffers as uncompressed data.
 // EXT_mesh_gpu_instancing retains only TRS and KHR_animation_pointer requires a supported target.
 // KHR_draco_mesh_compression requires an uncompressed alternative.
+// KHR_gaussian_splatting orders splats only by distance from the camera and ignores materials.
 
 #pragma once
 
@@ -23,12 +24,6 @@ struct Rig;
 namespace graph {
 struct BakedMaterial;
 } // namespace graph
-// Distinguishes topology entities that share a source mesh.
-enum class MeshKind : uint8_t {
-    Triangles,
-    Lines,
-    Points
-};
 
 // Imported objects, stubs and bones preserve source order and hierarchy independently of runtime parents.
 // Armatures use an empty Index.
@@ -54,7 +49,6 @@ struct MeshSourceLayout {
     // Target-major tangent deltas omitted from MorphTargetVertex.
     std::vector<vec3> MorphTangentDeltas;
     uint32_t Index{};
-    MeshKind Kind{MeshKind::Triangles};
     std::string Name;
 };
 

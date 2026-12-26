@@ -4,12 +4,8 @@
 #include "gpu/ViewportCompositePushConstants.h"
 #include "tonemapping.metal"
 
-fragment float4 ViewportCompositeFragment(
-    QuadVaryings in [[stage_in]],
-    SCENE_ARGS,
-    constant ViewportCompositePushConstants &pc [[buffer(BufferIndex_PushConstants)]]
-) {
-    const Scene scene{bindless, view, theme, workspace};
+// `layer` holds premultiplied display colors in front of the scene.
+inline float4 CompositeViewport(const thread Scene &scene, constant ViewportCompositePushConstants &pc, QuadVaryings in, float4 layer) {
     const float4 overlay = pc.HasOverlay != 0u ? scene.SampleTex(pc.OverlayColorSamplerSlot, in.TexCoord) : float4(0.0f);
 
     // The view transform acts on unassociated radiance, and premultiplied coverage returns after it.
@@ -17,8 +13,25 @@ fragment float4 ViewportCompositeFragment(
     // At zero coverage the foreground can still contribute reflected or emitted light.
     const float association = scene_color.a > 0.f ? scene_color.a : 1.f;
     const float3 radiance = scene_color.rgb / association;
-    const float3 scene_display = pc.ViewTransform == 2u ? radiance :
-        pc.ViewTransform == 1u ? linearToDisplay(radiance) : linearTosRGB(radiance);
-    const float3 base = scene_display * association + float3(theme.Colors.Background) * (1.0f - scene_color.a);
+    const float3 scene_display = pc.ViewTransform == 2u ? radiance : SceneToDisplay(radiance, pc.ViewTransform == 1u);
+    const float3 below = scene_display * association + float3(scene.Theme.Colors.Background) * (1.0f - scene_color.a);
+    const float3 base = below * (1.0f - layer.a) + layer.rgb;
     return float4(base * (1.0f - overlay.a) + overlay.rgb, 1.0f);
+}
+
+fragment float4 ViewportCompositeFragment(
+    QuadVaryings in [[stage_in]],
+    SCENE_ARGS,
+    constant ViewportCompositePushConstants &pc [[buffer(BufferIndex_PushConstants)]]
+) {
+    return CompositeViewport(Scene{bindless, view, theme, workspace}, pc, in, float4(0.0f));
+}
+
+fragment float4 ViewportCompositeSplatsFragment(
+    QuadVaryings in [[stage_in]],
+    SCENE_ARGS,
+    constant ViewportCompositePushConstants &pc [[buffer(BufferIndex_PushConstants)]],
+    texture2d<float, access::read> splats [[texture(0)]]
+) {
+    return CompositeViewport(Scene{bindless, view, theme, workspace}, pc, in, splats.read(uint2(in.Position.xy)));
 }

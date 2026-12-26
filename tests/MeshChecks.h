@@ -83,7 +83,8 @@ inline void ExpectRenderedGeometry(const MeshStore &meshes, const Mesh &mesh) {
     uint32_t misplaced = 0u;
     render.Meshlets.ForEach(record.MeshletData, [&](ElementHandle, uint32_t address) {
         const auto &cluster = render.Meshlets.Get({address, 1u})[0];
-        actual[cluster.Topology] += cluster.TriangleCount;
+        // Coarse clusters repeat points of the finest.
+        if (cluster.Topology != 2u || cluster.RefinedGroup == InvalidOffset) actual[cluster.Topology] += cluster.TriangleCount;
         for (uint32_t i = 0u; cluster.Topology == 1u && i < cluster.TriangleCount; ++i) {
             const auto [from, to] = test::EdgeVertices(mesh, he::EH{elements[cluster.TriangleOffset + i]});
             misplaced += std::minmax(corners[cluster.VertexOffset + 2u * i], corners[cluster.VertexOffset + 2u * i + 1u]) != std::minmax(*from, *to);

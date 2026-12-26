@@ -60,7 +60,7 @@ void DisconnectLightInput(state::Registry &r, state::Entity e, uint32_t offset) 
     }
 }
 MeshSource TakeMeshSource(SceneMesh &mesh) {
-    MeshSource source{.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs), .Primitives = {.ElementPrimitiveIndices = std::move(mesh.FaceSlots)}, .FlatShaded = mesh.Faceted};
+    auto source = mesh.Splats ? SplatCloud(*std::exchange(mesh.Splats, {})) : MeshSource{.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs), .Primitives = {.ElementPrimitiveIndices = std::move(mesh.FaceSlots)}, .FlatShaded = mesh.Faceted};
     if (!source.Data.FaceCount()) source.Primitives.ElementPrimitiveIndices.resize(source.Data.Positions.size());
     return source;
 }
@@ -69,7 +69,7 @@ MeshSource InstanceSource(const PointInstancer &data, const InstancerPoints &par
     MeshSource source;
     const auto count = part.Rows.size();
     source.Data.Positions.reserve(count);
-    CustomAttribute rotations{AttributeNameOf(".orientations"), AttributeType::Vec4}, scales{AttributeNameOf(".scales"), AttributeType::Vec3};
+    CustomAttribute rotations{AttributeNameOf(RotationName), AttributeType::Vec4}, scales{AttributeNameOf(ScaleName), AttributeType::Vec3};
     rotations.Words.reserve(count * 4);
     scales.Words.reserve(count * 3);
     for (auto row : part.Rows) {
@@ -751,8 +751,8 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             const auto mesh_entity = part.Mesh;
             const auto node = loader.AppendNode(mesh_entity, graph::KindOf<graph::InstanceOnPoints>);
             r.patch<graph::InstanceOnPoints>(node, [&](auto &instances) { instances.Subgraph = subgraphs[points.Prototype]; });
-            loader.LinkAttribute(mesh_entity, node, "Rotation", ".orientations", mx::Type::Vector4, {0u, 0u, 0u, std::bit_cast<uint32_t>(1.f)});
-            loader.LinkAttribute(mesh_entity, node, "Scale", ".scales", mx::Type::Vector3, {std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f)});
+            loader.LinkAttribute(mesh_entity, node, "Rotation", RotationName, mx::Type::Vector4, {0u, 0u, 0u, std::bit_cast<uint32_t>(1.f)});
+            loader.LinkAttribute(mesh_entity, node, "Scale", ScaleName, mx::Type::Vector3, {std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f)});
             // Preserve both instancer and prototype prim names.
             const auto &path = scene.Nodes[n].Path;
             const auto object = AddMeshObject(r, mesh_entity, {.Name = std::format("{} {}", path.substr(path.rfind('/') + 1u), scene.Prototypes[points.Prototype].Name), .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false});
@@ -1014,7 +1014,8 @@ template<typename... C> void Repoint(state::Registry &r, const std::map<state::E
                 if (changed) r.replace<C>(e, std::move(value));
             }
         }(),
-        ...);
+        ...
+    );
 }
 } // namespace
 

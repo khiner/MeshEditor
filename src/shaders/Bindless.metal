@@ -264,7 +264,8 @@ struct SceneT {
     // Index an attribute's values by a corner, or by a point or line draw's vertex.
     uint AttributeIndex(DrawData draw, OpAttributeRef attribute, uint handle) const {
         const bool at_vertex = attribute.Element == OpElement::Vertices && draw.TriangleSlot != InvalidSlot;
-        return attribute.Values.Offset + (at_vertex ? CornerVertex(draw, handle) : attribute.Element == OpElement::Face ? CornerFace(draw, handle) : handle);
+        return attribute.Values.Offset + (at_vertex ? CornerVertex(draw, handle) : attribute.Element == OpElement::Face ? CornerFace(draw, handle) :
+                                                                                                                          handle);
     }
     // Texture coordinates store V up and images start at the top row.
     float2 ImageUv(DrawData draw, OpAttributeRef uvs, uint corner) const {
@@ -277,6 +278,7 @@ struct SceneT {
         if (draw.TriangleSlot == InvalidSlot && attribute.Element != OpElement::Vertices) attribute.Values.ValuesSlot = InvalidSlot;
         return attribute;
     }
+    device const SplatLayers &SplatsOf(DrawData draw) const { return MeshRecords(View.MeshRecordSlot)[draw.AttributeRow].Splats; }
     ColorRefs ColorsOf(DrawData draw) const { return {ColorAttribute(draw, ColorColumn), ColorAttribute(draw, OpacityColumn)}; }
     float3 ColorAt(DrawData draw, OpAttributeRef colors, uint handle) const { return Held(colors) ? float3(BindlessBuffer(packed_float3, B, colors.Values.ValuesSlot)[AttributeIndex(draw, colors, handle)]) : float3(1.0f); }
     float OpacityAt(DrawData draw, OpAttributeRef opacities, uint handle) const { return Held(opacities) ? BindlessBuffer(float, B, opacities.Values.ValuesSlot)[AttributeIndex(draw, opacities, handle)] : 1.0f; }

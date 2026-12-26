@@ -339,7 +339,7 @@ __attribute__((always_inline)) inline void ForEachLight(const thread Scene &scen
             noise = ctx.Secondary ? float2(RayRandom(seed), RayRandom(seed)) :
                                     fract(lut.read(NoisePixel(view, uint2(ctx.In.Position.xy)), 0u).xy + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
         }
-        for (uint k = 0; k < count; ++k) {
+        for (uint k = 0; k < count; ++k, FinishStackWrites()) {
             EmitterLight emitted;
             if (sampled) {
                 device const auto &p = BindlessBuffer(PreparedAreaLight, scene.B, view.RayAreaLightSlot)[i];

@@ -1746,7 +1746,7 @@ void TransformVolume(MeshStore &meshes, const TransformElements &p, uint32_t id)
 }
 Outcome Run(state::Registry &r, MeshToPoints, uint32_t id, const Masks &m) {
     if (const auto shape = r.Resources.get<const MeshStore>().Points(id)) {
-        if (shape->Basis != PointBasis::Points) return std::unexpected(NodeFault::Unavailable);
+        if (!CloudBasis(shape->Basis)) return std::unexpected(NodeFault::Unavailable);
         return id;
     }
     return PlanAfterRound(m, id, [&r, id, m] -> Outcome {

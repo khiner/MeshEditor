@@ -11,7 +11,7 @@ kernel void PosedMeshletBoundsKernel(
     constant PosedMeshletBoundsPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     const Scene scene{bindless, view, theme, workspace};
-    device const PosedMeshletBoundsJob *jobs = BindlessBuffer(PosedMeshletBoundsJob,bindless,pc.JobsSlot);
+    device const PosedMeshletBoundsJob *jobs = BindlessBuffer(PosedMeshletBoundsJob, bindless, pc.JobsSlot);
     const auto job = jobs[PartitionPoint(pc.JobCount, [&](uint k) { return jobs[k].FirstGroup <= group_id; }) - 1u];
     const uint instance_id = job.Instance;
     const uint handle = job.First + group_id - job.FirstGroup;
@@ -19,7 +19,7 @@ kernel void PosedMeshletBoundsKernel(
     const MeshRecord mesh = scene.MeshRecords(view.MeshRecordSlot)[instance.Mesh];
     const uint address = mesh.Display.Bases.Meshlets + handle;
     if (!(BindlessBuffer(uint, bindless, pc.MeshletLiveSlot)[address / RenderBlockSize] >> (address % RenderBlockSize) & 1u)) return;
-    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord,bindless,pc.MeshletSlot)[address];
+    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless, pc.MeshletSlot)[address];
     if (meshlet.RefinedGroup != InvalidOffset) return;
     const DrawData draw = ComposeDraw(mesh, instance, instance_id);
     float3 lo = AabbEmptyMin;
@@ -30,7 +30,7 @@ kernel void PosedMeshletBoundsKernel(
         const uint topology = meshlet.Topology;
         const uint vertex_id = MeshletVertexId(scene, draw, topology, source_vertex);
         if (draw.PointData.Slot != InvalidSlot) {
-            const auto span = ReadSpan(bindless, draw.PointData, vertex_id, [&](uint v) { return scene.GetLocalPosition(draw, v); });
+            const auto span = ReadSpan(bindless, draw.PointData, mesh.Splats.Shape, vertex_id, [&](uint v) { return scene.GetLocalPosition(draw, v); });
             if (!span.Stencil.Valid) continue;
             const auto box = span.Bounds();
             lo = min(lo, float3(box.Min));

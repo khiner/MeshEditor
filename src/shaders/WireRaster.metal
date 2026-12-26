@@ -126,7 +126,7 @@ kernel void WireRasterKernel(
         };
         const auto h = span.Position;
         float4 a = project(h.A);
-        if (span.Basis == PointBasis::Points) {
+        if (CloudBasis(span.Basis)) {
             const float2 delta = 2.f * a.w / float2(view.ViewportSize);
             raster({a - float4(delta.x, 0, 0, 0), a + float4(delta.x, 0, 0, 0), InvalidOffset, v, v});
             raster({a - float4(0, delta.y, 0, 0), a + float4(0, delta.y, 0, 0), InvalidOffset, v, v});
