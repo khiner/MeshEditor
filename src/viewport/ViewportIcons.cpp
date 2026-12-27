@@ -54,6 +54,9 @@ void LoadViewportIcons(state::Registry &r) {
                 .FrameNext = LoadSvg(ctx, dir / "frame_next.svg"),
                 .PrevKeyframe = LoadSvg(ctx, dir / "prev_keyframe.svg"),
                 .NextKeyframe = LoadSvg(ctx, dir / "next_keyframe.svg"),
+                .Stop = LoadSvg(ctx, dir / "stop.svg"),
+                .Loop = LoadSvg(ctx, dir / "loop.svg"),
+                .ResetTrim = LoadSvg(ctx, dir / "reset_trim.svg"),
             },
         }
     ));

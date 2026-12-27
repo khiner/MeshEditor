@@ -18,6 +18,7 @@ struct ViewportIconsElement {
 };
 struct TimelineIcons {
     std::unique_ptr<SvgResource> Play, PlayReverse, Pause, JumpStart, JumpEnd, FramePrev, FrameNext, PrevKeyframe, NextKeyframe;
+    std::unique_ptr<SvgResource> Stop, Loop, ResetTrim;
 };
 
 struct ViewportIcons {

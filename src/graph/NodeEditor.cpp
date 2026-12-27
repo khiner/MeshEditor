@@ -3121,8 +3121,20 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
                 }
             }
         } else if constexpr (std::same_as<K, Clip>) {
-            ui::DrawFields<K, &K::Range>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
+            ParameterEdit<K> edit{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr};
+            const float width = GetContentRegionAvail().x;
+            const bool compact = width >= GetFontSize() * 26;
+            const float labels = CalcTextSize("File").x + CalcTextSize("Level").x + 2 * GetStyle().ItemInnerSpacing.x;
+            const float level = GetFontSize() * 6;
+            if (compact) SetNextItemWidth(width - level - labels - GetStyle().ItemSpacing.x);
+            edit.template Leaf<&K::File>();
+            if (compact) {
+                SameLine();
+                SetNextItemWidth(level);
+            }
+            edit.template Draw<&K::Level>();
             if (editable) DrawClipEditor(r, active);
+            else edit.template Draw<&K::Loop>();
         } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
     });
     if (kind == KindOf<Op>) DrawOp(a, panel, view, node, interactive && editable);

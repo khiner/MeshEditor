@@ -23,8 +23,11 @@
 #include "selection/SelectionComponents.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/FieldEdit.h"
+#include "ui/InterfaceTheme.h"
 #include "ui/InterfaceUi.h"
+#include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
+#include "viewport/ViewportIcons.h"
 
 #include <format>
 
@@ -42,55 +45,122 @@ using namespace ImGui;
 namespace {
 constexpr ImVec2 ChartSize{-1, 160};
 
+enum class WaveHit { None,
+                     Start,
+                     End,
+                     Move,
+                     Select };
+
+WaveHit TrimWave(ClipRange &trim, uint64_t total, uint64_t at, float start, float end) {
+    const bool active = IsItemActive(), released = IsItemDeactivated() && IsMouseReleased(ImGuiMouseButton_Left);
+    if (!IsItemHovered() && !active && !released) return WaveHit::None;
+
+    const auto &io = GetIO();
+    const float left = GetItemRectMin().x, right = GetItemRectMax().x;
+    const float l = start < left - .5f ? FLT_MAX : std::abs(start - io.MousePos.x);
+    const float r = end > right + .5f ? FLT_MAX : std::abs(end - io.MousePos.x);
+    auto hit = WaveHit::Select;
+    if (!io.KeyShift && std::min(l, r) <= 8) hit = l < r ? WaveHit::Start : WaveHit::End;
+    else if (!io.KeyShift && (trim.First || trim.End.value_or(total) < total) && io.MousePos.x >= start && io.MousePos.x < end) hit = WaveHit::Move;
+
+    // ImGui has one active item. Hold only the grab origin and stage the edited range each frame.
+    static struct {
+        ClipRange Range;
+        uint64_t Frame;
+        WaveHit Handle;
+    } grab;
+    if (IsItemActivated()) grab = {trim, at, hit};
+    if (active || released) hit = grab.Handle;
+    if (hit == WaveHit::Move) SetMouseCursor(active ? ImGuiMouseCursor_ResizeAll : ImGuiMouseCursor_Hand);
+    else if (hit == WaveHit::Select) SetMouseCursor(ImGuiMouseCursor_TextInput);
+    else SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    if (active && IsKeyPressed(ImGuiKey_Escape)) {
+        ClearActiveID();
+        action::Cancel();
+        return WaveHit::None;
+    }
+    if ((!active && !released) || !IsMouseDragPastThreshold(ImGuiMouseButton_Left, 1.f)) return hit;
+
+    const auto origin = grab.Range.Within(total);
+    const auto shift = [&](uint64_t edge) {
+        if (io.MousePos.x <= left) return at;
+        if (io.MousePos.x >= right) return at + 1;
+        return std::max(edge + at, grab.Frame) - grab.Frame;
+    };
+    trim = grab.Range;
+    if (at != grab.Frame) {
+        if (hit == WaveHit::Start) trim.First = std::min(shift(origin.First), std::max<uint64_t>(1, *origin.End) - 1);
+        else if (hit == WaveHit::End) trim.End = std::clamp(shift(*origin.End), std::min(origin.First + 1, total), total);
+        else if (hit == WaveHit::Move) {
+            const auto first = std::min(total - origin.Size(), shift(origin.First));
+            trim = {first, first + origin.Size()};
+        } else trim = {std::min(grab.Frame, at), std::max(grab.Frame, at) + 1};
+    }
+    if (released) action::Commit();
+    return hit;
+}
+
 // Draw only the visible columns. Keep the source extrema independent of trim and transport.
-void WaveEditor(const ClipView &view, ClipRange &trim, std::optional<uint64_t> marker) {
+void WaveEditor(state::Registry &r, const ClipView &view, ClipRange &trim, std::optional<uint64_t> marker) {
     const auto &media = *view.Media;
     const auto base = view.Range.First, total = view.Range.Size();
-    const ImVec2 a = GetCursorScreenPos(), size{std::max(1.f, GetContentRegionAvail().x), 112};
+    auto selected = trim.Within(total);
     auto &storage = *GetStateStorage();
     const auto zoom_id = GetID("Wave zoom"), scroll_id = GetID("Wave scroll");
-    double zoom = std::clamp(double(storage.GetFloat(zoom_id, 1)), 1., double(total));
-    double left = std::clamp(double(storage.GetFloat(scroll_id)), 0., double(total) - total / zoom);
-    const auto set_view = [&](double x, double width) {
-        storage.SetFloat(zoom_id, float(double(total) / std::clamp(width, 1., double(total))));
-        storage.SetFloat(scroll_id, float(x));
+    double width = double(total) / std::clamp(double(storage.GetFloat(zoom_id, 1)), 1., double(total));
+    double left = std::clamp(double(storage.GetFloat(scroll_id)), 0., double(total) - width);
+    const auto set_view = [&](double start, double count) {
+        width = std::clamp(count, 1., double(total));
+        left = std::clamp(start, 0., double(total) - width);
+        storage.SetFloat(zoom_id, float(double(total) / width));
+        storage.SetFloat(scroll_id, float(left));
     };
-    InvisibleButton("Waveform", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
-    const auto &io = GetIO();
-    const double step = double(total) / (zoom * size.x);
-    const double mouse = std::clamp(io.MousePos.x - a.x, 0.f, size.x);
-    const auto x = [&](double t) { return a.x + float((t - left) / step); };
-    const auto y = [&](float v) { return a.y + .5f * size.y * (1.f - .94f * v); };
-    const auto frame = [&](double px) { return std::min<uint64_t>(total - 1, uint64_t(left + step * px)); };
-    const auto at = frame(mouse);
-    if (IsItemHovered() && !IsItemActive() && io.MouseWheel != 0.f) {
-        const double width = std::clamp(step * size.x * std::pow(.7, io.MouseWheel), 1., double(total));
-        set_view(left + mouse * (step - width / size.x), width);
-    }
-    if (IsItemActive() && IsMouseDown(ImGuiMouseButton_Middle)) set_view(left - io.MouseDelta.x * step, step * size.x);
-    auto selected = trim.Within(total);
-    // Derive the preview from the current range. Only the release commits an edit.
-    if ((IsItemActive() || IsItemDeactivated()) && GetMouseDragDelta(ImGuiMouseButton_Left, 1.f).x != 0) {
-        const float down = io.MouseClickedPos[ImGuiMouseButton_Left].x;
-        const auto anchor = frame(std::clamp(down - a.x, 0.f, size.x));
-        const float l = std::abs(x(selected.First) - down), r = std::abs(x(*selected.End) - down);
-        auto edit = trim;
-        if (std::min(l, r) <= 7) {
-            if (l < r) edit.First = std::min(at, std::max<uint64_t>(1, *selected.End) - 1);
-            else edit.End = std::max(at, selected.First) + 1;
-        } else if (anchor >= selected.First && anchor < *selected.End) {
-            const auto first = std::min(total - selected.Size(), std::max(selected.First + at, anchor) - anchor);
-            edit = {first, first + selected.Size()};
-        } else edit = {std::min(anchor, at), std::max(anchor, at) + 1};
-        selected = edit.Within(total);
-        if (IsItemDeactivated() && IsMouseReleased(ImGuiMouseButton_Left)) trim = edit;
-    }
+    const ImVec2 a = GetCursorScreenPos(), size{std::max(1.f, GetContentRegionAvail().x), 112};
     const auto b = ImVec2{a.x + size.x, a.y + size.y};
+    InvisibleButton("Waveform", size);
+    const auto &io = GetIO();
+    const double mouse = std::clamp(io.MousePos.x - a.x, 0.f, size.x);
+    const bool hover = IsItemHovered(), active = IsItemActive();
+    if (!IsItemVisible() && !active && !IsItemDeactivated()) return;
+    if (hover && !active) {
+        auto &frame = r.Resources.get<FrameState>();
+        const float pinch = std::exchange(frame.Magnification, 0.f);
+        const float wheel = io.KeyCtrl ? io.MouseWheel : 0;
+        if (pinch || wheel) {
+            const double next = std::clamp(width * std::exp(-pinch - .35 * wheel), 1., double(total));
+            set_view(left + mouse / size.x * (width - next), next);
+        } else if (width < total) {
+            // AppKit sends Shift-wheel as horizontal scroll. ImGui scales precise deltas by 0.01.
+            const float pan = io.MouseWheelRequestAxisSwap ? io.MouseWheel : io.MouseWheelH;
+            if (pan && (io.KeyShift || std::abs(pan) > std::abs(io.MouseWheel))) {
+                const float points = pan * (frame.PreciseScrolling ? 100.f : 20.f);
+                set_view(left - points * width / size.x, width);
+            }
+        }
+    }
+    if (hover && IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        if (width < total || !selected.Size()) set_view(0, total);
+        else set_view(selected.First, selected.Size());
+    }
+    if (BeginPopupContextItem()) {
+        if (MenuItem("Fit selection", nullptr, false, selected.Size() > 0)) set_view(selected.First, selected.Size());
+        if (MenuItem("Show all", nullptr, false, width < total)) set_view(0, total);
+        EndPopup();
+    }
+    const double step = width / size.x;
+    const auto x = [&](double t) { return a.x + float((t - left) / step); };
+    const auto y = [&](float v) { return a.y + .5f * size.y * (1.f - .86f * v); };
+    const auto at = std::min<uint64_t>(total - 1, uint64_t(left + step * mouse));
+    const auto hit = TrimWave(trim, total, at, x(selected.First), x(*selected.End));
+    selected = trim.Within(total);
+
     auto &draw = *GetWindowDrawList();
     draw.PushClipRect(a, b, true);
-    draw.AddRectFilled(a, b, GetColorU32(ImGuiCol_FrameBg));
-    draw.AddLine({a.x, y(0)}, {b.x, y(0)}, GetColorU32(ImGuiCol_Border));
-    const auto color = GetColorU32(ImGuiCol_PlotLines);
+    draw.AddRectFilled(a, b, IM_COL32(16, 23, 33, 255));
+    const float first = std::clamp(x(selected.First), a.x, b.x), end = std::clamp(x(*selected.End), a.x, b.x);
+    draw.AddRectFilled({first, a.y}, {end, b.y}, GetColorU32(ImGuiCol_FrameBg));
+    draw.AddLine({a.x, y(0)}, {b.x, y(0)}, IM_COL32(153, 191, 230, 65));
+    constexpr auto color = IM_COL32(154, 204, 250, 255);
     auto samples = media.Mono();
     std::vector<float> window;
     const auto begin_frame = size_t(left);
@@ -120,21 +190,31 @@ void WaveEditor(const ClipView &view, ClipRange &trim, std::optional<uint64_t> m
             draw.AddLine({a.x + i, y(peak.High)}, {a.x + i, y(peak.Low) + 1}, color);
         }
     }
-    const float first = std::clamp(x(selected.First), a.x, b.x), end = std::clamp(x(*selected.End), a.x, b.x);
-    draw.AddRectFilled(a, {first, b.y}, IM_COL32(0, 0, 0, 135));
-    draw.AddRectFilled({end, a.y}, b, IM_COL32(0, 0, 0, 135));
-    for (const float edge : {x(selected.First), x(*selected.End)}) draw.AddLine({edge, a.y}, {edge, b.y}, GetColorU32(ImGuiCol_SliderGrabActive), 3.f);
+    constexpr auto shade = IM_COL32(16, 23, 33, 155);
+    draw.AddRectFilled(a, {first, b.y}, shade);
+    draw.AddRectFilled({end, a.y}, b, shade);
+    const auto handle = [&](float edge, float direction, WaveHit target) {
+        if (edge < a.x - .5f || edge > b.x + .5f) return;
+        const auto tint = GetColorU32(hit == target ? ImGuiCol_Text : ImGuiCol_SliderGrabActive);
+        const float p = std::clamp(edge, a.x, b.x);
+        const float bar = direction > 0 ? p : p - 2;
+        draw.AddRectFilled({bar, a.y}, {bar + 2, b.y}, tint);
+        draw.AddTriangleFilled({p, a.y}, {p + 10 * direction, a.y}, {p, a.y + 10}, tint);
+    };
+    handle(x(selected.First), 1, WaveHit::Start);
+    handle(x(*selected.End), -1, WaveHit::End);
     if (marker) draw.AddLine({x(*marker), a.y}, {x(*marker), b.y}, GetColorU32(ImGuiCol_PlotLinesHovered), 2.f);
     draw.PopClipRect();
-    if (IsItemHovered()) {
+    if (hover) {
+        static char status[64];
         float value;
         if (media.Copy(base + at, std::span{&value, 1}, true, false))
-            SetTooltip("Frame %llu   •   %.5f\nScroll to zoom, middle drag to pan", (unsigned long long)at, value);
-        else SetTooltip("Frame %llu", (unsigned long long)at);
+            ImFormatString(status, sizeof(status), "Frame %llu   ·   %.5f", (unsigned long long)at, value);
+        else ImFormatString(status, sizeof(status), "Frame %llu", (unsigned long long)at);
+        static constexpr auto help = "Scroll horizontally or Shift+scroll to pan. Pinch or Cmd+scroll to zoom. Double-click to fit the selection or show all. "
+                                     "Drag an edge to trim, drag inside to move, or Shift-drag to select.";
+        ui::Hovered = {.Label = "Waveform", .Help = help, .Status = status};
     }
-    if (SmallButton("All")) set_view(0, total);
-    SameLine();
-    if (SmallButton("Fit region") && selected.Size()) set_view(selected.First, selected.Size());
 }
 
 void PlotMagnitudeSpectrum(const ClipView &clip) {
@@ -167,15 +247,27 @@ void PlotMagnitudeSpectrum(const ClipView &clip) {
 }
 
 void EditRange(ClipRange &range, const ClipView &view) {
+    const float space = GetContentRegionAvail().x - 2 * GetStyle().ItemSpacing.x;
+    const bool narrow = space < GetFontSize() * 24;
+    const float width = space * (narrow ? 1.f / 3 : .30f);
+    const uint64_t zero = 0, last = view.Range.Size() - 1;
+    auto end = range.End.value_or(view.Range.Size());
+    if (end) --end;
+    SetNextItemWidth(width);
+    DragScalar("##start", ImGuiDataType_U64, &range.First, 1, &zero, &end, "Start  %llu", ImGuiSliderFlags_AlwaysClamp);
+    ui::Describe("Start frame", "First sample frame to play.");
+    SameLine();
+    SetNextItemWidth(width);
+    if (DragScalar("##end", ImGuiDataType_U64, &end, 1, &range.First, &last, "End  %llu", ImGuiSliderFlags_AlwaysClamp)) range.End = end + 1;
+    ui::Describe("End frame", "Last sample frame to play, inclusive.");
+    SameLine();
+    SetNextItemWidth(-1);
     const auto rate = view.Media->Rate;
-    auto first = range.First;
-    auto last = range.End.value_or(view.Range.Size());
-    if (last) --last;
-    if (InputScalar("Start frame", ImGuiDataType_U64, &first) && (!range.End || first < *range.End)) range.First = first;
-    if (InputScalar("End frame", ImGuiDataType_U64, &last) && last >= range.First && last < UINT64_MAX) range.End = last + 1;
     double duration = double(view.Range.Slice(range).Size()) / rate;
-    if (InputDouble("Duration (s)", &duration, 0, 0, "%.6f") && duration >= 0 && duration < double(UINT64_MAX - range.First) / rate)
+    const double shortest = 1. / rate, longest = double(view.Range.Slice({range.First}).Size()) / rate;
+    if (DragScalar("##duration", ImGuiDataType_Double, &duration, ui::DragSpeed(.001f), &shortest, &longest, narrow ? "%.6f s" : "Duration  %.6f s") && duration >= 0 && duration <= longest)
         range.End = duration == 0 ? std::nullopt : std::optional{range.First + std::max<uint64_t>(1, uint64_t(duration * rate + .5))};
+    ui::Describe("Duration", "Selection length in seconds. Set to zero to follow the end of the file.");
 }
 
 void EditRegion(state::Registry &r, SoundVoice voice, ClipRange &range, const LiveSound *live = nullptr) {
@@ -191,21 +283,54 @@ void EditRegion(state::Registry &r, SoundVoice voice, ClipRange &range, const Li
         if (at >= view.Range.First && at < *view.Range.End) marker = at - view.Range.First;
     }
 
+    const auto *icons = r.Resources.find<ViewportIcons>();
+    const auto button = [&](const char *label, const char *help, auto icon, bool active = false, bool enabled = true) {
+        BeginDisabled(!enabled);
+        const bool clicked = ui::IconButton(label, icons ? (icons->Timeline.*icon).get() : nullptr, active);
+        EndDisabled();
+        ui::Describe(label, help);
+        return clicked;
+    };
+    const bool node = r.all_of<graph::Clip>(voice.Entity);
+    const float h = GetFrameHeight(), width = GetContentRegionAvail().x;
+    const float rounding = r.get<const InterfaceTheme>(state::Document).IconButtonRounding;
+    ui::BeginIconButtonGroup(ImGuiAxis_X, {h, h}, node ? 4 : 2, rounding);
+    const bool play = button("Play selection", "Preview the selected range without scene spatialization.", &TimelineIcons::Play, current, bool(view));
+    const bool stop = button("Stop preview", "Stop the current preview.", &TimelineIcons::Stop, false, playing);
+    if (node) {
+        if (button("Loop", "Repeat the selection in both the audio graph and the preview.", &TimelineIcons::Loop, voice.Loop)) {
+            voice.Loop = !voice.Loop;
+            action::Emit(action::UpdateOf<&graph::Clip::Loop>(voice.Entity, voice.Loop));
+        }
+        if (button("Retrigger", "Restart the clip in the audio graph, including downstream effects.", &TimelineIcons::JumpStart, false, bool(view))) {
+            ++audio.Retriggers[voice.Entity];
+            graph::InvalidateAudioGraph(r);
+        }
+    }
+    ui::EndIconButtonGroup();
     if (view) {
-        Text("%u Hz   •   %u ch   •   %.3f s", view.Media->Rate, view.Media->Channels, view.Duration());
-        WaveEditor(view, range, marker);
-        SameLine();
-        if (SmallButton("Reset trim")) range = {};
+        const float space = width - GetItemRectSize().x - h;
+        const auto channels = view.Media->Channels;
+        const auto layout = channels == 1 ? "Mono" : channels == 2 ? "Stereo" :
+                                                                     std::format("{} ch", channels);
+        auto info = std::format("{:g} kHz   ·   {}   ·   {:.3f} s", view.Media->Rate / 1000., layout, view.Duration());
+        if (CalcTextSize(info.c_str()).x + 2 * GetStyle().ItemSpacing.x > space) info = std::format("{:.3f} s", view.Duration());
+        const float gap = (space - CalcTextSize(info.c_str()).x) * .5f;
+        if (gap >= GetStyle().ItemSpacing.x) {
+            SameLine(0, gap);
+            AlignTextToFramePadding();
+            TextColored({.68f, .75f, .83f, 1.f}, "%s", info.c_str());
+            SameLine(0, gap);
+        } else SameLine(0, std::max(1.f, space));
+        ui::BeginIconButtonGroup(ImGuiAxis_X, {h, h}, 1, rounding);
+        if (button("Reset trim", "Select the entire source.", &TimelineIcons::ResetTrim, false, range != ClipRange{})) range = {};
+        ui::EndIconButtonGroup();
+        WaveEditor(r, view, range, marker);
         EditRange(range, view);
         view.Range = view.Range.Slice(range);
         if (!view) TextDisabled("Empty selection");
     } else TextDisabled("%s", audio.Waiting ? "Loading recording…" : "Missing or empty recording");
 
-    BeginDisabled(!view);
-    const bool play = Button("Play");
-    EndDisabled();
-    SameLine();
-    const bool stop = Button("Stop");
     if (stop || (current && (!view || preview->Voice.Clip.Media != view.Media))) audio.Preview();
     else if (play) audio.Preview(voice);
     else if (current) {
@@ -480,10 +605,6 @@ void DrawClipEditor(state::Registry &r, state::Entity node) {
     view.Level *= clip.Level;
     EditRegion(r, {.Clip = view, .Entity = node, .Spatial = false, .Loop = clip.Loop}, range);
     ui::Gesture(range != clip.Range, [&] { return action::audio::EditClipRange{node, range}; });
-    if (Button("Retrigger")) {
-        ++audio.Retriggers[node];
-        graph::InvalidateAudioGraph(r);
-    }
     PopID();
 }
 
