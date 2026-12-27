@@ -36,8 +36,13 @@ uint32_t DeviceCallbackFrames(const state::Registry &r) {
     return info && info->CallbackFrames ? info->CallbackFrames : AudioBlock;
 }
 
-uint32_t GetActiveVertexIndex(const state::Registry &r, state::Entity e) {
-    const auto mesh = r.get<const ObjectGeometry>(e).Entity;
+ModalSolveSettings DefaultModalSettings(const state::Registry &r, state::Entity e) {
+    if (const auto *modes = r.try_get<const ModalModes>(e); modes && !modes->Vertices.empty()) return {.Points = ImpactPoints::ExistingModelPoints};
+    if (r.all_of<VertexSamples>(e)) return {.Points = ImpactPoints::SampleVertices};
+    return {};
+}
+
+uint32_t ActiveMeshVertex(const state::Registry &r, state::Entity mesh) {
     const auto *active = r.try_get<const MeshActiveElement>(mesh);
     auto vertex = active ? active->Handle : InvalidOffset;
     const auto &store = r.Resources.get<const MeshStore>();
@@ -50,19 +55,32 @@ uint32_t GetActiveVertexIndex(const state::Registry &r, state::Entity e) {
             selected.ForEach([&](uint32_t v) { vertex = v; });
         }
     }
-    if (vertex == InvalidOffset) return InvalidOffset;
-    const auto vertices = store.Arenas().SoundVertices.Get(r.get<const SoundVertices>(e).Vertices);
-    return FindSoundVertexIndex(vertices, vertex).value_or(InvalidOffset);
+    return vertex;
 }
 
-std::optional<uint32_t> ActiveSampleVertex(const state::Registry &r, state::Entity e) {
+std::vector<uint32_t> SelectedSoundVertices(const state::Registry &r, state::Entity mesh) {
+    const auto mode = r.get<const Interaction>(state::Document).Mode;
+    if (mode == InteractionMode::Excite) {
+        if (const auto *active = r.try_get<const MeshActiveElement>(mesh)) return {active->Handle};
+    }
+    std::vector<uint32_t> vertices;
+    if (mode == InteractionMode::Edit && r.all_of<MeshElementSelection>(mesh)) {
+        const auto selected = r.Resources.get<const MeshStore>().GetSelectedElements(GetMesh(r, mesh).GetStoreId(), Element::Vertex);
+        vertices.reserve(selected.Count());
+        selected.ForEach([&](uint32_t vertex) { vertices.push_back(vertex); });
+    }
+    return vertices;
+}
+
+StrikePoint StrikePointAt(const state::Registry &r, state::Entity e, uint32_t vertex) {
+    StrikePoint point;
+    if (vertex == InvalidOffset) return point;
     const auto *samples = r.try_get<const VertexSamples>(e);
-    const auto *vertices = r.try_get<const SoundVertices>(e);
-    if (!samples || !vertices) return {};
-    const auto keys = r.Resources.get<const MeshStore>().Arenas().SoundVertices.Get(vertices->Vertices);
-    const auto i = GetActiveVertexIndex(r, e);
-    if (i < keys.size() && samples->Clips.contains(keys[i])) return keys[i];
-    return {};
+    if (samples)
+        if (const auto it = samples->Clips.find(vertex); it != samples->Clips.end()) point.Sample = &it->second;
+    if (const auto *modes = r.try_get<const ModalModes>(e)) point.ModalIndex = FindSoundVertexIndex(modes->Vertices, vertex);
+    point.Modal = point.ModalIndex && (!point.Sample || samples->PreferModal);
+    return point;
 }
 
 std::optional<vec3> ListenerPosition(const state::Registry &r) {

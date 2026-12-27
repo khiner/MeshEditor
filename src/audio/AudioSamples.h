@@ -26,6 +26,7 @@ using LoadedSample = std::pair<std::filesystem::path, std::vector<float>>;
 // Keys are sparse mesh handles.
 struct VertexSamples {
     std::map<uint32_t, SampleClip> Clips;
+    bool PreferModal{}; // Only at vertices that also have a modal impact point.
 };
 
 struct AudioStrike {

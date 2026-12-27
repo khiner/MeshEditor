@@ -55,14 +55,13 @@ void ImportAudio(state::Registry &r, const Scene &scene, std::span<const state::
         if (sound.Gain) r.emplace_or_replace<ModalGain>(e, ModalGain{*sound.Gain});
         if (sound.Tuning) r.emplace_or_replace<ModalTuning>(e, *sound.Tuning);
         if (!sound.Samples.empty()) {
-            VertexSamples samples;
+            VertexSamples samples{.PreferModal = sound.PreferModal};
             for (const auto &[vertex, file, range, level] : sound.Samples) {
                 if (!mesh || vertex >= mesh->VertexCount()) continue;
                 if (auto reference = reference_of(file); !reference.empty()) samples.Clips.emplace(*mesh->VertexAt(vertex), SampleClip{std::move(reference), range, level});
             }
             if (!samples.Clips.empty()) r.emplace_or_replace<VertexSamples>(e, std::move(samples));
         }
-        if (sound.Model) r.emplace_or_replace<SoundVerticesModel>(e, *sound.Model);
     }
 }
 } // namespace usd

@@ -102,12 +102,6 @@ void AudioSamples::Preview(SoundVoice voice, uint64_t frame) {
     Install(std::move(mix));
 }
 
-void AudioSamples::Stop(state::Entity e) {
-    for (const auto &hit : Live->Live) {
-        if (hit->Voice.Entity == e) hit->Finished.store(true);
-    }
-}
-
 namespace {
 void Mix(const SoundVoice &voice, double &position, float *output, uint32_t n, uint32_t rate, float gain, bool wait) {
     auto reader = ClipReader::Of(voice.Clip, rate, voice.Loop, voice.Spatial, wait);

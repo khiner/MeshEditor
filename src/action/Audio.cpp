@@ -4,8 +4,7 @@
 #include "animation/AnimationData.h"
 #include "animation/Keying.h"
 #include "audio/AudioOutputConfig.h"
-#include "audio/ModalModes.h"
-#include "audio/ScenePlayback.h"
+#include "audio/AudioQueries.h"
 #include "audio/SoundVertices.h"
 #include "editor/AudioIntegration.h"
 #include "graph/Graph.h"
@@ -24,6 +23,7 @@ template<typename T> void Patch(state::Registry &r, state::Entity e, auto edit) 
     if (r.all_of<T>(e)) r.patch<T>(e, edit);
     else {
         auto value = Default<T>();
+        if constexpr (std::same_as<T, ModalSolveSettings>) value = DefaultModalSettings(r, e);
         edit(value);
         r.emplace<T>(e, std::move(value));
     }
@@ -33,15 +33,13 @@ template<typename T> void Patch(state::Registry &r, state::Entity e, auto edit) 
 void Apply(state::Registry &r, const Action &action) {
     const auto target = [&](state::Entity entity) { return entity == state::Null ? FindActiveEntity(r) : entity; };
     const auto strike = [&](state::Entity e, AudioStrike hit, std::optional<double> seconds) {
-        const auto *model = r.try_get<const SoundVerticesModel>(e);
+        const auto point = StrikePointAt(r, e, hit.Vertex);
         auto *audio = r.Resources.find<AudioSamples>();
-        if (!model || !audio) return;
-        hit.Modal = *model == SoundVerticesModel::Modal;
-        if (!hit.Modal) {
-            const auto *samples = r.try_get<const VertexSamples>(e);
-            if (!samples || !samples->Clips.contains(hit.Vertex)) return;
-            hit.Clip = samples->Clips.at(hit.Vertex);
-        }
+        if (!point || !audio) return;
+        hit.Modal = point.Modal;
+        if (!hit.Modal) hit.Clip = *point.Sample;
+        r.emplace_or_replace<MeshActiveElement>(GetMeshEntity(r, e), hit.Vertex);
+        r.emplace_or_replace<VertexForce>(e, hit.Vertex, 1.f);
         if (r.get<const Animations>(state::Document).Record) {
             hit.Animation = ::animation::EnsureActiveAnimation(r);
             hit.Seconds = seconds.value_or(::animation::CurrentSeconds(r));
@@ -70,29 +68,25 @@ void Apply(state::Registry &r, const Action &action) {
                 AudioStrike hit{a.InstanceEntity, a.Node, a.Placement, a.VertexIndex};
                 const auto e = StrikeTarget(r, hit);
                 if (e == state::Null || !r.all_of<ObjectGeometry>(e)) return;
-                r.emplace_or_replace<MeshActiveElement>(r.get<ObjectGeometry>(e).Entity, a.VertexIndex);
                 strike(e, std::move(hit), a.Seconds);
-                r.emplace_or_replace<VertexForce>(e, a.VertexIndex, 1.f);
             },
             [&](ClearExciteImpacts) { r.clear<VertexForce>(); },
-            [&](const SetModel &a) { ::SetModel(r, target(a.Entity), a.Model); },
+            [&](SetStrikeSource a) { r.patch<VertexSamples>(a.Entity, [&](auto &samples) { samples.PreferModal = a.PreferModal; }); },
             [&](const SetExciteVertex &a) {
                 const auto e = target(a.Entity);
                 r.remove<VertexForce>(e);
                 r.emplace_or_replace<MeshActiveElement>(GetMeshEntity(r, e), a.MeshVertex);
-                if (r.all_of<ModalModes>(e)) ::Stop(r, e);
             },
             [&](const StartExcite &a) {
                 const auto e = target(a.Entity);
                 r.remove<VertexForce>(e);
                 strike(e, {.Owner = e, .Vertex = a.Vertex}, a.Seconds);
-                r.emplace<VertexForce>(e, a.Vertex, 1.f);
             },
             [&](const StopExcite &a) { r.remove<VertexForce>(target(a.Entity)); },
-            [&](const DeleteSoundObject &a) { RemoveAudioComponents(r, target(a.Entity)); },
+            [&](const RemoveModalModel &a) { ::RemoveModalModel(r, target(a.Entity)); },
             [&](const EnsureModalSettings &a) {
                 const auto e = target(a.Entity);
-                if (!r.all_of<ModalSolveSettings>(e)) r.emplace<ModalSolveSettings>(e);
+                if (!r.all_of<ModalSolveSettings>(e)) r.emplace<ModalSolveSettings>(e, DefaultModalSettings(r, e));
                 if (!r.all_of<AcousticMaterial>(e)) r.emplace<AcousticMaterial>(e, Default<AcousticMaterial>());
                 if (!r.all_of<ContactSurface>(e)) r.emplace<ContactSurface>(e, Default<ContactSurface>());
             },
@@ -134,7 +128,7 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const AssignVertexSamples &a) {
                 const auto entity = target(a.Entity);
-                if (!r.all_of<ObjectGeometry>(entity)) return Fail(r, "The sound object no longer exists");
+                if (!r.all_of<ObjectGeometry>(entity)) return Fail(r, "The mesh object no longer exists");
                 const auto mesh = TryGetMesh(r, GetMeshEntity(r, entity));
                 if (!mesh || !a.Clip) return;
                 for (const auto v : a.MeshVertices)

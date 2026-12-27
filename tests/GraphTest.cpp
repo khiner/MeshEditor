@@ -1270,7 +1270,6 @@ state::Entity Mechanism(GraphFixture &f) {
     modes.Vertices = {0};
     for (const auto object : {a, b}) {
         f.R.emplace<ModalModes>(object, modes);
-        f.R.emplace<SoundVerticesModel>(object, SoundVerticesModel::Modal);
         f.R.emplace<ModalGain>(object);
     }
     f.Commit("Bind mechanism domains");

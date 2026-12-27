@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <vector>
 
-// Tracks which RealImpact microphone entity is currently providing sample data for this sound object.
+// Tracks which RealImpact microphone entity is currently providing sample data for this mesh.
 struct RealImpactActiveMicrophone {
     state::Entity Entity;
 };

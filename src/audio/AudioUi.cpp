@@ -14,6 +14,7 @@
 #include "audio/FftAnalysis.h"
 #include "audio/SoundVertices.h"
 #include "editor/AudioExcitation.h"
+#include "editor/AudioIntegration.h"
 #include "editor/AudioJobs.h"
 #include "implot.h"
 #include "imspinner.h"
@@ -361,53 +362,20 @@ void PlotModeData(std::span<const float> data, const char *label, const char *un
     ImPlot::EndPlot();
 }
 
-bool DrawModalModelActions(
-    state::Registry &r, state::Entity e, state::Entity mesh_entity,
-    const ModalSolveSettings &settings, const AcousticMaterial &material
-) {
-    const bool present = r.all_of<ModalModes>(e);
-    const bool solving = IsSolving(r, e);
-    bool has_action = false;
-    if (r.all_of<SoundVerticesModel>(e)) {
-        if (Button(present ? "Delete sound object ●" : "Delete sound object")) {
-            action::Emit(action::audio::DeleteSoundObject{e});
-            return true;
-        }
-        has_action = true;
-    }
-    if (!present) {
-        if (has_action) SameLine();
-        if (solving) BeginDisabled();
-        if (Button("Create modal model ○")) {
-            action::Emit(action::audio::EnsureModalSettings{e});
-            LaunchModalSolve(r, e, settings, material);
-        }
-        if (solving) EndDisabled();
-    }
-    if (present && !solving && r.all_of<ModalSolveSettings, AcousticMaterial>(e) &&
-        ModalModelStale(r, e, BuildSolveInputs(r, e, mesh_entity, settings), material)) {
-        if (has_action) SameLine();
-        if (Button("Update modal model")) LaunchModalSolve(r, e, settings, material);
-    }
-    return false;
-}
-
-void DrawModalModelSettings(
-    state::Registry &r, state::Entity e, state::Entity mesh_entity,
-    const ModalSolveSettings &settings, const AcousticMaterial &material
-) {
+void DrawModalSettings(state::Registry &r, state::Entity e, const ModalSolveSettings &settings, const AcousticMaterial &material) {
     const ContactSurface default_surface = WithPreset({}, surfaces::acoustic::Default);
     const auto &surface = r.all_of<ContactSurface>(e) ? r.get<const ContactSurface>(e) : default_surface;
     ui::PatchEdit fs{settings, e};
 
-    SeparatorText("Material properties");
-    ui::ChoiceCombo("Presets", material.Name, materials::acoustic::All | transform(&AcousticMaterial::Name), std::identity{}, [&](const std::string &name) {
-        action::Emit(action::audio::SetMaterialPreset{name, false, e});
-    });
-    ui::DrawFields<AcousticMaterialProperties>(ui::PatchEdit{material, e}.Sub<&AcousticMaterial::Properties>());
-
-    DrawContactSurfaceControls(r, e, surface, material);
-
+    if (TreeNode("Material and contact")) {
+        ui::ChoiceCombo("Presets", material.Name, materials::acoustic::All | transform(&AcousticMaterial::Name), std::identity{}, [&](const std::string &name) {
+            action::Emit(action::audio::SetMaterialPreset{name, false, e});
+        });
+        ui::DrawFields<AcousticMaterialProperties>(ui::PatchEdit{material, e}.Sub<&AcousticMaterial::Properties>());
+        DrawContactSurfaceControls(r, e, surface, material);
+        TreePop();
+    }
+    if (!TreeNode("Solver settings")) return;
     SeparatorText("Modes");
     ui::DrawFields<ModalSolverConfig>(fs.Sub<&ModalSolveSettings::Solve, &SurfaceSolveConfig::Modal>());
 
@@ -444,37 +412,12 @@ void DrawModalModelSettings(
         ui::DrawFields<SurfaceSolveConfig, &SurfaceSolveConfig::Modal, &SurfaceSolveConfig::Tetrahedralization, &SurfaceSolveConfig::SurfaceSimplificationRatio>(solve);
     }
 
-    SeparatorText("Excitation vertices");
-    const uint32_t num_vertices = GetMesh(r, mesh_entity).VertexCount();
-    const bool has_excitable = r.all_of<SoundVertices>(e);
-    const bool reuse = has_excitable && settings.CopySoundVertices;
-    if (has_excitable) fs.Draw<&ModalSolveSettings::CopySoundVertices>();
-    if (reuse) BeginDisabled();
-    fs.Draw<&ModalSolveSettings::NumVertices>([&](const char *label, uint32_t &count) {
-        const uint32_t min_vertices = 1, max_vertices = num_vertices;
-        count = reuse ? r.get<const SoundVertices>(e).Vertices.Count : std::clamp(count, min_vertices, max_vertices);
-        return SliderScalar(label, ImGuiDataType_U32, &count, &min_vertices, &max_vertices);
-    });
-    if (reuse) EndDisabled();
-}
-
-std::vector<uint32_t> SelectedSoundVertices(const state::Registry &r, state::Entity mesh) {
-    const auto mode = r.get<const Interaction>(state::Document).Mode;
-    if (mode == InteractionMode::Excite) {
-        if (const auto *active = r.try_get<const MeshActiveElement>(mesh)) return {active->Handle};
-    }
-    std::vector<uint32_t> vertices;
-    if (mode == InteractionMode::Edit && r.all_of<MeshElementSelection>(mesh)) {
-        const auto selected = r.Resources.get<const MeshStore>().GetSelectedElements(GetMesh(r, mesh).GetStoreId(), Element::Vertex);
-        vertices.reserve(selected.Count());
-        selected.ForEach([&](uint32_t vertex) { vertices.push_back(vertex); });
-    }
-    return vertices;
+    TreePop();
 }
 
 void DrawVertexSamples(state::Registry &r, state::Entity e, const VertexSamples *samples, const std::vector<uint32_t> &selected) {
     if (selected.empty()) {
-        if (samples) TextDisabled("Select vertices in Edit mode or strike one in Excite mode.");
+        TextDisabled("Select vertices in Edit mode or strike one in Excite mode.");
         return;
     }
     const auto assign = [e](std::vector<uint32_t> vertices, const SampleClip &clip) {
@@ -610,8 +553,7 @@ void DrawClipEditor(state::Registry &r, state::Entity node) {
 
 void DrawEmitterEditor(state::Registry &r, state::Entity e) {
     const auto *sound = r.try_get<const AudioEmitter>(e);
-    if (!CollapsingHeader("Scene sound", sound ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
-    PushID("Scene sound");
+    if (!TreeNodeEx("Scene sound", sound ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
     const auto fps = r.get<const TimelineRange>(state::Document).Fps;
     const auto set = [e](AudioEmitter value) { return action::audio::SetEmitter{e, std::make_unique<AudioEmitter>(std::move(value))}; };
     const auto start = animation::CurrentSeconds(r);
@@ -647,110 +589,164 @@ void DrawEmitterEditor(state::Registry &r, state::Entity e) {
     }
     if (sound && Button("Detach sound")) action::Emit(action::audio::DetachEmitter{e});
     else ui::Gesture(sound ? value != *sound : value.Clip.Node != state::Null, [&] { return set(std::move(value)); });
-    PopID();
+    TreePop();
 }
 
-void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity mesh_entity) {
-    if (e == state::Null || mesh_entity == state::Null) return;
+namespace {
+void DrawStrike(state::Registry &r, state::Entity e, state::Entity mesh, const SoundVertices &sound, uint32_t vertex, const StrikePoint &point) {
+    BeginDisabled(!point);
+    Button("Strike");
+    if (IsItemActivated()) action::Emit(action::audio::StartExcite{vertex, e, StrikeSeconds(r)});
+    else if (IsItemDeactivated()) action::Emit(action::audio::StopExcite{e});
+    EndDisabled();
+    ui::Describe("Strike", "Simulate an impact at the chosen vertex. Auto keying records the strike on the timeline.");
+    SameLine();
 
-    const ModalSolveSettings default_settings;
-    const auto &settings = r.all_of<ModalSolveSettings>(e) ? r.get<const ModalSolveSettings>(e) : default_settings;
-    const auto &material = r.all_of<AcousticMaterial>(e) ? r.get<const AcousticMaterial>(e) : materials::acoustic::All.front();
-    if (DrawModalModelActions(r, e, mesh_entity, settings, material)) return;
+    const auto &tool = r.get<const Interaction>(state::Document);
+    const auto &store = r.Resources.get<const MeshStore>();
+    const auto vertices = store.Arenas().SoundVertices.Get(sound.Vertices);
+    const auto selected = [&] {
+        const auto mask = store.GetSelectedElements(GetMesh(r, mesh).GetStoreId(), Element::Vertex);
+        return vertices | std::views::filter([&](uint32_t v) { return mask.Contains(v); }) | to<std::vector>();
+    };
+    const auto name = [&](uint32_t v) -> std::string {
+        if (v == InvalidOffset) return "Select vertex";
+        const auto p = v == vertex ? point : StrikePointAt(r, e, v);
+        return std::format("{}   ·   {}", v, !p.Sample ? "Modal" : p.ModalIndex ? "Sample + Modal" :
+                                                                                  "Sample");
+    };
+    const auto pick = [&](uint32_t v) { action::Emit(action::audio::SetExciteVertex{v, e}); };
+    const bool edit = tool.Mode == InteractionMode::Edit;
+    BeginDisabled(edit && (r.get<const EditMode>(state::Document).Value != Element::Vertex || !r.all_of<MeshElementSelection>(mesh)));
+    if (edit) ui::ChoiceCombo("Vertex", point ? vertex : InvalidOffset, selected, name, pick);
+    else ui::ChoiceCombo("Vertex", point ? vertex : InvalidOffset, vertices, name, pick);
+    EndDisabled();
+    ui::Describe("Vertex", "Choose a strike point. In Edit mode only selected vertices are listed.");
 
-    const bool has_model = r.all_of<SoundVerticesModel>(e);
-    if (!has_model) DrawModalModelSettings(r, e, mesh_entity, settings, material);
-
-    const auto *samples = r.try_get<const VertexSamples>(e);
-    const auto *modal_modes = r.try_get<const ModalModes>(e);
-    const auto *excitable = r.try_get<const SoundVertices>(e);
-    auto model = has_model ? r.get<SoundVerticesModel>(e) : SoundVerticesModel::Samples;
-    const uint32_t active_vi = excitable ? GetActiveVertexIndex(r, e) : InvalidOffset;
-    if (samples && modal_modes) {
-        PushID("SelectAudioModel");
-        auto edit_model = int(model);
-        bool model_changed = RadioButton("Recordings", &edit_model, int(SoundVerticesModel::Samples));
+    if (point.Sample && point.ModalIndex) {
+        TextUnformatted("At shared points");
         SameLine();
-        model_changed |= RadioButton("Modal", &edit_model, int(SoundVerticesModel::Modal));
-        PopID();
-        if (model_changed) {
-            model = SoundVerticesModel(edit_model);
-            action::Emit(action::audio::SetModel{model, e});
-        }
-    }
-
-    if (has_model && excitable) {
-        const auto &store = r.Resources.get<const MeshStore>();
-        const auto excitable_vertices = store.Arenas().SoundVertices.Get(excitable->Vertices);
-        BeginDisabled(active_vi == InvalidOffset);
-        Button("Strike");
-        if (IsItemActivated()) action::Emit(action::audio::StartExcite{excitable_vertices[active_vi], e, StrikeSeconds(r)});
-        else if (IsItemDeactivated()) action::Emit(action::audio::StopExcite{e});
-        EndDisabled();
-        ui::Describe("Strike", "Simulate an impact at the chosen vertex. Auto keying records the strike on the timeline.");
-        SameLine();
-        const bool edit = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
-        const auto indices = std::views::iota(0u, uint32_t(excitable_vertices.size()));
-        const auto selected_indices = [&] {
-            const auto selected = store.GetSelectedElements(GetMesh(r, mesh_entity).GetStoreId(), Element::Vertex);
-            return indices | std::views::filter([&](uint32_t i) { return selected.Contains(excitable_vertices[i]); }) | to<std::vector>();
+        const auto source = [&](const char *label, bool modal) {
+            if (RadioButton(label, point.Modal == modal) && point.Modal != modal) action::Emit(action::audio::SetStrikeSource{e, modal});
+            ui::Describe("Strike source", "Use this response for strikes and collisions at every vertex on this object with both a sample and a modal impact point.");
         };
-        const auto name = [&](uint32_t i) { return i == InvalidOffset ? "Select vertex" : std::to_string(excitable_vertices[i]); };
-        const auto pick = [&](uint32_t i) { action::Emit(action::audio::SetExciteVertex{i, excitable_vertices[i], e}); };
-        BeginDisabled(edit && (r.get<const EditMode>(state::Document).Value != Element::Vertex || !r.all_of<MeshElementSelection>(mesh_entity)));
-        if (edit) ui::ChoiceCombo("Vertex", active_vi, selected_indices, name, pick);
-        else ui::ChoiceCombo("Vertex", active_vi, indices, name, pick);
-        EndDisabled();
-        ui::Describe("Vertex", "Choose where to strike. In Edit mode only selected sound vertices are available.");
+        source("Sample", false);
+        SameLine();
+        source("Modal", true);
+    }
+    if (point.Modal) {
+        TextUnformatted("Impact angle");
+        ui::Edit{r, state::Document}.Run<&Striker::Tilt>(ImpulseJoystick);
+        ui::Describe("Impact angle", "Strike direction relative to the surface, from perpendicular at the center to tangent at the edge. Right-click to recenter.");
+    }
+}
 
-        if (model == SoundVerticesModel::Modal) {
-            TextUnformatted("Impact angle");
-            ui::Edit{r, state::Document}.Run<&Striker::Tilt>(ImpulseJoystick);
-            ui::Describe("Impact angle", "Strike direction relative to the surface, from perpendicular at the center to tangent at the edge. Right-click to recenter.");
-        }
+void DrawModalModel(state::Registry &r, state::Entity e, state::Entity mesh, const ModalModes *modes, std::optional<uint32_t> index) {
+    const auto defaults = DefaultModalSettings(r, e);
+    const auto &settings = r.all_of<ModalSolveSettings>(e) ? r.get<const ModalSolveSettings>(e) : defaults;
+    const auto &material = r.all_of<AcousticMaterial>(e) ? r.get<const AcousticMaterial>(e) : materials::acoustic::All.front();
+    const auto count = GetMesh(r, mesh).VertexCount();
+    const bool solving = IsSolving(r, e);
+    const auto *samples = r.try_get<const VertexSamples>(e);
+    const bool missing = !count ||
+        (settings.Points == ImpactPoints::ExistingModelPoints && (!modes || modes->Vertices.empty())) ||
+        (settings.Points == ImpactPoints::SampleVertices && (!samples || samples->Clips.empty())) ||
+        (settings.Points == ImpactPoints::SelectedVertices && SelectedSoundVertices(r, mesh).empty());
+    BeginDisabled(solving || missing);
+    if (Button(solving ? "Solving…" : modes ? "Update model" :
+                                              "Create model")) {
+        if (!modes) action::Emit(action::audio::EnsureModalSettings{e});
+        LaunchModalSolve(r, e, settings, material);
+    }
+    EndDisabled();
+    if (modes) {
+        SameLine();
+        if (Button("Remove model")) action::Emit(action::audio::RemoveModalModel{e});
+        ui::Describe("Remove model", "Remove the modal response and its impact points. Keep vertex samples, solver settings and recorded strikes.");
     }
 
-    if (model == SoundVerticesModel::Samples) DrawVertexSamples(r, e, samples, SelectedSoundVertices(r, mesh_entity));
-    if (const auto &a = r.get<const Animations>(state::Document); !r.view<const AudioStrike>().empty() && CollapsingHeader("Recorded strikes")) {
-        const auto fps = r.get<const TimelineRange>(state::Document).Fps;
-        for (auto [id, hit] : r.view<const AudioStrike>().each()) {
-            if (hit.Owner != e || hit.Animation != a.Active) continue;
-            PushID(int(state::Integral(id)));
-            double frame = 1. + hit.Seconds * fps;
-            Text("Vertex %u", hit.Vertex);
-            if (InputDouble("Scene frame", &frame, 1., 10., "%.5f")) action::Emit(action::audio::EditStrike{id, (frame - 1.) / fps});
-            if (SmallButton("Delete strike")) action::Emit(action::audio::EditStrike{id, {}});
-            PopID();
-        }
+    ui::PatchEdit fields{settings, e};
+    fields.Draw<&ModalSolveSettings::Points>();
+    if (missing) TextDisabled("No vertices available for these impact points.");
+    if (count && settings.Points == ImpactPoints::Automatic) {
+        fields.Draw<&ModalSolveSettings::NumVertices>([&](const char *label, uint32_t &value) {
+            const uint32_t min = 1;
+            value = std::clamp(value, min, count);
+            return SliderScalar(label, ImGuiDataType_U32, &value, &min, &count);
+        });
     }
-
-    if (!has_model) return;
-
-    DrawModalModelSettings(r, e, mesh_entity, settings, material);
-
-    if (model != SoundVerticesModel::Modal || !excitable || !modal_modes) return;
-
-    if (CollapsingHeader("Modal data charts")) {
-        PlotModeData(modal_modes->Freqs, "Mode frequencies", "Frequency (Hz)");
-        PlotModeData(modal_modes->T60s, "Mode T60s", "T60 decay time (s)");
-        if (active_vi < modal_modes->Shapes.size()) {
-            const auto direction = ExciteDirection(r, e, modal_modes->Vertices[active_vi]);
-            const auto gains = modal_modes->Shapes[active_vi] | transform([&](const vec3 &s) { return std::abs(Dot(s, direction)); }) | to<std::vector>();
-            PlotModeData(gains, "Mode gains", "Gain");
-        }
-    }
-
-    if (CollapsingHeader("Synthesis")) {
+    DrawModalSettings(r, e, settings, material);
+    if (!modes) return;
+    if (TreeNode("Synthesis")) {
         ui::Edit fe{r, e};
         ui::DrawFields<ModalGain>(fe);
         ui::DrawFields<ModalTuning>(fe);
+        TreePop();
     }
+    if (TreeNode("Modal data charts")) {
+        PlotModeData(modes->Freqs, "Mode frequencies", "Frequency (Hz)");
+        PlotModeData(modes->T60s, "Mode T60s", "T60 decay time (s)");
+        if (index && *index < modes->Shapes.size()) {
+            const auto direction = ExciteDirection(r, e, modes->Vertices[*index]);
+            const auto gains = modes->Shapes[*index] | transform([&](const vec3 &s) { return std::abs(Dot(s, direction)); }) | to<std::vector>();
+            PlotModeData(gains, "Mode gains", "Gain");
+        }
+        TreePop();
+    }
+}
+
+void DrawRecordedStrikes(state::Registry &r, state::Entity e) {
+    const auto animation = r.get<const Animations>(state::Document).Active;
+    bool open = false;
+    for (auto [id, hit] : r.view<const AudioStrike>().each()) {
+        if (hit.Owner != e || hit.Animation != animation) continue;
+        if (!open && !TreeNode("Recorded strikes")) return;
+        open = true;
+        PushID(int(state::Integral(id)));
+        const auto fps = r.get<const TimelineRange>(state::Document).Fps;
+        double frame = 1. + hit.Seconds * fps;
+        Text("Vertex %u   ·   %s", hit.Vertex, hit.Modal ? "Modal" : "Sample");
+        if (hit.Modal) {
+            const auto target = StrikeTarget(r, hit);
+            if (target == state::Null || !StrikePointAt(r, target, hit.Vertex).ModalIndex) TextDisabled("Modal impact point unavailable");
+        }
+        if (InputDouble("Scene frame", &frame, 1., 10., "%.5f")) action::Emit(action::audio::EditStrike{id, (frame - 1.) / fps});
+        if (SmallButton("Delete strike")) action::Emit(action::audio::EditStrike{id, {}});
+        PopID();
+    }
+    if (open) TreePop();
+}
+} // namespace
+
+void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity mesh) {
+    if (e == state::Null || mesh == state::Null) return;
+    const auto *samples = r.try_get<const VertexSamples>(e);
+    const auto *modes = r.try_get<const ModalModes>(e);
+    const auto vertex = ActiveMeshVertex(r, mesh);
+    const auto point = StrikePointAt(r, e, vertex);
+    if (const auto *sound = r.try_get<const SoundVertices>(e)) DrawStrike(r, e, mesh, *sound, vertex, point);
+    const bool editing = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
+    if (TreeNodeEx("Vertex samples", samples || editing ? ImGuiTreeNodeFlags_DefaultOpen : 0, "Vertex samples   %zu", samples ? samples->Clips.size() : 0)) {
+        DrawVertexSamples(r, e, samples, SelectedSoundVertices(r, mesh));
+        TreePop();
+    }
+    const auto points = modes ? modes->Positions.size() : 0;
+    if (TreeNodeEx("Modal model", modes ? ImGuiTreeNodeFlags_DefaultOpen : 0, "Modal model   %zu impact point%s", points, points == 1 ? "" : "s")) {
+        DrawModalModel(r, e, mesh, modes, point.ModalIndex);
+        TreePop();
+    }
+    DrawRecordedStrikes(r, e);
 }
 
 void DrawGlobalSynthControls(state::Registry &r) {
     ui::Edit f{r, state::Document};
-    if (!r.view<const ModalModes>().empty() && CollapsingHeader("Modal synthesis", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ui::DrawFields<ModalSoundControls, &ModalSoundControls::SampleGain>(f);
+    const bool samples = !r.view<const VertexSamples>().empty(), modes = !r.view<const ModalModes>().empty();
+    if ((samples || modes) && CollapsingHeader("Impacts", ImGuiTreeNodeFlags_DefaultOpen)) {
+        f.Draw<&ModalSoundControls::MinContactSpeed>();
+        if (samples) f.Draw<&ModalSoundControls::SampleGain>();
+    }
+    if (modes && CollapsingHeader("Modal synthesis", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ui::DrawFields<ModalSoundControls, &ModalSoundControls::SampleGain, &ModalSoundControls::MinContactSpeed>(f);
 
         DrawSurfaceSynthControls(r);
 
@@ -762,9 +758,6 @@ void DrawGlobalSynthControls(state::Registry &r) {
         ui::DrawFields<Striker, &Striker::Material>(f);
         Text("Mass: %.3g kg", StrikerMass(striker));
         ui::Describe("Striker mass", "Mass of the capsule mallet that strikes objects. A harder material or lighter capsule brightens the contact.");
-    }
-    if (!r.view<const VertexSamples>().empty() && CollapsingHeader("Samples", ImGuiTreeNodeFlags_DefaultOpen)) {
-        f.Draw<&ModalSoundControls::SampleGain>();
     }
 }
 

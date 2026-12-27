@@ -20,7 +20,6 @@ struct SceneStrike {
 };
 std::vector<SceneStrike> SceneStrikes(const state::Registry &, state::Entity scene);
 std::expected<ClipView, std::string> RenderModalPerformance(state::Registry &, state::Entity, std::span<const AudioStrike>, double start, uint64_t frames, uint32_t rate);
-void UpdateAudioContacts(state::Registry &);
 
 // Register handlers before loading scenes to populate the modal bank.
 // Capture works independently of the output device.
@@ -29,7 +28,7 @@ void InitAudioSystem(state::Registry &);
 void DeinitAudioSystem(state::Registry &);
 bool HasPendingModalSolves(const state::Registry &);
 void CancelModalSolves(state::Registry &);
-void RemoveAudioComponents(state::Registry &, state::Entity sound_entity);
+void RemoveModalModel(state::Registry &, state::Entity);
 
 void ApplyModalModel(state::Registry &, state::Entity sound_entity, const std::filesystem::path &);
 
@@ -41,11 +40,8 @@ void AssignVertexSample(
     std::span<const uint32_t> mesh_vertices, const SampleClip &
 );
 
-// Remove samples from the listed vertices and clear audio components when neither samples nor a modal model remain.
+// Remove only the assignments at the listed vertices.
 void RemoveVertexSamples(
     state::Registry &, state::Entity sound_entity,
     std::span<const uint32_t> mesh_vertices
 );
-
-void Stop(state::Registry &, state::Entity sound_entity);
-void SetModel(state::Registry &, state::Entity sound_entity, SoundVerticesModel);

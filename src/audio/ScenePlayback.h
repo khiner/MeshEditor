@@ -124,7 +124,6 @@ struct AudioSamples : SeqPublished<SceneMix> {
     ClipView Resolve(const SampleClip &) const;
     SampleClip Flatten(const SampleClip &) const;
     void Preview(SoundVoice = {}, uint64_t frame = 0);
-    void Stop(state::Entity);
     bool Poll(); // True when a graph output finished loading
 };
 

@@ -42,23 +42,21 @@ template<> inline constexpr field::SpecTable<ModalSoundControls> Specs<ModalSoun
     {&ModalSoundControls::MinContactSpeed, {.Min = 0, .Max = 5, .Unit = FieldUnit::MetersPerSecond, .Label = "Min contact speed", .Help = "Smallest approach speed at which a physics collision sounds. Silences support impulses from resting bodies."}},
 };
 
-enum class SoundVerticesModel {
-    // Plays impact recordings sampled at supplied object vertices.
-    Samples,
-    // Synthesizes impacts from finite-element modes.
-    Modal,
-};
+enum class ImpactPoints { Automatic,
+                          SelectedVertices,
+                          SampleVertices,
+                          ExistingModelPoints };
 
 struct ModalSolveSettings {
     fastfem::Discretization Discretization{fastfem::Discretization::Tet10};
     fastfem::SurfaceSolveConfig Solve{};
     uint32_t NumVertices{10};
-    bool CopySoundVertices{true}; // Solve at the existing excitable vertices when present.
+    ImpactPoints Points{ImpactPoints::Automatic};
 };
 template<> inline constexpr field::SpecTable<ModalSolveSettings> Specs<ModalSolveSettings>{
     {&ModalSolveSettings::Discretization, {.Help = "Tet10 fills the interior with quadratic tetrahedra. Finite cell embeds the surface in a grid of quadratic hexahedral cells."}},
     {&ModalSolveSettings::NumVertices, {.Label = "Vertex count", .Help = "Number of excitation vertices, spread evenly over the mesh"}},
-    {&ModalSolveSettings::CopySoundVertices, {.Label = "Reuse existing vertices", .Help = "Solve at the current excitation vertices instead of new evenly spread ones"}},
+    {&ModalSolveSettings::Points, {.Label = "Impact points", .Help = "Choose which mesh vertices to solve at. Automatic spreads points across the mesh."}},
 };
 template<> inline constexpr field::SpecTable<fastfem::SurfaceSolveConfig> Specs<fastfem::SurfaceSolveConfig>{
     {&fastfem::SurfaceSolveConfig::Tetrahedralization, {.Label = "Tet10 mesh", .Help = "Surface tetrahedralization settings for the Tet10 discretization"}},
@@ -77,7 +75,7 @@ template<> inline constexpr field::SpecTable<fastfem::SolverConfig> Specs<fastfe
     {&fastfem::SolverConfig::NumFemModes, {.Min = 1, .Max = 512, .Label = "FEM eigenpairs", .Help = "Number of eigenpairs computed before filtering by frequency band and mode count"}},
     {&fastfem::SolverConfig::Tolerance, {.Min = 1e-12, .Max = 1e-3, .Scale = FieldScale::Logarithmic, .Label = "Residual tolerance", .Format = "%.1e", .Help = "Eigensolver convergence tolerance"}},
     {&fastfem::SolverConfig::MaxRestarts, {.Min = 1, .Max = 1000, .Label = "Restart limit", .Help = "Maximum number of eigensolver restarts"}},
-    {&fastfem::SolverConfig::FundamentalFreq, {.Min = 20, .Max = 20000, .Initial = 440, .Unit = FieldUnit::Hertz, .Scale = FieldScale::Logarithmic, .Label = "Fundamental override", .Help = "Frequency of the lowest mode, scaling all solved modes. Absent uses an active impact recording's estimated fundamental."}},
+    {&fastfem::SolverConfig::FundamentalFreq, {.Min = 20, .Max = 20000, .Initial = 440, .Unit = FieldUnit::Hertz, .Scale = FieldScale::Logarithmic, .Label = "Fundamental override", .Help = "Frequency of the lowest mode, scaling all solved modes. When unset, match the active vertex recording or the first assigned recording. Without a recording, use the solved frequencies."}},
 };
 template<> inline constexpr field::SpecTable<fastfem::FiniteCellConfig> Specs<fastfem::FiniteCellConfig>{
     {&fastfem::FiniteCellConfig::CutDepth, {.Min = 0, .Max = 8, .Help = "Subdivision depth of cells the surface cuts. Deeper levels fit the surface better and take longer."}},

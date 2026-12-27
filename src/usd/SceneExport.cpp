@@ -3297,9 +3297,8 @@ struct Writer {
             const auto *mass = R.try_get<const fastfem::MassProperties>(e);
             const auto *gain = R.try_get<const ModalGain>(e);
             const auto *tuning = R.try_get<const ModalTuning>(e);
-            const auto *model = R.try_get<const SoundVerticesModel>(e);
             const auto *samples = R.try_get<const VertexSamples>(e);
-            if (!material && !surface && !modes && !mass && !gain && !tuning && !model && !samples) continue;
+            if (!material && !surface && !modes && !mass && !gain && !tuning && !samples) continue;
             const auto prim = *PrimAt(S, path);
             const auto put = [&]<typename T>(std::string_view name, std::string_view type, const T &value) { PutCustom(prim, name, type, value); };
             const auto put_array = [&]<typename T>(std::string_view name, std::string_view type, std::span<const T> values) { SetArray(Custom(prim, name, type), values); };
@@ -3353,7 +3352,6 @@ struct Writer {
                 if (tuning->FundamentalFreq) put("modalTuning:fundamentalFrequency", "float", *tuning->FundamentalFreq);
                 put("modalTuning:t60Scale", "float", tuning->T60Scale);
             }
-            if (model) put("soundVerticesModel", "token", Token{*model == SoundVerticesModel::Samples ? "samples" : "modal"});
             if (samples) {
                 std::vector<uint32_t> vertices;
                 std::vector<AssetPath> files;
@@ -3375,6 +3373,7 @@ struct Writer {
                     vertices.push_back(ordinal(vertex));
                     files.push_back({std::move(file), ""});
                 }
+                if (samples->PreferModal) put("vertexSamples:preferModal", "bool", true);
                 put_array("vertexSamples:first", "uint64[]", std::span<const uint64_t>{first});
                 put_array("vertexSamples:end", "uint64[]", std::span<const uint64_t>{end});
                 put_array("vertexSamples:level", "float[]", std::span<const float>{levels});

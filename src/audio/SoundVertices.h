@@ -5,10 +5,10 @@
 
 #include <ranges>
 
-// AudioSystem derives the mesh store's only copy from VertexSamples::Clips keys or ModalModes::Vertices.
-// Edit the source components and let AudioSystem rebuild this range.
+// Unique mesh handles with a sample, a modal impact point, or both. Indices here are not modal shape indices.
 struct SoundVertices {
     Range Vertices{};
+    uint32_t SampleCount{}; // Sorted sample keys come first, followed by modal-only handles.
 };
 
 inline std::optional<uint32_t> FindSoundVertexIndex(std::span<const uint32_t> vertices, uint32_t vertex) {

@@ -10,7 +10,6 @@ void DrawGlobalSynthControls(state::Registry &);
 
 void DrawAudioDebug(const state::Registry &);
 
-// Requires SoundVerticesModel.
 void DrawObjectAudioControls(state::Registry &, state::Entity sound_entity, state::Entity mesh_entity);
 
 // Call inside the viewport panel for a lower-left progress overlay.

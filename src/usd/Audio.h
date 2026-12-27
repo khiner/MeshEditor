@@ -33,8 +33,8 @@ struct SceneSound {
     std::optional<fastfem::MassProperties> Mass{};
     std::optional<float> Gain{};
     std::optional<ModalTuning> Tuning{};
-    std::optional<SoundVerticesModel> Model{};
     std::vector<SoundSample> Samples{};
+    bool PreferModal{};
 };
 
 struct SoundPrim {

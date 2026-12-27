@@ -1811,7 +1811,6 @@ void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const Importe
         auto model = models[*model_index];
         model.BakedScale = vec3{1.f};
         if (const auto mesh_entity = drawn_mesh(entity); mesh_entity != state::Null) model.Vertices = vertices_by_model_mesh.at({*model_index, mesh_entity});
-        const bool excitable = !model.Vertices.empty();
         r.emplace<ModalModes>(entity, std::move(model));
         if (const auto &mp = asset.modalModels[*model_index].massProperties; mp.has_value()) {
             const auto &q = mp->inertiaOrientation;
@@ -1843,7 +1842,6 @@ void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const Importe
                                                   .InertiaOrientation = motion->InertiaOrientation,
                                               });
         }
-        if (excitable) r.emplace<SoundVerticesModel>(entity, SoundVerticesModel::Modal);
         if (rigid_body.gain != fastgltf::num(1)) r.emplace<ModalGain>(entity, ModalGain{rigid_body.gain});
     }
 }

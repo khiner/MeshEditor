@@ -1357,7 +1357,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (!rendering) {
         UpdateModalPlacement(r);
         UpdateSceneAudio(r, pass);
-        UpdateAudioContacts(r);
     }
     if (!render_changes.ObjectMaterials.empty()) request();
     // Editing a clip can change shutter sampling without changing the value at the current frame.

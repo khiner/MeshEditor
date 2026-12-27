@@ -20,7 +20,7 @@ void RegisterAudio(Tables &tables) {
         tables,
         TypeList<
             AudioOutputMix, Striker, ModalSoundControls, ContactSurface, SurfaceSoundControls,
-            AcousticMaterial, VertexSamples, AudioEmitter, AudioStrike, SoundVerticesModel, ModalModes, ModalGain, ModalTuning, ModalSolveSettings,
+            AcousticMaterial, VertexSamples, AudioEmitter, AudioStrike, ModalModes, ModalGain, ModalTuning, ModalSolveSettings,
             MassProperties, ModalEigenSummary, RealImpactVertices, RealImpactMicrophone, RealImpactActiveMicrophone>{},
         TypeList<>{},
         TypeList<

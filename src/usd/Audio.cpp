@@ -150,11 +150,7 @@ void ReadAudio(const Stage &stage, const StageTime &timing, const Conversion &C,
                 .T60Scale = Get<float>(prim, "mesheditor:modalTuning:t60Scale").value_or(1.f),
             };
         }
-        if (const auto model = Get<Token>(prim, "mesheditor:soundVerticesModel")) {
-            if (model->Text == "samples") sound.Model = SoundVerticesModel::Samples;
-            else if (model->Text == "modal") sound.Model = SoundVerticesModel::Modal;
-            else problem(std::format("The sound vertices model {} is left out", model->Text));
-        }
+        sound.PreferModal = Get<bool>(prim, "mesheditor:vertexSamples:preferModal").value_or(false);
         const auto vertices = ArrayOf<uint32_t>(prim, "mesheditor:vertexSamples:vertices");
         const auto files_attribute = AttributeOf(prim, "mesheditor:vertexSamples:files");
         const auto files = files_attribute ? GetArray<AssetPath>(*files_attribute).value_or(std::vector<AssetPath>{}) : std::vector<AssetPath>{};

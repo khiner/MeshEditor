@@ -19,7 +19,8 @@ inline const ModalSoundControls &ModalControls(const state::Registry &r) {
 }
 
 inline bool IsModalSounding(const state::Registry &r, state::Entity e) {
-    return r.valid(e) && r.all_of<ModalModes>(e) && r.all_of<SoundVertices, SoundVerticesModel>(e) && r.get<SoundVerticesModel>(e) == SoundVerticesModel::Modal;
+    const auto *modes = r.valid(e) ? r.try_get<const ModalModes>(e) : nullptr;
+    return modes && !modes->Freqs.empty() && !modes->Positions.empty() && !modes->Shapes.empty();
 }
 
 // Return mesh mean curvature in m⁻¹ at `world_point` or an empty result for nodes without a mesh.

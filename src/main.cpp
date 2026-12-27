@@ -1619,8 +1619,8 @@ struct CaptureDriver {
         const double timeline_fps = r.get<const TimelineRange>(state::Document).Fps;
         RenderDt = float(1.0 / timeline_fps);
         RecordFps = FixedStep ? timeline_fps : capture.Fps;
-        // Include audio in corpus videos only for scenes with sound objects.
-        RecordAudio = capture.RecordAudio || (RenderMode() && (!r.view<const ModalModes>().empty() || !r.view<const AudioEmitter>().empty() || !r.view<const AudioStrike>().empty()));
+        // A collision can play a vertex sample or a modal model without recorded strikes.
+        RecordAudio = capture.RecordAudio || (RenderMode() && (!r.view<const VertexSamples>().empty() || !r.view<const ModalModes>().empty() || !r.view<const AudioEmitter>().empty() || !r.view<const AudioStrike>().empty()));
         if (RenderMode() && ScreenshotMode()) {
             // Skip choices already active for every owner because the default image covers them.
             std::map<std::pair<std::string, std::string>, bool> choices;

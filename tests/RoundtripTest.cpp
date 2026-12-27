@@ -1371,7 +1371,6 @@ const FixtureCheck FixtureChecks[]{
          expect(fatal(node != state::Null));
          const auto &m = r.get<const ModalModes>(node);
          expect(m.Vertices.size() == m.Positions.size());
-         expect(r.all_of<SoundVerticesModel>(node) && r.get<const SoundVerticesModel>(node) == SoundVerticesModel::Modal);
          expect(fatal(m.Shapes.size() == 3u && m.Shapes[0].size() == 3u));
          expect(VecEq(m.Shapes[0][2], vec3{-0.05f, 0.06f, 0.07f}) && VecEq(m.Shapes[2][0], vec3{0.05f, -0.3f, 0.12f}));
      }},

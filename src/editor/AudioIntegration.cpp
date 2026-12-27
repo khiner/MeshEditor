@@ -22,6 +22,7 @@
 #include "editor/PosedVertex.h"
 #include "mesh/MeshChanges.h"
 #include "physics/PhysicsContact.h"
+#include "physics/PhysicsSystem.h"
 #include "physics/PhysicsTypes.h"
 #include "scene/Instance.h"
 #include "scene/SceneChanges.h"
@@ -45,7 +46,6 @@ void EditSamples(state::Registry &r, state::Entity e, auto edit) {
         edit(samples);
         r.store<VertexSamples>(e, std::move(samples));
     }
-    if (!r.all_of<SoundVerticesModel>(e)) r.emplace<SoundVerticesModel>(e, SoundVerticesModel::Samples);
 }
 
 // One RealImpact microphone supplies all the vertices in a group, including those referenced by recorded hits.
@@ -99,17 +99,16 @@ void RemoveVertexSamples(
 ) {
     auto *vs = r.try_edit<VertexSamples>(e);
     if (!vs || mesh_vertices.empty()) return;
-    r.Resources.get<AudioSamples>().Stop(e);
     size_t removed = 0;
-    for (const uint32_t mv : mesh_vertices) removed += vs->Clips.erase(mv);
-    if (removed) r.patch<VertexSamples>(e);
-    if (vs->Clips.empty()) {
-        if (r.all_of<ModalModes>(e)) {
-            r.remove<VertexSamples>(e);
-            const auto *model = r.try_get<const SoundVerticesModel>(e);
-            if (!model || *model == SoundVerticesModel::Samples) SetModel(r, e, SoundVerticesModel::Modal);
-        } else RemoveAudioComponents(r, e);
-    }
+    for (const uint32_t v : mesh_vertices) removed += vs->Clips.erase(v);
+    if (!removed) return;
+    auto &audio = r.Resources.get<AudioSamples>();
+    const auto removed_hit = [&](const auto &hit) { return hit->Voice.Entity == e && hit->Voice.Vertex != InvalidOffset && !vs->Clips.contains(hit->Voice.Vertex); };
+    for (const auto &hit : audio.Live->Live)
+        if (removed_hit(hit)) hit->Finished.store(true);
+    if (audio.Live->Preview && removed_hit(audio.Live->Preview)) audio.Preview();
+    if (vs->Clips.empty()) r.remove<VertexSamples>(e);
+    else r.patch<VertexSamples>(e);
 }
 
 namespace {
@@ -214,37 +213,15 @@ void RebuildModalBank(state::Registry &r) {
     auto &m = r.Resources.get<ModalAudio>();
 
     ModalBank next{.SampleRate = float(DeviceSampleRate(r))};
-    for (const auto e : r.view<const SoundVertices>()) {
-        const auto *modes = r.try_get<const ModalModes>(e);
-        if (!modes || modes->Freqs.empty()) continue;
-        const auto slot = AddModalObject(next, e, *modes);
+    for (const auto [e, modes] : r.view<const ModalModes>().each()) {
+        if (!IsModalSounding(r, e)) continue;
+        const auto slot = AddModalObject(next, e, modes);
         RetuneModalObject(r, next, slot, e);
     }
     InstallModalBank(m, next);
     r.Resources.get<AudioSamples>().Dirty = true;
 }
 
-} // namespace
-
-void Stop(state::Registry &r, state::Entity e) {
-    r.Resources.get<AudioSamples>().Stop(e);
-    if (r.all_of<ModalModes>(e)) {
-        auto &m = r.Resources.get<ModalAudio>();
-        if (auto slot = FindModalObject(LiveBank(m), e)) EnqueueModalEvent(m, {.Kind = ModalEventKind::Silence, .Object = *slot});
-    }
-}
-
-void SetModel(state::Registry &r, state::Entity e, SoundVerticesModel model) {
-    Stop(r, e);
-
-    const bool is_sample = model == SoundVerticesModel::Samples && r.all_of<VertexSamples>(e);
-    const bool is_modal = model == SoundVerticesModel::Modal && r.all_of<ModalModes>(e);
-    if (!is_sample && !is_modal) return;
-
-    r.emplace_or_replace<SoundVerticesModel>(e, model);
-}
-
-namespace {
 // Mean curvature in 1/m for an equivalent sphere of equal mass and density, or zero for an immovable body.
 double SphereEquivalentCurvature(double density, double inv_mass) { return std::cbrt(4.0 * std::numbers::pi / 3.0 * density * inv_mass); }
 
@@ -265,7 +242,7 @@ std::optional<ModalEvent> MakeImpact(state::Registry &r, const ModalBank &bank, 
     if (!slot) return {};
 
     const auto &modes = r.get<const ModalModes>(e);
-    if (excitable_index >= std::min(modes.Vertices.size(), modes.Positions.size())) return {};
+    if (excitable_index >= modes.Positions.size() || (!physics && excitable_index >= modes.Vertices.size())) return {};
     const vec3 dir = physics ? Normalize(physics->Direction) : ExciteDirection(r, e, modes.Vertices[excitable_index]);
 
     const auto *cd = r.try_get<const ContactDynamics>(e);
@@ -325,8 +302,9 @@ std::expected<ClipView, std::string> RenderModalPerformance(state::Registry &r, 
     RetuneModalObject(r, bank, AddModalObject(bank, e, *modes), e);
     std::vector<ScheduledImpact> events;
     for (const auto &hit : strikes) {
-        if (const auto event = MakeImpact(r, bank, e, hit))
-            events.push_back({AudioFrame(hit.Seconds, rate) - AudioFrame(start, rate), e, *event});
+        const auto event = MakeImpact(r, bank, e, hit);
+        if (!event) return std::unexpected{std::format("The modal impact point at vertex {} is unavailable", hit.Vertex)};
+        events.push_back({AudioFrame(hit.Seconds, rate) - AudioFrame(start, rate), e, *event});
     }
     if (events.empty()) return std::unexpected{unplayable};
     std::ranges::stable_sort(events, {}, &ScheduledImpact::Frame);
@@ -352,7 +330,7 @@ std::expected<ClipView, std::string> RenderModalPerformance(state::Registry &r, 
 }
 
 struct AudioChanges {
-    state::DirtySet VertexForce, ModalGain, ModalTuning, ModalSoundControls;
+    state::DirtySet ModalGain, ModalTuning, ModalSoundControls;
     state::DirtySet SoundVerticesDerivation, ContactReportingDerivation, ContactDynamicsDerivation, ModelRescaleEdit;
     state::DirtySet Mix;
     // Retain destroyed identities until ApplyCompletedModalSolves processes them.
@@ -436,16 +414,26 @@ size_t HashModalConfig(const fastfem::SolverConfig &config) {
 }
 
 std::vector<uint32_t> DesiredSolveVertices(const state::Registry &r, state::Entity e, const ModalSolveSettings &settings, uint32_t num_vertices) {
-    if (settings.CopySoundVertices && r.all_of<SoundVertices>(e)) {
-        const auto vertices = r.Resources.get<const MeshStore>().Arenas().SoundVertices.Get(r.get<const SoundVertices>(e).Vertices);
-        const auto mesh = GetMesh(r, r.get<const ObjectGeometry>(e).Entity);
-        std::vector<uint32_t> ordinals;
-        for (auto handle : vertices)
-            if (mesh.vertices().contains({handle})) ordinals.push_back(mesh.VertexOrdinal({handle}));
-        if (!ordinals.empty()) return ordinals;
+    if (!num_vertices) return {};
+    if (settings.Points == ImpactPoints::Automatic) {
+        const uint32_t count = std::clamp(settings.NumVertices, 1u, num_vertices);
+        return iota_view{0u, count} | transform([&](uint32_t i) { return uint32_t(uint64_t(i) * num_vertices / count); }) | to<std::vector>();
     }
-    const uint32_t ex_count = std::clamp(settings.NumVertices, 1u, num_vertices);
-    return iota_view{0u, ex_count} | transform([&](uint32_t i) { return i * num_vertices / ex_count; }) | to<std::vector<uint32_t>>();
+    const auto mesh_entity = GetMeshEntity(r, e);
+    const auto mesh = GetMesh(r, mesh_entity);
+    std::vector<uint32_t> ordinals;
+    const auto add = [&](uint32_t handle) {
+        if (mesh.vertices().contains({handle})) ordinals.push_back(mesh.VertexOrdinal({handle}));
+    };
+    if (settings.Points == ImpactPoints::SelectedVertices) {
+        for (auto v : SelectedSoundVertices(r, mesh_entity)) add(v);
+    } else if (settings.Points == ImpactPoints::SampleVertices) {
+        if (const auto *samples = r.try_get<const VertexSamples>(e))
+            for (auto v : std::views::keys(samples->Clips)) add(v);
+    } else if (const auto *modes = r.try_get<const ModalModes>(e)) {
+        for (auto v : modes->Vertices) add(v);
+    }
+    return ordinals;
 }
 
 std::vector<uint32_t> UniqueSampleTriangles(std::span<const std::array<uint32_t, 3>> triangles) {
@@ -567,14 +555,14 @@ void LaunchModalSolve(state::Registry &r, state::Entity e, const ModalSolveSetti
     const auto *inst = r.try_get<const ObjectGeometry>(e);
     if (!inst || !TryGetMesh(r, inst->Entity)) return;
     auto inputs = BuildSolveInputs(r, e, inst->Entity, settings);
-    if (!inputs.Config.Modal.FundamentalFreq) {
-        if (const auto vertex = ActiveSampleVertex(r, e)) {
-            const auto view = r.Resources.get<AudioSamples>().Resolve(r.get<const VertexSamples>(e).Clips.at(*vertex));
-            if (view) {
-                const auto rate = view.Media->Rate;
-                inputs.Config.Modal.FundamentalFreq = EstimateFundamentalFrequency(ComputeFft(view.Onset(true), rate), rate);
-                inputs.ModalConfigHash = HashModalConfig(inputs.Config.Modal);
-            }
+    if (inputs.Vertices.empty()) return action::Fail(r, "No mesh vertices available for the selected impact points");
+    if (const auto *samples = r.try_get<const VertexSamples>(e); !inputs.Config.Modal.FundamentalFreq && samples && !samples->Clips.empty()) {
+        const auto active = samples->Clips.find(ActiveMeshVertex(r, inst->Entity));
+        const auto &clip = (active != samples->Clips.end() ? active : samples->Clips.begin())->second;
+        if (const auto view = r.Resources.get<AudioSamples>().Resolve(clip)) {
+            const auto rate = view.Media->Rate;
+            inputs.Config.Modal.FundamentalFreq = EstimateFundamentalFrequency(ComputeFft(view.Onset(true), rate), rate);
+            inputs.ModalConfigHash = HashModalConfig(inputs.Config.Modal);
         }
     }
     if (r.all_of<ModalModes>(e) && !ModalModelStale(r, e, inputs, material)) return;
@@ -624,7 +612,6 @@ void RegisterAudioComponentHandlers(state::Registry &r) {
     r.Resources.emplace<AudioDeviceInfo>();
 
     auto &changes = r.Resources.emplace<AudioChanges>();
-    changes.VertexForce.bind(r).on<::VertexForce>(On::Create | On::Update | On::Destroy);
     changes.ModalGain.bind(r).on<ModalGain>(On::Update);
     changes.ModalTuning.bind(r).on<ModalTuning>(On::Update);
     changes.ModalSoundControls.bind(r).on<ModalSoundControls>(On::Create | On::Update);
@@ -637,9 +624,8 @@ void RegisterAudioComponentHandlers(state::Registry &r) {
     }>();
     changes.SoundVerticesDerivation.bind(r)
         .on<VertexSamples>(On::Create | On::Update | On::Destroy)
-        .on<::ModalModes>(On::Create | On::Update | On::Destroy)
-        .on<SoundVerticesModel>(On::Create | On::Update | On::Destroy);
-    changes.ContactReportingDerivation.bind(r).on<PhysicsBodyHandle>(On::Create | On::Destroy).on<SceneParent>(On::Create | On::Update | On::Destroy);
+        .on<::ModalModes>(On::Create | On::Update | On::Destroy);
+    changes.ContactReportingDerivation.bind(r).on<VertexSamples>(On::Create | On::Destroy).on<PhysicsBodyHandle>(On::Create | On::Destroy).on<SceneParent>(On::Create | On::Update | On::Destroy);
     changes.ContactDynamicsDerivation.bind(r)
         .on<MassProperties>(On::Create | On::Update | On::Destroy)
         .on<::ModalModes>(On::Create | On::Update | On::Destroy);
@@ -689,31 +675,27 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
     }
     auto &audio = r.Resources.get<AudioSamples>();
     if (!changes.Samples.empty() || !changes.Modes.empty()) audio.Dirty = true;
-    // Rebuild SoundVertices from the model selected by SoundVerticesModel before handlers run.
     for (const auto e : changes.SoundVerticesDerivation) {
-        const auto *model = r.try_get<const SoundVerticesModel>(e);
-        std::vector<uint32_t> new_vertices;
-        if (model) {
-            if (*model == SoundVerticesModel::Samples) {
-                if (const auto *vs = r.try_get<const VertexSamples>(e)) {
-                    new_vertices = vs->Clips | std::views::keys | to<std::vector>();
-                }
-            } else if (const auto *modes = r.try_get<const ::ModalModes>(e)) {
-                new_vertices = modes->Vertices;
-            }
-        }
-        if (new_vertices.empty()) {
-            r.remove<SoundVertices>(e);
-            continue;
-        }
+        const auto *samples = r.try_get<const VertexSamples>(e);
+        const auto *modes = r.try_get<const ModalModes>(e);
+        const auto *current = r.try_get<const SoundVertices>(e);
         auto &meshes = r.Resources.get<MeshStore>();
-        if (const auto *sv = r.try_get<SoundVertices>(e)) {
-            if (!std::ranges::equal(meshes.Arenas().SoundVertices.Get(sv->Vertices), new_vertices)) {
-                meshes.ReleaseSoundVertices({sv->Vertices});
-                r.replace<SoundVertices>(e, SoundVertices{meshes.AllocateSoundVertices(new_vertices)});
-            }
-        } else {
-            r.emplace<SoundVertices>(e, SoundVertices{meshes.AllocateSoundVertices(new_vertices)});
+        const auto count = samples ? uint32_t(samples->Clips.size()) : 0u;
+        // Level, trim and file edits leave the pick list intact.
+        if (current && !changes.Modes.contains(e) && current->SampleCount == count &&
+            (!samples || std::ranges::equal(meshes.Arenas().SoundVertices.Get(current->Vertices).first(count), std::views::keys(samples->Clips)))) continue;
+
+        std::vector<uint32_t> vertices;
+        if (samples) vertices.append_range(std::views::keys(samples->Clips));
+        if (modes) {
+            std::unordered_set<uint32_t> seen(vertices.begin(), vertices.end());
+            for (auto vertex : modes->Vertices)
+                if (seen.insert(vertex).second) vertices.push_back(vertex);
+        }
+        if (vertices.empty()) r.remove<SoundVertices>(e);
+        else {
+            if (current) meshes.ReleaseSoundVertices({current->Vertices});
+            r.emplace_or_replace<SoundVertices>(e, SoundVertices{meshes.AllocateSoundVertices(vertices), count});
         }
     }
     // Derive from the body's sound models.
@@ -728,10 +710,10 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             }
         };
         for (const auto e : changes.ContactReportingDerivation) add_owners(e);
-        for (const auto e : changes.SoundVerticesDerivation) add_owners(e);
+        for (const auto e : changes.Modes) add_owners(e);
         SortUnique(bodies);
         const auto sounds = [&r](this auto &self, state::Entity node) -> bool {
-            if (IsModalSounding(r, node)) return true;
+            if (r.all_of<VertexSamples>(node) || IsModalSounding(r, node)) return true;
             bool found = false;
             const auto visit = [&](state::Entity child) { found = found || (!r.all_of<PhysicsBodyHandle>(child) && self(child)); };
             for (const auto child : Children{&r, node}) visit(child);
@@ -739,20 +721,15 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             return found;
         };
         for (const auto body : bodies) {
-            if (sounds(body)) r.emplace_or_replace<ReportContacts>(body);
-            else r.remove<ReportContacts>(body);
+            if (!sounds(body)) r.remove<ReportContacts>(body);
+            else if (!r.all_of<ReportContacts>(body)) {
+                r.emplace<ReportContacts>(body);
+                // Previously baked frames can lack impacts for this body.
+                physics::InvalidateCache(r);
+            }
         }
     }
     for (const auto e : changes.ContactDynamicsDerivation) UpdateContactDynamics(r, e);
-    for (const auto e : changes.VertexForce) {
-        if (!r.all_of<SoundVerticesModel>(e)) continue;
-        const auto *vf = r.try_get<::VertexForce>(e);
-        if (!vf || vf->Force <= 0) continue;
-        const auto &excitable = r.get<const SoundVertices>(e);
-        if (auto vi = FindSoundVertexIndex(r.Resources.get<const MeshStore>().Arenas().SoundVertices.Get(excitable.Vertices), vf->Vertex)) {
-            r.emplace_or_replace<MeshActiveElement>(r.get<const ObjectGeometry>(e).Entity, vf->Vertex);
-        }
-    }
     bool device_rate_changed = false;
     if (auto *res = r.Resources.find<AudioDeviceResource>()) {
         const auto &info = r.Resources.get<const AudioDeviceInfo>();
@@ -774,9 +751,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             if (!modes || r.BaseOf(e) != state::Null) continue;
             if (!r.all_of<ModalTuning>(e)) r.emplace<ModalTuning>(e);
             if (!r.all_of<ModalGain>(e)) r.emplace<ModalGain>(e);
-            if (!r.all_of<ModalSolveSettings>(e)) {
-                r.emplace<ModalSolveSettings>(e, modes->Vertices.empty() ? ModalSolveSettings{} : ModalSolveSettings{.NumVertices = uint32_t(modes->Vertices.size())});
-            }
+            if (!r.all_of<ModalSolveSettings>(e)) r.emplace<ModalSolveSettings>(e, DefaultModalSettings(r, e));
             if (!r.all_of<AcousticMaterial>(e)) r.emplace<AcousticMaterial>(e, materials::acoustic::All.front());
         }
         auto &m = r.Resources.get<ModalAudio>();
@@ -785,7 +760,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
         for (const auto e : modal_tracker) {
             if (rebuild) break;
             const auto *modes = r.valid(e) ? r.try_get<const ::ModalModes>(e) : nullptr;
-            const bool active = modes && !modes->Freqs.empty() && r.all_of<SoundVertices>(e);
+            const bool active = IsModalSounding(r, e);
             const auto slot = FindModalObject(LiveBank(m), e);
             if (!active && !slot) continue;
             if (active && slot && SetModalObjectShapes(LiveBank(m), *slot, *modes)) RetuneModalObject(r, LiveBank(m), *slot, e);
@@ -936,10 +911,71 @@ std::shared_ptr<const SceneSchedule> BuildSchedule(state::Registry &r, AudioSamp
     audio.Dirty = false;
     return schedule;
 }
+
+void UpdateAudioContacts(state::Registry &r, ModalAudio &modal, AudioSamples &audio) {
+    if (auto *contacts = r.Resources.find<PhysicsContactImpacts>(); contacts && !contacts->Events.empty()) {
+        const auto &controls = ModalControls(r);
+        const auto shown = ShownScenes(r);
+        for (const auto &c : contacts->Events) {
+            if (c.Speed < controls.MinContactSpeed) continue;
+            if (!std::ranges::any_of(shown, [&](auto scene) { return InScene(r, c.Entity, scene) && InScene(r, c.Other, scene); })) continue;
+            const auto target = NearestNodeWith(r, c.ColliderEntity, c.Entity, [&](state::Entity e) { return r.any_of<VertexSamples, ModalModes>(e); });
+            const auto *world = WorldTransformOf(r, target);
+            if (!world) continue;
+            std::optional<uint32_t> modal_point;
+            if (r.all_of<VertexSamples, SoundVertices>(target)) {
+                // Compare posed positions in world space, including nonuniform scale.
+                const auto vertices = r.Resources.get<const MeshStore>().Arenas().SoundVertices.Get(r.get<const SoundVertices>(target).Vertices);
+                auto nearest = InvalidOffset;
+                float best = std::numeric_limits<float>::max();
+                for (auto v : vertices) {
+                    const auto p = PosedVertex(r, target, v);
+                    if (!p) continue;
+                    const auto d = TransformPoint(*world, *p) - c.Point;
+                    const float d2 = Dot(d, d);
+                    if (d2 < best) {
+                        best = d2;
+                        nearest = v;
+                    }
+                }
+                const auto point = StrikePointAt(r, target, nearest);
+                if (point.Sample && !point.Modal) {
+                    audio.Attacks.push_back({.Owner = target, .Vertex = nearest, .Clip = *point.Sample});
+                    continue;
+                }
+                modal_point = point.ModalIndex;
+            }
+            if (!IsModalSounding(r, target)) continue;
+            const auto own = ResolveContactNodes(r, c.ColliderEntity, c.Entity);
+            const auto &modes = r.get<const ModalModes>(target);
+            const auto &wt = *world;
+            const auto local_dir = InverseTransformDir(wt, c.Direction);
+            const auto sample_point = modal_point ? *modal_point : NearestSamplePoint(modes.Positions, InverseTransformPoint(wt, c.Point));
+            if (PeakModalDrive(modes, sample_point, UnitOrZero(local_dir) * c.Impulse) < controls.MinContactExcitation) continue;
+            const auto other = ResolveContactNodes(r, c.OtherColliderEntity, c.Other);
+            const auto &other_props = MaterialOf(r, other.Surface, other.Model);
+            const auto other_curvature = SurfaceCurvature(r, other.Geometry, c.Point);
+            const Impactor impactor{
+                .Material = other_props,
+                .Curvature = other_curvature.value_or(SphereEquivalentCurvature(other_props.Density, c.OtherInvMass)),
+                .InvMass = c.OtherInvMass,
+            };
+            const auto resultant_point = NearestSamplePoint(modes.Positions, InverseTransformPoint(wt, c.ResultantPoint));
+            const float own_rq = SurfaceRoughnessOf(r, own.Surface), other_rq = SurfaceRoughnessOf(r, other.Surface);
+            const float pair_roughness = std::sqrt(own_rq * own_rq + other_rq * other_rq);
+            const PhysicsStrike strike{local_dir, c.Point, own.Geometry, own.Surface, impactor, c.NominalArea, pair_roughness, resultant_point};
+            if (const auto event = MakeImpact(r, LiveBank(modal), target, sample_point, c.Impulse, c.Speed, strike)) EnqueueModalEvent(modal, *event);
+        }
+        contacts->Events.clear();
+    }
+    // Update edited surfaces before publishing persistent contacts.
+    SurfaceUpdateContacts(r);
+}
 } // namespace
 
 void UpdateSceneAudio(state::Registry &r, EventPass pass) {
-    if (!r.Resources.find<ModalAudio>()) return;
+    auto *modal = r.Resources.find<ModalAudio>();
+    if (!modal) return;
     auto &audio = r.Resources.get<AudioSamples>();
     const auto &range = r.get<const TimelineRange>(state::Document);
     const auto &play = r.get<const TimelinePlayback>(state::Document);
@@ -989,24 +1025,28 @@ void UpdateSceneAudio(state::Registry &r, EventPass pass) {
         const auto e = hit->Voice.Entity;
         return hit->Finished.load() || !r.valid(e) || (membership && !InScene(r, e, scene));
     };
-    if (!rebuild && !seek && audio.Attacks.empty() && !std::ranges::any_of(audio.Live->Live, expired)) return balance(*audio.Live);
-
-    auto mix = std::make_unique<SceneMix>(*audio.Live);
-    if (pass == EventPass::Restore) mix->Preview.reset();
-    if (seek) mix->Live.clear();
-    else std::erase_if(mix->Live, expired);
+    const auto copy_mix = [&] { return std::make_unique<SceneMix>(*audio.Live); };
+    auto mix = rebuild || seek ? copy_mix() : nullptr;
     if (rebuild) mix->Schedule = BuildSchedule(r, audio);
     const bool bodies_changed = rebuild && audio.Live->Schedule && mix->Schedule->Bodies != audio.Live->Schedule->Bodies;
     if (seek || bodies_changed) {
         audio.Clock.Presented.store({});
-        SeekScene(*mix, r.Resources.get<const ModalAudio>(), frame(now), playing, realtime);
+        SeekScene(*mix, *modal, frame(now), playing, realtime);
     }
+    // A seek discards earlier modal events. Queue this frame's contacts after that boundary.
+    UpdateAudioContacts(r, *modal, audio);
+    if (!mix) {
+        if (audio.Attacks.empty() && !std::ranges::any_of(audio.Live->Live, expired)) return balance(*audio.Live);
+        mix = copy_mix();
+    }
+    if (pass == EventPass::Restore) mix->Preview.reset();
+    if (seek) mix->Live.clear();
+    else std::erase_if(mix->Live, expired);
     for (const auto &attack : audio.Attacks) {
         const auto target = StrikeTarget(r, attack);
         if (target == state::Null) continue;
         if (attack.Modal) {
-            auto &modal = r.Resources.get<ModalAudio>();
-            if (const auto event = MakeImpact(r, LiveBank(modal), target, attack)) EnqueueModalEvent(modal, *event);
+            if (const auto event = MakeImpact(r, LiveBank(*modal), target, attack)) EnqueueModalEvent(*modal, *event);
             continue;
         }
         std::erase_if(mix->Live, [&](const auto &hit) { return hit->Voice.Entity == target; });
@@ -1020,44 +1060,6 @@ void UpdateSceneAudio(state::Registry &r, EventPass pass) {
     audio.Attacks.clear();
     balance(*mix);
     audio.Install(std::move(mix));
-}
-
-void UpdateAudioContacts(state::Registry &r) {
-    auto *audio = r.Resources.find<ModalAudio>();
-    if (!audio) return;
-    if (auto *contacts = r.Resources.find<PhysicsContactImpacts>(); contacts && !contacts->Events.empty()) {
-        const auto &controls = ModalControls(r);
-        const auto shown = ShownScenes(r);
-        for (const auto &c : contacts->Events) {
-            if (c.Speed < controls.MinContactSpeed) continue;
-            if (!std::ranges::any_of(shown, [&](auto scene) { return InScene(r, c.Entity, scene) && InScene(r, c.Other, scene); })) continue;
-            const auto own = ResolveContactNodes(r, c.ColliderEntity, c.Entity);
-            if (!IsModalSounding(r, own.Model)) continue;
-            const auto &modes = r.get<const ModalModes>(own.Model);
-            if (modes.Positions.empty()) continue;
-            const auto &wt = *WorldTransformOf(r, own.Model);
-            const vec3 local_point = InverseTransformPoint(wt, c.Point);
-            const vec3 local_dir = InverseTransformDir(wt, c.Direction);
-            const auto sample_point = NearestSamplePoint(modes.Positions, local_point);
-            if (PeakModalDrive(modes, sample_point, UnitOrZero(local_dir) * c.Impulse) < controls.MinContactExcitation) continue;
-            const auto other = ResolveContactNodes(r, c.OtherColliderEntity, c.Other);
-            const auto &other_props = MaterialOf(r, other.Surface, other.Model);
-            const auto other_curvature = SurfaceCurvature(r, other.Geometry, c.Point);
-            const Impactor impactor{
-                .Material = other_props,
-                .Curvature = other_curvature.value_or(SphereEquivalentCurvature(other_props.Density, c.OtherInvMass)),
-                .InvMass = c.OtherInvMass,
-            };
-            const auto resultant_point = NearestSamplePoint(modes.Positions, InverseTransformPoint(wt, c.ResultantPoint));
-            const float own_rq = SurfaceRoughnessOf(r, own.Surface), other_rq = SurfaceRoughnessOf(r, other.Surface);
-            const float pair_roughness = std::sqrt(own_rq * own_rq + other_rq * other_rq);
-            const PhysicsStrike strike{local_dir, c.Point, own.Geometry, own.Surface, impactor, c.NominalArea, pair_roughness, resultant_point};
-            if (const auto event = MakeImpact(r, LiveBank(*audio), own.Model, sample_point, c.Impulse, c.Speed, strike)) EnqueueModalEvent(*audio, *event);
-        }
-        contacts->Events.clear();
-    }
-    // Update edited surfaces before publishing persistent contacts.
-    SurfaceUpdateContacts(r);
 }
 
 void InitAudioSystem(state::Registry &r) {
@@ -1074,9 +1076,18 @@ void DeinitAudioSystem(state::Registry &r) {
     r.Resources.erase<ModalAudio>();
 }
 
-void RemoveAudioComponents(state::Registry &r, state::Entity e) {
+void RemoveModalModel(state::Registry &r, state::Entity e) {
     CancelModalSolves(r, e);
-    r.remove<ScaleLocked, SoundVertices, SoundVerticesModel, ModalModes, ModalGain, ModalTuning, MassProperties, ContactDynamics, ModalEigenSummary, VertexSamples, ModalSolveSettings, RealImpactActiveMicrophone, RealImpactVertices>(e);
+    r.remove<ModalModes, ModalGain, ModalTuning, MassProperties, ModalEigenSummary>(e);
+    if (const auto *settings = r.try_get<const ModalSolveSettings>(e); settings && settings->Points == ImpactPoints::ExistingModelPoints)
+        r.patch<ModalSolveSettings>(e, [&](auto &s) { s.Points = DefaultModalSettings(r, e).Points; });
+    const auto mesh = GetMeshEntity(r, e);
+    if (const auto *tets = r.try_get<const TetBuffers>(mesh)) {
+        for (const auto &[other, geometry] : r.view<const ObjectGeometry>().each())
+            if (geometry.Entity == mesh && r.all_of<ModalModes>(other)) return;
+        r.Resources.get<MeshStore>().ReleaseTets(*tets);
+        r.remove<TetBuffers>(mesh);
+    }
 }
 
 void ApplyModalModel(state::Registry &r, state::Entity e, const fs::path &path) {
@@ -1102,5 +1113,4 @@ void ApplyModalModel(state::Registry &r, state::Entity e, const fs::path &path) 
     auto &meshes = r.Resources.get<MeshStore>();
     if (const auto *existing = r.try_get<const TetBuffers>(mesh_entity)) meshes.ReleaseTets(*existing);
     r.emplace_or_replace<TetBuffers>(mesh_entity, meshes.AllocateTets(data->Tets.Positions, data->Tets.EdgeIndices));
-    SetModel(r, e, SoundVerticesModel::Modal);
 }

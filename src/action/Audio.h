@@ -10,12 +10,11 @@
 namespace action::audio {
 using numeric::dvec3;
 
-struct SetModel {
-    SoundVerticesModel Model;
-    state::Entity Entity{state::Null};
+struct SetStrikeSource {
+    state::Entity Entity;
+    bool PreferModal;
 };
 struct SetExciteVertex {
-    uint32_t VertexIndex;
     uint32_t MeshVertex;
     state::Entity Entity{state::Null};
 };
@@ -27,7 +26,7 @@ struct StartExcite {
 struct StopExcite {
     state::Entity Entity{state::Null};
 };
-struct DeleteSoundObject {
+struct RemoveModalModel {
     state::Entity Entity{state::Null};
 };
 struct ApplyModalModel {
@@ -92,13 +91,13 @@ struct SetOutputDevice {
 };
 
 using Action = std::variant<
-    SetModel, SetExciteVertex,
-    StartExcite, StopExcite, DeleteSoundObject,
+    SetStrikeSource, SetExciteVertex,
+    StartExcite, StopExcite, RemoveModalModel,
     EnsureModalSettings, ApplyModalModel,
     EditClipRange, SetEmitter, DetachEmitter, EditStrike, AssignVertexSamples, RemoveVertexSamples, ActivateRealImpactMicrophone,
     ApplyExciteImpact, ClearExciteImpacts,
     SetMaterialPreset, SetSurfacePreset, SetOutputDevice,
-    PatchFields<ModalSolveSettings, bool>, PatchFields<ModalSolveSettings, uint32_t>,
+    PatchFields<ModalSolveSettings, ImpactPoints>, PatchFields<ModalSolveSettings, uint32_t>,
     PatchFields<ModalSolveSettings, float>, PatchFields<ModalSolveSettings, double>,
     PatchFields<ModalSolveSettings, std::optional<float>>, PatchFields<ModalSolveSettings, dvec3>,
     PatchFields<ModalSolveSettings, std::vector<dvec3>>,

@@ -15,6 +15,7 @@
 #include "armature/ArmatureComponents.h"
 #include "audio/AudioSamples.h"
 #include "audio/AudioUi.h"
+#include "audio/ModalModes.h"
 #include "gizmo/GizmoInteraction.h"
 #include "gizmo/TransformGizmo.h"
 #include "gltf/GltfScene.h"
@@ -1165,19 +1166,17 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             TreePop();
         }
     }
-    DrawEmitterEditor(r, active_entity);
-    if (const auto *geometry = r.try_get<ObjectGeometry>(active_entity); geometry && HasMesh(r, geometry->Entity)) {
-        const bool has_sound = r.all_of<SoundVerticesModel>(active_entity);
-        if (CollapsingHeader("Audio", has_sound ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
-            DrawObjectAudioControls(r, active_entity, GetMeshEntity(r, active_entity));
+    const bool has_sound = r.any_of<AudioEmitter, VertexSamples, ModalModes, RealImpactMicrophone>(active_entity);
+    if (CollapsingHeader("Audio", has_sound ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+        DrawEmitterEditor(r, active_entity);
+        if (const auto *geometry = r.try_get<ObjectGeometry>(active_entity); geometry && HasMesh(r, geometry->Entity)) {
+            DrawObjectAudioControls(r, active_entity, geometry->Entity);
             if (const auto *active_mic = r.try_get<RealImpactActiveMicrophone>(active_entity)) {
                 SeparatorText("Microphone");
                 Text("Active: %s", GetName(r, active_mic->Entity).c_str());
                 if (Button("Select microphone entity")) action::Emit(action::selection::Select{active_mic->Entity});
             }
-        }
-    } else if (const auto *mic = r.try_get<const RealImpactMicrophone>(active_entity)) {
-        if (CollapsingHeader("Audio", ImGuiTreeNodeFlags_DefaultOpen)) {
+        } else if (const auto *mic = r.try_get<const RealImpactMicrophone>(active_entity)) {
             Text("Microphone index: %u", mic->Index);
             auto target = state::Entity{state::Null};
             for (const auto &[e, active] : r.view<const RealImpactActiveMicrophone>().each()) {
@@ -1187,7 +1186,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
                 }
             }
             if (target == state::Null) {
-                for (const auto [e, _, inst] : r.view<const SoundVerticesModel, const ObjectGeometry>(state::Documents).each()) {
+                for (const auto [e, _, inst] : r.view<const RealImpactVertices, const ObjectGeometry>(state::Documents).each()) {
                     if (r.all_of<Path>(inst.Entity)) {
                         target = e;
                         break;
@@ -1195,7 +1194,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
                 }
             }
             if (target == state::Null) {
-                TextUnformatted("No matching sound object found.");
+                TextUnformatted("No matching RealImpact mesh found.");
             } else {
                 const auto target_name = GetName(r, target);
                 const auto *active = r.try_get<const RealImpactActiveMicrophone>(target);
@@ -1205,7 +1204,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
                 } else if (Button(std::format("Set as active for {}", target_name).c_str())) {
                     action::Emit(action::audio::ActivateRealImpactMicrophone{target, active_entity});
                 }
-                if (Button("Select sound object")) action::Emit(action::selection::Select{target});
+                if (Button("Select mesh")) action::Emit(action::selection::Select{target});
             }
         }
     }
