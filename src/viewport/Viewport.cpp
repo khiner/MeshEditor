@@ -447,15 +447,6 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         slots.SetSampler({SlotType::Sampler, live.Samplers.Velocity}, velocity.Texture, velocity.Sampler);
     }
 
-    const auto evaluate_at = [&](double pf, EventPass pass) {
-        {
-            const profile::CpuScope scope{"SamplePoses"};
-            physics::SamplePosesAtFrame(r, pf);
-        }
-        r.edit<PlaybackFrame>(state::Document).Value = pf;
-        ProcessComponentEvents(r, pass);
-    };
-
     const auto sample_time = [&](uint32_t i) { return fast ? (i == 0 ? lo : hi) : lo + (hi - lo) * (double(i) + 0.5) / count; };
     const auto seconds = [&](uint32_t i) { return (sample_time(i) - 1) / range.Fps; };
     // The part of the shutter that a sample shows, for the velocity of voxels.
@@ -466,7 +457,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         return vec3{open, close, fast ? 0.f : (open + close) * .5f};
     };
     const auto restore_frame = [&] {
-        evaluate_at(double(current_frame), EventPass::Render);
+        EvaluateSceneFrame(r, double(current_frame), EventPass::Render);
         r.edit<PlaybackFrame>(state::Document).Value = settled_pf;
     };
     const auto render = [&](RenderPhase phase, uint32_t sample = 0) {
@@ -529,12 +520,12 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         auto workspace = session.Entities.Workspace.Pin();
         auto playback = std::exchange(session.PlaybackBase, std::nullopt);
         if (lo == hi) {
-            evaluate_at(lo, EventPass::SampleGeometry);
+            EvaluateSceneFrame(r, lo, EventPass::SampleGeometry);
             for (uint32_t i = 0; i < count; ++i) append(i, nullptr, true);
             render(RenderPhase::BlurAccumulateFirst);
         } else
             for (uint32_t i = 0; i < count; ++i) {
-                evaluate_at(sample_time(i), EventPass::SampleGeometry);
+                EvaluateSceneFrame(r, sample_time(i), EventPass::SampleGeometry);
                 render(i ? RenderPhase::BlurAccumulate : RenderPhase::BlurAccumulateFirst, i + 1);
             }
         const bool returning = std::exchange(session.Returning, true);
@@ -553,7 +544,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     size_t captured = 0;
     for (uint32_t i = 0; i < poses; ++i) {
         const auto time = sample_time(i);
-        evaluate_at(time, EventPass::Sample);
+        EvaluateSceneFrame(r, time, EventPass::Sample);
         const auto *previous = captured ? &buffers.BlurPoses[captured - 1] : nullptr;
         if (captured == buffers.BlurPoses.size()) buffers.BlurPoses.emplace_back();
         auto &pose = buffers.BlurPoses[captured];

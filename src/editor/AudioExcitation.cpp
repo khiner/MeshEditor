@@ -25,7 +25,8 @@ vec3 TiltAlongNormal(vec3 n, vec2 joy) {
 
 vec3 ExciteDirection(const state::Registry &r, state::Entity e, uint32_t vertex) {
     const auto mesh = GetMesh(r, r.get<const ObjectGeometry>(e).Entity);
-    const std::array handle{*mesh.VertexAt(vertex)};
+    if (!mesh.vertices().contains({vertex})) return {};
+    const std::array handle{vertex};
     const auto n = Normalize(VertexNormals(r.Resources.get<const MeshStore>(), mesh.GetStoreId(), handle).front());
     return TiltAlongNormal(n, r.get<const Striker>(state::Document).Tilt);
 }

@@ -18,6 +18,7 @@
 #include "audio/AudioDevice.h"
 #include "audio/AudioOutputConfig.h"
 #include "audio/AudioUi.h"
+#include "audio/ScenePlayback.h"
 #include "editor/AudioIntegration.h"
 #include "editor/Engine.h"
 #include "gizmo/GizmoInteraction.h"
@@ -1595,6 +1596,14 @@ SceneStatus SeedScene(state::Registry &r, const CaptureRequest &capture, const c
     return SceneStatus::Ok;
 }
 
+bool MediaReady(state::Registry &r) {
+    return !r.Resources.get<const AudioSamples>().Waiting && !graph::ComputingModelResults(r);
+}
+
+bool ReadyToValidate(state::Registry &r) {
+    return !Session(r).HasStaged() && !HasPendingModalSolves(r) && MediaReady(r) && !AwaitingPipelines(r) && !ViewportsRefining(r);
+}
+
 struct CaptureDriver {
     // Fixed steps capture one timeline frame per GPU tick and wall-clock mode samples every 1/Fps seconds.
     CaptureDriver(state::Registry &r, const CaptureRequest &capture, bool play, bool fixed_step)
@@ -1603,7 +1612,7 @@ struct CaptureDriver {
           RecordPath(capture.RecordPath), ScreenshotPath(capture.ScreenshotPath), RenderBasename(capture.RenderBasename) {
         if (RenderMode()) {
             const auto with = [&](const char *ext) { return fs::path{capture.RenderBasename.string() + ext}; };
-            const bool dynamic = !r.view<const PhysicsMotion>().empty() || !r.view<const AnimationClips>().empty() || !r.view<const graph::TimeReads>().empty();
+            const bool dynamic = !r.view<const AudioEmitter>().empty() || !r.view<const AudioStrike>().empty() || !r.view<const PhysicsMotion>().empty() || !r.view<const AnimationClips>().empty() || !r.view<const graph::TimeReads>().empty();
             if (dynamic) RecordPath = with(".mp4");
             else ScreenshotPath = with(".webp");
         }
@@ -1611,7 +1620,7 @@ struct CaptureDriver {
         RenderDt = float(1.0 / timeline_fps);
         RecordFps = FixedStep ? timeline_fps : capture.Fps;
         // Include audio in corpus videos only for scenes with sound objects.
-        RecordAudio = capture.RecordAudio || (RenderMode() && !r.view<const ModalModes>().empty());
+        RecordAudio = capture.RecordAudio || (RenderMode() && (!r.view<const ModalModes>().empty() || !r.view<const AudioEmitter>().empty() || !r.view<const AudioStrike>().empty()));
         if (RenderMode() && ScreenshotMode()) {
             // Skip choices already active for every owner because the default image covers them.
             std::map<std::pair<std::string, std::string>, bool> choices;
@@ -1665,30 +1674,32 @@ struct CaptureDriver {
 
     bool DurationElapsed(const Viewport &viewport) const {
         if (PlayDuration <= 0) return false;
+        if (viewport.Recording && viewport.Recording->RemainingAudioFrames) return *viewport.Recording->RemainingAudioFrames == 0;
         const double elapsed = RecordingMode() ? double(CapturedFrameCount(viewport)) / RecordFps : ElapsedPlayTime;
         return elapsed >= PlayDuration;
     }
 
     // Emit capture actions before Project::Frame, after sizing the viewport.
     void EmitFrameActions(state::Registry &r, state::Entity viewport, bool settled, uvec2 extent) {
-        settled = settled && !graph::ComputingModelResults(r);
+        settled = settled && MediaReady(r);
         if (!ViewFramed && Presenting() && extent != uvec2{}) {
             const bool framed = !r.view<const CameraOptics>().empty() ||
                 FrameScene(r, viewport, float(extent.x) / float(extent.y));
             ViewFramed = settled && framed;
         }
-        // Start fixed-step playback after recording begins so the first frame is captured.
-        const bool ready = RenderMode() || (FixedStep && RecordingMode()) ? IsRecording(r.get<const Viewport>(viewport)) : (Play || RecordingMode());
+        // Arm the recorder before the first playback tick can reach the audio device.
+        const bool ready = RenderMode() || RecordingMode() ? IsRecording(r.get<const Viewport>(viewport)) : Play;
         if (!PlaybackStarted && Framed(settled) && ready) {
             const auto &playback = r.get<const TimelinePlayback>(state::Document);
             if (!playback.Playing) action::Emit(action::timeline::TogglePlay{playback.CurrentFrame});
             PlaybackStarted = true;
+            if (RecordingMode() && !FixedStep) NextCapture = SteadyClock::now();
         }
     }
 
     bool CaptureFrame(state::Registry &r, state::Entity viewport, bool settled) {
         bool done = false;
-        settled = settled && !graph::ComputingModelResults(r);
+        settled = settled && MediaReady(r);
         if (ScreenshotMode() && !ScreenshotSaved && settled && !SwitchTowardChoice(r)) {
             ReportScreenshot(r, viewport, ScreenshotPath);
             if (auto name = RenderMode() ? SelectNextVariant(r) : std::nullopt) {
@@ -1703,8 +1714,7 @@ struct CaptureDriver {
         if (RecordingMode() && settled) {
             if (!RecordingStarted) {
                 RecordingStarted = true;
-                StartRecording(r, viewport, RecordPath, RecordFps, RecordAudio);
-                if (IsRecording(live)) NextCapture = SteadyClock::now();
+                StartRecording(r, viewport, RecordPath, RecordFps, RecordAudio, PlayDuration);
             }
             if (!IsRecording(live)) {
                 // Early termination truncates the recording relative to its timeline.
@@ -1725,7 +1735,7 @@ struct CaptureDriver {
                         done = true;
                     }
                 }
-            } else if (SteadyClock::now() >= NextCapture) {
+            } else if (PlaybackStarted && SteadyClock::now() >= NextCapture) {
                 CaptureRecordFrame(r, viewport);
                 NextCapture += std::chrono::round<SteadyClock::duration>(std::chrono::duration<double>{1.0 / RecordFps});
             }
@@ -1875,7 +1885,8 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
     ProcessComponentEvents(r);
 
     if (const auto stored = LoadAudioOutputConfig()) r.Resources.get<AudioOutputConfig>() = *stored;
-    ReconcileOutputDevice(r, r.Resources.emplace<AudioDeviceResource>(r));
+    // Fixed-step renders have a single audio producer driven by the video frame boundaries.
+    if (capture.RenderBasename.empty()) ReconcileOutputDevice(r, r.Resources.emplace<AudioDeviceResource>(r));
 
     SampleTreesFuture = std::async(std::launch::async, BuildSampleTrees);
 
@@ -1903,6 +1914,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
         const profile::CpuScope frame_scope{"Frame"};
         r.Resources.get<ViewportConsumerFence>().Value = last_frame;
         const auto events = window.PollEvents();
+        r.Resources.get<AudioSamples>().PressTime = events.PressTime;
         auto &frame_state = r.Resources.get<FrameState>();
         frame_state.PreciseWheelDelta = vec2{events.ScrollX, events.ScrollY};
         frame_state.PreciseScrolling = events.PreciseScrolling;
@@ -1992,7 +2004,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
             const bool ui_matches_scene = ui_revision == scene_revision && ui_hash && ui_hash == previous_ui_hash;
             previous_ui_hash = ui_hash;
             // Wait until transient progress indicators disappear before comparing frames.
-            const bool validation_ready = validate && !Session(r).HasStaged() && ui_gesture_settled && !ui_has_pending_solves && !HasPendingModalSolves(r) && !graph::ComputingModelResults(r) && !AwaitingPipelines(r) && !ViewportsRefining(r);
+            const bool validation_ready = validate && ui_gesture_settled && !ui_has_pending_solves && ReadyToValidate(r);
             const bool present_frame = !validation_ready || ui_matches_scene;
 #else
             constexpr bool present_frame{true};
@@ -2134,7 +2146,7 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
         }
 #ifdef VALIDATE_ACTIONS
         const auto revision = std::pair{Session(r).Revision, RestoreGeneration};
-        if (settled && revision != validated_revision && !Session(r).HasStaged() && !HasPendingModalSolves(r) && !graph::ComputingModelResults(r) && !AwaitingPipelines(r) && !ViewportsRefining(r)) {
+        if (settled && revision != validated_revision && ReadyToValidate(r)) {
             const ValidationInputs inputs{
                 .WorkingDir = Paths::Project(),
                 .Workspace = CaptureWorkspace(r),

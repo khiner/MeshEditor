@@ -1,9 +1,17 @@
 #include "audio/AudioGraphRender.h"
+#include "audio/ClipPages.h"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 #include <span>
+
+ClipReader ClipSamples::Reader(ClipRange range, uint32_t rate, bool loop) const {
+    range = range.Within(Total.load(std::memory_order_acquire));
+    const auto n = Available.load(std::memory_order_acquire);
+    if (!n || !rate) return {};
+    return {.Range = range, .Samples = Samples.get(), .Step = double(Rate) / rate, .Loop = loop && *range.End <= n, .Available = n};
+}
 
 namespace {
 using Block = std::span<float, AudioBlock>;
@@ -13,7 +21,7 @@ void RenderBlock(AudioProgram &p, bool wait) {
     const auto block = [&](size_t step, uint32_t channel = 0u) { return Block{playback.Blocks.data() + (step * OutputChannels + channel) * AudioBlock, AudioBlock}; };
     for (size_t s = 0u; s < p.Played; ++s) {
         auto &step = p.Steps[s];
-        const auto [level, frequency, length, loop] = std::atomic_ref{step.Settings}.load(std::memory_order_relaxed);
+        const auto [level, frequency, loop] = std::atomic_ref{step.Settings}.load(std::memory_order_relaxed);
         auto &state = playback.Steps[s];
         const auto out = block(s);
         state.Channels = 1u;
@@ -36,15 +44,24 @@ void RenderBlock(AudioProgram &p, bool wait) {
                 }
                 break;
             case AudioStepKind::File: {
-                // Load Available first, because the producer stores it after the samples and their channels.
-                const uint32_t available = step.Clip ? step.Clip->Available.load(std::memory_order_acquire) : 0u;
-                const uint32_t total = available ? step.Clip->Total.load(std::memory_order_acquire) : 0u;
-                const uint32_t end = length ? std::min(length, total) : total;
-                if (available) state.Channels = step.Clip->Channels;
-                for (uint32_t i = 0u; i < AudioBlock; ++i) {
-                    if (state.Frame >= end && loop) state.Frame = 0u;
-                    const float *frame = state.Frame < std::min(end, available) ? step.Clip->Samples.data() + size_t(state.Frame++) * state.Channels : nullptr;
-                    for (uint32_t channel = 0u; channel < state.Channels; ++channel) block(s, channel)[i] = frame ? frame[channel] : 0.f;
+                auto reader = step.Clip ? step.Clip->Reader(step.View.Range, p.SampleRate, loop) : ClipReader::Of(step.View, p.SampleRate, loop, false, wait);
+                if (!reader.Step) {
+                    std::ranges::fill(out, 0.f);
+                    break;
+                }
+                const auto &range = reader.Range;
+                if (state.Retrigger != step.Retrigger) state.Position = 0.;
+                else if (state.First != range.First) state.Position = std::max(0., state.Position + double(state.First) - double(range.First));
+                if (loop && state.End != *range.End && state.Position >= double(range.Size())) state.Position = 0.;
+                state.End = *range.End;
+                state.First = range.First;
+                state.Retrigger = step.Retrigger;
+                state.Channels = std::min(reader.Channels, OutputChannels);
+                for (uint32_t i = 0; i < AudioBlock; ++i) {
+                    float left{}, right{};
+                    reader.Read(state.Position, left, right);
+                    out[i] = left;
+                    if (state.Channels == 2) block(s, 1)[i] = right;
                 }
                 break;
             }

@@ -3,7 +3,9 @@
 #include <algorithm>
 using std::ranges::nth_element;
 std::optional<float> EstimateFundamentalFrequency(const FFTData &fft, uint32_t sample_rate) {
+    constexpr size_t W{15};
     const size_t n_bins = fft.Bins.size();
+    if (!sample_rate || !fft.NumReal || n_bins <= 2 * W) return std::nullopt;
 
     std::vector<float> mag_db(n_bins);
     for (size_t i = 0; i < n_bins; ++i) {
@@ -14,7 +16,6 @@ std::optional<float> EstimateFundamentalFrequency(const FFTData &fft, uint32_t s
     nth_element(upper, upper.begin() + upper.size() / 2);
     const float threshold = upper[upper.size() / 2] + 15.f;
 
-    constexpr size_t W{15};
     const size_t min_bin = 50 * fft.NumReal / sample_rate;
     for (size_t i = std::max(min_bin, W); i < n_bins - W; ++i) {
         if (mag_db[i] <= mag_db[i - 1] || mag_db[i] <= mag_db[i + 1] || mag_db[i] < threshold) continue;
@@ -23,7 +24,7 @@ std::optional<float> EstimateFundamentalFrequency(const FFTData &fft, uint32_t s
         float local_sum = 0;
         for (size_t j = i - W; j <= i + W; ++j) local_sum += mag_db[j];
         const float local_mean = local_sum / (2 * W + 1);
-        if (mag_db[i] - local_mean >= ProminenceThresholdDb) return i * sample_rate / fft.NumReal;
+        if (mag_db[i] - local_mean >= ProminenceThresholdDb) return float(i) * float(sample_rate) / float(fft.NumReal);
     }
     return std::nullopt;
 }
@@ -31,6 +32,7 @@ std::optional<float> EstimateFundamentalFrequency(const FFTData &fft, uint32_t s
 FFTData ComputeFft(std::span<const float> frames, uint32_t sample_rate) {
     constexpr uint32_t FftStartFrame = 30;
     const uint32_t FftEndFrame = sample_rate / 16;
+    if (FftEndFrame <= FftStartFrame || frames.size() < FftEndFrame) return {};
     const uint32_t n = FftEndFrame - FftStartFrame;
     constexpr float coefficients[]{0.35875, -0.48829, 0.14128, -0.01168};
     std::vector<float> windowed(n);

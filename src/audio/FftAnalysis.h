@@ -5,7 +5,7 @@
 #include <vector>
 struct FFTData {
     std::vector<std::complex<float>> Bins;
-    size_t NumReal;
+    size_t NumReal{};
 };
 
 std::optional<float> EstimateFundamentalFrequency(const FFTData &, uint32_t);

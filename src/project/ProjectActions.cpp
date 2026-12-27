@@ -119,8 +119,16 @@ bool Editable(std::span<const action::Action> recorded_actions) {
 }
 std::filesystem::path *SourcePath(action::Action &a) {
     return action::VisitLeaf(a, []<typename A>(A &leaf) -> std::filesystem::path * {
-        if constexpr (std::same_as<A, action::io::Load> || std::same_as<A, action::io::LoadGltf> || std::same_as<A, action::io::LoadRealImpact> || std::same_as<A, action::object::ImportMesh> || std::same_as<A, action::audio::AssignVertexSamples> || std::same_as<A, action::audio::ApplyModalModel> || std::same_as<A, action::nodes::ApplyModelResult> || std::same_as<A, action::object::ApplyRig> || std::same_as<A, action::object::ApplySkin> || std::same_as<A, action::animation::ApplyMotion> || std::same_as<A, action::animation::ApplyFace> || std::same_as<A, action::object::PaintFromImage>) return &leaf.Path;
-        else if constexpr (std::same_as<A, action::nodes::SetTextParameter>) return std::get_if<std::filesystem::path>(&leaf.Value);
+        if constexpr (std::same_as<A, action::io::Load> || std::same_as<A, action::io::LoadGltf> || std::same_as<A, action::io::LoadRealImpact> || std::same_as<A, action::object::ImportMesh> || std::same_as<A, action::audio::ApplyModalModel> || std::same_as<A, action::nodes::ApplyModelResult> || std::same_as<A, action::object::ApplyRig> || std::same_as<A, action::object::ApplySkin> || std::same_as<A, action::animation::ApplyMotion> || std::same_as<A, action::animation::ApplyFace> || std::same_as<A, action::object::PaintFromImage>) return &leaf.Path;
+        // Editing a trim also carries the existing project-relative reference. Only new absolute
+        // files need conversion. Keep stored package members visible to ReferencedAssets.
+        else if constexpr (std::same_as<A, action::audio::AssignVertexSamples> || std::same_as<A, action::audio::SetEmitter>) {
+            auto *path = [&] {
+                if constexpr (std::same_as<A, action::audio::AssignVertexSamples>) return leaf.Clip ? &leaf.Clip->File : nullptr;
+                else return leaf.Value ? &leaf.Value->Clip.File : nullptr;
+            }();
+            return path && (path->is_absolute() || path->native().starts_with("asset:/")) ? path : nullptr;
+        } else if constexpr (std::same_as<A, action::nodes::SetTextParameter>) return std::get_if<std::filesystem::path>(&leaf.Value);
         else return nullptr;
     });
 }

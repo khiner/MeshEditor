@@ -15,8 +15,8 @@ void RemoveImpact(ModalBank &b, uint32_t i) {
     b.Impacts.pop_back();
 }
 
-void ActivateImpact(const ModalAudio &m, ModalBank &b, const ModalEvent &e) {
-    if (b.Impacts.size() >= m.MaxImpacts.load(std::memory_order_relaxed)) return;
+void ActivateImpact(const ModalAudio &m, ModalBank &b, const ModalEvent &e, bool recorded = false) {
+    if (b.Impacts.size() >= m.MaxImpacts.load(std::memory_order_relaxed) || !b.HasShape(e.Object, e.ExPos)) return;
     const auto theta = 2 * std::numbers::pi_v<float> * e.PulseStep;
     b.Impacts.push_back({
         .Object = e.Object,
@@ -35,23 +35,19 @@ void ActivateImpact(const ModalAudio &m, ModalBank &b, const ModalEvent &e) {
         .ClickA2 = e.ClickA2,
     });
     b.Ringing[e.Object] = 1;
+    if (recorded) b.Recorded[e.Object] = 1;
 }
 
 void SilenceObject(ModalAudio &m, ModalBank &b, uint32_t o) {
-    const uint32_t k0 = b.ModeOffset[o], count = b.ModeCount[o];
-    std::fill_n(b.StateRe.begin() + k0, count, 0.f);
-    std::fill_n(b.StateIm.begin() + k0, count, 0.f);
-    b.Ringing[o] = 0;
-    b.LiveModeCount[o] = b.TunedModeCount[o];
-    for (auto i = uint32_t(b.Impacts.size()); i-- > 0;) {
-        if (b.Impacts[i].Object == o) RemoveImpact(b, i);
-    }
+    b.ClearBody(o);
     SurfaceSilenceObject(m, o);
 }
 
 void DrainEvents(ModalAudio &m, ModalBank &b) {
     auto read = m.EventRead.load(std::memory_order_relaxed);
     const auto write = m.EventWrite.load(std::memory_order_acquire);
+    const auto discard = m.DiscardThrough.load(std::memory_order_acquire);
+    if (discard - read <= write - read) read = discard;
     for (; read != write; ++read) {
         const auto &e = m.Events[read % ModalAudio::EventCapacity];
         if (e.Object >= b.Entities.size()) continue;
@@ -68,7 +64,7 @@ void DrainEvents(ModalAudio &m, ModalBank &b) {
 }
 
 // Vectorize across modes by keeping lane state local and computing excitation gains once outside the uncoupled sample loop.
-void RenderObjectFast(ModalAudio &m, ModalRenderScratch &w, ModalBank &b, uint32_t o, std::span<const uint32_t> impacts, float *out, uint32_t frame_count) {
+void RenderObjectFast(ModalAudio &m, ModalRenderScratch &w, ModalBank &b, uint32_t o, std::span<const uint32_t> impacts, float *out, uint32_t frame_count, bool cull) {
     // Impacts restore the full tuned count without changing the shape stride.
     const auto k0 = b.ModeOffset[o], stride = b.ModeCount[o];
     const auto count = impacts.empty() ? b.LiveModeCount[o] : b.TunedModeCount[o];
@@ -121,12 +117,20 @@ void RenderObjectFast(ModalAudio &m, ModalRenderScratch &w, ModalBank &b, uint32
         energy += chunk;
         if (chunk * out_gain * out_gain >= SilentEnergy) live = k + width;
     }
-    if (impacts.empty() && energy * out_gain * out_gain < SilentEnergy) {
+    if (!cull || !impacts.empty()) {
+        b.LiveModeCount[o] = count;
+        return;
+    }
+    if (energy * out_gain * out_gain < SilentEnergy) {
         SilenceObject(m, b, o);
         return;
     }
-    b.Ringing[o] = 1;
-    b.LiveModeCount[o] = impacts.empty() ? live : b.TunedModeCount[o];
+    // A later strike reactivates the full prefix. Do not revive the state of a culled mode.
+    if (live < count) {
+        std::fill_n(b.StateRe.begin() + k0 + live, count - live, 0.f);
+        std::fill_n(b.StateIm.begin() + k0 + live, count - live, 0.f);
+    }
+    b.LiveModeCount[o] = live;
 }
 
 void *RetainWorkgroup([[maybe_unused]] void *workgroup) {
@@ -167,6 +171,17 @@ private:
 #endif
 };
 } // namespace
+
+void ModalBank::ClearBody(uint32_t o) {
+    const uint32_t k0 = ModeOffset[o], count = ModeCount[o];
+    std::fill_n(StateRe.begin() + k0, count, 0.f);
+    std::fill_n(StateIm.begin() + k0, count, 0.f);
+    Ringing[o] = Recorded[o] = 0;
+    LiveModeCount[o] = TunedModeCount[o];
+    for (auto i = uint32_t(Impacts.size()); i-- > 0;) {
+        if (Impacts[i].Object == o) RemoveImpact(*this, i);
+    }
+}
 
 ModalRenderPool::~ModalRenderPool() {
     const std::scoped_lock lock{ResizeMutex};
@@ -255,7 +270,8 @@ void ModalRenderPool::Session::Run(void (*render)(void *, uint32_t), void *conte
 ModalAudio::ModalAudio() : Surface{MakeSurfaceAudioState()} {}
 
 void InstallModalBank(ModalAudio &m, ModalBank &next) {
-    m.FlushEvents.store(true, std::memory_order_relaxed); // Store before Published for visibility in the next callback.
+    next.Impacts.reserve(4096);
+    m.DiscardThrough.store(m.EventWrite.load(std::memory_order_relaxed), std::memory_order_release);
     m.Install(std::make_unique<ModalBank>(std::move(next)));
     m.ActiveVoices.store(0, std::memory_order_relaxed);
     SurfaceInstallBank(m);
@@ -266,21 +282,32 @@ void Reset(ModalAudio &m, state::Registry &) {
     InstallModalBank(m, empty);
 }
 
+uint32_t ModalBank::AddBody(state::Entity e, uint32_t count, uint32_t tuned, float gain) {
+    const auto slot = uint32_t(Entities.size());
+    Entities.push_back(e);
+    ModeOffset.push_back(uint32_t(CoeffRe.size()));
+    ModeCount.push_back(count);
+    TunedModeCount.push_back(tuned);
+    LiveModeCount.push_back(tuned);
+    ShapeOffset.push_back(uint32_t(ShapeX.size()));
+    Ringing.push_back(0);
+    Recorded.push_back(0);
+    OutGain.push_back(gain);
+    ListenerGain.push_back(1.f);
+    StateRe.resize(StateRe.size() + count);
+    StateIm.resize(StateIm.size() + count);
+    return slot;
+}
+
 uint32_t AddModalObject(ModalBank &b, state::Entity e, const ModalModes &modes) {
     const auto count = uint32_t(modes.Freqs.size());
-    const auto slot = uint32_t(b.Entities.size());
-    b.Entities.push_back(e);
-    b.ModeOffset.push_back(uint32_t(b.CoeffRe.size()));
-    b.ModeCount.push_back(count);
-    b.TunedModeCount.push_back(count);
-    b.LiveModeCount.push_back(count);
-    b.ShapeOffset.push_back(uint32_t(b.ShapeX.size()));
-    b.Ringing.push_back(0);
+    const auto slot = b.AddBody(e, count, count, 0.f);
     b.RigidVel.emplace_back(0.f);
     b.EnclosedVolume.push_back(0.0);
-    for (auto *col : {&b.OutGain, &b.RigidInvMass, &b.RadiatorB0, &b.AirB0, &b.AirB1, &b.AirB2, &b.RecoilA1, &b.RecoilA2, &b.RadiatorZ1, &b.RadiatorZ2, &b.AirZ1, &b.AirZ2}) col->push_back(0.f);
-    for (auto *col : {&b.ListenerGain, &b.DeflectionScale, &b.RetunedWorldScale}) col->push_back(1.f);
-    for (auto *col : {&b.CoeffRe, &b.CoeffIm, &b.StateRe, &b.StateIm, &b.RadiationGain, &b.DeflectionGain, &b.QuadCompliance, &b.QuadDriveScale}) col->resize(col->size() + count, 0.f);
+    for (auto *col : {&b.RigidInvMass, &b.RadiatorB0, &b.AirB0, &b.AirB1, &b.AirB2, &b.RecoilA1, &b.RecoilA2, &b.RadiatorZ1, &b.RadiatorZ2, &b.AirZ1, &b.AirZ2}) col->push_back(0.f);
+    b.DeflectionScale.push_back(1.f);
+    b.RetunedWorldScale.push_back(1.f);
+    for (auto *col : {&b.CoeffRe, &b.CoeffIm, &b.RadiationGain, &b.DeflectionGain, &b.QuadCompliance, &b.QuadDriveScale}) col->resize(col->size() + count, 0.f);
     b.OutPhaseIm.resize(b.OutPhaseIm.size() + count, 1.f);
     b.OutPhaseRe.resize(b.OutPhaseRe.size() + count, 0.f);
     for (const auto &row : modes.Shapes) {
@@ -429,9 +456,10 @@ struct RenderJob {
     ModalAudio &Audio;
     ModalBank &Bank;
     uint32_t FrameCount;
+    bool Cull;
 };
 
-void RenderObjects(ModalAudio &m, ModalRenderScratch &w, ModalBank &b, uint32_t frame_count) {
+void RenderObjects(ModalAudio &m, ModalRenderScratch &w, ModalBank &b, uint32_t frame_count, bool cull) {
     const auto impact_count = uint32_t(b.Impacts.size());
     for (const auto o : w.Objects) {
         w.Impacts.clear();
@@ -439,13 +467,11 @@ void RenderObjects(ModalAudio &m, ModalRenderScratch &w, ModalBank &b, uint32_t 
             if (b.Impacts[i].Object == o) w.Impacts.push_back(i);
         }
         if (!SurfaceRenderObject(m, w, b, o, w.Impacts, w.Out.data(), frame_count)) {
-            RenderObjectFast(m, w, b, o, w.Impacts, w.Out.data(), frame_count);
+            RenderObjectFast(m, w, b, o, w.Impacts, w.Out.data(), frame_count, cull);
         }
     }
 }
-} // namespace
-
-void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
+void RenderBlock(ModalAudio &m, float *out, uint32_t frame_count, std::span<const ScheduledImpact> attacks, bool cull, std::span<const uint32_t> slots = {}) {
     if (frame_count == 0) return;
 
     const auto render_start = std::chrono::steady_clock::now();
@@ -453,10 +479,16 @@ void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
     const SeqPublished<ModalBank>::Reader reading{m};
     ModalBank &b = *reading.Value;
     // A newly published bank invalidates queued events that targeted the old slot layout.
-    if (m.FlushEvents.exchange(false, std::memory_order_relaxed)) {
-        m.EventRead.store(m.EventWrite.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    }
     DrainEvents(m, b);
+    for (const auto &attack : attacks) {
+        auto e = attack.Event;
+        if (!slots.empty()) {
+            if (e.Object >= slots.size()) continue;
+            e.Object = slots[e.Object];
+        }
+        if (e.Object >= b.Entities.size() || b.Entities[e.Object] != attack.Entity || !(e.PulseStep > 0)) continue;
+        ActivateImpact(m, b, e, true);
+    }
     SurfaceAdoptVoices(m, b, frame_count);
     const auto click_gain = m.ClickGain.load(std::memory_order_relaxed);
 
@@ -506,11 +538,11 @@ void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
     ModalRenderPool::Session session{m.RenderPool};
     DealObjects(m, b, session.Width());
     for (auto &renderer : m.Renderers) renderer.Out.assign(frame_count, 0.f);
-    RenderJob job{m, b, frame_count};
+    RenderJob job{m, b, frame_count, cull};
     session.Run(
         [](void *context, uint32_t i) {
             auto &j = *static_cast<RenderJob *>(context);
-            RenderObjects(j.Audio, j.Audio.Renderers[i], j.Bank, j.FrameCount);
+            RenderObjects(j.Audio, j.Audio.Renderers[i], j.Bank, j.FrameCount, j.Cull);
         },
         &job
     );
@@ -519,11 +551,12 @@ void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
         for (uint32_t s = 0; s < frame_count; ++s) out[s] += renderer.Out[s];
     }
 
-    for (auto i = uint32_t(b.Impacts.size()); i-- > 0;) {
-        // Preserve each impact through the click filter's decay to avoid a discontinuity.
-        const auto &im = b.Impacts[i];
-        if (im.SamplesLeft == 0 && std::abs(im.ClickZ1) + std::abs(im.ClickZ2) < 1e-12f) RemoveImpact(b, i);
-    }
+    if (cull)
+        for (auto i = uint32_t(b.Impacts.size()); i-- > 0;) {
+            // Preserve each impact through the click filter's decay to avoid a discontinuity.
+            const auto &im = b.Impacts[i];
+            if (im.SamplesLeft == 0 && std::abs(im.ClickZ1) + std::abs(im.ClickZ2) < 1e-12f) RemoveImpact(b, i);
+        }
     // Recover mechanical energy from pressure via radiation gain to detect unintended excitation between strikes.
     double energy = 0;
     for (size_t o = 0; o < b.Entities.size(); ++o) {
@@ -547,5 +580,27 @@ void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
     m.RenderShare.store(share, std::memory_order_relaxed);
     if (const float seen = m.PeakRenderShare.load(std::memory_order_relaxed); share > seen) {
         m.PeakRenderShare.store(share, std::memory_order_relaxed);
+    }
+}
+} // namespace
+
+void RenderModal(ModalAudio &m, float *out, uint32_t count) {
+    RenderBlock(m, out, count, {}, true);
+}
+
+void RenderPerformance(ModalAudio &m, float *out, uint32_t count, int64_t start, std::span<const ScheduledImpact> attacks, std::span<const uint32_t> slots) {
+    // Cull at fixed scene samples so a seek, an impact or a shorter device buffer cannot change which modes ring.
+    constexpr int64_t period = 512;
+    const auto stop = start + count;
+    auto it = std::ranges::lower_bound(attacks, start, {}, &ScheduledImpact::Frame);
+    while (start < stop) {
+        const auto first = it;
+        while (it != attacks.end() && it->Frame == start) ++it;
+        const auto boundary = start + period - (start & (period - 1));
+        auto next = std::min(stop, boundary);
+        if (it != attacks.end()) next = std::min(next, it->Frame);
+        RenderBlock(m, out, uint32_t(next - start), {first, it}, next == boundary, slots);
+        out += next - start;
+        start = next;
     }
 }

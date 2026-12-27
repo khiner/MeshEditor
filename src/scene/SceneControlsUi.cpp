@@ -21,7 +21,6 @@
 #include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
 #include "graph/ModelResults.h"
-#include "graph/NodeEditor.h"
 #include "image/ImageDecode.h"
 #include "materialx/Library.h"
 #include "mesh/MeshStore.h"
@@ -1166,6 +1165,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             TreePop();
         }
     }
+    DrawEmitterEditor(r, active_entity);
     if (const auto *geometry = r.try_get<ObjectGeometry>(active_entity); geometry && HasMesh(r, geometry->Entity)) {
         const bool has_sound = r.all_of<SoundVerticesModel>(active_entity);
         if (CollapsingHeader("Audio", has_sound ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
@@ -1307,23 +1307,15 @@ void DrawObjectMenu(state::Registry &r) {
         const auto faces = graph::FacesIn(r, SelectedIn(r));
         if (BeginMenu("Animate Face", ml::Installed("speech2face") && !faces.empty())) {
             static ml::FaceStyle style;
-            static graph::ClipOutput clip;
+            static SampleClip clip;
             bool changed = false;
             PushItemWidth(GetFontSize() * 12.f);
             ui::DrawFields<ml::FaceStyle>(ui::ValueEdit{style, changed});
-            if (const auto clips = graph::ClipOutputs(r); !clips.empty()) {
-                if (!std::ranges::contains(clips, clip)) clip = clips.front();
-                const auto name = [&](const graph::ClipOutput &output) {
-                    const auto node = graph::NodeTitle(r, output.Node);
-                    if (std::ranges::count(clips, output.Node, &graph::ClipOutput::Node) == 1) return node;
-                    const auto titles = graph::SocketTitles(r, output.Node);
-                    return std::format("{}: {}", node, std::ranges::find(titles, output.Socket, &graph::SocketTitle::Id)->Label);
-                };
-                ui::ChoiceCombo("Clip", clip, clips, name, [](const graph::ClipOutput &output) { clip = output; });
+            if (const auto name = ChooseClip(r, clip, true); !name.empty()) {
                 ui::Describe("Clip", "A clip of the audio graph, such as the output of a Text to Speech node.");
-                const auto sound = graph::HeardSoundOf(r, clip);
+                const auto sound = graph::HeardSoundOf(r, graph::ClipOutput{clip.Node, clip.Socket});
                 BeginDisabled(sound.Identity.empty());
-                if (Button("Generate from Clip") && graph::RequestFace(r, faces, sound, style, name(clip))) CloseCurrentPopup();
+                if (Button("Generate from Clip") && graph::RequestFace(r, faces, sound, style, name)) CloseCurrentPopup();
                 EndDisabled();
                 if (sound.Identity.empty()) TextDisabled("The clip is empty, or its model has not ended.");
             }

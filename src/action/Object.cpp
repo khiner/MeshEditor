@@ -6,6 +6,7 @@
 #include "animation/Keying.h"
 #include "animation/MorphWeights.h"
 #include "armature/Armature.h"
+#include "audio/AudioClip.h"
 #include "gltf/GltfScene.h"
 #include "graph/Graph.h"
 #include "graph/MaterialImport.h"
@@ -335,6 +336,7 @@ void Apply(state::Registry &r, const Action &action) {
                     if (auto *s = r.try_get<const TransformStack>(src)) r.emplace<TransformStack>(duplicate, *s);
                     if (r.all_of<ResetTransform>(src)) r.emplace<ResetTransform>(duplicate);
                     if (const auto *voxels = r.try_get<const FogVoxels>(src)) r.emplace<FogVoxels>(duplicate, *voxels);
+                    if (auto *sound = r.try_get<const AudioEmitter>(src)) r.emplace_or_replace<AudioEmitter>(duplicate, *sound);
                     if (auto *clips = r.try_get<const AnimationClips>(src)) r.emplace_or_replace<AnimationClips>(duplicate, *clips);
                     if (auto *edit = r.try_get<const UnkeyedPose>(src)) r.emplace_or_replace<UnkeyedPose>(duplicate, *edit);
                 }
@@ -482,7 +484,13 @@ void Apply(state::Registry &r, const Action &action) {
                 if (paint == state::Null) return;
                 nodes::Apply(r, nodes::Link{owner, image, graph::InputCountOf(r, image), paint, 1u});
             },
-            [&](const AddEmpty &a) { ::AddEmpty(r, *a.Info); if (a.Info->BeginTranslate) begin_translate(); },
+            [&](const AddEmpty &a) {
+                auto info = *a.Info;
+                if (a.Sound && info.Name.empty()) info.Name = "Sound";
+                const auto e = ::AddEmpty(r, info);
+                if (a.Sound) r.emplace<AudioEmitter>(e, AudioEmitter{.Start = animation::CurrentSeconds(r)});
+                if (info.BeginTranslate) begin_translate();
+            },
             [&](const AddArmature &a) {
                 const auto entity = ::AddArmature(r, state::Null, *a.Info);
                 graph::PlaceInGraph(r, a.Info->Graph, entity);

@@ -1,7 +1,11 @@
 #include "GraphFixture.h"
 #include "TopologyCases.h"
+#include "action/Audio.h"
+#include "action/Timeline.h"
+#include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "animation/Keying.h"
+#include "animation/MorphWeights.h"
 #include "armature/Armature.h"
 #include "audio/AudioGraphRender.h"
 #include "audio/AudioSystem.h"
@@ -9,6 +13,7 @@
 #include "audio/WavWriter.h"
 #include "editor/AudioIntegration.h"
 #include "editor/AudioJobs.h"
+#include "editor/PosedVertex.h"
 #include "graph/AudioGraphs.h"
 #include "graph/ModelResults.h"
 #include "graph/OccurrenceImages.h"
@@ -17,6 +22,8 @@
 #include "physics/PhysicsSystem.h"
 #include "project/HistoryUi.h"
 #include "render/MaterialComponents.h"
+#include "usd/Scene.h"
+#include "usd/SceneExport.h"
 #include "viewport/FrameState.h"
 #include <imgui_internal.h>
 #include <thread>
@@ -1730,6 +1737,8 @@ void LinkedSkinPoses(GraphFixture &f) {
     f.Do(action::bone::SetConstraintTarget{0u, target, second_bone});
     const auto check = [&] {
         const auto &a = r.get<const ArmaturePoseState>(first), &b = r.get<const ArmaturePoseState>(second);
+        const auto mesh = GetMesh(r, r.get<const ObjectGeometry>(skinned).Entity);
+        expect(std::ranges::any_of(HandleList(mesh.vertices()), [&](auto v) { return PosedVertex(r, skinned, v) != PosedVertex(r, mesh_copy, v); }));
         const auto &layout = r.get<const PosedLayout>(r.get<const ObjectGeometry>(skinned).Entity);
         expect(std::ranges::contains(layout.Armatures, first) && std::ranges::contains(layout.Armatures, second));
         const auto &ranges = a.Palettes[modifier.DualQuaternion], &other = b.Palettes[modifier.DualQuaternion];
@@ -3268,6 +3277,88 @@ std::pair<state::Entity, state::Entity> AddAudioPage(GraphFixture &f) {
     return {graph, NodesOf(f.R, graph).front()};
 }
 
+// Record a performance, then compare live playback, timeline playback and the exported sounds.
+void SceneAudio(GraphFixture &f) {
+    static const TestDir dir{"mesheditor-scene-audio"};
+    auto &r = f.R;
+    const auto rate = DeviceSampleRate(r);
+    const auto root = std::filesystem::path{MESHEDITOR_SOURCE_DIR};
+    f.Do(action::io::LoadGltf{root / "tests/fixtures/AudioModal/AudioModal.gltf"});
+    f.Do(action::io::LoadGltf{root / "external/glTF-Sample-Assets/Models/SimpleMorph/glTF/SimpleMorph.gltf"});
+    const auto bodies = r.view<const ModalModes>();
+    const auto morphs = r.view<const MorphWeightRange>();
+    expect(fatal(!bodies.empty() && !morphs.empty()));
+    const auto body = *bodies.begin(), object = *morphs.begin();
+    const auto vertex = *GetMesh(r, r.get<const ObjectGeometry>(object).Entity).VertexAt(2);
+    const auto seek = [&](double seconds) { f.Do(action::timeline::SetFrame{1. + seconds * r.get<const TimelineRange>(state::Document).Fps}); };
+    const auto play = [&] {
+        std::vector<float> out;
+        RenderAudioOffline(r, out, 2);
+        RenderAudioOffline(r, out, 5);
+        return out;
+    };
+
+    // The vertex and the loop take different regions of the same Clip.
+    std::vector<float> signal(rate + 4, .125f);
+    signal[2] = .5f;
+    signal[3] = -.25f;
+    const auto file = f.Append(AddAudioPage(f).first, KindOf<Clip>);
+    f.Do(action::nodes::TextParameterOf<&Clip::File>(file, WriteWav(dir.Path / "tap.wav", rate, signal)));
+    f.Do(action::audio::EditClipRange{file, {1, rate + 2}});
+    SampleClip clip{.Range = {1}, .Node = file, .Socket = f.Out(file)};
+    f.Do(action::audio::AssignVertexSamples{{vertex}, std::make_unique<SampleClip>(clip), object});
+    seek(0);
+    f.Do(action::audio::StartExcite{vertex, object});
+    const auto live = play();
+    expect(live.front() != 0.f || live[1] != 0.f);
+    expect(r.view<const AudioStrike>().empty());
+    f.Do(UpdateOf<&Animations::Record>(state::Document, true));
+    f.Do(action::audio::StartExcite{vertex, object, 0.});
+    const auto contact = r.get<const ModalModes>(body).Vertices.front();
+    for (const double time : {2., 2.001}) f.Do(action::audio::StartExcite{contact, body, time});
+    f.Undo();
+    f.Redo();
+    seek(0);
+    expect(play() == live);
+
+    clip.Range.End = 4;
+    const auto emitter = f.AddEmpty("Loop");
+    const AudioEmitter loop{.Clip = clip, .Mode = SoundMode::LoopToEnd, .Start = 1.25, .End = 1.5, .Offset = 1. / rate, .Gain = 2., .Spatial = false};
+    f.Do(action::audio::SetEmitter{emitter, std::make_unique<AudioEmitter>(loop)});
+    seek(loop.Start);
+    f.Do(action::animation::InsertKey{{emitter, animation::Target<&AudioEmitter::Gain>()}});
+    const auto rendered = play();
+    for (size_t i = 0; i < rendered.size(); ++i)
+        expect(rendered[i] == loop.Gain * FullScalePressure * signal[2 + (i / OutputChannels + 1) % 3]);
+
+    for (const auto suffix : {".usda", ".usdc", ".usdz"}) {
+        const auto path = dir.Path / std::format("performance{}", suffix);
+        const auto saved = usd::SaveStage(path, r, 1, 0);
+        expect(fatal(saved.has_value())) << (saved ? "" : saved.error());
+        const auto stage = usd::Open(path);
+        expect(fatal(bool(stage)));
+        const auto scene = usd::ReadScene(*stage);
+        expect(fatal(bool(scene)));
+        std::vector<const usd::SceneSound *> sounds;
+        for (const auto &sound : scene->Sounds)
+            if (sound.Emitter) sounds.push_back(&sound);
+        std::ranges::sort(sounds, {}, [](const auto *s) { return s->Emitter->Start; });
+        expect(fatal(sounds.size() == 3u)) << suffix;
+        const auto &strike = *sounds[0]->Emitter, &repeat = *sounds[1]->Emitter, &modal = *sounds[2]->Emitter;
+        expect(strike.Spatial && strike.Mode == SoundMode::OnceToEnd && strike.Start == 0. && strike.End == 1. && std::abs(strike.Offset - 2. / rate) < 1.e-10);
+        const auto &tracks = scene->Nodes[sounds[0]->Node].Tracks;
+        std::array<double, 3> point{};
+        expect(tracks.size() == 1u && animation::SampleOperation(tracks.front(), 1., point) && point == std::array{1.5, 1.5, 0.});
+        expect(!repeat.Spatial && repeat.Mode == loop.Mode && repeat.Start == loop.Start && repeat.End == loop.End && repeat.Gain == loop.Gain);
+        expect(std::abs(repeat.Offset - loop.Offset) < 1.e-10);
+        expect(modal.Spatial && modal.Start == 2.);
+        if (path.extension() != ".usdz") {
+            expect(std::ranges::equal(LoadClipMedia(repeat.Clip.File, rate).Read({}, true), std::span{signal}.subspan(2, 3)));
+            expect(std::ranges::any_of(LoadClipMedia(modal.Clip.File, rate).Read({}, true), [](float v) { return v != 0.f; }));
+        }
+    }
+}
+
 // The audio graph plays the sum of the streams linked into its Audio Output node, with a full-scale sample at the monitor's 20 Pa.
 void AudioPage(GraphFixture &f) {
     using action::nodes::TextParameterOf;
@@ -3359,7 +3450,7 @@ void AudioPage(GraphFixture &f) {
     playback(note.size(), 1.f, false);
     f.Do(UpdateOf<&Clip::Loop>(file, true));
     playback(note.size(), 1.f, true);
-    f.Do(UpdateOf<&Clip::Duration>(file, std::optional{float(kept) / float(rate)}));
+    f.Do(action::audio::EditClipRange{file, {0, kept}});
     f.Do(UpdateOf<&Clip::Level>(file, .5f));
     playback(kept, .5f, true);
     // A reader inherits duration, multiplies levels and controls its own looping.
@@ -3879,6 +3970,7 @@ void TestGraphs() {
     Scenario(f, other, "DeleteImages", DeleteImages);
     for (const auto &row : ImageRows) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { CheckImage(f, row); });
     Scenario(f, other, "AudioPage", AudioPage);
+    Scenario(f, other, "SceneAudio", SceneAudio);
     for (const auto &row : TimedGraphs) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { Timed(f, row); });
     Scenario(f, other, "TimeCollider", [](GraphFixture &f) { TimeCollider(f, TimeMoves); });
     Scenario(f, other, "UntimedCollider", [](GraphFixture &f) { TimeCollider(f, DoubledPositions); });

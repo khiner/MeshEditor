@@ -9,6 +9,8 @@ struct KeyTarget {
     ChannelTarget Target;
 };
 
+uint32_t EnsureActiveAnimation(state::Registry &);
+
 // Convert a frame to seconds at the viewport frame rate.
 double CurrentSeconds(const state::Registry &);
 double FrameSeconds(const state::Registry &, double frame);

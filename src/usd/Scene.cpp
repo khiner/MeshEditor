@@ -1177,6 +1177,10 @@ struct Reader {
         if (IsSchema(prim, "Imageable"))
             if (const auto attr = AttributeOf(prim, "visibility"))
                 ReadTrack(node.Tracks, *attr, animation::Target<&Visibility::Visible>(), !node.Invisible, [](const Token &v) { return v.Text != "invisible"; }, Token{"inherited"});
+        if (type == "SpatialAudio") {
+            double gain{};
+            ReadField(prim, node, "gain", animation::Target<&AudioEmitter::Gain>(), gain, [](double g) { return g; }, 1.);
+        }
         if (std::holds_alternative<SceneCamera>(node.Content)) ReadCamera(prim, node);
         else if (std::holds_alternative<Light>(node.Content)) ReadLight(prim, type, node);
     }
@@ -1220,12 +1224,12 @@ struct Reader {
             Out.Clips.emplace(Stack.back().Node, ReadClips(prim, std::move(sets), Timing, C.ZUp || C.Scale != 1));
         }
         // Keep material order on the materials scope outside the object hierarchy.
-        if (std::ranges::any_of(names, [](std::string_view name) { return name.starts_with(MeshEditorNamespace) && name != "mesheditor:materials"; })) SoundPrims.push_back({prim, (node_here(), Stack.back().Node)});
+        if (type == "SpatialAudio" || std::ranges::any_of(names, [](std::string_view name) { return name.starts_with(MeshEditorNamespace) && name != "mesheditor:materials"; })) SoundPrims.push_back({prim, (node_here(), Stack.back().Node)});
         if (std::ranges::contains(names, "mesheditor:fogVoxelSize")) {
             node_here();
             Out.Nodes[Stack.back().Node].FogVoxelSize = Read<float>(prim, "mesheditor:fogVoxelSize", 0) * float(C.Scale);
         }
-        const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "HermiteCurves" || type == "Points" || type == "Volume" || type == "Camera" || IsSplatCloud(prim) || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
+        const bool typed_content = type == "SpatialAudio" || type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "HermiteCurves" || type == "Points" || type == "Volume" || type == "Camera" || IsSplatCloud(prim) || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
         if (!VariantSets(prim).empty()) {
             auto path = PrototypeInstancePath(ProxyPath(Path(prim)));
             node_here();
@@ -1433,7 +1437,7 @@ struct Reader {
         } else if (type == "Xform" || (type != "Scope" && !type.empty())) {
             // Import bare Xforms and unsupported prims as empties while preserving data.
             node_here();
-            if (type != "Xform" && type != "SkelRoot" && type != "RenderSettings" && type != "RenderProduct") Problem(std::format("{} prims import as Empties", type));
+            if (type != "Xform" && type != "SpatialAudio" && type != "SkelRoot" && type != "RenderSettings" && type != "RenderProduct") Problem(std::format("{} prims import as Empties", type));
         }
         if (hold_kept) HoldKept(prim, type, node_here, unread);
         if (visit_children) {
@@ -2023,7 +2027,7 @@ std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view
         if (shapes.Targets.TargetCount) scene.Meshes[shapes.Mesh].BlendShapes = i;
     }
     ReadPhysics(stage, reader.C, reader.PhysicsPrims, scene);
-    ReadAudio(stage, reader.C, reader.SoundPrims, scene);
+    ReadAudio(stage, reader.Timing, reader.C, reader.SoundPrims, scene);
     ReadVariants(stage, reader.VariantPrims, scene);
     for (const auto &[text, count] : reader.ProblemCounts) scene.Problems.push_back(count > 1u ? std::format("{} ({} prims)", text, count) : text);
     return std::move(reader.Out);

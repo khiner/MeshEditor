@@ -18,3 +18,5 @@ enum class EventPass { Frame,
                        SampleGeometry,
                        Render };
 void ProcessComponentEvents(state::Registry &, EventPass = EventPass::Frame);
+// Sample with EventPass::Sample or SampleGeometry, then restore the display with Render.
+void EvaluateSceneFrame(state::Registry &, double frame, EventPass);

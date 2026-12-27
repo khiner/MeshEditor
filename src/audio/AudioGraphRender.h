@@ -11,41 +11,35 @@
 #include <tuple>
 #include <vector>
 
-// One producer appends frames at Rate while the audio thread plays those before Available, and reads nothing else until then.
-// Nothing is available until the producer ends or appends faster than real time, so a started clip does not wait on its producer.
+struct ClipReader;
+
+// Publish only complete native-rate runs. The allocation stays fixed while the audio thread reads its prefix.
 struct ClipSamples {
-    static constexpr uint32_t NoTotal{UINT32_MAX};
-
     explicit ClipSamples(uint32_t rate) : Rate{rate} {}
-    // A whole clip. The copy holds no unused capacity.
-    ClipSamples(uint32_t rate, uint32_t channels, const std::vector<float> &samples) : Rate{rate}, Channels{channels}, Samples{samples} { End(); }
-
-    // Reserve two hours, since a reallocation would move the samples being played. Unwritten pages take no memory.
     void Begin() {
-        Samples.reserve(size_t{Rate} * 7'200u);
+        Samples = std::make_unique_for_overwrite<float[]>(Capacity);
         Started = std::chrono::steady_clock::now();
     }
-    // Drop mono samples beyond the reserve.
-    void Append(std::span<const float> samples) {
-        Samples.append_range(samples.first(std::min(samples.size(), Samples.capacity() - Samples.size())));
+    void Append(std::span<const float> run) {
+        const auto n = std::min<size_t>(run.size(), Capacity - Written);
+        std::copy_n(run.begin(), n, Samples.get() + Written);
+        Written += uint32_t(n);
+        // Start playback once generation has caught up to real time.
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - Started;
-        Plays |= double(Samples.size()) >= elapsed.count() * double(Rate);
-        if (Plays) Available.store(uint32_t(Samples.size()), std::memory_order_release);
+        if (Available.load(std::memory_order_relaxed) || Written >= elapsed.count() * Rate) Available.store(Written, std::memory_order_release);
     }
     void End() {
-        const auto frames = uint32_t(Samples.size() / Channels);
-        Available.store(frames, std::memory_order_release);
-        Total.store(frames, std::memory_order_release);
+        Available.store(Written, std::memory_order_release);
+        Total.store(Written, std::memory_order_release);
     }
-
-    const uint32_t Rate;
-    uint32_t Channels{1u};
-    std::vector<float> Samples; // Interleaved
-    std::atomic<uint32_t> Available{0u}, Total{NoTotal};
+    ClipReader Reader(ClipRange, uint32_t rate, bool loop) const;
 
 private:
+    const uint32_t Rate, Capacity{Rate * 7'200u};
+    std::unique_ptr<float[]> Samples;
+    uint32_t Written{};
+    std::atomic<uint32_t> Available{}, Total{UINT32_MAX};
     std::chrono::steady_clock::time_point Started;
-    bool Plays{};
 };
 
 inline constexpr uint32_t AudioBlock{ml::PedalBlock};
@@ -61,7 +55,6 @@ enum class AudioStepKind : uint8_t { Tone,
 struct alignas(16) AudioSettings {
     float Level{1.f};
     float Frequency{}; // Tone only, in hertz
-    uint32_t Length{}; // File frames to play, or zero for the whole clip
     uint32_t Loop{};
 };
 static_assert(std::atomic_ref<AudioSettings>::is_always_lock_free);
@@ -72,7 +65,9 @@ struct AudioStep {
     AudioStepKind Kind{};
     uint32_t Input{NoAudioStep};
     std::filesystem::path ClipName; // Names the clip's content
-    std::shared_ptr<const ClipSamples> Clip;
+    std::shared_ptr<const ClipSamples> Clip; // In-progress speech
+    ClipView View;
+    uint64_t Retrigger{};
     std::array<std::shared_ptr<ml::EffectStream>, OutputChannels> Streams; // Effect only
     std::shared_ptr<WorkerStream> Worker;
     uint32_t Choice{}; // Of the worker's stream, for a node with several
@@ -88,7 +83,8 @@ struct AudioPlayback {
         uint32_t Channels{1u};
         double Phase{}; // Tone only, in cycles
         uint32_t Random{0x9E3779B9u};
-        uint32_t Frame{};
+        double Position{};
+        uint64_t First{}, End{}, Retrigger{};
     };
     explicit AudioPlayback(size_t steps) : Steps(steps), Blocks((steps + 1u) * OutputChannels * AudioBlock) {}
 

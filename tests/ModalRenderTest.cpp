@@ -1,11 +1,35 @@
 
 #include "ModalRenderFixture.h"
 #include "Near.h"
+#include "audio/ScenePlayback.h"
 #include <boost/ut.hpp>
 
 using namespace boost::ut;
 
 const boost::ut::suite ModalRender = [] {
+    "seeking through overlapping strikes matches continuous playback"_test = [] {
+        ModalScene scene{3, 24, 2.f, 1, 0.f, SampleRate, 16.f};
+        auto schedule = std::make_shared<SceneSchedule>();
+        for (const auto [frame, object] : {std::pair{5, 2u}, {51, 2u}, {151, 0u}, {2251, 2u}})
+            schedule->Impacts.push_back({frame, state::Entity{object}, ImpactEvent(object, .5f)});
+        schedule->Index();
+        SceneMix mix{.Schedule = schedule};
+        PlaybackClock clock;
+        std::vector<float> reference(12000 * OutputChannels);
+        SeekScene(mix, scene.Audio, 0, true, false);
+        RenderScene(mix, scene.Audio, clock, reference.data(), 12000, SampleRate, 1, 1, false, {});
+        expect(Peak(reference) > 0.f);
+        for (const bool device : {false, true}) {
+            for (const auto frame : {0, 5, 6, 51, 151, 217, 2000, 2251, 9512, 0}) {
+                SeekScene(mix, scene.Audio, frame, true, device);
+                mix.Transport->Ready.wait(false);
+                std::array<float, 256 * OutputChannels> out{};
+                RenderScene(mix, scene.Audio, clock, out.data(), 256, SampleRate, 1, 1, device, {});
+                expect(std::ranges::equal(out, std::span{reference}.subspan(frame * OutputChannels, out.size()))) << frame << device;
+            }
+        }
+    };
+
     "excitations superpose linearly"_test = [] {
         const auto render = [](std::span<const ModalEvent> events) {
             ModalScene scene{1, 64, 0.2f, 1};

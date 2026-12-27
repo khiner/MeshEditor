@@ -1,4 +1,5 @@
 #include "audio/AudioSamples.h"
+#include "audio/AudioSystem.h"
 #include "audio/AudioTypes.h"
 #include "audio/ContactModel.h"
 #include "audio/ContactSurface.h"
@@ -19,14 +20,14 @@ void RegisterAudio(Tables &tables) {
         tables,
         TypeList<
             AudioOutputMix, Striker, ModalSoundControls, ContactSurface, SurfaceSoundControls,
-            AcousticMaterial, VertexSamples, SoundVerticesModel, ModalModes, ModalGain, ModalTuning, ModalSolveSettings,
+            AcousticMaterial, VertexSamples, AudioEmitter, AudioStrike, SoundVerticesModel, ModalModes, ModalGain, ModalTuning, ModalSolveSettings,
             MassProperties, ModalEigenSummary, RealImpactVertices, RealImpactMicrophone, RealImpactActiveMicrophone>{},
         TypeList<>{},
         TypeList<
 #ifdef SURFACE_AUDIO
             SurfaceRelief, SurfaceFinishKey,
 #endif
-            SoundVertices, SamplePlayback, ContactDynamics, ReportContacts>{}
+            SoundVertices, VertexForce, ContactDynamics, ReportContacts>{}
     );
 }
 } // namespace snapshot::detail

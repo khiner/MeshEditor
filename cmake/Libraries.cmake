@@ -217,10 +217,12 @@ set_source_files_properties(src/physics/PhysicsSystem.cpp src/physics/RbpShape.c
 
 mesheditor_library(MeshEditorAudio
     src/audio/AudioDevice.cpp
+    src/audio/AudioClip.cpp
     src/audio/AudioFile.cpp
     src/audio/AudioGraphRender.cpp
     src/audio/AudioOutputConfig.cpp
     src/audio/AudioRender.cpp
+    src/audio/ScenePlayback.cpp
     src/audio/AudioStores.cpp
     src/audio/ContactDynamics.cpp
     src/audio/ContactModel.cpp
@@ -271,6 +273,7 @@ mesheditor_library(MeshEditorEditor
     src/animation/Keying.cpp
     src/editor/AudioExcitation.cpp
     src/editor/AudioIntegration.cpp
+    src/editor/PosedVertex.cpp
     src/editor/Engine.cpp
     src/editor/Timeline.cpp
     src/object/ObjectOps.cpp

@@ -94,6 +94,14 @@ void ResizeWeightChannels(state::Registry &r, state::Entity object, std::optiona
     PublishClips(r, object, *clips);
 }
 
+uint32_t EnsureActiveAnimation(state::Registry &r) {
+    if (const auto &a = r.get<const Animations>(state::Document); !a.Names.empty()) return a.Active;
+    auto &animations = r.edit<Animations>(state::Document);
+    animations.Names.emplace_back("Animation");
+    animations.Active = 0;
+    return animations.Active;
+}
+
 double CurrentSeconds(const state::Registry &r) {
     return FrameSeconds(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame);
 }
@@ -148,12 +156,8 @@ void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seco
         if (owner != key.Entity) {
             if (owner != state::Null) r.patch<AnimationClips>(owner);
             owner = key.Entity;
-            if (r.get<const Animations>(state::Document).Names.empty()) {
-                auto &animations = r.edit<Animations>(state::Document);
-                animations.Names.emplace_back("Animation");
-                animations.Active = 0;
-            }
-            clip = &r.get_or_emplace<AnimationClips>(owner).Ensure(r.get<const Animations>(state::Document).Active);
+            const auto animation = EnsureActiveAnimation(r);
+            clip = &r.get_or_emplace<AnimationClips>(owner).Ensure(animation);
         }
         const auto insert = [&](const ChannelTarget &target, std::span<const float> fields) {
             auto *channel = clip->Find(target);

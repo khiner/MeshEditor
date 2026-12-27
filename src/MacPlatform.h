@@ -15,6 +15,7 @@ struct Events {
     float ScrollX{0};
     float ScrollY{0};
     bool PreciseScrolling{false}; // Trackpad deltas scaled by 0.1
+    double PressTime{}; // Host seconds of the primary pointer press
     float Magnification{0}; // Accumulated pinch magnification
     std::vector<std::filesystem::path> DroppedFiles;
 };

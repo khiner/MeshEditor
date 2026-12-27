@@ -6840,12 +6840,13 @@ std::expected<void, std::string> StoreDrawnVoxels(state::Registry &r, state::Ent
     return {};
 }
 
-bool SurfacePoseOf(const state::Registry &r, state::Entity mesh, SurfacePose &pose) {
+bool SurfacePoseOf(const state::Registry &r, state::Entity mesh, SurfacePose &pose, std::span<const uint32_t> *words) {
     const auto &surfaces = r.Resources.get<const graph::CookPass>().Motion;
     auto it = surfaces.find(mesh);
     if (it == surfaces.end() || !it->second.Control.Count) return false;
     const auto &stages = it->second.Stages;
     pose.Limit = it->second.Limit;
+    if (words) *words = stages.front().Arena->Buffer.GetSpan<uint32_t>();
     pose.Control = stages.front().Control;
     pose.Steps = uint32_t(stages.size());
     pose.Stride = pose.Control.Span;

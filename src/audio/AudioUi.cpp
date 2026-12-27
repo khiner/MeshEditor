@@ -1,14 +1,18 @@
 #include "audio/AudioUi.h"
+#include "animation/AnimationData.h"
+#include "animation/Keying.h"
+#include "graph/AudioGraphs.h"
+#include "graph/Graph.h"
+#include "graph/NodeEditor.h"
+#include "timeline/Timeline.h"
 
 #include "FileDialog.h"
-#include "Paths.h"
 #include "action/Audio.h"
 #include "audio/AudioDevice.h"
 #include "audio/AudioOutputConfig.h"
 #include "audio/AudioQueries.h"
 #include "audio/FftAnalysis.h"
 #include "audio/SoundVertices.h"
-#include "audio/WavWriter.h"
 #include "editor/AudioExcitation.h"
 #include "editor/AudioJobs.h"
 #include "implot.h"
@@ -31,89 +35,205 @@ using SurfaceSolveConfig = fastfem::SurfaceSolveConfig;
 using ModalSolverConfig = fastfem::SolverConfig;
 using TetConfig = fastfem::TetrahedralizationConfig;
 
-using std::ranges::to, std::ranges::max_element;
+using std::ranges::to;
 using std::views::transform;
 using namespace ImGui;
 
 namespace {
 constexpr ImVec2 ChartSize{-1, 160};
 
-void WriteWav(std::span<const float> frames, const fs::path &file_path, uint32_t sample_rate, std::optional<float> normalize_max = {}) {
-    WavWriter writer{file_path, sample_rate};
-    if (!writer.IsOpen()) throw std::runtime_error(std::format("Failed to open wav file {}", file_path.string()));
-    const float mult = normalize_max ? *normalize_max / *max_element(frames) : 1.0f;
-    const auto frames_normed = frames | transform([mult](float f) { return f * mult; }) | to<std::vector>();
-    writer.Write(frames_normed);
+// Draw only the visible columns. Keep the source extrema independent of trim and transport.
+void WaveEditor(const ClipView &view, ClipRange &trim, std::optional<uint64_t> marker) {
+    const auto &media = *view.Media;
+    const auto base = view.Range.First, total = view.Range.Size();
+    const ImVec2 a = GetCursorScreenPos(), size{std::max(1.f, GetContentRegionAvail().x), 112};
+    auto &storage = *GetStateStorage();
+    const auto zoom_id = GetID("Wave zoom"), scroll_id = GetID("Wave scroll");
+    double zoom = std::clamp(double(storage.GetFloat(zoom_id, 1)), 1., double(total));
+    double left = std::clamp(double(storage.GetFloat(scroll_id)), 0., double(total) - total / zoom);
+    const auto set_view = [&](double x, double width) {
+        storage.SetFloat(zoom_id, float(double(total) / std::clamp(width, 1., double(total))));
+        storage.SetFloat(scroll_id, float(x));
+    };
+    InvisibleButton("Waveform", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
+    const auto &io = GetIO();
+    const double step = double(total) / (zoom * size.x);
+    const double mouse = std::clamp(io.MousePos.x - a.x, 0.f, size.x);
+    const auto x = [&](double t) { return a.x + float((t - left) / step); };
+    const auto y = [&](float v) { return a.y + .5f * size.y * (1.f - .94f * v); };
+    const auto frame = [&](double px) { return std::min<uint64_t>(total - 1, uint64_t(left + step * px)); };
+    const auto at = frame(mouse);
+    if (IsItemHovered() && !IsItemActive() && io.MouseWheel != 0.f) {
+        const double width = std::clamp(step * size.x * std::pow(.7, io.MouseWheel), 1., double(total));
+        set_view(left + mouse * (step - width / size.x), width);
+    }
+    if (IsItemActive() && IsMouseDown(ImGuiMouseButton_Middle)) set_view(left - io.MouseDelta.x * step, step * size.x);
+    auto selected = trim.Within(total);
+    // Derive the preview from the current range. Only the release commits an edit.
+    if ((IsItemActive() || IsItemDeactivated()) && GetMouseDragDelta(ImGuiMouseButton_Left, 1.f).x != 0) {
+        const float down = io.MouseClickedPos[ImGuiMouseButton_Left].x;
+        const auto anchor = frame(std::clamp(down - a.x, 0.f, size.x));
+        const float l = std::abs(x(selected.First) - down), r = std::abs(x(*selected.End) - down);
+        auto edit = trim;
+        if (std::min(l, r) <= 7) {
+            if (l < r) edit.First = std::min(at, std::max<uint64_t>(1, *selected.End) - 1);
+            else edit.End = std::max(at, selected.First) + 1;
+        } else if (anchor >= selected.First && anchor < *selected.End) {
+            const auto first = std::min(total - selected.Size(), std::max(selected.First + at, anchor) - anchor);
+            edit = {first, first + selected.Size()};
+        } else edit = {std::min(anchor, at), std::max(anchor, at) + 1};
+        selected = edit.Within(total);
+        if (IsItemDeactivated() && IsMouseReleased(ImGuiMouseButton_Left)) trim = edit;
+    }
+    const auto b = ImVec2{a.x + size.x, a.y + size.y};
+    auto &draw = *GetWindowDrawList();
+    draw.PushClipRect(a, b, true);
+    draw.AddRectFilled(a, b, GetColorU32(ImGuiCol_FrameBg));
+    draw.AddLine({a.x, y(0)}, {b.x, y(0)}, GetColorU32(ImGuiCol_Border));
+    const auto color = GetColorU32(ImGuiCol_PlotLines);
+    auto samples = media.Mono();
+    std::vector<float> window;
+    const auto begin_frame = size_t(left);
+    const auto end_frame = std::min<uint64_t>(total, size_t(left + step * size.x) + 2);
+    if (media.Pages && step < Waveform::Block && end_frame - begin_frame <= 131072) {
+        window = media.Read({base + begin_frame, base + end_frame}, true, false);
+        samples = window;
+    }
+    const auto sample = [&](size_t i) { return samples[media.Pages ? i - begin_frame : base + i]; };
+    if (step < 1. && !samples.empty()) {
+        ImVec2 last{};
+        for (size_t i = size_t(left); i < total && double(i) <= left + step * size.x + 1; ++i) {
+            ImVec2 point{x(double(i) + .5), y(sample(i))};
+            if (i != size_t(left)) draw.AddLine(last, point, color);
+            if (step < .25) draw.AddCircleFilled(point, 2.f, color);
+            last = point;
+        }
+    } else {
+        for (int i = 0; i < int(std::ceil(size.x)); ++i) {
+            const auto begin = size_t(left + i * step);
+            const auto end = i + 1 >= size.x ? size_t(std::ceil(left + size.x * step)) : size_t(left + (i + 1) * step);
+            if (begin >= total) break;
+            const auto stop = std::min<uint64_t>(total, std::max(begin + 1, end));
+            const auto peak = !media.Pages ? media.Peaks.Peak(samples, base + begin, base + stop) :
+                samples.empty()            ? media.Peaks.Overview(base + begin, base + stop) :
+                                             WavePeak::Of(samples.subspan(begin - begin_frame, stop - begin));
+            draw.AddLine({a.x + i, y(peak.High)}, {a.x + i, y(peak.Low) + 1}, color);
+        }
+    }
+    const float first = std::clamp(x(selected.First), a.x, b.x), end = std::clamp(x(*selected.End), a.x, b.x);
+    draw.AddRectFilled(a, {first, b.y}, IM_COL32(0, 0, 0, 135));
+    draw.AddRectFilled({end, a.y}, b, IM_COL32(0, 0, 0, 135));
+    for (const float edge : {x(selected.First), x(*selected.End)}) draw.AddLine({edge, a.y}, {edge, b.y}, GetColorU32(ImGuiCol_SliderGrabActive), 3.f);
+    if (marker) draw.AddLine({x(*marker), a.y}, {x(*marker), b.y}, GetColorU32(ImGuiCol_PlotLinesHovered), 2.f);
+    draw.PopClipRect();
+    if (IsItemHovered()) {
+        float value;
+        if (media.Copy(base + at, std::span{&value, 1}, true, false))
+            SetTooltip("Frame %llu   •   %.5f\nScroll to zoom, middle drag to pan", (unsigned long long)at, value);
+        else SetTooltip("Frame %llu", (unsigned long long)at);
+    }
+    if (SmallButton("All")) set_view(0, total);
+    SameLine();
+    if (SmallButton("Fit region") && selected.Size()) set_view(selected.First, selected.Size());
 }
 
-void PlotFrames(std::span<const float> frames, std::string_view label = "Waveform", std::optional<uint32_t> highlight_frame = {}) {
-    if (ImPlot::BeginPlot(label.data(), ChartSize)) {
-        ImPlot::SetupAxes("Frame", "Amplitude");
-        ImPlot::SetupAxisLimits(ImAxis_X1, 0, frames.size(), ImGuiCond_Always);
-        ImPlot::SetupAxisLimits(ImAxis_Y1, -1.1, 1.1, ImGuiCond_Always);
-        if (highlight_frame) {
-            ImPlot::PlotInfLines("##Highlight", &*highlight_frame, 1, {ImPlotProp_LineColor, ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered)});
-        }
-        ImPlot::PlotLine("", frames.data(), frames.size());
-        ImPlot::EndPlot();
+void PlotMagnitudeSpectrum(const ClipView &clip) {
+    if (!CollapsingHeader("Impact spectrum")) return;
+    const auto rate = clip.Media->Rate;
+    if (clip.Range.Size() < rate / 16 || rate / 16 <= 30) return TextDisabled("The impact window needs %u frames.", rate / 16);
+    // The onset depends only on the immutable media and the first frame.
+    static std::weak_ptr<const ClipMedia> source;
+    static uint64_t first{};
+    static std::vector<float> magnitude;
+    static double spacing{};
+    if (source.lock() != clip.Media || first != clip.Range.First) {
+        const auto window = clip.Onset(false);
+        if (window.empty()) return TextDisabled("Loading impact window…");
+        const auto fft = ComputeFft(window, rate);
+        source = clip.Media;
+        first = clip.Range.First;
+        spacing = double(rate) / fft.NumReal;
+        const auto n = fft.NumReal / 2;
+        magnitude.resize(n);
+        for (size_t i = 0; i < n; ++i)
+            magnitude[i] = 20.f * std::log10(std::max(1e-10f, std::abs(fft.Bins[i]) / float(n)));
     }
-}
-
-void PlotMagnitudeSpectrum(std::span<const float> frames, uint32_t sample_rate, std::string_view label = "Magnitude spectrum", std::optional<float> highlight_freq = {}) {
-    static const float *frames_ptr{frames.data()};
-    static FFTData fft{ComputeFft(frames, sample_rate)};
-    if (frames.data() != frames_ptr) {
-        fft = ComputeFft(frames, sample_rate);
-        frames_ptr = frames.data();
-    }
-    if (ImPlot::BeginPlot(label.data(), ChartSize)) {
-        static constexpr float MinDb = -200;
-        const uint32_t N = fft.NumReal, N2 = N / 2;
-        const auto fs_n = float(sample_rate) / float(N);
-        static std::vector<float> frequency(N2), magnitude(N2);
-        frequency.resize(N2);
-        magnitude.resize(N2);
-
-        for (uint32_t i = 0; i < N2; i++) {
-            frequency[i] = fs_n * float(i);
-            magnitude[i] = 20.0f * log10f(std::abs(fft.Bins[i]) / float(N2));
-        }
-
+    if (ImPlot::BeginPlot("##spectrum", ChartSize)) {
         ImPlot::SetupAxes("Frequency (Hz)", "Magnitude (dB)");
-        ImPlot::SetupAxisLimits(ImAxis_X1, 0, float(sample_rate) / 2, ImGuiCond_Always);
-        ImPlot::SetupAxisLimits(ImAxis_Y1, MinDb, 0, ImGuiCond_Always);
-        if (highlight_freq) {
-            ImPlot::PlotInfLines("##Highlight", &(*highlight_freq), 1, {ImPlotProp_LineColor, ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered)});
-        }
-        ImPlot::PlotShaded("", frequency.data(), magnitude.data(), N2, MinDb, {ImPlotProp_FillColor, ImGui::GetStyleColorVec4(ImGuiCol_PlotHistogramHovered)});
+        ImPlot::SetupAxesLimits(0, rate / 2., -200, 0, ImPlotCond_Always);
+        ImPlot::PlotShaded("", magnitude.data(), int(magnitude.size()), -200., spacing);
         ImPlot::EndPlot();
     }
 }
 
-std::optional<size_t> PlotModeData(
-    const std::vector<float> &data, std::string_view label, std::string_view x_label, std::string_view y_label,
-    std::optional<size_t> highlight_index = {}, std::optional<float> max_value_opt = {}
-) {
-    std::optional<size_t> hovered_index;
-    if (ImPlot::BeginPlot(label.data(), ChartSize)) {
-        static constexpr double BarSize = 0.9;
-        const float max_value = max_value_opt.value_or(*std::ranges::max_element(data));
-        ImPlot::SetupAxes(x_label.data(), y_label.data());
-        ImPlot::SetupAxesLimits(-0.5f, data.size() - 0.5f, 0, max_value, ImPlotCond_Always);
-        if (ImPlot::IsPlotHovered()) {
-            if (const auto i = std::lround(ImPlot::GetPlotMousePos().x); i >= 0 && i < std::ssize(data)) hovered_index = i;
-        }
-        if (!highlight_index) {
-            ImPlot::PlotBars("", data.data(), data.size(), BarSize);
-        } else {
-            for (size_t i = 0; i < data.size(); ++i) {
-                ImPlot::PlotBars(i == *highlight_index ? "##0" : "", &data[i], 1, BarSize, i);
-            }
-        }
-        ImPlot::EndPlot();
+void EditRange(ClipRange &range, const ClipView &view) {
+    const auto rate = view.Media->Rate;
+    auto first = range.First;
+    auto last = range.End.value_or(view.Range.Size());
+    if (last) --last;
+    if (InputScalar("Start frame", ImGuiDataType_U64, &first) && (!range.End || first < *range.End)) range.First = first;
+    if (InputScalar("End frame", ImGuiDataType_U64, &last) && last >= range.First && last < UINT64_MAX) range.End = last + 1;
+    double duration = double(view.Range.Slice(range).Size()) / rate;
+    if (InputDouble("Duration (s)", &duration, 0, 0, "%.6f") && duration >= 0 && duration < double(UINT64_MAX - range.First) / rate)
+        range.End = duration == 0 ? std::nullopt : std::optional{range.First + std::max<uint64_t>(1, uint64_t(duration * rate + .5))};
+}
+
+void EditRegion(state::Registry &r, SoundVoice voice, ClipRange &range, const LiveSound *live = nullptr) {
+    auto &audio = r.Resources.get<AudioSamples>();
+    auto &view = voice.Clip;
+    const auto *preview = audio.Live->Preview.get();
+    const bool playing = preview && !preview->Finished.load();
+    const bool current = playing && preview->Voice.Entity == voice.Entity && preview->Voice.Vertex == voice.Vertex;
+    if (current) live = preview;
+    std::optional<uint64_t> marker;
+    if (view && live && !live->Finished.load() && live->Voice.Clip.Media == view.Media) {
+        const auto at = live->Voice.Clip.Range.First + live->Frame.load();
+        if (at >= view.Range.First && at < *view.Range.End) marker = at - view.Range.First;
     }
 
-    return hovered_index;
+    if (view) {
+        Text("%u Hz   •   %u ch   •   %.3f s", view.Media->Rate, view.Media->Channels, view.Duration());
+        WaveEditor(view, range, marker);
+        SameLine();
+        if (SmallButton("Reset trim")) range = {};
+        EditRange(range, view);
+        view.Range = view.Range.Slice(range);
+        if (!view) TextDisabled("Empty selection");
+    } else TextDisabled("%s", audio.Waiting ? "Loading recording…" : "Missing or empty recording");
+
+    BeginDisabled(!view);
+    const bool play = Button("Play");
+    EndDisabled();
+    SameLine();
+    const bool stop = Button("Stop");
+    if (stop || (current && (!view || preview->Voice.Clip.Media != view.Media))) audio.Preview();
+    else if (play) audio.Preview(voice);
+    else if (current) {
+        const auto &old = preview->Voice;
+        if (old.Loop != voice.Loop || old.Spatial != voice.Spatial || old.Clip.Range != view.Range || old.Clip.Level != view.Level) {
+            const auto at = old.Clip.Range.First + preview->Frame.load();
+            audio.Preview(voice, at >= view.Range.First && at < *view.Range.End ? at - view.Range.First : 0);
+        }
+    }
+    if (view) {
+        view.Prefetch();
+        PlotMagnitudeSpectrum(view);
+    }
+}
+
+void EditSample(state::Registry &r, SampleClip &clip, SoundVoice voice, const LiveSound *live = nullptr) {
+    if (!clip.File.empty()) TextWrapped("%s", clip.File.filename().c_str());
+    voice.Clip = r.Resources.get<AudioSamples>().Source(clip);
+    voice.Clip.Level *= clip.Level;
+    EditRegion(r, voice, clip.Range, live);
+}
+
+void PlotModeData(std::span<const float> data, const char *label, const char *units) {
+    if (data.empty() || !ImPlot::BeginPlot(label, ChartSize)) return;
+    ImPlot::SetupAxes("Mode index", units);
+    ImPlot::SetupAxesLimits(-.5, data.size() - .5, 0, std::ranges::max(data), ImPlotCond_Always);
+    ImPlot::PlotBars("", data.data(), int(data.size()), .9);
+    ImPlot::EndPlot();
 }
 
 bool DrawModalModelActions(
@@ -213,25 +333,93 @@ void DrawModalModelSettings(
     if (reuse) EndDisabled();
 }
 
-std::vector<uint32_t> GetSampleOpVertices(const state::Registry &r, state::Entity sound_entity) {
-    if (!r.valid(sound_entity)) return {};
-    const auto *inst = r.try_get<const ObjectGeometry>(sound_entity);
-    if (!inst) return {};
-    const auto mesh_entity = inst->Entity;
-    const auto mesh = TryGetMesh(r, mesh_entity);
-    if (!mesh) return {};
-
+std::vector<uint32_t> SelectedSoundVertices(const state::Registry &r, state::Entity mesh) {
     const auto mode = r.get<const Interaction>(state::Document).Mode;
     if (mode == InteractionMode::Excite) {
-        if (const auto *active = r.try_get<const MeshActiveElement>(mesh_entity)) return {active->Handle};
-        return {};
+        if (const auto *active = r.try_get<const MeshActiveElement>(mesh)) return {active->Handle};
     }
-    if (mode != InteractionMode::Edit || !r.all_of<MeshElementSelection>(mesh_entity)) return {};
-
-    const auto selected = r.Resources.get<const MeshStore>().GetSelectedElements(mesh->GetStoreId(), Element::Vertex);
     std::vector<uint32_t> vertices;
-    selected.ForEach([&](uint32_t vertex) { vertices.push_back(mesh->VertexOrdinal(he::VH{vertex})); });
+    if (mode == InteractionMode::Edit && r.all_of<MeshElementSelection>(mesh)) {
+        const auto selected = r.Resources.get<const MeshStore>().GetSelectedElements(GetMesh(r, mesh).GetStoreId(), Element::Vertex);
+        vertices.reserve(selected.Count());
+        selected.ForEach([&](uint32_t vertex) { vertices.push_back(vertex); });
+    }
     return vertices;
+}
+
+void DrawVertexSamples(state::Registry &r, state::Entity e, const VertexSamples *samples, const std::vector<uint32_t> &selected) {
+    if (selected.empty()) {
+        if (samples) TextDisabled("Select vertices in Edit mode or strike one in Excite mode.");
+        return;
+    }
+    const auto assign = [e](std::vector<uint32_t> vertices, const SampleClip &clip) {
+        return action::audio::AssignVertexSamples{std::move(vertices), std::make_unique<SampleClip>(clip), e};
+    };
+
+    // Keep the drag targets separate if their values pass through another group's values.
+    static ImGuiID editing{};
+    static std::vector<uint32_t> targets;
+    if (editing != GetActiveID()) {
+        editing = 0;
+        targets.clear();
+    }
+    std::vector<std::vector<uint32_t>> groups;
+    std::vector<uint32_t> assigned;
+    if (samples) {
+        std::map<std::pair<bool, const SampleClip &>, size_t> index;
+        for (auto vertex : selected) {
+            const auto it = samples->Clips.find(vertex);
+            if (it == samples->Clips.end()) continue;
+            assigned.push_back(vertex);
+            const bool held = std::ranges::binary_search(targets, vertex);
+            const auto [group, added] = index.try_emplace({held, it->second}, groups.size());
+            if (added) groups.emplace_back();
+            groups[group->second].push_back(vertex);
+        }
+    }
+
+    const auto label = selected.size() > 1 ? std::format("Assign sample to {} vertices…", selected.size()) : std::string{assigned.empty() ? "Assign sample…" : "Replace sample…"};
+    if (Button(label.c_str())) {
+        FileDialog::ShowOpen(AudioFileExtensions, [&r, e, epoch = r.Epoch, selected, assign](const fs::path &path) mutable {
+            if (r.Epoch == epoch && r.valid(e)) action::Emit(assign(std::move(selected), {path}));
+        });
+    }
+    if (!assigned.empty()) {
+        SameLine();
+        const auto remove = assigned.size() > 1 ? std::format("Remove {} samples", assigned.size()) : std::string{"Remove sample"};
+        if (Button(remove.c_str())) return action::Emit(action::audio::RemoveVertexSamples{std::move(assigned), e});
+    }
+    const bool shared = groups.size() == 1 && assigned.size() == selected.size();
+    if (!shared) {
+        SampleClip source;
+        ChooseClip(r, source);
+        if (source.Node != state::Null) action::Emit(assign(selected, source));
+    }
+
+    for (const auto &vertices : groups) {
+        const auto &mix = *r.Resources.get<AudioSamples>().Live;
+        const auto vertex = vertices.front();
+        const auto &current = samples->Clips.at(vertex);
+        auto clip = current;
+        const auto matches = [&](const auto &hit) { return hit->Voice.Entity == e && std::ranges::binary_search(vertices, hit->Voice.Vertex); };
+        const auto live = std::ranges::find_if(mix.Live, matches);
+        const auto preview = mix.Preview && matches(mix.Preview) ? mix.Preview->Voice.Vertex : vertex;
+        PushID(int(vertex));
+        if (vertices.size() == 1) SeparatorText(std::format("Vertex {}", vertex).c_str());
+        else if (vertices.size() <= 6) SeparatorText(std::format("Vertices {:n}", vertices).c_str());
+        else SeparatorText(std::format("{} selected vertices", vertices.size()).c_str());
+        if (shared || clip.Node != state::Null) ChooseClip(r, clip);
+        EditSample(r, clip, {.Entity = e, .Vertex = preview}, live == mix.Live.end() ? nullptr : live->get());
+        DragFloat("Level", &clip.Level, .01f, 0.f, 4.f);
+        ui::Gesture(clip != current, [&] {
+            if (!editing && IsAnyItemActive()) {
+                editing = GetActiveID();
+                targets = vertices;
+            }
+            return assign(vertices, clip);
+        });
+        PopID();
+    }
 }
 
 bool ImpulseJoystick(vec2 &pos) {
@@ -258,6 +446,89 @@ bool ImpulseJoystick(vec2 &pos) {
 }
 } // namespace
 
+std::string ChooseClip(const state::Registry &r, SampleClip &clip, bool required) {
+    const auto &audio = r.Resources.get<const AudioSamples>();
+    if (audio.Outputs.empty() && clip.Node == state::Null) return {};
+    const auto name = [&](graph::ClipOutput output) -> std::string {
+        if (output.Node == state::Null) return clip.File.empty() ? "Choose clip…" : "File";
+        if (!audio.Outputs.contains({output.Node, output.Socket})) return "Missing clip";
+        auto title = graph::NodeTitle(r, output.Node);
+        if (const auto *label = graph::SocketOf(r, output.Node, output.Socket).Name) title += std::format(": {}", label);
+        return title;
+    };
+    const auto pick = [&](graph::ClipOutput output) { clip = {.Node = output.Node, .Socket = output.Socket}; };
+    if (required && !audio.Outputs.contains({clip.Node, clip.Socket})) {
+        const auto clips = graph::ClipOutputs(r);
+        if (clips.empty()) return {};
+        pick(clips.front());
+    }
+    ui::ChoiceCombo(required ? "Clip" : "Clip output", graph::ClipOutput{clip.Node, clip.Socket}, [&] { return graph::ClipOutputs(r); }, name, pick);
+    if (required) return name({clip.Node, clip.Socket});
+    const auto &output = audio.Output(clip.Node, clip.Socket);
+    if (!output.File.empty() && !output.Stem && SmallButton("Unlink and keep selection")) clip = audio.Flatten(clip);
+    return {};
+}
+
+void DrawClipEditor(state::Registry &r, state::Entity node) {
+    auto &audio = r.Resources.get<AudioSamples>();
+    const auto link = graph::InputOf(r, node, graph::ParameterSocket<&graph::Clip::File>);
+    const auto &input = audio.Output(link.FromNode, link.FromSocket);
+    auto view = input.File.empty() ? audio.Source(audio.Output(node, graph::InputCountOf(r, node))) : audio.Resolve(input);
+    const auto &clip = r.get<const graph::Clip>(node);
+    auto range = clip.Range;
+    PushID(int(state::Integral(node)));
+    view.Level *= clip.Level;
+    EditRegion(r, {.Clip = view, .Entity = node, .Spatial = false, .Loop = clip.Loop}, range);
+    ui::Gesture(range != clip.Range, [&] { return action::audio::EditClipRange{node, range}; });
+    if (Button("Retrigger")) {
+        ++audio.Retriggers[node];
+        graph::InvalidateAudioGraph(r);
+    }
+    PopID();
+}
+
+void DrawEmitterEditor(state::Registry &r, state::Entity e) {
+    const auto *sound = r.try_get<const AudioEmitter>(e);
+    if (!CollapsingHeader("Scene sound", sound ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
+    PushID("Scene sound");
+    const auto fps = r.get<const TimelineRange>(state::Document).Fps;
+    const auto set = [e](AudioEmitter value) { return action::audio::SetEmitter{e, std::make_unique<AudioEmitter>(std::move(value))}; };
+    const auto start = animation::CurrentSeconds(r);
+    if (Button(sound ? "Replace file…" : "Attach file…")) {
+        FileDialog::ShowOpen(AudioFileExtensions, [&r, e, epoch = r.Epoch, start, set](const fs::path &path) {
+            if (r.Epoch != epoch || !r.valid(e)) return;
+            const auto *current = r.try_get<const AudioEmitter>(e);
+            auto value = current ? *current : AudioEmitter{.Start = start};
+            value.Clip = {path};
+            action::Emit(set(std::move(value)));
+        });
+    }
+    auto value = sound ? *sound : AudioEmitter{.Start = start};
+    ChooseClip(r, value.Clip);
+    if (sound) {
+        EditSample(r, value.Clip, {.Entity = e, .Spatial = value.Spatial, .Loop = value.Loops()});
+        int mode = int(value.Mode);
+        if (Combo("Playback", &mode, "Once\0Once to end frame\0Loop\0Loop to end frame\0Loop from stage start\0")) value.Mode = SoundMode(mode);
+        const auto edit_time = [&](const char *label, double &time) {
+            double frame = 1. + time * fps;
+            if (InputDouble(label, &frame, 1, 10, "%.5f")) time = (frame - 1.) / fps;
+        };
+        if (value.Mode != SoundMode::LoopStage) edit_time("Scene start frame", value.Start);
+        if (value.HasEnd()) edit_time("Scene stop frame", value.End);
+        InputDouble("First pass offset (s)", &value.Offset, 0, 0, "%.6f");
+        const auto gain = animation::Target<&AudioEmitter::Gain>();
+        {
+            const ui::KeyTint tint{ui::QueryKey(r, e, gain)};
+            InputDouble("Gain", &value.Gain);
+        }
+        ui::KeyDecorator(r, e, gain);
+        Checkbox("Spatial", &value.Spatial);
+    }
+    if (sound && Button("Detach sound")) action::Emit(action::audio::DetachEmitter{e});
+    else ui::Gesture(sound ? value != *sound : value.Clip.Node != state::Null, [&] { return set(std::move(value)); });
+    PopID();
+}
+
 void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity mesh_entity) {
     if (e == state::Null || mesh_entity == state::Null) return;
 
@@ -266,10 +537,6 @@ void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity 
     const auto &material = r.all_of<AcousticMaterial>(e) ? r.get<const AcousticMaterial>(e) : materials::acoustic::All.front();
     if (DrawModalModelActions(r, e, mesh_entity, settings, material)) return;
 
-    const auto mode = r.get<const Interaction>(state::Document).Mode;
-    const bool sample_ops_available = mode == InteractionMode::Edit || mode == InteractionMode::Excite;
-    const auto op_vertices = sample_ops_available ? GetSampleOpVertices(r, e) : std::vector<uint32_t>{};
-
     const bool has_model = r.all_of<SoundVerticesModel>(e);
     if (!has_model) DrawModalModelSettings(r, e, mesh_entity, settings, material);
 
@@ -277,10 +544,7 @@ void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity 
     const auto *modal_modes = r.try_get<const ModalModes>(e);
     const auto *excitable = r.try_get<const SoundVertices>(e);
     auto model = has_model ? r.get<SoundVerticesModel>(e) : SoundVerticesModel::Samples;
-    const auto *recording = r.try_get<const Recording>(e);
-    const uint32_t active_vi = excitable ? GetActiveVertexIndex(r, e) : 0;
-    const auto sample_rate = DeviceSampleRate(r);
-
+    const uint32_t active_vi = excitable ? GetActiveVertexIndex(r, e) : InvalidOffset;
     if (samples && modal_modes) {
         PushID("SelectAudioModel");
         auto edit_model = int(model);
@@ -295,18 +559,28 @@ void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity 
     }
 
     if (has_model && excitable) {
-        const auto excitable_vertices = r.Resources.get<const MeshStore>().Arenas().SoundVertices.Get(excitable->Vertices);
-        const auto active_vertex = excitable_vertices[active_vi];
-        const bool can_excite =
-            (model == SoundVerticesModel::Samples) ||
-            (model == SoundVerticesModel::Modal && (!recording || recording->Complete()));
-        if (!can_excite) BeginDisabled();
-        Button("Excite");
-        if (IsItemActivated()) action::Emit(action::audio::StartExcite{active_vertex, e});
+        const auto &store = r.Resources.get<const MeshStore>();
+        const auto excitable_vertices = store.Arenas().SoundVertices.Get(excitable->Vertices);
+        BeginDisabled(active_vi == InvalidOffset);
+        Button("Strike");
+        if (IsItemActivated()) action::Emit(action::audio::StartExcite{excitable_vertices[active_vi], e, StrikeSeconds(r)});
         else if (IsItemDeactivated()) action::Emit(action::audio::StopExcite{e});
-        if (!can_excite) EndDisabled();
+        EndDisabled();
+        ui::Describe("Strike", "Simulate an impact at the chosen vertex. Auto keying records the strike on the timeline.");
         SameLine();
-        ui::ChoiceCombo("Vertex", active_vi, std::views::iota(0u, uint32_t(excitable_vertices.size())), [&](uint32_t vi) { return std::to_string(excitable_vertices[vi]); }, [&](uint32_t vi) { action::Emit(action::audio::SetExciteVertex{vi, excitable_vertices[vi], e}); });
+        const bool edit = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
+        const auto indices = std::views::iota(0u, uint32_t(excitable_vertices.size()));
+        const auto selected_indices = [&] {
+            const auto selected = store.GetSelectedElements(GetMesh(r, mesh_entity).GetStoreId(), Element::Vertex);
+            return indices | std::views::filter([&](uint32_t i) { return selected.Contains(excitable_vertices[i]); }) | to<std::vector>();
+        };
+        const auto name = [&](uint32_t i) { return i == InvalidOffset ? "Select vertex" : std::to_string(excitable_vertices[i]); };
+        const auto pick = [&](uint32_t i) { action::Emit(action::audio::SetExciteVertex{i, excitable_vertices[i], e}); };
+        BeginDisabled(edit && (r.get<const EditMode>(state::Document).Value != Element::Vertex || !r.all_of<MeshElementSelection>(mesh_entity)));
+        if (edit) ui::ChoiceCombo("Vertex", active_vi, selected_indices, name, pick);
+        else ui::ChoiceCombo("Vertex", active_vi, indices, name, pick);
+        EndDisabled();
+        ui::Describe("Vertex", "Choose where to strike. In Edit mode only selected sound vertices are available.");
 
         if (model == SoundVerticesModel::Modal) {
             TextUnformatted("Impact angle");
@@ -315,40 +589,17 @@ void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity 
         }
     }
 
-    if (model == SoundVerticesModel::Samples) {
-        if (has_model) SeparatorText("Sound samples");
-        if (sample_ops_available) {
-            std::vector<uint32_t> op_with_sample;
-            if (samples) {
-                for (const uint32_t mv : op_vertices) {
-                    if (samples->PathByVertex.contains(mv)) op_with_sample.push_back(mv);
-                }
-            }
-            const auto n = op_vertices.size(), with_sample = op_with_sample.size();
-            if (n == 0) BeginDisabled();
-            if (const auto assign_label = n > 1 ? std::format("Assign sample to {} vertices…", n) : std::string{with_sample ? "Replace sample…" : "Assign sample…"};
-                Button(assign_label.c_str())) {
-                FileDialog::ShowOpen(AudioFileExtensions, [verts = op_vertices, e](const fs::path &path) mutable {
-                    action::Emit(action::audio::AssignVertexSamples{std::make_unique<std::vector<uint32_t>>(std::move(verts)), path, e});
-                });
-            }
-            if (n == 0) EndDisabled();
-            if (with_sample > 0) {
-                SameLine();
-                if (const auto remove_label = with_sample > 1 ? std::format("Remove {} samples", with_sample) : std::string{"Remove sample"};
-                    Button(remove_label.c_str())) {
-                    action::Emit(action::audio::RemoveVertexSamples{std::move(op_with_sample), e});
-                    return;
-                }
-            }
-        }
-        if (const auto path = ActiveSamplePath(r, e)) {
-            const auto &frames = GetSampleFrames(r, *path);
-            if (!frames.empty()) {
-                const auto *playback = r.try_get<const SamplePlayback>(e);
-                PlotFrames(frames, "Waveform", !playback || playback->Stopped ? std::optional<uint32_t>{} : std::optional{playback->Frame});
-                PlotMagnitudeSpectrum(frames, sample_rate, "Spectrum");
-            }
+    if (model == SoundVerticesModel::Samples) DrawVertexSamples(r, e, samples, SelectedSoundVertices(r, mesh_entity));
+    if (const auto &a = r.get<const Animations>(state::Document); !r.view<const AudioStrike>().empty() && CollapsingHeader("Recorded strikes")) {
+        const auto fps = r.get<const TimelineRange>(state::Document).Fps;
+        for (auto [id, hit] : r.view<const AudioStrike>().each()) {
+            if (hit.Owner != e || hit.Animation != a.Active) continue;
+            PushID(int(state::Integral(id)));
+            double frame = 1. + hit.Seconds * fps;
+            Text("Vertex %u", hit.Vertex);
+            if (InputDouble("Scene frame", &frame, 1., 10., "%.5f")) action::Emit(action::audio::EditStrike{id, (frame - 1.) / fps});
+            if (SmallButton("Delete strike")) action::Emit(action::audio::EditStrike{id, {}});
+            PopID();
         }
     }
 
@@ -356,40 +607,15 @@ void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity 
 
     DrawModalModelSettings(r, e, mesh_entity, settings, material);
 
-    if (model != SoundVerticesModel::Modal) return;
-
-    if (!excitable || !modal_modes) return;
-
-    static std::optional<size_t> hovered_mode_index;
-    const auto &modes = *modal_modes;
-    if (recording && recording->Complete()) {
-        const auto &frames = recording->Frames;
-        PlotFrames(frames, "Modal impact waveform");
-        const auto highlight_freq = hovered_mode_index ? std::optional{modes.Freqs[*hovered_mode_index]} : std::nullopt;
-        PlotMagnitudeSpectrum(frames, sample_rate, "Modal impact spectrum", highlight_freq);
-    }
+    if (model != SoundVerticesModel::Modal || !excitable || !modal_modes) return;
 
     if (CollapsingHeader("Modal data charts")) {
-        std::optional<size_t> new_hovered_index;
-        if (const auto hovered = PlotModeData(modes.Freqs, "Mode frequencies", "", "Frequency (Hz)", hovered_mode_index)) new_hovered_index = hovered;
-        if (const auto hovered = PlotModeData(modes.T60s, "Mode T60s", "", "T60 decay time (s)", hovered_mode_index)) new_hovered_index = hovered;
-        const auto active_gains = [&]() -> std::vector<float> {
-            if (active_vi >= modes.Shapes.size()) return {};
-            const auto j = ExciteDirection(r, e, r.Resources.get<const MeshStore>().Arenas().SoundVertices.Get(excitable->Vertices)[active_vi]);
-            return modes.Shapes[active_vi] | transform([&](const vec3 &s) { return std::abs(Dot(s, j)); }) | to<std::vector<float>>();
-        }();
-        if (!active_gains.empty()) {
-            if (const auto hovered = PlotModeData(active_gains, "Mode gains", "Mode index", "Gain", hovered_mode_index)) new_hovered_index = hovered;
-        }
-        if (hovered_mode_index = new_hovered_index; hovered_mode_index && *hovered_mode_index < modes.Freqs.size()) {
-            const auto index = *hovered_mode_index;
-            Text(
-                "Mode %lu: Freq (scaled) %.2f Hz, Freq (FEM) %.2f, T60 %.2f s, Gain %.4f", index,
-                modes.Freqs[index],
-                modes.Freqs[index] * modes.OriginalFundamentalFreq / modes.Freqs[0],
-                modes.T60s[index],
-                index < active_gains.size() ? active_gains[index] : 0.f
-            );
+        PlotModeData(modal_modes->Freqs, "Mode frequencies", "Frequency (Hz)");
+        PlotModeData(modal_modes->T60s, "Mode T60s", "T60 decay time (s)");
+        if (active_vi < modal_modes->Shapes.size()) {
+            const auto direction = ExciteDirection(r, e, modal_modes->Vertices[active_vi]);
+            const auto gains = modal_modes->Shapes[active_vi] | transform([&](const vec3 &s) { return std::abs(Dot(s, direction)); }) | to<std::vector>();
+            PlotModeData(gains, "Mode gains", "Gain");
         }
     }
 
@@ -397,26 +623,6 @@ void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity 
         ui::Edit fe{r, e};
         ui::DrawFields<ModalGain>(fe);
         ui::DrawFields<ModalTuning>(fe);
-    }
-
-    const bool is_recording = recording && !recording->Complete();
-    if (is_recording) BeginDisabled();
-    static constexpr uint32_t RecordFrames = 208'592; // Same length as RealImpact recordings.
-    if (Button("Record strike")) action::Emit(action::audio::StartRecording{RecordFrames, e});
-    if (is_recording) EndDisabled();
-
-    if (samples && recording && recording->Complete()) {
-        SameLine();
-        if (Button("Save wav files")) {
-            const auto name = GetName(r, e);
-            const auto out_dir = Paths::UserData() / "audio_samples";
-            fs::create_directories(out_dir);
-            const auto sr = DeviceSampleRate(r);
-            WriteWav(recording->Frames, out_dir / std::format("{}-modal", name), sr);
-            if (const auto path = ActiveSamplePath(r, e)) {
-                WriteWav(GetSampleFrames(r, *path), out_dir / std::format("{}-impact", name), sr);
-            }
-        }
     }
 }
 

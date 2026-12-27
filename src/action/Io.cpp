@@ -169,8 +169,10 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto [mesh_entity, object_entity] = *imported;
 
                 // Match by position because npy indices use the original OBJ numbering.
-                const auto vertex_indices = NearestVertexOrdinals(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), std::array{RecordPoints{GetMesh(r, mesh_entity).GetStoreId(), source->Positions}}).front();
+                auto vertex_indices = NearestVertexOrdinals(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), std::array{RecordPoints{GetMesh(r, mesh_entity).GetStoreId(), source->Positions}}).front();
 
+                const auto mesh = GetMesh(r, mesh_entity);
+                for (auto &v : vertex_indices) v = *mesh.VertexAt(v);
                 const auto &listener_points = source->Listeners;
                 const auto created = CreateMesh(r, primitive::CreateMesh(primitive::Cylinder{0.5f * RealImpact::MicWidthMm / 1000.f, RealImpact::MicLengthMm / 1000.f}));
                 const auto listener_mesh_entity = AddMeshData(r, created.StoreId);
@@ -190,20 +192,12 @@ void Apply(state::Registry &r, const Action &action) {
                     r.emplace<RealImpactMicrophone>(listener_object_entity, listener_point.Index);
 
                     if (listener_point.Index == RealImpact::CenteredListenerIndex) {
-                        r.emplace<RealImpactActiveMicrophone>(object_entity, listener_object_entity);
-
                         if (const auto material_name = RealImpact::FindMaterialName(r.get<Name>(object_entity).Value)) {
                             if (const auto *material = materials::acoustic::Find(*material_name)) r.emplace<AcousticMaterial>(object_entity, *material);
                         }
                         r.emplace<ScaleLocked>(object_entity);
                         r.emplace<RealImpactVertices>(object_entity, vertex_indices, source->Samples);
-                        if (source->Samples.empty()) continue;
-                        auto samples = RealImpact::LoadSamples(r, source->Samples, listener_point.Index);
-                        if (!samples) {
-                            Fail(r, std::move(samples.error()));
-                            return;
-                        }
-                        SetVertexSamples(r, object_entity, vertex_indices, *samples);
+                        SetImpactMicrophone(r, object_entity, listener_object_entity);
                     }
                 }
             },

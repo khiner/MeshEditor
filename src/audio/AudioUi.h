@@ -1,6 +1,11 @@
 #pragma once
 #include "state/Entity.h"
+#include <string>
 
+struct SampleClip;
+std::string ChooseClip(const state::Registry &, SampleClip &, bool required = false);
+void DrawClipEditor(state::Registry &, state::Entity);
+void DrawEmitterEditor(state::Registry &, state::Entity);
 void DrawGlobalSynthControls(state::Registry &);
 
 void DrawAudioDebug(const state::Registry &);

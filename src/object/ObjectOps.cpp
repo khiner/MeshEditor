@@ -7,6 +7,7 @@
 #include "Path.h"
 #include "armature/ArmatureComponents.h"
 #include "assets/MaterialImport.h"
+#include "audio/AudioSamples.h"
 #include "graph/ItemGraph.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
@@ -83,6 +84,10 @@ void Destroy(state::Registry &r, std::span<const state::Entity> entities) {
                 std::erase_if(changed.Shadow.Rules, removed);
             });
     }
+    // Recorded strikes are document entities owned by the object or placement being removed.
+    const auto owners = destroyed.size();
+    for (const auto &[id, hit] : r.view<const AudioStrike>().each())
+        if (std::ranges::binary_search(std::span{destroyed}.first(owners), hit.Owner)) destroyed.push_back(id);
     r.destroy(destroyed);
 }
 

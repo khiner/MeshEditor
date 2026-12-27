@@ -1,5 +1,6 @@
 #include "graph/NodeEditor.h"
 #include "FileDialog.h"
+#include "audio/AudioUi.h"
 #include "graph/AudioGraphs.h"
 #include "materialx/Surface.h"
 #include "render/SurfaceFields.h"
@@ -3119,6 +3120,9 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
                     if (shape && shape->Basis == PointBasis::Bezier) edit.template Draw<&K::AlignHandles>();
                 }
             }
+        } else if constexpr (std::same_as<K, Clip>) {
+            ui::DrawFields<K, &K::Range>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
+            if (editable) DrawClipEditor(r, active);
         } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
     });
     if (kind == KindOf<Op>) DrawOp(a, panel, view, node, interactive && editable);

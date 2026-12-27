@@ -84,7 +84,7 @@ bool MatchesSurface(const state::Registry &, state::Entity mesh, uint32_t record
 bool MaterializeSurface(state::Registry &, state::Entity mesh);
 // Write the voxels of the drawn volume to a project file and draw its level sets as the file holds them.
 std::expected<void, std::string> StoreDrawnVoxels(state::Registry &, state::Entity mesh);
-bool SurfacePoseOf(const state::Registry &, state::Entity mesh, SurfacePose &);
+bool SurfacePoseOf(const state::Registry &, state::Entity mesh, SurfacePose &, std::span<const uint32_t> *words = nullptr);
 bool SampleSurfacePoints(state::Registry &, std::span<const state::Entity> meshes, double frame, double base, uint32_t slot);
 std::optional<uint32_t> SurfaceLevel(const state::Registry &, state::Entity mesh);
 // Resolve the control meshes of terminal surfaces, then restore in-place storage.

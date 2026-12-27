@@ -67,7 +67,7 @@ std::vector<float> MixChannels(std::vector<float> frames, uint32_t from, uint32_
     return mixed;
 }
 
-std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint32_t sample_rate, uint32_t *channels) {
+ClipMedia LoadClipMedia(const std::filesystem::path &file_path, uint32_t rate, uint32_t group, uint32_t groups) {
     CFURLRef url = FileUrl(file_path);
     ExtAudioFileRef file{nullptr};
     if (!url || ExtAudioFileOpenURL(url, &file) != noErr) {
@@ -79,25 +79,19 @@ std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint3
     const auto fail = [&](std::string_view operation) {
         ExtAudioFileDispose(file);
         std::println(stderr, "Failed to {} audio file: {}", operation, file_path.string());
-        return std::vector<float>{};
+        return ClipMedia{};
     };
 
     AudioStreamBasicDescription source_format{};
     UInt32 property_size = sizeof(source_format);
     if (ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileDataFormat, &property_size, &source_format) != noErr) return fail("read");
-    if (!sample_rate) sample_rate = uint32_t(std::lround(source_format.mSampleRate));
-    const UInt32 own = std::max<UInt32>(source_format.mChannelsPerFrame, 1u);
-    const auto client_format = FloatAudioFormat(sample_rate, own);
+    const auto own = source_format.mChannelsPerFrame;
+    if (!rate) rate = uint32_t(std::lround(source_format.mSampleRate));
+    if (!rate || !own || group >= groups || own % groups) return fail("configure");
+    const auto client_format = FloatAudioFormat(rate, own);
     if (ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof(client_format), &client_format) != noErr) return fail("configure");
 
-    SInt64 source_frames = 0;
-    property_size = sizeof(source_frames);
-    std::vector<float> frames;
-    if (ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileLengthFrames, &property_size, &source_frames) == noErr && source_frames > 0 && source_format.mSampleRate > 0) {
-        const double converted = std::ceil(double(source_frames) * double(sample_rate) / source_format.mSampleRate);
-        if (converted * own < double(frames.max_size())) frames.reserve(size_t(converted) * own);
-    }
-
+    ClipMedia media{rate, own / groups};
     std::vector<float> chunk(size_t{4096} * own);
     for (;;) {
         UInt32 count = 4096;
@@ -106,13 +100,36 @@ std::vector<float> LoadAudioFrames(const std::filesystem::path &file_path, uint3
             .mBuffers = {{.mNumberChannels = own, .mDataByteSize = UInt32(chunk.size() * sizeof(float)), .mData = chunk.data()}},
         };
         if (ExtAudioFileRead(file, &count, &buffers) != noErr) return fail("decode");
-        frames.insert(frames.end(), chunk.begin(), chunk.begin() + size_t(count) * own);
         if (count == 0) break;
+        const auto n = media.Channels;
+        if (groups > 1) {
+            for (size_t i = 0; i < size_t(count) * n; ++i)
+                chunk[i] = chunk[(i / n * groups + group) * n + i % n];
+        }
+        if (!media.Append(std::span{chunk}.first(size_t(count) * n))) return fail("store decoded");
     }
     ExtAudioFileDispose(file);
-    if (!channels) return MixChannels(std::move(frames), own, 1u);
-    *channels = own;
-    return frames;
+    if (!media.Prepare()) return {};
+    return media;
+}
+
+bool WriteClipFrames(const std::filesystem::path &path, const ClipView &clip) {
+    if (!clip) return false;
+    const auto &media = *clip.Media;
+    const auto channels = media.Channels;
+    WavWriter writer{path, media.Rate, channels};
+    if (!writer.IsOpen()) return false;
+    if (!media.Pages) {
+        return writer.Write(std::span{media.Samples}.subspan(clip.Range.First * channels, clip.Range.Size() * channels));
+    }
+    std::vector<float> chunk(8192 * channels);
+    for (auto first = clip.Range.First; first < *clip.Range.End;) {
+        const auto frames = std::min<uint64_t>(8192, *clip.Range.End - first);
+        auto out = std::span{chunk}.first(frames * channels);
+        if (!media.Copy(first, out, false, true) || !writer.Write(out)) return false;
+        first += frames;
+    }
+    return true;
 }
 
 std::function<std::vector<float>(std::span<const float>)> MakeResampler(uint32_t from, uint32_t to, uint32_t channels) {

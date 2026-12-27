@@ -2,6 +2,7 @@
 #include "action/Dispatch.h"
 #include "animation/AnimationChanges.h"
 #include "animation/Clips.h"
+#include "audio/AudioSamples.h"
 
 #include "animation/MorphWeights.h"
 #include "graph/MaterialGraphs.h"
@@ -15,7 +16,7 @@
 
 namespace animation {
 namespace {
-using ChannelComponents = decltype(Concat(TypeList<PosedLocal, BoneDelta, CameraOptics, SceneLight, ImageLight, Visibility, graph::GeometryCache>{}, primitive::AnimatedShapes{}));
+using ChannelComponents = decltype(Concat(TypeList<PosedLocal, BoneDelta, CameraOptics, AudioEmitter, SceneLight, ImageLight, Visibility, graph::GeometryCache>{}, primitive::AnimatedShapes{}));
 
 bool ForChannelComponent(state::TypeKey key, auto &&f) {
     return [&]<typename... Cs>(TypeList<Cs...>) {
@@ -224,7 +225,12 @@ void WriteField(state::Registry &r, state::Entity e, const AnimationChannel &ch,
         } else ForChannelComponent(target.Component, [&]<class C> {
             if constexpr (std::same_as<C, Visibility>) r.get_or_emplace<C>(e);
             if constexpr (graph::Generator<C>) r.Resources.get<AnimationChanges>().Dimensions.push_back(e);
-            r.patch<C>(e, [&](C &patched) { WithField(patched, target, [&](void *out) { std::memcpy(out, data.data(), data.size()); }); });
+            const auto write = [&](C &value) { WithField(value, target, [&](void *out) { std::memcpy(out, data.data(), data.size()); }); };
+            if constexpr (std::same_as<C, AudioEmitter>) {
+                auto value = r.get<C>(e);
+                write(value);
+                StoreEmitter(r, e, std::move(value));
+            } else r.patch<C>(e, write);
             if constexpr (std::same_as<C, Visibility>) ApplyVisibility(r, e);
         });
     });

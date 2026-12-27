@@ -1,6 +1,7 @@
 #include "viewport/Viewport.h"
 
 #include "Camera.h"
+#include "animation/Keying.h"
 #include "audio/AudioSystem.h"
 #include "metal/ImGuiTexture.h"
 #include "render/GpuBuffers.h"
@@ -64,7 +65,7 @@ void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
 }
 
 // Recording state changes outside Apply and is excluded from replay.
-void StartRecording(state::Registry &r, state::Entity viewport, const std::filesystem::path &path, double fps, bool with_audio) {
+void StartRecording(state::Registry &r, state::Entity viewport, const std::filesystem::path &path, double fps, bool with_audio, double duration) {
     auto &live = r.edit<Viewport>(viewport);
     live.Recording.reset();
     EndAudioCapture(r);
@@ -88,7 +89,8 @@ void StartRecording(state::Registry &r, state::Entity viewport, const std::files
     const auto audio_rate = device_rate ? device_rate : offline_rate;
     // Use device units for video playback and pascals for WAV measurements.
     const bool monitor = with_audio && path.extension() != ".wav";
-    live.Recording.emplace(VideoRecording{.Recorder = std::make_unique<VideoRecorder>(ctx, GetPipelines(r).VideoYuv, path, region.first.x, region.first.y, region.second, fps, audio_rate, ExactOutput(r, viewport) ? ViewCameraOf(r, viewport).PixelAspect : 1.f), .Region = region, .CameraAspect = camera_aspect, .Monitor = monitor, .OfflineRate = offline_rate, .Fps = fps});
+    live.Recording.emplace(VideoRecording{.Recorder = std::make_unique<VideoRecorder>(ctx, GetPipelines(r).VideoYuv, path, region.first.x, region.first.y, region.second, fps, audio_rate, ExactOutput(r, viewport) ? ViewCameraOf(r, viewport).PixelAspect : 1.f), .Region = region, .CameraAspect = camera_aspect, .Monitor = monitor, .OfflineRate = offline_rate, .Fps = fps, .Origin = animation::CurrentSeconds(r)});
+    if (duration > 0 && path.extension() == ".wav") live.Recording->RemainingAudioFrames = AudioFrame(duration, audio_rate);
 }
 
 uint64_t CapturedFrameCount(const Viewport &viewport) {
@@ -111,11 +113,20 @@ void CaptureRecordFrame(state::Registry &r, state::Entity viewport) {
     rec->Drained.clear();
     if (rec->OfflineRate > 0) {
         // Round the boundaries of each frame so fractional samples never accumulate.
-        const auto sample = [&](uint64_t frame) { return std::llround(double(frame) * rec->OfflineRate / rec->Fps); };
+        const auto sample = [&](uint64_t frame) { return AudioFrame(rec->Origin + double(frame) / rec->Fps, rec->OfflineRate); };
         const auto frame = rec->Recorder->CapturedFrameCount();
-        RenderAudioOffline(r, rec->Drained, uint32_t(sample(frame + 1) - sample(frame)));
-    } else {
-        DrainAudioCapture(r, rec->Drained);
+        const auto count = std::min<uint64_t>(sample(frame + 1) - sample(frame), rec->RemainingAudioFrames.value_or(UINT64_MAX));
+        RenderAudioOffline(r, rec->Drained, uint32_t(count));
+    } else if (!DrainAudioCapture(r, rec->Drained)) {
+        std::println(stderr, "Device audio stopped or overran the recording buffer. Recording stopped.");
+        rec->Recorder->Stop();
+        EndAudioCapture(r);
+        return;
+    }
+    if (auto &remaining = rec->RemainingAudioFrames) {
+        const auto count = std::min(*remaining, uint64_t(rec->Drained.size() / OutputChannels));
+        rec->Drained.resize(count * OutputChannels);
+        *remaining -= count;
     }
     if (rec->Monitor) MonitorFrames(r, rec->Drained, rec->Limiter);
     rec->Recorder->CaptureAudio(rec->Drained);

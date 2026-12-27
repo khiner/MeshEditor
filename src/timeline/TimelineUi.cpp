@@ -349,7 +349,7 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
         SetCursorScreenPos(record_p);
         ui::BeginIconButtonGroup(ImGuiAxis_X, {h, h}, 1, rounding);
         if (ui::IconButton("##record", nullptr)) emit(action::UpdateOf<&Animations::Record>(state::Document, !animations.Record));
-        ui::Describe("Auto keying", "Insert keyframes for animated properties on edit");
+        ui::Describe("Auto keying", "Key edits to animated properties and record manual strikes");
         GetWindowDrawList()->AddCircleFilled((GetItemRectMin() + GetItemRectMax()) * 0.5f, h * 0.22f, animations.Record ? ui::U32(ErrorColor) : IM_COL32(120, 120, 120, 255));
         ui::EndIconButtonGroup();
 

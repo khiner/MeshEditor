@@ -1,4 +1,9 @@
 #include "usd/SceneExport.h"
+#include "ProcessEvents.h"
+#include "audio/ScenePlayback.h"
+#include "editor/AudioIntegration.h"
+#include "editor/PosedVertex.h"
+#include "usd/Audio.h"
 #include "usd/Layer.h"
 #include "usd/Package.h"
 #include "usd/SceneImport.h"
@@ -166,10 +171,76 @@ std::string_view ExtensionOf(MimeType type) {
     }
 }
 
+struct StrikeTrack {
+    SceneStrike Strike;
+    std::vector<AudioStrike> Impacts;
+    std::vector<std::pair<double, vec3>> Points;
+};
+
+// Sample before opening the transient geometry reader. Overlapping sounds share one pose evaluation per time.
+std::vector<StrikeTrack> SamplePerformance(state::Registry &r, uint32_t samples) {
+    std::vector<StrikeTrack> tracks;
+    if (r.view<const AudioStrike>().empty()) return tracks;
+    const auto range = r.get<const TimelineRange>(state::Document);
+    const auto &audio = r.Resources.get<const AudioSamples>();
+    const auto end = range.EndFrame / range.Fps;
+    std::map<state::Entity, size_t> bodies;
+    std::map<double, std::vector<size_t>> times;
+    const auto position = [&](size_t i, double frame) {
+        auto &track = tracks[i];
+        const auto &[id, target, until] = track.Strike;
+        const auto &hit = r.get<const AudioStrike>(id);
+        auto point = hit.Modal ? std::optional{vec3{}} : PosedVertex(r, target, hit.Vertex);
+        if (!point) return;
+        if (hit.Node != InvalidOffset) *point = TransformPoint(*WorldTransformOf(r, target), *point);
+        track.Points.emplace_back(frame, *point);
+    };
+    for (auto strike : SceneStrikes(r, FrameScene(r))) {
+        const auto &hit = r.get<const AudioStrike>(strike.Event);
+        if (hit.Seconds >= end || hit.Seconds >= strike.Until) continue;
+        const auto i = tracks.size();
+        if (hit.Modal) {
+            const auto [it, inserted] = bodies.try_emplace(strike.Target, i);
+            if (!inserted) {
+                tracks[it->second].Impacts.push_back(hit);
+                continue;
+            }
+            strike.Until = end;
+        }
+        tracks.push_back({strike});
+        if (hit.Modal) tracks.back().Impacts.push_back(hit);
+        const double start = std::max(double(range.StartFrame), 1. + hit.Seconds * range.Fps);
+        if (hit.Node == InvalidOffset && (hit.Modal || !r.any_of<MorphWeightRange, ArmatureModifier>(strike.Target))) {
+            position(i, start);
+            continue;
+        }
+        double stop = std::min(end, strike.Until);
+        if (!hit.Modal) {
+            if (const auto clip = audio.Resolve(hit.Clip)) stop = std::min(stop, hit.Seconds + clip.Duration());
+        }
+        const double last = std::max(start, 1. + stop * range.Fps);
+        times[start].push_back(i);
+        for (auto step = int64_t(std::floor(start * samples)) + 1; double(step) / samples < last; ++step)
+            times[double(step) / samples].push_back(i);
+        if (last > start) times[last].push_back(i);
+    }
+    if (!times.empty()) {
+        const auto settled = r.get<const PlaybackFrame>(state::Document).Value;
+        for (const auto &[frame, active] : times) {
+            EvaluateSceneFrame(r, frame, EventPass::Sample);
+            for (auto i : active) position(i, frame);
+        }
+        EvaluateSceneFrame(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame, EventPass::Render);
+        r.edit<PlaybackFrame>(state::Document).Value = settled;
+    }
+    return tracks;
+}
+
 struct Writer {
     const state::Registry &R;
     state::Registry &Mutable; // The same registry, for GPU work
     Layer &S;
+    std::span<const StrikeTrack> Performance;
     std::filesystem::path Dir;
     const std::filesystem::path &Destination;
     bool Package;
@@ -212,7 +283,7 @@ struct Writer {
     std::map<state::Entity, std::string> PrototypePaths{};
     std::map<state::Entity, std::string> DormantPaths{};
     std::map<std::string, std::vector<Token>> MaterialVariantSets{};
-    std::map<std::string, std::string> ConvertedSounds{}; // WAV replacements for unsupported package formats
+    std::map<std::string, std::string> ConvertedSounds{}; // Packaged conversions, rendered performances and selected regions
     uint32_t SamplesPerFrame{1};
     double StartCode{0}, CodesPerSecond{24}; // StartCode corresponds to zero seconds.
     std::optional<uint32_t> ActiveAnimation{};
@@ -347,7 +418,7 @@ struct Writer {
         } else if (const auto member = MapPackageMember(file)) {
             asset = WriteAsset(InnermostPath(file), member->Bytes);
         } else if (Package && std::filesystem::exists(file)) {
-            if (const auto bytes = File::Read(file)) asset = WriteAsset(std::filesystem::path{file}.filename().string(), std::as_bytes(std::span{*bytes}));
+            if (const auto bytes = MapAsset(file)) asset = WriteAsset(std::filesystem::path{file}.filename().string(), bytes->Bytes);
             else Error = std::format("Cannot read {} for the package", file);
         }
         if (const std::filesystem::path path{asset}; !Package && path.is_absolute() && (asset.contains(UdimToken) || IsSequence(asset) || std::filesystem::exists(path))) {
@@ -1589,8 +1660,9 @@ struct Writer {
 
     // Preserve imported types or use Xform for new objects, keeping typeless prims without transforms.
     std::string KeptTypeOf(state::Entity e, const std::string &path) const {
+        if (R.all_of<AudioEmitter>(e)) return "SpatialAudio";
         const auto *own = OwnKept(e, path);
-        if (!own) return "Xform";
+        if (!own || own->Type == "SpatialAudio") return "Xform";
         if (own->Type.empty() && (R.all_of<TransformStack>(e) || R.get<const Transform>(e) != Transform{})) return "Xform";
         return own->Type;
     }
@@ -3098,26 +3170,127 @@ struct Writer {
         if (const auto group = GroupPaths.find(trigger.CollisionFilterEntity); group != GroupPaths.end()) Bind(prim, "mesheditor:triggerFilter", std::array{group->second});
     }
 
-    // Convert unsupported package audio to WAV from decoded playback frames.
-    std::string SoundAssetOf(const std::string &file) {
-        static constexpr std::array PackageAudio{".wav", ".mp3", ".m4a"};
-        if (!Package || file.contains('[') || std::ranges::contains(PackageAudio, std::filesystem::path{file}.extension().string())) return AssetOf(file);
-        auto [converted, inserted] = ConvertedSounds.try_emplace(file);
-        if (inserted) {
-            const auto rate = DeviceSampleRate(R);
-            const auto frames = LoadAudioFrames(file, rate);
-            const auto wav = Dir / "Converted" / std::to_string(ConvertedSounds.size()) / std::filesystem::path{file}.filename().replace_extension(".wav");
-            std::error_code error;
-            std::filesystem::create_directories(wav.parent_path(), error);
-            if (WavWriter writer{wav, rate}; !frames.empty() && writer.Write(frames)) converted->second = wav.string();
-            else Problem(std::format("The sound file {} is not written", file));
+    // Vertex assignments and non-looping trims reference the whole recording.
+    std::string SoundAssetOf(const SampleClip &source) {
+        const auto &audio = R.Resources.get<const AudioSamples>();
+        if (source.Stem || RealImpact::SampleGroupFromKey(source.File)) return RenderedAudio(source, audio.Source(source));
+        const auto file = project::ResolveAsset(R, source.File);
+        if (!Package || file.string().contains('[') || graph::ImageExport::PackageExtension(file)) return AssetOf(file.string());
+        if (const auto whole = audio.Source(source)) return RenderedAudio(source, whole);
+        // An export can start before device playback has finished decoding.
+        const auto media = std::make_shared<ClipMedia>(LoadClipMedia(file));
+        if (media->Frames()) return RenderedAudio(source, {media, {0, media->Frames()}});
+        Problem(std::format("The sound file {} is not written", file.string()));
+        return {};
+    }
+
+    std::string RenderedAudio(const SampleClip &source, const ClipView &view) {
+        if (!view) {
+            Error = "Audio export requires the selected recording to be ready";
+            return {};
         }
-        return AssetOf(converted->second);
+        const auto key = std::format("{}:{}:{}:{}", source.File.string(), source.Stem.value_or(UINT32_MAX), view.Range.First, *view.Range.End);
+        auto [held, inserted] = ConvertedSounds.try_emplace(key);
+        if (!inserted) return held->second;
+        File::TemporaryDirectory tmp{std::filesystem::temp_directory_path()};
+        const auto name = std::format("sound-{}.wav", ConvertedSounds.size());
+        const auto path = tmp.Path / name;
+        if (!WriteClipFrames(path, view)) {
+            Error = "Failed to write " + name;
+            return {};
+        }
+        const auto data = MapAsset(path.string());
+        if (data) held->second = WriteAsset(name, data->Bytes);
+        else Error = data.error();
+        return held->second;
+    }
+
+    void WriteSound(PrimSpec prim, state::Entity e, AudioEmitter sound, std::string rendered = {}) {
+        const auto &audio = R.Resources.get<const AudioSamples>();
+        const auto source = audio.Flatten(sound.Clip);
+        const auto clip = audio.Resolve(source);
+        if (source.File.empty() && rendered.empty()) {
+            Error = "A scene sound has no resolved file or Clip output";
+            return;
+        }
+        const bool trimmed = source.Range.First || source.Range.End;
+        if (trimmed && !clip) {
+            Error = "Empty or unavailable selection in " + source.File.string();
+            return;
+        }
+        const bool render = trimmed && (sound.Loops() || source.Stem || RealImpact::SampleGroupFromKey(source.File));
+        const auto asset = !rendered.empty() ? std::move(rendered) : render ? RenderedAudio(source, clip) :
+                                                                              SoundAssetOf(source);
+        if (trimmed && !render) {
+            const auto interval = ScheduleSound(sound, clip.Duration(), 0., INFINITY);
+            sound.Mode = SoundMode::OnceToEnd;
+            sound.Start = interval.Start;
+            sound.End = interval.Stop;
+            sound.Offset = double(clip.Range.First) / clip.Media->Rate + interval.Offset;
+        }
+        Put(prim, "filePath", "asset", AssetPath{asset, ""}, true);
+        PutToken(prim, "playbackMode", PlaybackModes[size_t(sound.Mode)]);
+        PutToken(prim, "auralMode", sound.Spatial ? "spatial" : "nonSpatial");
+        const auto time = [&](std::string_view name, double seconds) {
+            auto value = ScalarValue(CodeOf(seconds));
+            value.Type = UsdStorageTimeCode;
+            SetValue(Attr(prim, name, "timecode", true), value);
+        };
+        time("startTime", sound.Start);
+        time("endTime", sound.End);
+        Put(prim, "mediaOffset", "double", sound.Offset, true);
+        const auto *gain = e == state::Null ? nullptr : ChannelOf(e, animation::Target<&AudioEmitter::Gain>());
+        WriteField(prim, "gain", "double", sound, gain, nullptr, [&](const AudioEmitter &s) { return s.Gain * source.Level; }, false, source.Level);
+    }
+
+    void WriteStrikes() {
+        const auto *controls = R.try_get<const ModalSoundControls>(state::Document);
+        for (const auto &track : Performance) {
+            const auto &[id, target, until] = track.Strike;
+            const auto &hit = R.get<const AudioStrike>(id);
+            if (!Paths.contains(hit.Owner)) continue;
+            if (track.Points.empty()) {
+                Problem("A recorded strike has no vertex at its playback time");
+                continue;
+            }
+            const auto parent = hit.Node == InvalidOffset ? Paths.at(hit.Owner) : std::string{};
+            const auto path = UniquePath(parent, std::format("{}_{}", hit.Modal ? "Performance" : "Strike", state::Integral(id)));
+            const auto prim = DefinePrim(S, path, "SpatialAudio");
+            const auto first = track.Points.front().second;
+            if (std::ranges::all_of(track.Points, [&](const auto &p) { return p.second == first; }))
+                WriteTransform(prim, state::Null, Transform{.P = first});
+            else {
+                PutArray(prim, "xformOpOrder", "token[]", std::span<const Token>{std::array{Token{"xformOp:translate"}}}, true);
+                const auto translation = Attr(prim, "xformOp:translate", "float3");
+                Set(translation, ToFloat3(first));
+                for (const auto &[frame, point] : track.Points) Set(translation, ToFloat3(point), frame);
+            }
+            if (!hit.Modal) {
+                WriteSound(prim, state::Null, hit.Sound(until, controls ? controls->SampleGain : 1.));
+                continue;
+            }
+            constexpr uint32_t rate = 48000;
+            const auto count = uint64_t(std::ceil((until - hit.Seconds) * rate));
+            const auto performance = RenderModalPerformance(Mutable, target, track.Impacts, hit.Seconds, count, rate);
+            if (!performance) {
+                Error = performance.error();
+                continue;
+            }
+            const auto name = std::format("body-{}-{}-{}", state::Integral(hit.Owner), hit.Node, hit.Placement);
+            const auto asset = RenderedAudio({name}, *performance);
+            WriteSound(prim, state::Null, {.Start = hit.Seconds, .Gain = 1. / FullScalePressure}, asset);
+        }
     }
 
     // Write custom audio attributes with mesh-local vertex ordinals.
     void WriteAudio() {
+        WriteStrikes();
         for (const auto &[e, path] : Paths) {
+            if (const auto *sound = R.try_get<const AudioEmitter>(e)) {
+                const auto own = R.get<const ObjectKind>(e).Value == ObjectType::Empty && !R.all_of<::Instance>(e);
+                const auto prim = own ? *PrimAt(S, path) : DefinePrim(S, UniquePath(path, "Sound"), "SpatialAudio");
+                WriteSound(prim, e, At(e, *sound));
+            }
             const auto *material = R.try_get<const AcousticMaterial>(e);
             const auto *surface = R.try_get<const ContactSurface>(e);
             const auto *modes = R.try_get<const ModalModes>(e);
@@ -3184,16 +3357,27 @@ struct Writer {
             if (samples) {
                 std::vector<uint32_t> vertices;
                 std::vector<AssetPath> files;
-                for (const auto &[vertex, sample] : samples->PathByVertex) {
-                    if (RealImpact::SampleGroupFromKey(sample)) {
-                        Problem("RealImpact samples are left out");
-                        continue;
+                std::vector<uint64_t> first, end;
+                std::vector<float> levels;
+                for (const auto &[vertex, local] : samples->Clips) {
+                    if (!mesh || !mesh->vertices().contains({vertex})) continue;
+                    const auto &audio = R.Resources.get<const AudioSamples>();
+                    const auto sample = audio.Flatten(local);
+                    if (sample.File.empty()) {
+                        Error = "An assigned vertex recording has no resolved file or Clip output";
+                        return;
                     }
-                    auto file = SoundAssetOf(project::ResolveAsset(R, sample).string());
+                    auto file = SoundAssetOf(sample);
                     if (file.empty()) continue;
+                    first.push_back(sample.Range.First);
+                    end.push_back(sample.Range.End.value_or(UINT64_MAX));
+                    levels.push_back(sample.Level);
                     vertices.push_back(ordinal(vertex));
                     files.push_back({std::move(file), ""});
                 }
+                put_array("vertexSamples:first", "uint64[]", std::span<const uint64_t>{first});
+                put_array("vertexSamples:end", "uint64[]", std::span<const uint64_t>{end});
+                put_array("vertexSamples:level", "float[]", std::span<const float>{levels});
                 put_array("vertexSamples:vertices", "uint[]", std::span<const uint32_t>{vertices});
                 put_array("vertexSamples:files", "asset[]", std::span<const AssetPath>{files});
             }
@@ -4781,13 +4965,13 @@ std::expected<void, std::string> Writer::WriteGeometrySamples(state::Registry &r
     return {};
 }
 
-std::expected<std::vector<std::string>, std::string> Save(const std::filesystem::path &path, state::Registry &r, uint32_t preview_size, const SurfaceInputs &cages, uint32_t samples_per_frame, std::set<state::Entity> &unmapped) {
+std::expected<std::vector<std::string>, std::string> Save(const std::filesystem::path &path, state::Registry &r, uint32_t preview_size, const SurfaceInputs &cages, uint32_t samples_per_frame, std::span<const StrikeTrack> performance, std::set<state::Entity> &unmapped) {
     const bool package = path.extension() == ".usdz";
     std::optional<File::TemporaryDirectory> staging;
     if (package && staging.emplace(std::filesystem::temp_directory_path()).Path.empty()) return std::unexpected{"Cannot create USDZ staging directory"};
     const auto dir = package ? staging->Path : path.parent_path();
     Layer stage;
-    Writer w{.R = r, .Mutable = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Destination = path, .Package = package, .PreviewSize = preview_size, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Unmapped = unmapped};
+    Writer w{.R = r, .Mutable = r, .S = stage, .Performance = performance, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Destination = path, .Package = package, .PreviewSize = preview_size, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Unmapped = unmapped};
     for (const auto [e, image] : r.view<const Image>().each())
         if (!image.Tile) w.Images.ByFile.try_emplace(ImageFile(r, e), e);
     for (const auto part : unmapped) w.Problem(std::format("Baked placements for {} because its point edits removed source row keys", GetName(r, part)));
@@ -4916,6 +5100,7 @@ std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesy
             if (std::filesystem::equivalent(path, project::ResolveAsset(r, asset), ec)) return std::unexpected{"This file supplies live geometry. Save to another file or make the geometry static."};
     }
     std::expected<std::vector<std::string>, std::string> saved;
+    const auto performance = SamplePerformance(r, std::max(1u, samples_per_frame));
     ReadSurfaceInputs(r, [&](SurfaceInputs cages) {
         const auto &store = r.Resources.get<const MeshStore>();
         std::erase_if(cages, [&](const auto &entry) {
@@ -4926,7 +5111,7 @@ std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesy
         std::set<state::Entity> unmapped;
         for (;;) {
             const auto before = unmapped.size();
-            saved = Save(path, r, preview_size, cages, samples_per_frame, unmapped);
+            saved = Save(path, r, preview_size, cages, samples_per_frame, performance, unmapped);
             if (saved || unmapped.size() == before) break;
         }
     });

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "action/Core.h"
+#include "audio/AudioSamples.h"
 #include "audio/AudioTypes.h"
 #include "audio/ContactModel.h"
 #include "audio/ContactSurface.h"
@@ -21,6 +22,7 @@ struct SetExciteVertex {
 struct StartExcite {
     uint32_t Vertex;
     state::Entity Entity{state::Null};
+    std::optional<double> Seconds;
 };
 struct StopExcite {
     state::Entity Entity{state::Null};
@@ -28,18 +30,29 @@ struct StopExcite {
 struct DeleteSoundObject {
     state::Entity Entity{state::Null};
 };
-struct StartRecording {
-    uint32_t FrameCount;
-    state::Entity Entity{state::Null};
-};
 struct ApplyModalModel {
     state::Entity SoundEntity;
     std::filesystem::path Path;
 };
-// Retain selected vertices through the asynchronous dialog and load frames during Apply.
+struct EditClipRange {
+    state::Entity Entity;
+    ClipRange Range;
+};
+struct SetEmitter {
+    state::Entity Entity;
+    std::unique_ptr<AudioEmitter> Value;
+};
+struct DetachEmitter {
+    state::Entity Entity;
+};
+struct EditStrike {
+    state::Entity Entity;
+    std::optional<double> Seconds;
+};
+// Retain selected vertices through the asynchronous dialog.
 struct AssignVertexSamples {
-    std::unique_ptr<std::vector<uint32_t>> MeshVertices;
-    std::filesystem::path Path;
+    std::vector<uint32_t> MeshVertices;
+    std::unique_ptr<SampleClip> Clip;
     state::Entity Entity{state::Null};
 };
 struct ActivateRealImpactMicrophone {
@@ -55,6 +68,7 @@ struct ApplyExciteImpact {
     state::Entity InstanceEntity;
     uint32_t VertexIndex;
     uint32_t Node{InvalidOffset}, Placement{};
+    std::optional<double> Seconds;
 };
 struct ClearExciteImpacts {};
 
@@ -79,9 +93,9 @@ struct SetOutputDevice {
 
 using Action = std::variant<
     SetModel, SetExciteVertex,
-    StartExcite, StopExcite, DeleteSoundObject, StartRecording,
+    StartExcite, StopExcite, DeleteSoundObject,
     EnsureModalSettings, ApplyModalModel,
-    AssignVertexSamples, RemoveVertexSamples, ActivateRealImpactMicrophone,
+    EditClipRange, SetEmitter, DetachEmitter, EditStrike, AssignVertexSamples, RemoveVertexSamples, ActivateRealImpactMicrophone,
     ApplyExciteImpact, ClearExciteImpacts,
     SetMaterialPreset, SetSurfacePreset, SetOutputDevice,
     PatchFields<ModalSolveSettings, bool>, PatchFields<ModalSolveSettings, uint32_t>,

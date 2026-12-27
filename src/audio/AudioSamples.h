@@ -1,16 +1,21 @@
 #pragma once
 
+#include "audio/AudioClip.h"
 #include "audio/AudioSchema.h"
 
 #include <filesystem>
 #include <map>
-#include <unordered_map>
 #include <vector>
 
 namespace state {
 struct Registry;
 } // namespace state
 
+// Gain is read at the listener pose. Only changes to the other emitter fields affect scheduling.
+void StoreEmitter(state::Registry &, state::Entity, AudioEmitter);
+
+// The pressure in Pa that a full-scale device sample represents, 120 dB SPL.
+inline constexpr float FullScalePressure{20.f};
 // Master mix frames are interleaved left then right.
 inline constexpr uint32_t OutputChannels{2};
 inline constexpr const char *AudioFileExtensions{"wav;aiff;aif;aifc;caf;mp3;m4a;aac;flac;ogg;opus"};
@@ -18,24 +23,26 @@ inline constexpr const char *AudioFileExtensions{"wav;aiff;aif;aifc;caf;mp3;m4a;
 // Decoded frames keyed by an audio file path or a synthetic source URI.
 using LoadedSample = std::pair<std::filesystem::path, std::vector<float>>;
 
-// Sample assignments per sound object, keyed by mesh vertex handle.
+// Keys are sparse mesh handles.
 struct VertexSamples {
-    std::map<uint32_t, std::filesystem::path> PathByVertex;
+    std::map<uint32_t, SampleClip> Clips;
 };
 
-// Snapshots store only source references.
-struct AudioSamples {
-    std::unordered_map<std::filesystem::path, std::vector<float>> ByPath;
-};
-inline void Reset(AudioSamples &samples, state::Registry &) { samples.ByPath.clear(); }
-
-struct SamplePlayback {
-    uint32_t Frame{0};
-    bool Stopped{true};
-
-    void Stop() { Stopped = true; }
-    void Play() {
-        Frame = 0;
-        Stopped = false;
+struct AudioStrike {
+    state::Entity Owner{state::Null};
+    uint32_t Node{UINT32_MAX}, Placement{}, Vertex{}, Animation{};
+    double Seconds{};
+    uint64_t Order{};
+    auto TimeOrder() const { return std::pair{Seconds, Order}; }
+    SampleClip Clip;
+    bool Modal{};
+    float Force{1.f}, ContactSpeed{1.f};
+    AudioEmitter Sound(double until, double gain = 1.) const {
+        AudioEmitter sound{.Clip = Clip, .Start = Seconds, .Gain = gain};
+        if (std::isfinite(until)) {
+            sound.Mode = SoundMode::OnceToEnd;
+            sound.End = until;
+        }
+        return sound;
     }
 };

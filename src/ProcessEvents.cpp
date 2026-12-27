@@ -18,6 +18,7 @@
 #include "armature/Armature.h"
 #include "armature/ArmatureChanges.h"
 #include "armature/ArmatureComponents.h"
+#include "audio/AudioSamples.h"
 #include "audio/SoundVertexChanges.h"
 #include "audio/SoundVertices.h"
 #include "editor/AudioIntegration.h"
@@ -423,6 +424,15 @@ void RequestRender(state::Registry &r, bool disoccludes) {
         if (disoccludes) RequestFrame(r, viewport);
         else r.edit<Viewport>(viewport).RenderRequested = true;
     }
+}
+
+void EvaluateSceneFrame(state::Registry &r, double pf, EventPass pass) {
+    {
+        const profile::CpuScope scope{"SamplePoses"};
+        physics::SamplePosesAtFrame(r, pf);
+    }
+    r.edit<PlaybackFrame>(state::Document).Value = pf;
+    ProcessComponentEvents(r, pass);
 }
 
 void ProcessComponentEvents(state::Registry &r, EventPass pass) {
@@ -1346,6 +1356,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     if (!rendering) {
         UpdateModalPlacement(r);
+        UpdateSceneAudio(r, pass);
         UpdateAudioContacts(r);
     }
     if (!render_changes.ObjectMaterials.empty()) request();
@@ -1448,7 +1459,8 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     animation.Edited.bind(r).on<AnimationClips>(On::Create | On::Update).on<Animations>(On::Update);
     // Managed sets forget destroyed owners. Invalidate the active channel list even when the whole node goes away.
     r.on_destroy<AnimationClips, [](state::Registry &r, state::Entity e) { r.Resources.get<AnimationChanges>().Edited.emplace(e); }>();
-    animation.KeyframeSources.bind(r).on<TimelineRange>(On::Create | On::Update).on<MeshMaterialSlotSelection>(On::Create | On::Update | On::Destroy).on<graph::MaterialProgram>(On::Create | On::Update | On::Destroy);
+    r.on_destroy<AudioStrike, [](state::Registry &r, state::Entity) { r.Resources.get<AnimationChanges>().KeyframeSources.emplace(state::Document); }>();
+    animation.KeyframeSources.bind(r).on<AudioStrike>(On::Create | On::Update).on<TimelineRange>(On::Create | On::Update).on<MeshMaterialSlotSelection>(On::Create | On::Update | On::Destroy).on<graph::MaterialProgram>(On::Create | On::Update | On::Destroy);
     // Nodes tracks item titles and references and graph labels.
     // Pages tracks page membership and subgraph use counts.
     // Fields tracks removal of components exposed through value ports.

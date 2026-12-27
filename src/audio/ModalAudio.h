@@ -84,47 +84,13 @@ inline ClickFilter RecoilClickFilter(double radius, double volume, double mass, 
     return {.B0 = float(g * kk / poles.A0), .A1 = poles.A1, .A2 = poles.A2};
 }
 
-// Each complex one-pole resonator updates z ← z*c + excitation and outputs Im(z).
-struct ModalBank {
+// A seek retains only the resonator state and unfinished pulses of the recorded bodies.
+struct ModalState {
     // Object o uses modes [ModeOffset[o], ModeOffset[o] + ModeCount[o]).
-    std::vector<float> CoeffRe, CoeffIm; // c = decay * exp(i*2*pi*freq/SR) or zero for muted modes.
+    std::vector<uint32_t> ModeOffset, ModeCount;
     std::vector<float> StateRe, StateIm;
-    // Pressure in Pa at ListenerDistance per unit mass-normalized modal velocity, zero for muted modes.
-    std::vector<float> RadiationGain;
-    // Surface integral of squared normal shape in m²/kg at baked size, zero without a sample surface.
-    std::vector<float> RadiationArea;
-    // Divide by radiation gain and angular frequency to recover modal displacement.
-    std::vector<float> DeflectionGain;
-    std::vector<float> OutPhaseIm, OutPhaseRe;
-    // Convert impulse-invariant drive to central differences for the quadratized solve (van Walstijn et al., 2024, Eqs 28–33).
-    // Full-step displacement coefficient = dt*(1 + rho² + 2*rho*cos(theta))/4.
-    std::vector<float> QuadCompliance, QuadDriveScale;
-    // Mass-normalized shape index for object o, point p and mode k = ShapeOffset[o] + p*ModeCount[o] + k.
-    std::vector<float> ShapeX, ShapeY, ShapeZ;
-
-    std::vector<state::Entity> Entities;
-    std::vector<uint32_t> ModeOffset, ModeCount, ShapeOffset;
-    // Muting trailing modes preserves the ModeCount stride.
-    std::vector<uint32_t> TunedModeCount;
     std::vector<uint32_t> LiveModeCount; // Modes still audible, a prefix of the tuned set
-    std::vector<float> OutGain;
-    // Attenuate all three outputs by ListenerDistance/max(camera distance, ListenerDistance).
-    std::vector<float> ListenerGain;
-    std::optional<vec3> GainListener; // Main-thread position used for ListenerGain.
-    std::vector<float> RadiantRadius; // Equal-area disc radius in meters at baked size.
-    std::vector<float> RetunedWorldScale; // Mean world scale at last tuning, main thread only.
-    std::vector<double> EnclosedVolume; // World volume in m³ at last tuning or zero for an open surface, main thread only.
-    std::vector<float> DeflectionScale;
     std::vector<uint8_t> Ringing; // Nonzero while the object's sound remains audible.
-    // Resolve contact oscillation sqrt(K/m) above the physics update bandwidth.
-    // Sum stiffnesses at shared velocity to keep the rate independent of load distribution.
-    std::vector<float> RigidInvMass; // kg^-1, zero for an object the contact cannot move
-    std::vector<vec3> RigidVel; // m/s, fluctuation only, in the object's own frame
-    // Constant-volume recoil radiates as a compact dipole with zero coefficients for fixed bodies.
-    std::vector<float> RadiatorB0; // For s² use b1 = -2*b0 and b2 = b0.
-    std::vector<float> AirB0, AirB1, AirB2; // Air-load numerator, N per m/s of rigid velocity.
-    std::vector<float> RecoilA1, RecoilA2; // Shared denominator of both recoil filters.
-    std::vector<float> RadiatorZ1, RadiatorZ2, AirZ1, AirZ2; // Direct-form-II-transposed states.
 
     // Integrate the raised cosine over each sample interval to preserve unit impulse even for sub-sample contacts.
     struct ActiveImpact {
@@ -139,6 +105,53 @@ struct ModalBank {
         float ClickB0, ClickA1, ClickA2, ClickZ1, ClickZ2;
     };
     std::vector<ActiveImpact> Impacts;
+};
+
+// Each complex one-pole resonator updates z ← z*c + excitation and outputs Im(z).
+struct ModalBank : ModalState {
+    std::vector<float> CoeffRe, CoeffIm; // c = decay * exp(i*2*pi*freq/SR) or zero for muted modes.
+    // Pressure in Pa at ListenerDistance per unit mass-normalized modal velocity, zero for muted modes.
+    std::vector<float> RadiationGain;
+    // Surface integral of squared normal shape in m²/kg at baked size, zero without a sample surface.
+    std::vector<float> RadiationArea;
+    // Divide by radiation gain and angular frequency to recover modal displacement.
+    std::vector<float> DeflectionGain;
+    std::vector<float> OutPhaseIm, OutPhaseRe;
+    // Convert impulse-invariant drive to central differences for the quadratized solve (van Walstijn et al., 2024, Eqs 28–33).
+    // Full-step displacement coefficient = dt*(1 + rho² + 2*rho*cos(theta))/4.
+    std::vector<float> QuadCompliance, QuadDriveScale;
+    // Mass-normalized shape index for object o, point p and mode k = ShapeOffset[o] + p*ModeCount[o] + k.
+    std::vector<float> ShapeX, ShapeY, ShapeZ;
+
+    std::vector<state::Entity> Entities;
+    std::vector<uint32_t> ShapeOffset;
+    // Muting trailing modes preserves the ModeCount stride.
+    std::vector<uint32_t> TunedModeCount;
+    std::vector<float> OutGain;
+    // Attenuate all three outputs by ListenerDistance/max(camera distance, ListenerDistance).
+    std::vector<float> ListenerGain;
+    std::optional<vec3> GainListener; // Main-thread position used for ListenerGain.
+    std::vector<float> RadiantRadius; // Equal-area disc radius in meters at baked size.
+    std::vector<float> RetunedWorldScale; // Mean world scale at last tuning, main thread only.
+    std::vector<double> EnclosedVolume; // World volume in m³ at last tuning or zero for an open surface, main thread only.
+    std::vector<float> DeflectionScale;
+    std::vector<uint8_t> Recorded; // This body has a tail from the current timeline traversal.
+    // Resolve contact oscillation sqrt(K/m) above the physics update bandwidth.
+    // Sum stiffnesses at shared velocity to keep the rate independent of load distribution.
+    std::vector<float> RigidInvMass; // kg^-1, zero for an object the contact cannot move
+    std::vector<vec3> RigidVel; // m/s, fluctuation only, in the object's own frame
+    // Constant-volume recoil radiates as a compact dipole with zero coefficients for fixed bodies.
+    std::vector<float> RadiatorB0; // For s² use b1 = -2*b0 and b2 = b0.
+    std::vector<float> AirB0, AirB1, AirB2; // Air-load numerator, N per m/s of rigid velocity.
+    std::vector<float> RecoilA1, RecoilA2; // Shared denominator of both recoil filters.
+    std::vector<float> RadiatorZ1, RadiatorZ2, AirZ1, AirZ2; // Direct-form-II-transposed states.
+
+    uint32_t AddBody(state::Entity, uint32_t count, uint32_t tuned, float gain);
+    void ClearBody(uint32_t slot);
+    bool HasShape(uint32_t slot, uint32_t point) const {
+        const auto end = slot + 1 < ShapeOffset.size() ? ShapeOffset[slot + 1] : ShapeX.size();
+        return ModeCount[slot] && point < (end - ShapeOffset[slot]) / ModeCount[slot];
+    }
 
     float SampleRate{48'000};
 };
@@ -238,7 +251,8 @@ struct ModalAudio : SeqPublished<ModalBank> {
     static constexpr uint32_t EventCapacity{256}; // Power of two
     std::array<ModalEvent, EventCapacity> Events;
     std::atomic<uint32_t> EventWrite{0}, EventRead{0};
-    std::atomic<bool> FlushEvents{false}; // Discards events targeting the prior layout after publication.
+    // Queue boundary captured before publishing a new bank. Preserve subsequent attacks.
+    std::atomic<uint32_t> DiscardThrough{0};
 
     // Audio-thread scratch shared by every object, kept across blocks.
     std::vector<float> ForceScratch;
@@ -272,4 +286,10 @@ std::optional<uint32_t> FindModalObject(const ModalBank &, state::Entity);
 void EnqueueModalEvent(ModalAudio &, const ModalEvent &);
 
 // Add mono pressure samples at the view camera on the audio thread without blocking.
+struct ScheduledImpact {
+    int64_t Frame;
+    state::Entity Entity;
+    ModalEvent Event;
+};
 void RenderModal(ModalAudio &, float *out, uint32_t frame_count);
+void RenderPerformance(ModalAudio &, float *, uint32_t, int64_t start, std::span<const ScheduledImpact>, std::span<const uint32_t> slots = {});

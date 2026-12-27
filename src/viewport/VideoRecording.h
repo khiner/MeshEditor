@@ -13,5 +13,6 @@ struct VideoRecording {
     MonitorLimiter Limiter{}; // Recording envelope independent of the device envelope
     // Render audio on this thread per captured frame when no device produces audio.
     uint32_t OfflineRate{0};
-    double Fps{0};
+    std::optional<uint64_t> RemainingAudioFrames; // A timed WAV can end between video frames.
+    double Fps{0}, Origin{};
 };

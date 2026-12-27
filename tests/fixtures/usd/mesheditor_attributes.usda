@@ -169,7 +169,10 @@ def Xform "World"
         vector3f[] mesheditor:modalModes:shapes = [(0, 1, 0), (0, 0, 1), (0, -1, 0), (0, 0, -1), (1, 0, 0), (0, 1, 0), (-1, 0, 0), (0, -1, 0)]
         float[] mesheditor:modalModes:t60s = [1.5, 0.6]
         uint[] mesheditor:modalModes:vertices = [0, 1, 2, 3]
+        uint64[] mesheditor:vertexSamples:end = [256, 90, 512]
         asset[] mesheditor:vertexSamples:files = [@../../../audio_samples/CupImpact.wav@, @../AudioSamples/Tap.flac@, @../../../audio_samples/CupImpact.wav@]
+        uint64[] mesheditor:vertexSamples:first = [0, 1, 8]
+        float[] mesheditor:vertexSamples:level = [1, 0.5, 0.75]
         uint[] mesheditor:vertexSamples:vertices = [0, 1, 2]
         point3f[] points = [(0, 0, 0), (100, 0, 0), (0, 0, 100), (0, 100, 0)]
         double3 xformOp:translate = (0, 100, 300)

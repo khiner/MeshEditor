@@ -4,6 +4,7 @@
 #include "animation/AnimationChanges.h"
 #include "animation/Clips.h"
 #include "armature/ArmatureComponents.h"
+#include "audio/AudioSamples.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "mesh/MeshChanges.h"
@@ -124,14 +125,17 @@ void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::spa
     const double fps = r.get<const TimelineRange>(state::Document).Fps;
     auto &frames = out.Frames;
     frames.clear();
-    if (r.view<const AnimationClips>().empty()) return;
+    const auto mark = [&](double t) {
+        // A jump must land on the key even if converting back would round to its left limit.
+        double frame = 1. + t * fps;
+        if ((frame - 1.) / fps < t) frame = std::nextafter(frame, INFINITY);
+        frames.push_back(frame);
+    };
+    const auto active_animation = r.get<const Animations>(state::Document).Active;
+    for (const auto &[_, hit] : r.view<const AudioStrike>().each())
+        if (hit.Animation == active_animation && std::ranges::contains(selected, hit.Owner)) mark(hit.Seconds);
     const auto times = [&](const AnimationChannel &channel) {
-        for (const double t : channel.Times) {
-            // A jump must land on the key even if converting back would round to its left limit.
-            double frame = 1. + t * fps;
-            if ((frame - 1.) / fps < t) frame = std::nextafter(frame, INFINITY);
-            frames.push_back(frame);
-        }
+        for (const double t : channel.Times) mark(t);
     };
     const auto append = [&](state::Entity e) {
         for (const auto &channel : ChannelsOf(animation::ActiveClip(r, e))) times(channel);

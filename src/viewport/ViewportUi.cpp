@@ -12,6 +12,7 @@
 #include "action/Selection.h"
 #include "action/Timeline.h"
 #include "action/View.h"
+#include "audio/AudioSystem.h"
 #include "audio/SoundVertices.h"
 #include "gizmo/GizmoInteraction.h"
 #include "gizmo/TransformGizmo.h"
@@ -813,7 +814,7 @@ void Interact(state::Registry &r, FrameState &frame) {
                 if (const auto hit_entity = hits.front(); r.all_of<SoundVertices>(hit_entity)) {
                     if (const auto vertex = RunSoundVerticesVertexPick(r, viewport, hit_entity, mouse_px)) {
                         const auto at = PlacedAtOf(r, hit_entity);
-                        action::Emit(at ? action::audio::ApplyExciteImpact{at->Owner, *vertex, at->Node, at->Placement} : action::audio::ApplyExciteImpact{hit_entity, *vertex});
+                        action::Emit(at ? action::audio::ApplyExciteImpact{at->Owner, *vertex, at->Node, at->Placement, StrikeSeconds(r)} : action::audio::ApplyExciteImpact{hit_entity, *vertex, InvalidOffset, 0, StrikeSeconds(r)});
                     }
                 }
             }
@@ -939,6 +940,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 }
                 Separator();
                 if (MenuItem("Empty")) action::Emit(action::object::AddEmpty{std::make_unique<ObjectCreateInfo>()});
+                if (MenuItem("Sound")) action::Emit(action::object::AddEmpty{.Info = std::make_unique<ObjectCreateInfo>(), .Sound = true});
                 if (MenuItem("Armature")) action::Emit(action::object::AddArmature{std::make_unique<ObjectCreateInfo>()});
                 if (MenuItem("Camera")) action::Emit(action::object::AddCamera{.Info = std::make_unique<ObjectCreateInfo>()});
                 if (BeginMenu("Light")) {

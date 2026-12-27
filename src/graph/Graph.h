@@ -376,7 +376,7 @@ struct Noise {
 };
 struct Clip {
     std::filesystem::path File;
-    std::optional<float> Duration;
+    ClipRange Range;
     bool Loop{false};
     float Level{1.f};
 };
@@ -1690,7 +1690,6 @@ template<> inline constexpr field::SpecTable<graph::Tone> Specs<graph::Tone>{
 template<> inline constexpr field::SpecTable<graph::Noise> Specs<graph::Noise>{{&graph::Noise::Level, {.Min = 0, .Max = 1, .Help = "Peak of the noise, where one is the device's full scale"}}};
 template<> inline constexpr field::SpecTable<graph::Clip> Specs<graph::Clip>{
     {&graph::Clip::File, {.Help = "Audio file to play while no clip is linked", .Files = AudioFileExtensions}},
-    {&graph::Clip::Duration, {.Min = 0, .Initial = 1, .Unit = FieldUnit::Seconds, .Help = "Length to keep from the start. The clip keeps all of it when unset or beyond the end."}},
     {&graph::Clip::Loop, {.Help = "Repeat the clip when it ends"}},
     {&graph::Clip::Level, {.Min = 0, .Max = 4, .Help = "Gain on the clip's samples"}},
 };

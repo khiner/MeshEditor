@@ -1,6 +1,7 @@
 #include "action/Timeline.h"
 #include "Variant.h"
 #include "animation/Keying.h"
+#include "audio/ScenePlayback.h"
 #include "render/LightComponents.h"
 #include "render/SceneUpdates.h"
 #include "scene/Entity.h"
@@ -39,6 +40,7 @@ void Apply(state::Registry &r, const Action &action) {
         r.get_or_emplace<PendingViewSetup>(state::Document).Presentation = lighting;
     };
     const auto set_frame = [&](double frame) {
+        if (auto *audio = r.Resources.find<AudioSamples>()) audio->Reposition = true;
         r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = frame; });
         r.edit<PlaybackFrame>(state::Document).Value = frame;
     };

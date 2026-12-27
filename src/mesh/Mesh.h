@@ -67,6 +67,7 @@ struct HandleRange {
             while (!Bits && Word < Live.size()) Bits = Live[Word++];
         }
     };
+    bool contains(H h) const { return *h / 32 < Live.size() && (Live[*h / 32] & (1u << (*h % 32))); }
     Iterator begin() const {
         Iterator it{Live};
         it.Seek();

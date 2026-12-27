@@ -575,6 +575,7 @@ void DrawSceneAddMenu(const state::Registry &r, state::Entity graph) {
             EndMenu();
         }
         if (MenuItem("Empty")) action::Emit(action::object::AddEmpty{info()});
+        if (MenuItem("Sound")) action::Emit(action::object::AddEmpty{.Info = info(), .Sound = true});
         if (MenuItem("Armature")) action::Emit(action::object::AddArmature{info()});
         if (MenuItem("Camera")) action::Emit(action::object::AddCamera{info()});
         if (BeginMenu("Light")) {

@@ -3,6 +3,9 @@
 #include "audio/AudioQueries.h"
 #include "audio/ContactScene.h"
 #include "scene/Entity.h"
+#include "selection/SelectionComponents.h"
+#include "timeline/Timeline.h"
+#include "viewport/InteractionComponents.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/Viewport.h"
 namespace fs = std::filesystem;
@@ -17,36 +20,49 @@ uint32_t DeviceSampleRate(const state::Registry &r) {
     }();
     return fallback;
 }
+double StrikeSeconds(const state::Registry &r) {
+    const auto &playback = r.get<const TimelinePlayback>(state::Document);
+    const auto &range = r.get<const TimelineRange>(state::Document);
+    const auto &audio = r.Resources.get<const AudioSamples>();
+    if (playback.Playing && !playback.Reverse && audio.Live->Transport->Seek.load() == INT64_MIN) {
+        if (const auto t = audio.Clock.At(audio.PressTime))
+            return std::clamp(*t, (range.StartFrame - 1.) / range.Fps, std::nextafter(range.EndFrame / range.Fps, -INFINITY));
+    }
+    return (playback.CurrentFrame - 1.) / range.Fps;
+}
+
 uint32_t DeviceCallbackFrames(const state::Registry &r) {
     const auto *info = r.Resources.find<const AudioDeviceInfo>();
     return info && info->CallbackFrames ? info->CallbackFrames : AudioBlock;
 }
 
-const std::vector<float> &GetSampleFrames(const state::Registry &r, const fs::path &path) {
-    static const std::vector<float> EmptyFrames{};
-    const auto &samples = r.Resources.get<const AudioSamples>().ByPath;
-    const auto it = samples.find(path);
-    return it != samples.end() ? it->second : EmptyFrames;
-}
-// The SoundVertices index of the mesh's active element, or zero when no element is active.
-uint32_t GetActiveVertexIndex(const state::Registry &r, state::Entity object_entity) {
-    const auto &excitable = r.get<const SoundVertices>(object_entity);
-    const auto mesh_entity = r.get<const ObjectGeometry>(object_entity).Entity;
-    if (const auto *active = r.try_get<const MeshActiveElement>(mesh_entity)) {
-        const auto &meshes = r.Resources.get<const MeshStore>();
-        if (auto vi = FindSoundVertexIndex(meshes.Arenas().SoundVertices.Get(excitable.Vertices), active->Handle)) return *vi;
+uint32_t GetActiveVertexIndex(const state::Registry &r, state::Entity e) {
+    const auto mesh = r.get<const ObjectGeometry>(e).Entity;
+    const auto *active = r.try_get<const MeshActiveElement>(mesh);
+    auto vertex = active ? active->Handle : InvalidOffset;
+    const auto &store = r.Resources.get<const MeshStore>();
+    if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit) {
+        if (r.get<const EditMode>(state::Document).Value != Element::Vertex || !r.all_of<MeshElementSelection>(mesh)) return InvalidOffset;
+        const auto selected = store.GetSelectedElements(GetMesh(r, mesh).GetStoreId(), Element::Vertex);
+        // MeshActiveElement can outlive its selection.
+        if (!selected.Contains(vertex)) {
+            if (selected.Count() != 1) return InvalidOffset;
+            selected.ForEach([&](uint32_t v) { vertex = v; });
+        }
     }
-    return 0;
+    if (vertex == InvalidOffset) return InvalidOffset;
+    const auto vertices = store.Arenas().SoundVertices.Get(r.get<const SoundVertices>(e).Vertices);
+    return FindSoundVertexIndex(vertices, vertex).value_or(InvalidOffset);
 }
 
-std::optional<fs::path> ActiveSamplePath(const state::Registry &r, state::Entity object_entity) {
-    const auto *samples = r.try_get<const VertexSamples>(object_entity);
-    if (!samples) return std::nullopt;
-    const auto mesh_entity = r.get<const ObjectGeometry>(object_entity).Entity;
-    const auto *active = r.try_get<const MeshActiveElement>(mesh_entity);
-    if (!active) return std::nullopt;
-    const auto it = samples->PathByVertex.find(active->Handle);
-    return it != samples->PathByVertex.end() ? std::optional{it->second} : std::nullopt;
+std::optional<uint32_t> ActiveSampleVertex(const state::Registry &r, state::Entity e) {
+    const auto *samples = r.try_get<const VertexSamples>(e);
+    const auto *vertices = r.try_get<const SoundVertices>(e);
+    if (!samples || !vertices) return {};
+    const auto keys = r.Resources.get<const MeshStore>().Arenas().SoundVertices.Get(vertices->Vertices);
+    const auto i = GetActiveVertexIndex(r, e);
+    if (i < keys.size() && samples->Clips.contains(keys[i])) return keys[i];
+    return {};
 }
 
 std::optional<vec3> ListenerPosition(const state::Registry &r) {
@@ -65,24 +81,50 @@ void UpdateListenerGains(const state::Registry &r, ModalBank &b, vec3 listener_p
     }
 }
 
-// The device-to-main-thread ring overwrites old audio instead of blocking the callback.
+// Publish the ring with the scene so a callback can safely finish during stop or restart.
 struct MasterCapture {
     std::vector<float> Ring;
     std::atomic<uint64_t> Written{0}, Read{0};
+    std::atomic<bool> Overrun{};
+
+    void Write(const SceneTransport &transport, const float *output, uint32_t frame_count) {
+        const auto capacity = uint64_t(Ring.size());
+        const auto written = Written.load(std::memory_order_relaxed);
+        // Skip callbacks between arming and the first playback block, including any modal preroll.
+        if (!written && (!transport.Running || transport.Seek.load() != INT64_MIN)) return;
+        const auto used = written - Read.load(std::memory_order_acquire);
+        const auto size = uint64_t(frame_count) * OutputChannels;
+        if (used + size > capacity) Overrun.store(true);
+        else {
+            const auto pos = written % capacity;
+            const auto first = std::min(size, capacity - pos);
+            std::copy_n(output, first, Ring.data() + pos);
+            std::copy_n(output + first, size - first, Ring.data());
+            Written.store(written + size, std::memory_order_release);
+        }
+    }
 };
 
 uint32_t BeginAudioCapture(state::Registry &r) {
     const auto *info = r.Resources.find<const AudioDeviceInfo>();
     const auto rate = info ? info->SampleRate : 0u;
     if (rate == 0) return 0;
-    auto &capture = r.Resources.emplace<MasterCapture>();
-    capture.Ring.assign(size_t(rate) * 2 * OutputChannels, 0.f);
-    capture.Written.store(0, std::memory_order_relaxed);
-    capture.Read.store(0, std::memory_order_relaxed);
+    if (const auto *device = r.Resources.find<const AudioDeviceResource>(); device && !device->Started) return 0;
+    auto &audio = r.Resources.get<AudioSamples>();
+    auto mix = std::make_unique<SceneMix>(*audio.Live);
+    mix->Capture = std::make_shared<MasterCapture>();
+    mix->Capture->Ring.resize(size_t(rate) * 2 * OutputChannels);
+    audio.Install(std::move(mix));
     return rate;
 }
 
-void EndAudioCapture(state::Registry &r) { r.Resources.erase<MasterCapture>(); }
+void EndAudioCapture(state::Registry &r) {
+    auto *audio = r.Resources.find<AudioSamples>();
+    if (!audio || !audio->Live->Capture) return;
+    auto mix = std::make_unique<SceneMix>(*audio->Live);
+    mix->Capture.reset();
+    audio->Install(std::move(mix));
+}
 
 void RenderAudioOffline(state::Registry &r, std::vector<float> &out, uint32_t frame_count) {
     const auto first = out.size();
@@ -90,22 +132,21 @@ void RenderAudioOffline(state::Registry &r, std::vector<float> &out, uint32_t fr
     ProcessAudio(r, out.data() + first, frame_count);
 }
 
-void DrainAudioCapture(state::Registry &r, std::vector<float> &out) {
-    auto *capture = r.Resources.find<MasterCapture>();
-    if (!capture || capture->Ring.empty()) return;
+bool DrainAudioCapture(state::Registry &r, std::vector<float> &out) {
+    auto *capture = r.Resources.get<AudioSamples>().Live->Capture.get();
+    if (!capture) return true;
+    if (const auto *device = r.Resources.find<const AudioDeviceResource>(); device && !device->Started) return false;
+    if (capture->Overrun.load()) return false;
     const auto written = capture->Written.load(std::memory_order_acquire);
-    auto read = capture->Read.load(std::memory_order_relaxed);
-    const auto capacity = uint64_t(capture->Ring.size());
-    if (written - read > capacity) read = written - capacity;
-    for (auto pos = size_t(read % capacity); read < written; ++read) {
-        out.push_back(capture->Ring[pos]);
-        if (++pos == capacity) pos = 0;
-    }
-    capture->Read.store(read, std::memory_order_relaxed);
+    const auto read = capture->Read.load(std::memory_order_relaxed);
+    const std::span ring{capture->Ring};
+    const size_t pos = read % ring.size(), count = written - read;
+    const auto first = std::min(count, ring.size() - pos);
+    out.append_range(ring.subspan(pos, first));
+    out.append_range(ring.first(count - first));
+    capture->Read.store(written, std::memory_order_release);
+    return true;
 }
-
-// The pressure in Pa that a full-scale device sample represents, 120 dB SPL.
-constexpr float FullScalePressure{20.f};
 
 void MonitorFrames(state::Registry &r, std::span<float> frames, MonitorLimiter &limiter) {
     const float release = std::exp(-1.f / (0.1f * float(DeviceSampleRate(r))));
@@ -120,52 +161,23 @@ void MonitorFrames(state::Registry &r, std::span<float> frames, MonitorLimiter &
     limiter.Envelope = envelope;
 }
 
-void ProcessAudio(state::Registry &r, float *output, uint32_t frame_count, bool monitor) {
+void ProcessAudio(state::Registry &r, float *output, uint32_t frame_count, bool monitor, DeviceTimestamp stamp) {
     std::fill_n(output, frame_count * OutputChannels, 0.f);
     auto &m = r.Resources.get<ModalAudio>();
     // The frame handler reads camera state and updates listener gains during device playback.
     if (!monitor) {
         if (const auto listener = ListenerPosition(r)) UpdateListenerGains(r, LiveBank(m), *listener);
     }
-    // Mix the mono modal bank and recorded samples in the first frame_count floats.
-    RenderModal(m, output, frame_count);
-
-    const auto *controls = r.try_get<const ModalSoundControls>(state::Document);
-    // Convert normalized recordings at monitor calibration to preserve full scale.
-    const float sample_gain = (controls ? controls->SampleGain : ModalSoundControls{}.SampleGain) * FullScalePressure;
-    for (const auto [entity, model] : r.view<const SoundVerticesModel>().each()) {
-        if (model == SoundVerticesModel::Samples) {
-            auto *samples = r.try_edit<SamplePlayback>(entity);
-            if (!samples || samples->Stopped) continue;
-            const auto path = ActiveSamplePath(r, entity);
-            if (!path) continue;
-            const auto &impact_samples = GetSampleFrames(r, *path);
-            for (uint32_t i = 0; i < frame_count; ++i) {
-                output[i] += (samples->Frame < impact_samples.size() ? impact_samples[samples->Frame++] : 0.0f) * sample_gain;
-            }
-        } else if (model == SoundVerticesModel::Modal) {
-            if (auto *recording = r.try_edit<Recording>(entity)) {
-                for (uint32_t i = 0; i < frame_count && !recording->Complete(); ++i) recording->Record(output[i]);
-            }
-        }
-    }
-
-    // Interleave in place from the last sample, so none is overwritten before it is read.
-    for (uint32_t i = frame_count * OutputChannels; i-- > 0;) output[i] = output[i / OutputChannels];
+    auto &audio = r.Resources.get<AudioSamples>();
+    const SeqPublished<SceneMix>::Reader reading{audio};
+    const auto rate = DeviceSampleRate(r);
+    RenderScene(*reading.Value, m, audio.Clock, output, frame_count, rate, FullScalePressure, audio.SampleGain.load(), monitor, stamp);
     // Scale the audio graph's normalized samples to pressure at the monitor calibration.
     if (auto *graph = r.Resources.find<AudioGraphRender>()) RenderAudioGraph(*graph, output, frame_count, FullScalePressure, !monitor);
 
-    if (auto *capture = r.Resources.find<MasterCapture>(); capture && !capture->Ring.empty()) {
-        const auto capacity = uint64_t(capture->Ring.size());
-        auto written = capture->Written.load(std::memory_order_relaxed);
-        auto pos = size_t(written % capacity);
-        for (uint32_t i = 0; i < frame_count * OutputChannels; ++i, ++written) {
-            capture->Ring[pos] = output[i];
-            if (++pos == capacity) pos = 0;
-        }
-        capture->Written.store(written, std::memory_order_release);
-    }
+    if (auto *capture = reading.Value->Capture.get()) capture->Write(*reading.Value->Transport, output, frame_count);
 
     // Capture pressure before monitoring.
+    if (monitor) MixPreview(*reading.Value, rate, output, frame_count, FullScalePressure);
     if (monitor) MonitorFrames(r, {output, size_t(frame_count) * OutputChannels}, r.Resources.get<MonitorLimiter>());
 }

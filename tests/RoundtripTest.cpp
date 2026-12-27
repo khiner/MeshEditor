@@ -1111,8 +1111,9 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Regis
                 }
                 if (name == "VertexSamples") {
                     const auto frames = [](const state::Registry &r, const VertexSamples &samples) {
-                        std::map<uint32_t, std::vector<float>> by_vertex;
-                        for (const auto &[vertex, path] : samples.PathByVertex) by_vertex.emplace(vertex, LoadAudioFrames(project::ResolveAsset(r, path), DeviceSampleRate(r)));
+                        std::map<uint32_t, std::tuple<ClipRange, float, std::vector<float>>> by_vertex;
+                        for (const auto &[vertex, clip] : samples.Clips)
+                            by_vertex.try_emplace(vertex, clip.Range, clip.Level, LoadClipMedia(project::ResolveAsset(r, clip.File), DeviceSampleRate(r)).Read({}, true));
                         return by_vertex;
                     };
                     return frames(a, a.get<const VertexSamples>(ea)) == frames(b, b.get<const VertexSamples>(eb));

@@ -5,7 +5,7 @@
 
 #include <ranges>
 
-// AudioSystem derives the mesh store's only copy from VertexSamples::PathByVertex keys or ModalModes::Vertices.
+// AudioSystem derives the mesh store's only copy from VertexSamples::Clips keys or ModalModes::Vertices.
 // Edit the source components and let AudioSystem rebuild this range.
 struct SoundVertices {
     Range Vertices{};

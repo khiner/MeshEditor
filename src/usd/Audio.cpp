@@ -1,5 +1,6 @@
 #include "usd/Audio.h"
 #include "usd/Scene.h"
+#include <cstring>
 
 namespace usd {
 namespace {
@@ -10,7 +11,7 @@ template<Flat T> std::vector<T> ArrayOf(Prim prim, std::string_view name) {
 bool AllFinite(vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 } // namespace
 
-void ReadAudio(const Stage &stage, const Conversion &C, std::span<const SoundPrim> prims, Scene &scene) {
+void ReadAudio(const Stage &stage, const StageTime &timing, const Conversion &C, std::span<const SoundPrim> prims, Scene &scene) {
     const double kilograms = KilogramsPerUnit(stage);
     const auto problem = [&](std::string text) {
         if (!std::ranges::contains(scene.Problems, text)) scene.Problems.push_back(std::move(text));
@@ -23,6 +24,32 @@ void ReadAudio(const Stage &stage, const Conversion &C, std::span<const SoundPri
             return std::ranges::any_of(names, [&](std::string_view name) { return name.starts_with(prefix); });
         };
         SceneSound sound{.Node = node};
+        if (TypeName(prim) == "SpatialAudio") {
+            auto &source = sound.Emitter.emplace();
+            const auto time = [&](std::string_view key) {
+                double code{};
+                if (const auto attr = AttributeOf(prim, key)) {
+                    const auto value = GetValue(*attr);
+                    if (value && value->Type == UsdStorageTimeCode && value->Bytes.size() == sizeof(code))
+                        std::memcpy(&code, value->Bytes.data(), sizeof(code));
+                }
+                return timing.Seconds(code);
+            };
+            const auto file = Get<AssetPath>(prim, "filePath").value_or(AssetPath{});
+            source.Clip.File = file.Resolved.empty() ? file.Authored : file.Resolved;
+            if (file.Resolved.empty()) problem(std::format("Missing audio asset {}", file.Authored));
+            const auto mode = Get<Token>(prim, "playbackMode").value_or(Token{"onceFromStart"}).Text;
+            const auto p = std::ranges::find(PlaybackModes, mode);
+            if (p == PlaybackModes.end()) problem(std::format("Unknown playback mode {}", mode));
+            else source.Mode = SoundMode(p - PlaybackModes.begin());
+            const auto aural = Get<Token>(prim, "auralMode").value_or(Token{"spatial"}).Text;
+            source.Spatial = aural != "nonSpatial";
+            if (source.Spatial && aural != "spatial") problem(std::format("Unknown aural mode {}", aural));
+            source.Start = time("startTime");
+            source.End = time("endTime");
+            source.Offset = Get<double>(prim, "mediaOffset").value_or(0.);
+            source.Gain = Get<double>(prim, "gain").value_or(1.);
+        }
         if (has("acousticMaterial:")) {
             static constexpr auto Defaults = materials::acoustic::All.front().Properties;
             bool valid = true;
@@ -131,12 +158,21 @@ void ReadAudio(const Stage &stage, const Conversion &C, std::span<const SoundPri
         const auto vertices = ArrayOf<uint32_t>(prim, "mesheditor:vertexSamples:vertices");
         const auto files_attribute = AttributeOf(prim, "mesheditor:vertexSamples:files");
         const auto files = files_attribute ? GetArray<AssetPath>(*files_attribute).value_or(std::vector<AssetPath>{}) : std::vector<AssetPath>{};
-        if (vertices.size() != files.size()) {
+        const auto first = ArrayOf<uint64_t>(prim, "mesheditor:vertexSamples:first");
+        const auto end = ArrayOf<uint64_t>(prim, "mesheditor:vertexSamples:end");
+        const auto levels = ArrayOf<float>(prim, "mesheditor:vertexSamples:level");
+        const auto mismatch = [&](const auto &v) { return !v.empty() && v.size() != vertices.size(); };
+        if (vertices.size() != files.size() || mismatch(first) || mismatch(end) || mismatch(levels)) {
             problem("Vertex samples whose vertices and files do not match are left out");
         } else {
             for (size_t i = 0; i < vertices.size(); ++i) {
                 if (files[i].Resolved.empty()) problem(std::format("The sound file {} does not resolve, so it is left out", files[i].Authored));
-                else sound.Samples.push_back({vertices[i], files[i].Resolved});
+                else {
+                    const ClipRange range{first.empty() ? 0 : first[i], end.empty() || end[i] == UINT64_MAX ? std::nullopt : std::optional{end[i]}};
+                    const float level = levels.empty() ? 1.f : levels[i];
+                    if ((range.End && *range.End < range.First) || !std::isfinite(level) || level < 0) problem("Invalid sample range or level");
+                    else sound.Samples.push_back({vertices[i], files[i].Resolved, range, level});
+                }
             }
         }
         scene.Sounds.push_back(std::move(sound));

@@ -142,6 +142,7 @@ Events Window::PollEvents() {
                                                     untilDate:NSDate.distantPast
                                                        inMode:NSDefaultRunLoopMode
                                                       dequeue:YES]) {
+            if (event.type == NSEventTypeLeftMouseDown) Data->PendingEvents.PressTime = event.timestamp;
             [app sendEvent:event];
         }
         [app updateWindows];

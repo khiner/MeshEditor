@@ -4,6 +4,7 @@
 #include "AudioSystem.h"
 #include "CoreAudioTypes.h"
 
+#include <CoreAudio/HostTime.h>
 #include <cmath>
 #include <format>
 
@@ -116,14 +117,17 @@ void ReleaseWorkgroup(void *workgroup) {
 }
 
 OSStatus DataCallback(
-    void *context, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *, UInt32, UInt32 frame_count, AudioBufferList *output
+    void *context, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time, UInt32, UInt32 frame_count, AudioBufferList *output
 ) noexcept {
     auto &res = *static_cast<AudioDeviceResource *>(context);
     if (!frame_count || !output || output->mNumberBuffers == 0 || !output->mBuffers[0].mData) return noErr;
 
     auto *frames = static_cast<float *>(output->mBuffers[0].mData);
     try {
-        ProcessAudio(*res.R, frames, frame_count, true);
+        DeviceTimestamp stamp;
+        if (time && (time->mFlags & kAudioTimeStampHostTimeValid)) stamp.HostSeconds = double(AudioConvertHostTimeToNanos(time->mHostTime)) * 1.e-9;
+        if (time && (time->mFlags & kAudioTimeStampSampleTimeValid)) stamp.SampleTime = time->mSampleTime;
+        ProcessAudio(*res.R, frames, frame_count, true, stamp);
 
         const float from = res.RenderGain;
         const float to = res.TargetGain.load(std::memory_order_relaxed);

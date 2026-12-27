@@ -96,6 +96,7 @@ struct PaintFromImage {
 };
 struct AddEmpty {
     std::unique_ptr<ObjectCreateInfo> Info;
+    bool Sound{};
 };
 struct AddArmature {
     std::unique_ptr<ObjectCreateInfo> Info;
