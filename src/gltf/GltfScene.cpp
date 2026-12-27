@@ -2043,7 +2043,7 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
             index = parsed->Index;
             element = parsed->Element;
         } else {
-            if (!channel.nodeIndex) return targets;
+            if (!channel.nodeIndex || channel.path == fastgltf::AnimationPath::Unknown) return targets;
             row = &gltf::NodePathRow(channel.path);
             index = uint32_t(*channel.nodeIndex);
         }
