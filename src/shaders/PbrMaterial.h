@@ -1,6 +1,7 @@
 #pragma once
 // Adapted from KhronosGroup/glTF-Sample-Renderer.
 #include "PbrLobes.h"
+#include "MeshLight.h"
 #include "TextureCoordinates.h"
 
 struct NormalInfo {
@@ -74,6 +75,8 @@ struct PbrContext {
     texture2d_array<float> LightLut;
     uint PatternWord;
     uint InstanceSlot = InvalidOffset;
+    // The receiving event already sampled explicit light emission along this path.
+    float3 EmissionWeight = float3(1);
 
     void SetSurface(const thread DecodedSurface &decoded, uint pattern_word) {
         ExplicitGradients = true;
@@ -540,6 +543,14 @@ __attribute__((always_inline)) inline void AddSheen(thread PbrClosure &cl, float
         if (cl.HasSheen) cl.SheenWeight = response;
     }
 }
+// Mirror rays see the emitter's material. The other lobes sample its light directly.
+struct PbrLightColor {
+    float3 Diffuse, Glossy, Mirror;
+    void Reflect(float3 value, float mirror) {
+        Glossy += value * (1.f - mirror);
+        Mirror += value * mirror;
+    }
+};
 #include "SurfaceGraphs.h"
 
 // Inline each integrator's parts to compile as one function.
@@ -574,6 +585,14 @@ __attribute__((always_inline)) inline bool ShadeUnlit(const thread Scene &scene,
             else return true;
         }
 
+    if (EnableMeshLights && topology == uint(MeshPrimitiveTopology::Triangle)) {
+        const uint index = MeshLightIndex(scene, ctx.InstanceSlot);
+        if (LightOnlyAt(scene, index, in.MaterialIndex)) {
+            const float scale = TransmissionPrepass || ctx.Secondary ? 1.f : view.Exposure;
+            unlit = float4(ctx.EmissionWeight * scale * MeshRadiance(scene, index, ctx.ViewDirection()), 1);
+            return true;
+        }
+    }
     base_color = float4(material.BaseColorFactor);
     if (!ReadsChannels) {
         if (material.BaseColorTexture.Slot != InvalidSlot) base_color *= ctx.SampleTexture(material.BaseColorTexture);

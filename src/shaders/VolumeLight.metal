@@ -5,9 +5,6 @@
 
 #define VOLUME_LIGHT_ARGS SCENE_ARGS, constant VolumePushConstants &pc [[buffer(BufferIndex_PushConstants)]], instance_acceleration_structure acceleration [[buffer(5), function_constant(EnableShadows)]], device const RayTracingInstance *instances [[buffer(6), function_constant(EnableShadows)]], BOUNDARY_PROGRAMS, RayIntersections intersections [[buffer(BufferIndex_Intersections), function_constant(EnableShadows)]]
 
-// Points on a light with size that each cell is lit from.
-constant uint VolumeEmitterSamples = 4u;
-
 // The part of a light that surfaces pass toward a point.
 // Trace inline. Registers that a call here saves in private memory can read as zero after it.
 inline float3 SurfaceVisibility(const thread Scene &scene, RayGeometry rays, LightRecord light, float3 position, float3 direction, float limit) {
@@ -24,17 +21,26 @@ inline float3 SurfaceVisibility(const thread Scene &scene, RayGeometry rays, Lig
 // `depth_at` returns the optical depth of volumes along a direction up to a distance.
 template<typename DepthAt, typename Add>
 inline void LightPoint(const thread Scene &scene, const thread RayGeometry &rays, uint index, uint instance, float3 position, thread uint &rng, DepthAt depth_at, Add add) {
-    const auto light = LightAt(scene.B, scene.View, index);
-    const uint samples = light.Source.Sampled || IsAreaLight(light.Source.Type) ? VolumeEmitterSamples : 1u;
+    const bool mesh = EnableMeshLights && index == scene.View.DomeStart;
+    const bool extended = mesh || LightAt(scene.B, scene.View, index).Source.Sampled || IsAreaLight(LightAt(scene.B, scene.View, index).Source.Type);
+    const uint samples = extended ? VolumeEmitterSamples : 1u;
     for (uint i = 0; i < samples; ++i, FinishStackWrites()) {
-        const auto emitted = VolumeLight(scene, index, instance, position, rng);
-        if (all(emitted.Radiance <= 0.f)) continue;
+        uint selected = index;
+        const auto emitted = mesh ? SampleMeshLight(scene, rays.Programs, instance, position, float4(RayRandom(rng), RayRandom(rng), RayRandom(rng), RayRandom(rng)), selected) :
+                                    VolumeLight(scene, index, instance, position, rng);
+        if (all(emitted.Radiance <= 0.f)) {
+            if (mesh) add(float3(0), float3(0, 0, 1), float3(1));
+            continue;
+        }
+        const auto light = mesh ? MeshLightAt(scene, selected) : LightAt(scene.B, scene.View, selected);
         float3 passed(1);
         if (light.Source.Shadows && light.Source.Shadow.Distance != 0.f) {
             float limit = light.Source.Type == LightType::Directional ? VolumeFar : length(emitted.Target);
             if (light.Source.Shadow.Distance > 0.f) limit = min(limit, light.Source.Shadow.Distance);
-            passed = mix(float3(light.Source.Shadow.Color), float3(1), exp(-depth_at(emitted.L, limit, light.Instance.Casters)));
-            if (any(passed > 0.f)) passed *= SurfaceVisibility(scene, rays, light, position, emitted.L, limit);
+            // The mesh endpoint is offset from its triangle, so trace the segment to that same endpoint.
+            const float3 direction = mesh ? normalize(emitted.Target) : emitted.L;
+            passed = mix(float3(light.Source.Shadow.Color), float3(1), exp(-depth_at(direction, limit, light.Instance.Casters)));
+            if (any(passed > 0.f)) passed *= SurfaceVisibility(scene, rays, light, position, direction, limit);
         }
         add(emitted.Radiance / float(samples), emitted.L, passed);
     }
@@ -50,15 +56,23 @@ kernel void VolumeCells(VOLUME_LIGHT_ARGS, uint2 at [[thread_position_in_grid]])
     const float4 cube = VolumeCellCube(scene, draw, at.x);
     uint rng = RayHash(at.x);
     float3 lit(0), full(0);
+    uint offset = (1u + at.y) * draw.CellCount + at.x;
+    const bool mesh = EnableMeshLights && at.y == view.DomeStart;
     LightPoint(
         scene, {acceleration, instances, intersections, programs}, at.y, draw.Instance, TransformPoint(placed.WorldFromVoxel, cube.xyz + .5f * cube.w), rng,
         [&](float3 direction, float limit, uint casters) { return VolumeDepth(scene, TransformPoint(placed.WorldFromVoxel, cube.xyz + .5f * cube.w), direction, limit, casters); },
-        [&](float3 radiance, float3, float3 passed) {
+        [&](float3 radiance, float3 direction, float3 passed) {
+            if (mesh) {
+                cells[offset] = PackSharedExponent(radiance * passed);
+                cells[offset + draw.CellCount] = as_type<uint>(half2(EncodeRayNormal(direction)));
+                offset += 2u * draw.CellCount;
+                return;
+            }
             lit += radiance * passed;
             full += radiance;
         }
     );
-    cells[(1u + at.y) * draw.CellCount + at.x] = PackSharedExponent(select(float3(0), -log(max(lit / full, 1e-37f)), full > 0.f));
+    if (!mesh) cells[offset] = PackSharedExponent(select(float3(0), -log(max(lit / full, 1e-37f)), full > 0.f));
 }
 
 // Write the light that each gather cell sends directly from the scene's lights and its emission, and clear the solver's other vectors.
@@ -80,7 +94,7 @@ kernel void VolumeDirect(VOLUME_LIGHT_ARGS, uint cell [[thread_position_in_grid]
     out.Lit = lit;
     const float3 position = GatherPointOf(scene, draw, out.Draw, cell).Position, own = UnpackSharedExponent(out.Extinction);
     uint rng = RayHash(cell);
-    for (uint l = 0; l < (lit && out.Scattering != 0u ? view.DomeStart : 0u); ++l, FinishStackWrites()) {
+    for (uint l = 0; l < (lit && out.Scattering != 0u ? view.DomeStart + uint(EnableMeshLights && view.MeshLightCount) : 0u); ++l, FinishStackWrites()) {
         LightPoint(
             scene, {acceleration, instances, intersections, programs}, l, draw.Instance, position, rng,
             [&](float3 direction, float limit, uint casters) {
@@ -121,6 +135,7 @@ kernel void VolumeHits(
             ctx.Secondary = ctx.Opaque = true;
             ctx.Outgoing = -direction;
             ctx.Footprint = 1.f;
+            if (EnableMeshLights && MeshLightIndex(scene, surface.InstanceSlot) != InvalidOffset) ctx.EmissionWeight = 0;
             light = ShadeSecondary(scene, ctx, NonTriangleTopology ? surface.Topology : uint(MeshPrimitiveTopology::Triangle), surface.PointCoord, rays).rgb;
         }
         out = {distance(point.Position, surface.V.WorldPosition), PackSharedExponent(light)};

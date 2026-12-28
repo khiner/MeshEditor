@@ -16,7 +16,7 @@ void LibraryCache::Clear() {
 }
 
 void IntersectionTables::Bind(MTL4::ArgumentTable *arguments) const {
-    arguments->setResource(Table->gpuResourceID(), BufferIndex_Intersections);
+    if (Table) arguments->setResource(Table->gpuResourceID(), BufferIndex_Intersections);
     if (Programs) arguments->setResource(Programs->gpuResourceID(), BufferIndex_BoundaryPrograms);
 }
 
@@ -121,7 +121,14 @@ NS::SharedPtr<MTL4::StaticLinkingDescriptor> MakeIntersectionLinking(LibraryCach
 
 // Modify residency for new tables only on the pipeline binding thread.
 std::shared_ptr<const IntersectionTables> MakeIntersectionTable(const LibraryCache &cache, const FunctionRef &ref, auto *state, auto... stage) {
-    if (ref.Intersection.empty() || !cache.BindsPipelines()) return {};
+    if (!cache.BindsPipelines()) return {};
+    if (ref.Intersection.empty()) {
+        // Unshadowed mesh lights evaluate the same boundary programs on sampled surfaces.
+        if (!ref.Programs) return {};
+        auto linked = std::make_shared<IntersectionTables>();
+        ref.Programs->Bind.emplace_back([linked, state](const ProgramRegistry &registry) { linked->Programs = registry.Table(state); });
+        return linked;
+    }
     const auto descriptor = NS::TransferPtr(MTL::IntersectionFunctionTableDescriptor::alloc()->init());
     descriptor->setFunctionCount(2);
     auto table = NS::TransferPtr(state->newIntersectionFunctionTable(descriptor.get(), stage...));

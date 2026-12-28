@@ -144,15 +144,17 @@ struct Compiler {
                     // Capture only the graph values needed by direct lights. Everything else stays
                     // in the once-per-hit function, including all layer weights and texture reads.
                     const bool diffuse = kind == "oren_nayar_diffuse_bsdf";
-                    if (!transmitting[leaf] && kind != "subsurface_bsdf" && kind != "translucent_bsdf" && (!diffuse || open)) {
+                    const bool sheen = kind == "sheen_bsdf";
+                    const bool ggx = !diffuse && !sheen && !transmitting[leaf] && kind != "subsurface_bsdf" && kind != "translucent_bsdf";
+                    const bool coat = ggx && linked(leaf, "weight", open ? "coat_weight" : "clearcoat");
+                    if (ggx || sheen || (diffuse && open)) {
                         const auto normal = lobe.Arg("normal");
-                        const bool sheen = kind == "sheen_bsdf", ggx = !diffuse && !sheen;
                         const bool film = ggx && lobe.Arg("thinfilm_thickness") != "0.f";
                         std::string test = diffuse ? "EnableDiffuseRoughness && diffuse && " : "";
                         if (sheen) test += open ? "cl.HasFuzz && " : "cl.HasSheen && ";
-                        if (linked(leaf, "weight", open ? "coat_weight" : "clearcoat")) test += "cl.HasClearcoat && ";
+                        if (coat) test += "cl.HasClearcoat && ";
                         if ((open && kind == "generalized_schlick_bsdf") || kind == "conductor_bsdf") test += "EnableMetal && cl.Metallic > 0.f && ";
-                        if (open && ggx && kind == "dielectric_bsdf" && !linked(leaf, "weight", "coat_weight")) test += "EnableDielectric && ";
+                        if (open && ggx && kind == "dielectric_bsdf" && !coat) test += "EnableDielectric && ";
                         if (film) test += "EnableIridescence && cl.Iridescence > 0.f && ";
                         auto inputs = lobe.Inputs;
                         // Unit illumination already includes GGX compensation, tint and weight.
@@ -180,7 +182,9 @@ struct Compiler {
                         if (first) {
                             direct += std::format("    if ({}dot({}, L) > 0.f) {{ BSDF b; {}{}(light", test, normal, lobe.Function, ggx ? "<true>" : "");
                             for (size_t j = 0; j < inputs.size(); ++j) direct += ", " + capture(inputs[j], MetalType(op.Inputs[j].Type));
-                            direct += std::format(", b); {} += {} * b.response; }}\n", diffuse ? "d" : "g", capture(factor, "float3"));
+                            const auto value = capture(factor, "float3");
+                            if (ggx) direct += std::format(", b); out.Reflect({} * b.response, mirror.{}); }}\n", value, coat ? "y" : "x");
+                            else direct += std::format(", b); out.{} += {} * b.response; }}\n", diffuse ? "Diffuse" : "Glossy", value);
                         }
                     }
                     if (kind == "oren_nayar_diffuse_bsdf" && gltf) Code += std::format("    cl.DiffuseTransmissionWeight = {} * cl.DiffuseTransmission * cl.DiffuseTransmissionColor;\n    cl.DiffuseWeight = {} * (1.f - cl.DiffuseTransmission) * {};\n", response, response, lobe.Arg("color"));
@@ -193,7 +197,6 @@ struct Compiler {
                         Code += std::format("    cl.TransmissionTint = {};\n", lobe.Arg("tint"));
                         if (open) Code += std::format("    cl.Ior = {};\n", lobe.Arg("ior"));
                     } else {
-                        const bool coat = linked(leaf, "weight", open ? "coat_weight" : "clearcoat");
                         Code += std::format("    AddReflection<{}>(cl, {}, {}, {});\n", coat, response, lobe.Arg("roughness"), lobe.Fresnel());
                     }
                 }
@@ -242,7 +245,7 @@ struct Compiler {
             body += Call(Lib, node.Declaration, a, out, Definitions) + "\n";
         }
         Code += std::format(R"(}}
-__attribute__((always_inline)) inline void {}_direct(const thread PbrClosure &cl, float3 L, bool diffuse, thread float3 &d, thread float3 &g) {{
+__attribute__((always_inline)) inline void {}_direct(const thread PbrClosure &cl, float3 L, bool diffuse, thread PbrLightColor &out, float2 mirror) {{
     using namespace pbrlib;
     const ClosureData light{{CLOSURE_TYPE_REFLECTION, L, cl.V, cl.N, {{}}, 1.f}};
 )",

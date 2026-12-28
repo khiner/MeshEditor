@@ -540,6 +540,15 @@ __attribute__((always_inline)) inline float3 LightStretch(const thread Scene &sc
         }
         incident *= float(lights) / float(chosen);
     }
+    // A mesh sample's direction and visibility belong to the same endpoint.
+    if (view.MeshLightCount) {
+        device const auto *cells = BindlessBuffer(uint, scene.B, view.Volumes.Cells) + draw.FirstCell + (1u + lights) * draw.CellCount + cell;
+        for (uint i = 0; i < VolumeEmitterSamples; ++i) {
+            const float3 direction = DecodeRayNormal(float2(as_type<half2>(cells[draw.CellCount])));
+            incident += UnpackSharedExponent(cells[0]) * VolumePhase(at.Phase, dot(direction, in.Ray.Direction));
+            cells += 2u * draw.CellCount;
+        }
+    }
     device const VolumeGather &gather = BindlessBuffer(VolumeGather, scene.B, view.Volumes.Gather)[VolumeGatherCell(draw, at.Voxel, RayRandom3(rng))];
     return incident + (1.f - ForwardShare(at.Phase)) * max(ScatterField(gather.Field, ReducedCosine(at.Phase), in.Ray.Direction), 0.f);
 }

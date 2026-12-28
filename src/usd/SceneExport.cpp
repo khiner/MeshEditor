@@ -675,9 +675,25 @@ struct Writer {
         if (!includes.empty()) Bind(prim, std::format("collection:{}:includes", name), includes);
         if (!excludes.empty()) Bind(prim, std::format("collection:{}:excludes", name), excludes);
     }
+    void WriteMeshLight(PrimSpec prim, state::Entity e, MaterialSync mode) {
+        std::optional<MaterialSync> fallback;
+        if (const auto *kept = R.try_get<const KeptPrims>(e)) {
+            for (const auto &[path, data] : kept->Prims) {
+                if (data.Type != "Mesh") continue;
+                const auto api = std::ranges::find_if(data.ApiSchemas, MeshLightSchema);
+                if (api == data.ApiSchemas.end()) continue;
+                if (data.Properties.contains("light:materialSyncMode")) return;
+                fallback = *api == "LightAPI" ? MaterialSync::LightOnly : MaterialSync::TintByMaterialGlow;
+                break;
+            }
+        }
+        if (!fallback) Apply(prim, "MeshLightAPI");
+        if (mode != fallback) PutToken(prim, "light:materialSyncMode", SyncModes[uint32_t(mode)]);
+    }
     void WriteLight(PrimSpec prim, state::Entity e) {
         using L = SceneLight;
         const auto light = At(e, R.get<const L>(e));
+        if (light.Type == LightType::Mesh) WriteMeshLight(prim, e, light.Sync);
         if (const auto *links = R.try_get<const LightLinks>(e)) {
             WriteLink(prim, "lightLink", links->Light);
             WriteLink(prim, "shadowLink", links->Shadow);
@@ -793,10 +809,8 @@ struct Writer {
     }
 
     std::optional<vec4> DisplayColorOf(state::Entity material) const {
-        if (R.all_of<graph::MaterialGraph>(material) || NameStem(R.get<const Material>(material).Name) != "displayColor" || animation::ActiveClip(R, material)) return {};
         const auto &record = GetMaterials(R)[R.get<const Material>(material).Index];
-        const auto generated = DisplayColorRecord(GetMaterials(R)[0], record.BaseColorFactor, record.AlphaMode, record.DoubleSided, record.MeshColor, record.MeshOpacity);
-        if (std::memcmp(&generated, &record, sizeof record) != 0) return {};
+        if (!record.DisplayFallback || animation::ActiveClip(R, material)) return {};
         return record.BaseColorFactor;
     }
 
@@ -1624,9 +1638,11 @@ struct Writer {
     void PutDisplayName(PrimSpec prim, std::string_view path, std::string_view name) const {
         if (path.substr(path.rfind('/') + 1u) != name) SetMetadata(prim, "displayName", ScalarValue(std::string{name}));
     }
+    std::set<state::Entity> EmittingMeshes{};
     Kind GeometryKind(state::Entity object) const {
         if (PointPrototype(object) != state::Null) return Kind::Instancer;
-        return ShapeOf(R, R.get<const ObjectGeometry>(object).Entity) ? Kind::Shape : Kind::Mesh;
+        const auto mesh = R.get<const ObjectGeometry>(object).Entity;
+        return !EmittingMeshes.contains(mesh) && ShapeOf(R, mesh) ? Kind::Shape : Kind::Mesh;
     }
     bool Skipped(state::Entity e) const {
         return R.any_of<BoneIndex, BoneJoint>(e) || !R.all_of<ObjectKind>(e) || PhysicsFrames.contains(e);
@@ -1859,7 +1875,10 @@ struct Writer {
         switch (job.Kind) {
             case Kind::Xform: break;
             case Kind::Mesh:
-            case Kind::Shape: WriteGeometry(prim, job.Geometry, type, R.get<const ObjectGeometry>(e).Entity, shape, e); break;
+            case Kind::Shape:
+                WriteGeometry(prim, job.Geometry, type, R.get<const ObjectGeometry>(e).Entity, shape, e);
+                if (type == "Mesh" && R.all_of<SceneLight>(e)) WriteLight(prim, e);
+                break;
             case Kind::Camera: WriteCamera(prim, e); break;
             case Kind::Light: WriteLight(prim, e); break;
             case Kind::Instance:
@@ -3991,6 +4010,11 @@ struct Writer {
         for (auto &out : outputs->Products) write(out, false);
     }
     void WriteKept() {
+        // Mesh data may have moved into or out of a partOfParent wrapper.
+        // Keep its APIs, input connections and authored metadata with the actual gprim.
+        std::map<state::Entity, std::string_view> mesh_paths;
+        for (const auto &job : Jobs)
+            if (job.Kind == Kind::Mesh && R.all_of<KeptPrims>(job.Entity)) mesh_paths.emplace(job.Entity, job.Geometry);
         std::map<state::Entity, std::string_view> prototype_of;
         for (const auto &[subgraph, prototype] : PrototypePaths) {
             for (const auto object : SubgraphObjects(R, subgraph)) prototype_of.emplace(object, prototype);
@@ -4016,7 +4040,9 @@ struct Writer {
                     if (field != FieldPaths.end()) entries.push_back({field->second, prototype, &prim});
                     continue;
                 }
-                if (const auto held = DormantPaths.find(entity); held != DormantPaths.end()) {
+                if (const auto mesh = mesh_paths.find(entity); prim.Type == "Mesh" && mesh != mesh_paths.end()) {
+                    entries.push_back({std::string{mesh->second}, prototype, &prim});
+                } else if (const auto held = DormantPaths.find(entity); held != DormantPaths.end()) {
                     entries.push_back({held->second, prototype, &prim});
                 } else entries.push_back({Rebased(path, prototype), prototype, &prim});
             }
@@ -4971,6 +4997,8 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     const auto dir = package ? staging->Path : path.parent_path();
     Layer stage;
     Writer w{.R = r, .Mutable = r, .S = stage, .Performance = performance, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Destination = path, .Package = package, .PreviewSize = preview_size, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Unmapped = unmapped};
+    for (const auto [e, light, geometry] : r.view<const SceneLight, const ObjectGeometry>().each())
+        if (light.Type == LightType::Mesh) w.EmittingMeshes.insert(geometry.Entity);
     for (const auto [e, image] : r.view<const Image>().each())
         if (!image.Tile) w.Images.ByFile.try_emplace(ImageFile(r, e), e);
     for (const auto part : unmapped) w.Problem(std::format("Baked placements for {} because its point edits removed source row keys", GetName(r, part)));
@@ -5036,7 +5064,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     for (const auto *job : skinned) w.Write(*job);
     for (const auto &[mesh, path] : w.PointPrototypePaths) {
         if (r.all_of<graph::SubgraphItems>(mesh)) continue;
-        const auto shape = ShapeOf(r, mesh);
+        const auto shape = w.EmittingMeshes.contains(mesh) ? std::nullopt : ShapeOf(r, mesh);
         const auto type = shape ? std::string{shape->Type} : w.GeometryType(mesh);
         w.WriteGeometry(DefinePrim(stage, path, type), path, type, mesh, shape);
     }

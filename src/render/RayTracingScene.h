@@ -14,6 +14,7 @@ struct SceneViewUBO;
 struct RayGeometryCache;
 std::shared_ptr<RayGeometryCache> MakeRayGeometryCache(mtl::BufferContext &);
 // Mark changed position data once per mesh, across viewports and instances.
+uint64_t PositionRevision(const RayGeometryCache &);
 void InvalidateRayPositions(RayGeometryCache &, uint32_t mesh, bool canonical_geometry = false);
 
 // Reference canonical position arenas and derive only indices and hit mappings.

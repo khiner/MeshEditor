@@ -12,6 +12,7 @@
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshStore.h"
 #include "object/ObjectOps.h"
+#include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/Instance.h"
@@ -266,6 +267,11 @@ void Apply(state::Registry &r, const Action &action) {
         if (!IsNodeGraph(r, graph)) Fail(r, "The graph is not a geometry graph, a subgraph, a material's graph or the audio graph");
         return IsNodeGraph(r, graph);
     };
+    // A user-edited material graph replaces any display-only color preview.
+    const auto author_material = [&](state::Entity graph) {
+        if (const auto *m = r.try_get<const Material>(graph); m && GetMaterials(r)[m->Index].DisplayFallback)
+            r.Resources.get<MaterialRecords>().GetMutableSpan<PBRMaterial>({m->Index, 1}).front().DisplayFallback = 0;
+    };
     // Reject removal of a material's Surface node or the audio graph's Audio Output node.
     const auto holds_sink = [&](std::span<const state::Entity> nodes) {
         if (std::ranges::none_of(nodes, [&](state::Entity node) { return r.get<const GraphNode>(node).Kind == KindOf<Surface> || r.get<const GraphNode>(node).Kind == KindOf<AudioOutput>; })) return false;
@@ -366,6 +372,7 @@ void Apply(state::Registry &r, const Action &action) {
                 }
                 if (to.Multi) InsertInput(r, a.ToNode, edit.Source, a.Index);
                 else SetInput(r, a.ToNode, a.ToSocket, edit.Source);
+                author_material(a.Graph);
                 for (const auto &[mesh, display] : displays) Apply(r, Action{DisplayOf(mesh, display.first, display.second, RegistryAt(r, display.first))});
             },
             [&](const Unlink &a) {
@@ -389,6 +396,7 @@ void Apply(state::Registry &r, const Action &action) {
                     if (display.FromNode != state::Null && !RegistryAt(r, *path).all_of<Subgraph>(display.FromNode)) displays.push_back(DisplayOf(mesh, *path, display, RegistryAt(r, *path)));
                 }
                 SetInput(r, a.ToNode, slot, {});
+                author_material(a.Graph);
                 for (const auto &display : displays) Apply(r, Action{display});
             },
             [&](const SetDisplay &a) {
@@ -774,6 +782,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const AddMaterialGraph &a) {
                 if (!r.valid(a.Material) || !r.all_of<Material>(a.Material)) return Fail(r, "The material does not exist");
                 if (r.all_of<MaterialGraph>(a.Material)) return Fail(r, "The material already has a node graph");
+                author_material(a.Material);
                 r.emplace<MaterialGraph>(a.Material);
                 r.emplace<GraphNodes>(a.Material);
                 const auto surface = CreateNode(r, KindOf<Surface>);

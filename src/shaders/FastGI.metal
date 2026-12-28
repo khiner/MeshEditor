@@ -6,6 +6,7 @@
 #include "EeveeDenoise.h"
 #include "EeveeFastGI.h"
 #include "RayHistory.h"
+#include "MeshLightBinding.h"
 #include "SceneUBO.metal"
 #include "gpu/FastGiPushConstants.h"
 #include "ibl.metal"
@@ -28,7 +29,7 @@ inline float3 gi_base_reflection(texture2d<float, access::read> reflection, text
         for (uint x = q.x; x < end.x; ++x) value = max(value, input.read(uint2(x, y)).r);
     output.write(float4(value), p);
 }
-[[max_total_threads_per_threadgroup(64)]] kernel void FastGiSetup(texture2d<float, access::read> guide [[texture(0)]], texture2d<float, access::read> current [[texture(1)]], texture2d<float, access::read> geometry [[texture(2)]], texture2d<float, access::read> feedback [[texture(3)]], texture2d<float, access::read> previous_geometry [[texture(4)]], texture2d<float, access::read> previous_normal [[texture(5)]], texture2d<uint, access::read> previous_material [[texture(6)]], texture2d<float, access::read> diffuse [[texture(7)]], texture2d<float, access::read> reflection [[texture(8)]], texture2d<float, access::write> radiance [[texture(9)]], texture2d<float, access::write> normal [[texture(10)]], texture2d<float, access::read> closure_normal [[texture(11)]], texture2d<float, access::read> coat [[texture(12)]], device const RayMotionTransform *motion [[buffer(10)]], device const RayDeformedSurface *deformation [[buffer(11)]], constant FastGiPushConstants &pc [[buffer(1)]], device const BindlessSet &bindless [[buffer(0)]], constant SceneViewUBO &view [[buffer(2)]], constant ViewportThemeUbo &theme [[buffer(3)]], constant WorkspaceLights &workspace [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
+[[max_total_threads_per_threadgroup(64)]] kernel void FastGiSetup(texture2d<float, access::read> guide [[texture(0)]], texture2d<float, access::read> current [[texture(1)]], texture2d<float, access::read> geometry [[texture(2)]], texture2d<float, access::read> feedback [[texture(3)]], texture2d<float, access::read> previous_geometry [[texture(4)]], texture2d<float, access::read> previous_normal [[texture(5)]], texture2d<uint, access::read> previous_material [[texture(6)]], texture2d<float, access::read> diffuse [[texture(7)]], texture2d<float, access::read> reflection [[texture(8)]], texture2d<float, access::read_write> radiance [[texture(9)]], texture2d<float, access::write> normal [[texture(10)]], texture2d<float, access::read> closure_normal [[texture(11)]], texture2d<float, access::read> coat [[texture(12)]], device const RayMotionTransform *motion [[buffer(10)]], device const RayDeformedSurface *deformation [[buffer(11)]], constant FastGiPushConstants &pc [[buffer(1)]], device const BindlessSet &bindless [[buffer(0)]], constant SceneViewUBO &view [[buffer(2)]], constant ViewportThemeUbo &theme [[buffer(3)]], constant WorkspaceLights &workspace [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
     const uint2 size(guide.get_width(), guide.get_height()), pixel = gi_pixel(p, pc, size);
     const float4 g = guide.read(pixel), stored = RayHistoryGeometry(geometry, pixel, pc.ClipToWorld.Unpack());
     const uint tag = as_type<uint>(stored.w);
@@ -40,7 +41,10 @@ inline float3 gi_base_reflection(texture2d<float, access::read> reflection, text
     const Scene scene{bindless, view, theme, workspace};
     if (g.z >= 4.f) light += getDiffuseLight(scene, n) * view.Exposure * (diffuse.read(pixel).rgb + gi_base_reflection(reflection, coat, pixel, g) * (1.f - RayFastGiTraced(RayGuideBaseRoughness(g), view.RayReflections, view.RayMaxRoughness)));
     float3 previous_position = stored.xyz, previous_geometric = geometric;
-    if (valid && pc.HistoryValid && (tag & 0x80000000u) == 0 && RayPreviousPixelSurface(motion, (tag & 0x7fffffffu) - 1, pc.ApplyMotion != 0, deformation, pixel.y * size.x + pixel.x, previous_position, previous_geometric) && RayFeedback(feedback, previous_geometry, previous_normal, previous_material, motion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack(), false, previous_position, previous_geometric, (tag & 0x7fffffffu) - 1, uint(g.w), old)) light = old;
+    // Keep reflected light on the emitter and remove its directly sampled glow before the gather.
+    const bool emitter = view.MeshLightCount && valid && MeshLightIndex(scene, (tag & 0x7fffffffu) - 1u) != InvalidOffset;
+    if (emitter) light = max(light - radiance.read(p).rgb, 0.f);
+    else if (valid && pc.HistoryValid && (tag & 0x80000000u) == 0 && RayPreviousPixelSurface(motion, (tag & 0x7fffffffu) - 1, pc.ApplyMotion != 0, deformation, pixel.y * size.x + pixel.x, previous_position, previous_geometric) && RayFeedback(feedback, previous_geometry, previous_normal, previous_material, motion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack(), false, previous_position, previous_geometric, (tag & 0x7fffffffu) - 1, uint(g.w), old)) light = old;
     radiance.write(float4(valid ? eevee_denoise::safe_color(light) : float3(0), 0), p);
     normal.write(float4(vn, valid && g.z >= 4.f ? 1.f : 0.f), p);
 }

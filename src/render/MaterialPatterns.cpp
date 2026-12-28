@@ -109,6 +109,7 @@ MaterialUsage DrawnMaterials(const MaterialPatterns &patterns, const MeshStore &
             features |= PbrFeature::Patterns;
             inputs |= linked;
         }
+        usage.ComputedGlow |= records[i].Glow.Index != InvalidOffset;
         if (glass && records[i].Optics.Index != InvalidOffset) features |= PbrFeature::GraphCoverage;
         if (records[i].Alpha && m.AlphaMode != MaterialAlphaMode::Opaque) features |= (records[i].Alpha & ProceduralAlpha) ? PbrFeature::GraphCoverage : PbrFeature::TiledAlpha;
     }

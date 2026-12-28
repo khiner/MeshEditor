@@ -29,6 +29,7 @@ struct SceneViewUBO {
     uint32_t RayInstanceCount DEFAULT();
     uint32_t RayTransmissionShadows DEFAULT();
     uint32_t LightCount DEFAULT(), DomeStart DEFAULT();
+    uint32_t MeshLightCount DEFAULT(), MeshLightSlot DEFAULT(InvalidSlot);
     uint32_t LightSlot DEFAULT();
     uint32_t LightSourceSlot DEFAULT();
     uint32_t SampleLighting DEFAULT(), LightStrata DEFAULT(1);

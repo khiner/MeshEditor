@@ -229,12 +229,7 @@ struct SceneT {
         device const uint *words = &BindlessBuffer(uint, B, View.InstanceLinkSlot)[group];
         const uint count = *words++;
         if (!count) return (words[slot >> 5] & (1u << (slot & 31u))) != 0u;
-        uint lo = 0, hi = count >> 1;
-        while (lo < hi) {
-            const uint m = (lo + hi) / 2;
-            if (words[m] <= slot) lo = m + 1;
-            else hi = m;
-        }
+        const uint lo = PartitionPoint(count >> 1, [&](uint i) { return words[i] <= slot; });
         return ((lo ^ count) & 1u) != 0u;
     }
     device const PBRMaterial *Materials(uint slot) const { return BindlessBuffer(PBRMaterial, B, slot); }

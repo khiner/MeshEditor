@@ -1,7 +1,7 @@
 #pragma once
 
-#include "gpu/PBRMaterial.h"
-
+#include "state/Entity.h"
+#include <array>
 #include <expected>
 #include <filesystem>
 #include <map>
@@ -19,13 +19,6 @@ struct InstancerPoints;
 // Use the same vertex and primvar layout on import and subsequent samples.
 MeshSource TakeMeshSource(SceneMesh &);
 MeshSource InstanceSource(const PointInstancer &, const InstancerPoints &);
-
-// Use UsdPreviewSurface defaults with display color as diffuse color and display opacity as opacity.
-inline PBRMaterial DisplayColorRecord(PBRMaterial record, vec4 color, MaterialAlphaMode alpha_mode, uint32_t double_sided, uint32_t mesh_color, uint32_t mesh_opacity) {
-    record.BaseColorFactor = color, record.MetallicFactor = 0, record.RoughnessFactor = 0.5f, record.AlphaMode = alpha_mode, record.DoubleSided = double_sided;
-    record.MeshColor = mesh_color, record.MeshOpacity = mesh_opacity;
-    return record;
-}
 
 // OpenVDB files open as stages of one volume.
 inline constexpr std::array<std::string_view, 5> StageExtensions{".usd", ".usda", ".usdc", ".usdz", ".vdb"};

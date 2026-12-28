@@ -39,6 +39,17 @@
 #include <zpp_bits.h>
 
 namespace usd {
+void RemoveMeshLight(state::Registry &r, state::Entity e) {
+    if (!r.all_of<KeptPrims>(e)) return;
+    for (auto &[path, prim] : r.edit<KeptPrims>(e).Prims) {
+        if (prim.Type != "Mesh") continue;
+        std::erase_if(prim.ApiSchemas, MeshLightSchema);
+        std::erase_if(prim.Properties, [](const auto &entry) {
+            const auto &name = entry.first;
+            return name == "light:materialSyncMode" || name == "light:shaderId" || LightInput(name);
+        });
+    }
+}
 void DisconnectLightInput(state::Registry &r, state::Entity e, uint32_t offset) {
     if (!r.all_of<KeptPrims>(e)) return;
     const auto &light = r.get<const SceneLight>(e);
@@ -51,8 +62,10 @@ void DisconnectLightInput(state::Registry &r, state::Entity e, uint32_t offset) 
     match.template operator()<&SceneLight::Map>("inputs:texture:file");
     match.template operator()<&SceneLight::Mapping>("inputs:texture:format");
     match.template operator()<&SceneLight::Pole>("poleAxis");
+    match.template operator()<&SceneLight::Sync>("light:materialSyncMode");
     if (name.empty()) return;
     for (const auto &[path, prim] : r.get<const KeptPrims>(e).Prims) {
+        if (light.Type == LightType::Mesh && prim.Type != "Mesh") continue;
         if (prim.Properties.contains(name)) {
             r.edit<KeptPrims>(e).Prims.at(path).Properties.erase(name);
             break;
@@ -300,16 +313,25 @@ struct Loader {
             }
         }
         const auto &c = slot.DisplayColor;
-        const auto key = slot.DisplayKey();
+        const auto key = slot.DisplayKey(path.empty());
         if (const auto found = DisplayMaterials.find(key); found != DisplayMaterials.end()) return found->second;
         if (slot.Volume && Context.MetersPerUnit != 1.f) return DisplayMaterials.emplace(key, StageUnitVolume(slot.Emission)).first->second;
         const auto records = GetMaterials(R);
         const auto held = slot.HeldDisplay | slot.InstanceReads;
-        const auto record = DisplayColorRecord(records[0], c, c.w < 1.f || slot.Translucent || (slot.InstanceReads & DisplayOpacityBit) ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque, slot.DoubleSided ? 1u : 0u, !(held & DisplayColorBit), !(held & DisplayOpacityBit));
+        // Preview unbound faces with the USD display primvars.
+        auto record = records[0];
+        record.BaseColorFactor = c;
+        record.MetallicFactor = 0;
+        record.RoughnessFactor = .5f;
+        record.DoubleSided = slot.DoubleSided;
+        record.AlphaMode = c.w < 1.f || slot.Translucent || (slot.InstanceReads & DisplayOpacityBit) ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque;
+        record.MeshColor = !(held & DisplayColorBit);
+        record.MeshOpacity = !(held & DisplayOpacityBit);
+        record.DisplayFallback = path.empty();
         auto entity = state::Null;
         if (Splice && !slot.InstanceReads) {
             for (const auto [e, material] : R.view<const Material>(state::Exclude<PrimPath, graph::MaterialGraph>).each()) {
-                if (entity == state::Null && material.Name == "displayColor" && std::memcmp(&records[material.Index], &record, sizeof record) == 0) entity = e;
+                if (entity == state::Null && std::memcmp(&records[material.Index], &record, sizeof record) == 0) entity = e;
             }
         }
         if (entity == state::Null) {
@@ -319,6 +341,8 @@ struct Loader {
                 const auto surface = graph::SurfaceNodeOf(R, entity);
                 if (slot.InstanceReads & DisplayColorBit) LinkAttribute(entity, surface, "base_color", ColorName, mx::Type::Color3, {std::bit_cast<uint32_t>(c.x), std::bit_cast<uint32_t>(c.y), std::bit_cast<uint32_t>(c.z)});
                 if (slot.InstanceReads & DisplayOpacityBit) LinkAttribute(entity, surface, "alpha", OpacityName, mx::Type::Float, {std::bit_cast<uint32_t>(c.w)});
+                // These generated attribute reads still represent an unbound face.
+                R.Resources.get<MaterialRecords>().GetMutableSpan<PBRMaterial>({R.get<const Material>(entity).Index, 1}).front().DisplayFallback = record.DisplayFallback;
             }
             R.Resources.get<RenderChanges>().Materials.emplace(entity);
         }
@@ -654,6 +678,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         if (splice && n == splice->Root) {
             const auto e = objects[n] = splice->Existing;
             r.replace<KeptPrims>(e, node.Kept);
+            r.remove<SceneLight, LightLinks, LightAssets>(e);
             if (const auto *instance = std::get_if<Instance>(&node.Content))
                 r.patch<::Instance>(e, [&](auto &held) { held.Primary().Subgraph = subgraphs[instance->Prototype]; });
             r.remove<TransformStack, StackPose, PosedLocal, UnkeyedPose, ResetTransform, AnimationClips, ValueClips>(e);
@@ -703,16 +728,8 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             if (!splice) cameras.emplace(node.Path, e);
             if (camera->Planes) r.store<CameraPlanes>(e, std::move(*camera->Planes));
             if (first_camera == state::Null && node.Prototype == NoIndex) first_camera = e;
-        } else if (const auto *light = std::get_if<Light>(&node.Content)) {
+        } else if (const auto *light = scene.LightOf(node); light && light->Value.Type != LightType::Mesh) {
             e = AddLight(r, info, light->Value);
-            if (light->Value.Type == LightType::Dome) r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
-            if (!light->Images.empty() || !light->Profiles.empty()) {
-                LightAssets assets;
-                for (const auto &path : light->Images)
-                    assets.Images.emplace_back(graph::ImportImage(r, loader.Context, path, light->Image).Image, light->ColorSpace);
-                for (const auto &path : light->Profiles) assets.Profiles.push_back(project::AssetReference(r, path).string());
-                r.emplace<LightAssets>(e, std::move(assets));
-            }
         } else if (const auto *instance = std::get_if<Instance>(&node.Content)) {
             ::Instance held;
             if (instance->Sets.empty()) held.Base.Subgraph = subgraphs[instance->Prototype];
@@ -782,9 +799,20 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         if (splice->Parent == state::Null) r.replace<SceneMembership>(objects[n], splice->Scenes);
     }
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
-        const auto *light = std::get_if<Light>(&scene.Nodes[n].Content);
-        if (!light || objects[n] == state::Null || (light->LightLink == Link{} && light->ShadowLink == Link{})) continue;
-        r.emplace<LightLinks>(objects[n], ToLinkCollection(light->LightLink, objects), ToLinkCollection(light->ShadowLink, objects));
+        const auto *light = scene.LightOf(scene.Nodes[n]);
+        const auto e = objects[n];
+        if (!light || e == state::Null || (light->Value.Type == LightType::Mesh && r.get<const ObjectKind>(e).Value != ObjectType::Mesh)) continue;
+        if (!r.all_of<SceneLight>(e)) r.store<SceneLight>(e, light->Value);
+        if (light->Value.Type == LightType::Dome) r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
+        if (!light->Images.empty() || !light->Profiles.empty()) {
+            LightAssets assets;
+            for (const auto &path : light->Images)
+                assets.Images.emplace_back(graph::ImportImage(r, loader.Context, path, light->Image).Image, light->ColorSpace);
+            for (const auto &path : light->Profiles) assets.Profiles.push_back(project::AssetReference(r, path).string());
+            r.emplace<LightAssets>(e, std::move(assets));
+        }
+        if (light->LightLink != Link{} || light->ShadowLink != Link{})
+            r.emplace<LightLinks>(e, ToLinkCollection(light->LightLink, objects), ToLinkCollection(light->ShadowLink, objects));
     }
     std::vector<state::Entity> instancer_objects;
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n)

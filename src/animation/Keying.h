@@ -33,6 +33,7 @@ void EraseChannels(state::Registry &r, state::Entity e, AnimationClips &clips, a
 }
 
 // Drop one operation or the entire local transform across all clips.
+void RemoveLightChannels(state::Registry &, state::Entity);
 void RemoveTransformChannels(state::Registry &, state::Entity, std::optional<uint32_t> id = {});
 
 // Compare current field values with the active channels evaluated at seconds.

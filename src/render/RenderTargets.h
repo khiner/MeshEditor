@@ -172,6 +172,8 @@ struct RenderTargets {
     RefinementT Refinement;
     // Allocate light tiles and prepared area lights for shadow ray tracing.
     std::unique_ptr<mtl::Buffer> LightTiles, PreparedAreaLights;
+    std::vector<std::unique_ptr<mtl::Buffer>> MeshLightTrees;
+    std::optional<store::Hash128> MeshLightInputs;
 
     // Allocate fragment lists on demand using FragmentListHeader layout.
     struct FragmentListsT {

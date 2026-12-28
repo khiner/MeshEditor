@@ -12,6 +12,7 @@
     X(Iridescence, EnableIridescence)                                                                                                          \
     X(AlphaBlend, EnableAlphaBlend)                                                                                                            \
     X(OpaqueReceiver, EnableOpaqueReceiver)                                                                                                    \
+    X(MeshLights, EnableMeshLights)                                                                                                            \
     X(AreaLights, EnableAreaLights)                                                                                                            \
     X(OpaqueShadows, OpaqueShadows)                                                                                                            \
     X(CullShadowBackfaces, CullShadowBackfaces)                                                                                                \

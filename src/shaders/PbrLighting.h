@@ -31,13 +31,15 @@ __attribute__((always_inline)) inline PbrAreaTerms AreaTerms(constant SceneViewU
     return area;
 }
 
-// Group diffuse reflection and both transmission terms separately from GGX reflection, sheen and coat.
-struct PbrLightColor {
-    float3 Diffuse, Glossy;
-};
-__attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread PbrClosure &cl, const thread PbrLight &light, const thread PbrAreaTerms &area, texture2d_array<float> lut, bool diffuse, float diffuse_gain = 1, float specular_gain = 1, thread float *pdf = nullptr) {
+// Match the half-precision coat roughness stored for deferred sampling.
+inline bool MeshMirror(float roughness) { return half(roughness) <= .02h; }
+inline float MirrorWeight(float roughness, float maximum) {
+    return EnableMeshLights && MeshMirror(roughness) ? RayReflectionWeight(roughness, maximum) : 0.f;
+}
+__attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread PbrClosure &cl, const thread PbrLight &light, const thread PbrAreaTerms &area, texture2d_array<float> lut, bool diffuse, float diffuse_gain = 1, float specular_gain = 1, thread float *pdf = nullptr, float mirror_limit = 0, bool glass = false) {
     const float3 n = cl.N, v = cl.V, L = light.L;
-    float3 l_diffuse(0), l_glossy(0), transmitted(0);
+    PbrLightColor out{};
+    float3 transmitted(0);
     if (cl.HasSurface()) {
         const SurfaceTerms terms(cl);
         const bool traced = pdf != nullptr;
@@ -49,11 +51,12 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
             // ImageLight supplies the complement for each glossy lobe, including cloth and transmission.
             const float traced_weight = traced && t.Glossy() ? TracedReflection(t.Roughness, cl.Surface->S.View) : 1.f;
 
+            const float mirror = t.Cloth() ? 0.f : MirrorWeight(t.Roughness, mirror_limit);
             if (t.Refract) {
                 const auto proposal = t.Proposal();
                 const auto b = proposal.Visible().Evaluate(transpose(proposal.Frame()) * L);
                 if (traced) *pdf += t.Weight() * b.pdf;
-                if (!traced || back) l_glossy += t.Energy() * b.throughput * traced_weight;
+                if (!traced || back) out.Reflect(t.Energy() * b.throughput * traced_weight, mirror);
                 continue;
             }
             if (traced) {
@@ -61,8 +64,8 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
                 if (t.Back() != back) continue;
             }
             if (light.Area) {
-                if (t.Glossy()) l_glossy += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::ggx(lut, t.N, t.V, t.Roughness));
-                else l_diffuse += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::diffuse(t.N, t.Back() ? -v : v));
+                if (t.Glossy()) out.Glossy += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::ggx(lut, t.N, t.V, t.Roughness));
+                else out.Diffuse += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::diffuse(t.N, t.Back() ? -v : v));
                 continue;
             }
             if (dot(t.N, L) <= 0.f) continue;
@@ -75,44 +78,45 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
             else if (t.Kind == SurfaceLobeKind::Schlick) mx_generalized_schlick_bsdf(data, 1, t.F0, t.F82, t.F90, t.Exponent, t.Alpha, false, t.Film, t.FilmIor, t.N, t.T, 0, 0, b);
             else if (t.Back()) mx_translucent_bsdf(data, 1, 1, -t.N, b);
             else mx_oren_nayar_diffuse_bsdf(data, 1, t.Compensated ? terms.Vector(terms.Lobe(i).Color) : float3(1), t.Roughness, t.N, t.Compensated, b);
-            if (t.Glossy()) l_glossy += t.Color * b.response * traced_weight;
-            else l_diffuse += t.Color * b.response;
+            if (t.Glossy()) out.Reflect(t.Color * b.response * traced_weight, mirror);
+            else out.Diffuse += t.Color * b.response;
         }
     } else if (light.Area) {
         const thread AreaEmitter &emitter = light.Emitter;
         const float diffuse_area = AreaIntegral(lut, emitter, area.Diffuse);
         if (diffuse) {
-            l_diffuse = cl.DiffuseWeight * diffuse_area;
-            if (cl.DiffuseTransmission > 0.0f) l_diffuse += cl.DiffuseTransmissionWeight * AreaIntegral(lut, emitter, area.Back);
+            out.Diffuse = cl.DiffuseWeight * diffuse_area;
+            if (cl.DiffuseTransmission > 0.0f) out.Diffuse += cl.DiffuseTransmissionWeight * AreaIntegral(lut, emitter, area.Back);
             if (cl.Transmission > 0.0f) {
                 device const PBRMaterial &material = *cl.Material;
                 transmitted = cl.TransmissionWeight * AreaTransmission(lut, emitter, n, v, cl.Roughness, cl.Ior, material.Volume.Shape == ThicknessShape::Slab ? -cl.Thickness : cl.Thickness);
             }
         }
-        l_glossy = cl.SpecularAlbedo * AreaIntegral(lut, emitter, area.Specular);
-        if (cl.HasSheen) l_glossy += cl.SheenWeight * diffuse_area;
-        if (cl.HasClearcoat) l_glossy += cl.CoatAlbedo * AreaIntegral(lut, emitter, area.Coat);
-        if (EnableFuzz && cl.HasFuzz) l_glossy += cl.FuzzWeight * AreaIntegral(lut, emitter, area.Fuzz);
+        out.Glossy = cl.SpecularAlbedo * AreaIntegral(lut, emitter, area.Specular);
+        if (cl.HasSheen) out.Glossy += cl.SheenWeight * diffuse_area;
+        if (cl.HasClearcoat) out.Glossy += cl.CoatAlbedo * AreaIntegral(lut, emitter, area.Coat);
+        if (EnableFuzz && cl.HasFuzz) out.Glossy += cl.FuzzWeight * AreaIntegral(lut, emitter, area.Fuzz);
     } else {
-        if (cl.OpenPbr) surfaces::open_pbr_surface_direct(cl, L, diffuse, l_diffuse, l_glossy);
-        else if (EnableLayeredBase && cl.LayeredBase) surfaces::layered_base_direct(cl, L, diffuse, l_diffuse, l_glossy);
-        else if (UsesPreview(*cl.Material)) surfaces::UsdPreviewSurface_direct(cl, L, diffuse, l_diffuse, l_glossy);
-        else surfaces::gltf_pbr_direct(cl, L, diffuse, l_diffuse, l_glossy);
+        const float2 mirror(glass ? 1.f : MirrorWeight(cl.Roughness, mirror_limit), MirrorWeight(cl.ClearcoatRoughness, mirror_limit));
+        if (cl.OpenPbr) surfaces::open_pbr_surface_direct(cl, L, diffuse, out, mirror);
+        else if (EnableLayeredBase && cl.LayeredBase) surfaces::layered_base_direct(cl, L, diffuse, out, mirror);
+        else if (UsesPreview(*cl.Material)) surfaces::UsdPreviewSurface_direct(cl, L, diffuse, out, mirror);
+        else surfaces::gltf_pbr_direct(cl, L, diffuse, out, mirror);
         if (diffuse) {
             using namespace pbrlib;
             const ClosureData data{CLOSURE_TYPE_REFLECTION, L, v, n, {}, 1.f};
             BSDF b;
             if (dot(n, L) > 0.f) {
                 mx_oren_nayar_diffuse_bsdf(data, 1, cl.OpenPbr && EnableDiffuseRoughness ? cl.DiffuseScatter : cl.DiffuseWeight, 0, n, false, b);
-                l_diffuse += b.response;
+                out.Diffuse += b.response;
             } else if (cl.DiffuseTransmission > 0.f) {
                 mx_translucent_bsdf(data, 1, cl.DiffuseTransmissionWeight, n, b);
-                l_diffuse += b.response;
+                out.Diffuse += b.response;
             }
             if (cl.Transmission > 0.0f) transmitted = cl.TransmissionWeight * TransmissionValue(n, v, safeNormalize(light.ToLight - cl.TransmissionRay, L), GgxAlpha(cl.Roughness), cl.Ior);
         }
     }
-    return {(l_diffuse * diffuse_gain + transmitted * specular_gain) * light.Radiance, l_glossy * specular_gain * light.Radiance};
+    return {(out.Diffuse * diffuse_gain + transmitted * specular_gain) * light.Radiance, out.Glossy * specular_gain * light.Radiance, out.Mirror * specular_gain * light.Radiance};
 }
 
 // Occlusion applies to the layers beneath the coat.
@@ -269,9 +273,15 @@ __attribute__((always_inline)) inline bool LightVisibility(
             const float2 sample = eevee_ltc::sample_shape(noise, light.Emitter.Rectangle);
             shadow_vector += light.Emitter.X * sample.x + light.Emitter.Y * sample.y;
         }
-        const float3 shadow_direction = light.Area ? normalize(shadow_vector) : light.L;
+        float3 shadow_direction = light.Area ? normalize(shadow_vector) : light.L;
         const float3 origin = RayOrigin(in.WorldPosition, ctx.GeometricNormal, shadow_direction);
-        const float offset = dot(origin - in.WorldPosition, shadow_direction);
+        float offset = dot(origin - in.WorldPosition, shadow_direction);
+        if (EnableMeshLights && record.Source.Type == LightType::Mesh) {
+            shadow_vector -= origin - in.WorldPosition;
+            if (dot(shadow_vector, light.L) <= 0) return false;
+            shadow_direction = normalize(shadow_vector);
+            offset = 0;
+        }
         const float maximum = min(distant ? INFINITY : length(shadow_vector), style.Distance < 0 ? INFINITY : style.Distance) - offset;
         if (maximum <= 0) return true;
         const RayGeometry shadow_geometry = rt.Geometry(shadow_mask);
@@ -298,19 +308,35 @@ __attribute__((noinline)) float3 VolumeVisibility(const thread Scene &scene, Lig
     return mix(float3(record.Source.Shadow.Color), float3(1), exp(-VolumeDepth(scene, position, light.Area ? normalize(light.ToLight) : light.L, reach < 0 ? limit : min(limit, reach), record.Instance.Casters, scene.View.VolumeShutter.z)));
 }
 
-__attribute__((always_inline)) inline uint SceneLightCount(constant SceneViewUBO &view) { return EnableSceneLights ? view.LightCount : 0u; }
+__attribute__((always_inline)) inline uint SceneLightCount(constant SceneViewUBO &view) { return EnableSceneLights ? view.LightCount + (EnableMeshLights ? view.MeshLightCount : 0u) : 0u; }
 
 #include "Emitter.h"
 
 // The same endpoint drives radiance, BSDF and visibility in every shading pass.
 template<typename Shade>
-__attribute__((always_inline)) inline void ForEachLight(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl, texture2d_array<float> lut, Shade shade) {
+__attribute__((always_inline)) inline void ForEachLight(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl, texture2d_array<float> lut, OpPrograms programs, Shade shade, bool sample_mesh = true) {
     const float3 position = ctx.In.WorldPosition;
     if (!SceneLightCount(view)) return;
     auto it = TiledLightIterator::make(scene, position, view.DomeStart, TiledLights);
     // Share the directional sample budget across skies. A random cyclic start gives every
     // dome the same inclusion probability, even when there are more skies than samples.
     const uint samples = max(view.RayShadowSamples, 1u) * max(view.LightStrata, 1u);
+    if (EnableMeshLights && view.MeshLightCount && sample_mesh) {
+        uint seed = RaySeed(scene, ctx) ^ 0x8f12ed4bu;
+        // Rotate a full-precision per-pixel scramble across frames. A repeating tile alone misses small leaves.
+        const uint2 pixel = uint2(ctx.In.Position.xy);
+        uint scramble = RayHash(pixel.x ^ RayHash(pixel.y));
+        const float2 offset = fract(RaySampleOffset(view.RayFrame + ctx.SampleOffset)) / float2(samples, 1);
+        const float2 noise = ctx.Secondary ? float2(RayRandom(seed), RayRandom(seed)) : fract(float2(RayRandom(scramble), RayRandom(scramble)) + offset);
+        for (uint k = 0; k < samples; ++k, FinishStackWrites()) {
+            uint index;
+            const float2 choice = fract(noise + eevee_denoise::hammersley(k, samples));
+            const auto emitted = SampleMeshLight(scene, programs, ctx.InstanceSlot, position, float4(choice, RayRandom(seed), RayRandom(seed)), index);
+            if (!any(emitted.Radiance > 0)) continue;
+            PbrLight light{emitted.L, emitted.Target, emitted.Radiance / float(samples), false, {}};
+            shade(MeshLightAt(scene, index), light);
+        }
+    }
     const uint domes = DomeSampling ? view.LightCount - view.DomeStart : 0;
     const uint first = domes > 1 ? RayHash(RaySeed(scene, ctx)) % domes : 0;
     uint sky = 0;
@@ -378,7 +404,7 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
     // Transparent USD surfaces carry coverage separately from the foreground radiance.
     if (material.AlphaMode == MaterialAlphaMode::Blend && !TransparentSurface(material)) base_color.a = cl.Opacity;
     const float3 emissive = cl.HasSurface() ? SurfaceTerms(cl).Emission() : cl.Emission;
-    color += emissive;
+    color += EnableMeshLights ? emissive * ctx.EmissionWeight : emissive;
 
     if (EnableDebug && view.DebugChannel != DebugChannel::None) {
         const NormalInfo normal_info = cl.Normal;
@@ -471,7 +497,7 @@ __attribute__((noinline)) float3 ScatterLight(const thread Scene &scene, const t
     diffuse.NdotV = 1;
     diffuse.DiffuseWeight = 1;
     float3 light = DiffuseEnvironment(scene, n);
-    ForEachLight(scene, scene.View, entry, diffuse, rt.Lut, [&](LightRecord record, thread PbrLight &sample) {
+    ForEachLight(scene, scene.View, entry, diffuse, rt.Lut, rt.Programs, [&](LightRecord record, thread PbrLight &sample) {
         bool sampled;
         if (!LightVisibility(scene, entry, rt, diffuse, record, sample, rng, false, 0.f, true, sample.Radiance, sampled)) return;
         const float response = sample.Area ? AreaIntegral(rt.Lut, sample.Emitter, eevee_ltc::diffuse(n, n)) : DiffusePdf(n, sample.L, 0);
@@ -482,18 +508,19 @@ __attribute__((noinline)) float3 ScatterLight(const thread Scene &scene, const t
 
 // Direct contributions for primary and secondary rays. The glass closure supplies
 // transmission and indirect reflection for its fraction of the surface.
-__attribute__((always_inline)) inline float3 DirectLighting(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, bool primary) {
+__attribute__((always_inline)) inline float3 DirectLighting(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, bool primary, bool glass = false) {
     const auto area = AreaTerms(scene.View, cl, rt.Lut);
     float2 noise{};
     if (primary && EnableShadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(scene.View) && !ctx.Secondary)
         noise = rt.Lut.read(NoisePixel(scene.View, uint2(ctx.In.Position.xy)), 0u).xy;
     uint rng = RaySeed(scene, ctx);
     float3 direct(0);
-    ForEachLight(scene, scene.View, ctx, cl, rt.Lut, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
+    ForEachLight(scene, scene.View, ctx, cl, rt.Lut, rt.Programs, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
         bool sampled;
         if (!LightVisibility(scene, ctx, rt, cl, record, light, rng, primary, noise, true, light.Radiance, sampled)) return;
         light.Radiance *= VolumeVisibility(scene, record, light, ctx.In.WorldPosition);
-        const auto l = ReflectLight(cl, light, area, rt.Lut, true, record.Source.Diffuse, record.Source.Specular);
+        const bool mesh = EnableMeshLights && record.Source.Type == LightType::Mesh;
+        const auto l = ReflectLight(cl, light, area, rt.Lut, true, record.Source.Diffuse, record.Source.Specular, nullptr, mesh && primary && TraceReflections ? scene.View.RayMaxRoughness : 0.f, mesh && glass);
         direct += l.Diffuse + l.Glossy;
     });
     if (cl.Spatial) {

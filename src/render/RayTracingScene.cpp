@@ -129,10 +129,13 @@ struct RayGeometryCache {
     }
 };
 std::shared_ptr<RayGeometryCache> MakeRayGeometryCache(mtl::BufferContext &ctx) { return std::make_shared<RayGeometryCache>(ctx); }
+uint64_t PositionRevision(const RayGeometryCache &cache) { return cache.PositionRevision; }
 void InvalidateRayPositions(RayGeometryCache &cache, uint32_t mesh, bool canonical_geometry) {
-    if (mesh == InvalidOffset || cache.Entries.empty()) return;
+    if (mesh == InvalidOffset) return;
+    ++cache.PositionRevision;
+    if (cache.Entries.empty()) return;
     if (cache.PositionUpdates.size() <= mesh) cache.PositionUpdates.resize(size_t(mesh) + 1u);
-    cache.PositionUpdates[mesh] = ++cache.PositionRevision;
+    cache.PositionUpdates[mesh] = cache.PositionRevision;
     if (canonical_geometry) {
         const auto it = cache.Entries.find(uint64_t(mesh) << 32 | InvalidOffset);
         if (it != cache.Entries.end()) ++it->second.HistoryVersion;

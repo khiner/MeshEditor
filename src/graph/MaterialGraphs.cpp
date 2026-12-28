@@ -160,8 +160,10 @@ struct CompiledMaterial {
     state::Entity Material;
     const ops::Compiled *Compiled{}, *Displacement{}, *Volume{};
     MaterialProgram Program;
-    ops::SurfaceCode Optics;
-    std::vector<ops::Link> OpticalOutputs;
+    struct Boundary {
+        std::optional<ops::SurfaceCode> Surface;
+        std::vector<ops::Link> Outputs;
+    } Optics, Glow;
 };
 // Take the nodes out of a graph, expand compositional definitions and pass each node to `reduce`, which returns the index that later nodes link to.
 // The shared numeric compiler instantiates numeric definitions.
@@ -313,10 +315,12 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
     // Uniform signals address the existing value block. Share defaults and per-hit results across lobes.
     auto &program = material->Program;
     auto &data = program.Surface;
+    enum class Target { Surface, Optics, Glow };
     struct Signal {
         Source Input;
         Type Target;
-        uint32_t Offset{InvalidOffset}, Surface{InvalidOffset}, Boundary{InvalidOffset};
+        uint32_t Offset{InvalidOffset};
+        uint32_t Outputs[3]{InvalidOffset, InvalidOffset, InvalidOffset};
     };
     std::vector<Signal> sources;
     const auto signal = [&](const Source &value, Type type) -> Signal & {
@@ -341,7 +345,7 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
             data.append_range(std::get<std::vector<uint32_t>>(literal->Value));
         } else {
             s.Offset = SurfaceHit | words;
-            s.Surface = output(graph.Graph.Outputs, type, *value);
+            s.Outputs[std::to_underlying(Target::Surface)] = output(graph.Graph.Outputs, type, *value);
             words += mx::Words(type);
         }
         return s.Offset;
@@ -479,21 +483,25 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
 
     uint32_t radiance = InvalidOffset;
     if (emission != NoNode && branches[emission].Decl->Node == "uniform_edf") {
-        radiance = ref(branches[emission].Get("color"), Type::Color3);
+        const auto color = branches[emission].Get("color");
+        radiance = ref(color, Type::Color3);
+        output(material->Glow.Outputs, Type::Color3, color);
         branches[emission].Live = false;
         emission = NoNode;
     }
     const bool compose = root != NoNode && branches[root].Composite();
     const bool volume = program.Flags & GraphMedium;
     uint32_t attenuation = InvalidOffset;
-    const auto compile = [&](ops::SurfaceCode &op, bool boundary) {
-        auto &list = boundary ? material->OpticalOutputs : graph.Graph.Outputs;
+    // Lower the same distribution at a surface, a transmitting boundary or a sampled emitter.
+    const auto compile = [&](ops::SurfaceCode &op, Target target) {
+        const bool boundary = target == Target::Optics, glow = target == Target::Glow;
+        auto &list = glow ? material->Glow.Outputs : boundary ? material->Optics.Outputs : graph.Graph.Outputs;
         op.FirstLocal = uint32_t(list.size());
         // A signal used both by a lobe and by composition is evaluated once.
         const auto input = [&](const Source &value, const mx::Port &port) {
             if (const auto *literal = std::get_if<Literal>(&value)) return mx::Literal(port, literal->Value);
             auto &s = signal(value, port.Type);
-            auto &index = boundary ? s.Boundary : s.Surface;
+            auto &index = s.Outputs[std::to_underlying(target)];
             if (index == InvalidOffset) index = output(list, port.Type, value);
             return std::format("o{}", index);
         };
@@ -508,7 +516,7 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
             const auto type = d.Outputs[0].Type;
             const bool bsdf = type == Type::Bsdf;
             const bool composite = bsdf && n.Composite();
-            if (boundary && type == Type::Edf) continue;
+            if ((boundary && type == Type::Edf) || (glow && type != Type::Edf)) continue;
             const bool transmit = n.Refract && (optical || n.Throughput);
             if (type == Type::Vdf || (bsdf && !composite && !n.Throughput && !transmit)) {
                 // Distance-dependent attenuation is applied at the actual boundary.
@@ -541,6 +549,10 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
         if (program.Flags & GraphTransmission) op.Body += "    const ClosureData transmit{CLOSURE_TYPE_TRANSMISSION, {}, indirect.V, indirect.N};\n";
         if (!boundary && emission != NoNode) op.Body += "    const ClosureData emit{CLOSURE_TYPE_EMISSION, {}, indirect.V, indirect.N};\n";
         op.Body += body;
+        if (glow) {
+            op.Results.emplace_back(Type::Color3, var(emission));
+            return;
+        }
         if (boundary) op.Results.emplace_back(Type::Color3, var(root) + ".response");
         if (boundary && !volume) return;
         const auto store = [&](std::string value) {
@@ -579,8 +591,9 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
             }
         }
     };
-    if (program.Flags & GraphTransmission) compile(material->Optics, true);
-    if (compose || emission != NoNode) compile(graph.Graph.Surface.emplace(), false);
+    if (program.Flags & GraphTransmission) compile(material->Optics.Surface.emplace(), Target::Optics);
+    if (emission != NoNode) compile(material->Glow.Surface.emplace(), Target::Glow);
+    if (compose || emission != NoNode) compile(graph.Graph.Surface.emplace(), Target::Surface);
     uint32_t lobe_count = uint32_t(leaves.size());
     for (auto &[node, lobe, both] : leaves) {
         AppendWords(data, lobe);
@@ -995,30 +1008,27 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     }
     // Cutouts are tested on candidates. Evaluate optical properties only on the selected boundary.
     const auto outputs = std::exchange(graph.Outputs, {});
-    graph.Surface.reset();
-    const auto boundary = [&] {
+    const auto boundary = [&](uint64_t inputs, CompiledMaterial::Boundary part = {}) -> BoundaryProgram {
+        graph.Surface = std::move(part.Surface);
+        graph.Outputs = std::move(part.Outputs);
+        if (!graph.Surface && graph.Outputs.empty()) {
+            for (uint64_t bits = inputs & kept.Inputs; bits; bits &= bits - 1)
+                graph.Outputs.push_back(outputs[std::popcount(kept.Inputs & ((bits & -bits) - 1))]);
+            if (graph.Outputs.empty()) return {};
+        }
         auto program = ops::Compile(mx::Libraries(), graph, ops::Domain::Surface, &kept.Attributes).value();
         coverage.push_back(std::move(program.Source));
-        return BoundaryProgram{uint32_t(coverage.size() - 1), program.Needs};
-    };
-    const auto slice = [&](uint64_t inputs) {
-        graph.Outputs.clear();
-        for (uint64_t bits = inputs & kept.Inputs; bits; bits &= bits - 1)
-            graph.Outputs.push_back(outputs[std::popcount(kept.Inputs & ((bits & -bits) - 1))]);
-        return boundary();
+        return {uint32_t(coverage.size() - 1), program.Needs};
     };
     constexpr auto opacity = PbrInputBit(PbrInput::Alpha);
     if (kept.Inputs & opacity) {
         if (auto direct = DirectRead(graph, source.Images, outputs[std::popcount(kept.Inputs & (opacity - 1))])) {
             direct->Read.Attribute = uint32_t(std::ranges::find(kept.Attributes, direct->Uv, &ops::Attribute::Name) - kept.Attributes.begin());
             kept.Alpha = direct->Read;
-        } else kept.Coverage = slice(opacity);
+        } else kept.Coverage = boundary(opacity);
     }
-    if (kept.Flags & GraphTransmission) {
-        graph.Surface = std::move(m.Optics);
-        graph.Outputs = std::move(m.OpticalOutputs);
-        kept.Optics = boundary();
-    } else if (kept.Inputs & OpticalInputs) kept.Optics = slice(OpticalInputs);
+    kept.Glow = boundary(PbrInputBit(PbrInput::Emissive), std::move(m.Glow));
+    kept.Optics = boundary(OpticalInputs, std::move(m.Optics));
     return m;
 }
 // Link all material programs together before publishing their indices.
@@ -1034,7 +1044,7 @@ void CompileMaterials(state::Registry &r, std::span<const state::Entity> materia
         if (m.Compiled) m.Program.Program = *m.Compiled->Index;
         if (m.Displacement) m.Program.Displacement->Program = *m.Displacement->Index;
         if (m.Volume) m.Program.Volume->Program = *m.Volume->Index;
-        for (auto *part : {&m.Program.Coverage, &m.Program.Optics})
+        for (auto *part : {&m.Program.Coverage, &m.Program.Optics, &m.Program.Glow})
             if (part->Index != InvalidOffset) part->Index = indices[part->Index];
         r.emplace_or_replace<MaterialProgram>(m.Material, std::move(m.Program));
     }
@@ -1097,6 +1107,7 @@ bool WritePatterns(state::Registry &r) {
         patterns.AnimatedNames |= !program.AttributeInputs.empty();
         if (index < count) {
             pattern.Optics = surface.Optics;
+            pattern.Glow = surface.Glow;
             if (surface.Coverage.Index != InvalidOffset) {
                 pattern.Alpha = ProceduralAlpha | surface.Coverage.Index;
                 pattern.AlphaNeeds = surface.Coverage.Needs;

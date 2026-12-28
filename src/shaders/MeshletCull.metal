@@ -9,6 +9,7 @@
 #include "gpu/LodFrontierState.h"
 #include "gpu/LodNode.h"
 #include "gpu/MeshDispatchArgs.h"
+#include "MeshLightBinding.h"
 #include "gpu/MeshletClassification.h"
 #include "gpu/MeshletCullBlockState.h"
 #include "gpu/MeshletCullPushConstants.h"
@@ -249,7 +250,9 @@ inline RoutedMeshlet ClassifyMeshlet(
     } else {
         const bool alpha_mask = material.AlphaMode == MaterialAlphaMode::Mask;
         const MeshletRoute opaque_route = triangle_topology ? OpaqueVisibilityRoute(cull_backfaces, world) : MeshletRoute::Coverage;
-        if (mode == MeshletRouteMode::Visibility || mode == MeshletRouteMode::Selection) {
+        if (scene.View.MeshLightCount && triangle_topology && LightOnly(scene, instance_slot, MeshletPrimitiveMaterialIndex(scene, primitive, instance.MaterialOffset))) {
+            result.Routes = RouteBit(opaque_route);
+        } else if (mode == MeshletRouteMode::Visibility || mode == MeshletRouteMode::Selection) {
             result.Routes = RouteBit(alpha_mask ? MeshletRoute::Coverage : opaque_route);
         } else if (!HasSurface(material)) {
             // Only the outline of a selected instance draws it.

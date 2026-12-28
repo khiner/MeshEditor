@@ -217,7 +217,8 @@ RenderTargets::VolumeResourcesT *ListVolumes(state::Registry &r, const mtl::Cont
             gather += draw.GatherCells.x * draw.GatherCells.y * draw.GatherCells.z;
         }
     }
-    const auto lights = std::max(LightsOf(view, studio), studio ? 0u : max_lights);
+    const auto lights = std::max(LightsOf(view, studio), studio ? 0u : max_lights) +
+        (!studio && view.MeshLightCount ? 2u * VolumeEmitterSamples : 0u);
     uint64_t cells = 0;
     for (uint32_t least = 0; least <= MaxCellLog2; ++least) {
         cells = 0;
@@ -362,7 +363,7 @@ void RecordVolumes(state::Registry &r, mtl::PassChain &chain, const Viewport &vi
         const bool studio = pc.KeyLight != InvalidOffset;
         const auto terms = volumes.Terms.GetSpan<VolumeTerm>();
         each_draw(studio ? kernel("VolumeKeyCells") : *lighting->VolumeCells, [&](const auto &draw) {
-            return Scatters(terms, draw) ? uvec2{draw.CellCount, LightsOf(view, studio)} : uvec2{};
+            return Scatters(terms, draw) ? uvec2{draw.CellCount, LightsOf(view, studio) + uint32_t(!studio && view.MeshLightCount)} : uvec2{};
         });
     }
     const auto dispatch = [&](const mtl::ComputePipeline &pipeline, MTL::Size threads, MTL::Size group) {

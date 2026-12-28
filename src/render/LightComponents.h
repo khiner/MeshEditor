@@ -34,6 +34,7 @@ struct SceneLight {
     uint32_t Map{}, Profile{}, Mapping{};
     DomePole Pole{};
     bool VersionedDome{};
+    MaterialSync Sync{MaterialSync::Independent};
 
     bool HasCone() const { return Type == LightType::Spot || Cone; }
     bool UsesImage() const { return Type == LightType::Dome || Type == LightType::Rectangle; }
@@ -46,6 +47,7 @@ struct SceneLight {
     bool operator==(const SceneLight &) const = default;
 };
 template<> inline constexpr field::SpecTable<SceneLight> Specs<SceneLight>{
+    {&SceneLight::Sync, {.Label = "Material sync", .Help = "Tint illumination with the material emission color, keep lighting independent, or ignore the material and show only the light"}},
     {&SceneLight::Map, {.Help = "Image multiplying the light color. None emits the base color."}},
     {&SceneLight::Profile, {.Help = "Use an IES file to distribute light by outgoing direction."}},
     {&SceneLight::Mapping, {.Help = "Projection of the source image. Automatic recognizes vertical crosses and otherwise uses latitude and longitude."}},

@@ -198,6 +198,7 @@ state::Entity AddArmature(state::Registry &r, state::Entity data_entity, const O
 }
 
 state::Entity AddLight(state::Registry &r, const ObjectCreateInfo &info, std::optional<SceneLight> props) {
+    if (props && props->Type == LightType::Mesh) return state::Null;
     const auto entity = CreateExtrasObject(r, ObjectType::Light, info, "Light");
     // Populate GPU Lights from canonical SceneLight components.
     r.emplace<SceneLight>(entity, props.value_or(Defaults::MakeLight(LightType::Point)));

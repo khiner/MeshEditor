@@ -1,4 +1,5 @@
 #include "usd/Kept.h"
+#include "usd/LightFields.h"
 #include "usd/Scene.h"
 
 namespace usd {
@@ -24,7 +25,6 @@ constexpr std::string_view TwoRadiiNames[]{"radiusTop", "radiusBottom", "height"
 constexpr std::string_view PlaneNames[]{"width", "length", "axis"};
 constexpr std::string_view AudioNames[]{"filePath", "auralMode", "playbackMode", "startTime", "endTime", "mediaOffset", "gain"};
 constexpr std::string_view CameraNames[]{"projection", "focalLength", "horizontalAperture", "verticalAperture", "clippingRange", "clippingPlanes", "horizontalApertureOffset", "verticalApertureOffset", "fStop", "focusDistance", "shutter:open", "shutter:close", "exposure", "exposure:iso", "exposure:time", "exposure:fStop", "exposure:responsivity"};
-constexpr std::string_view LightNames[]{"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:diffuse", "inputs:specular", "inputs:shadow:enable", "inputs:shadow:color", "inputs:shadow:distance", "inputs:shadow:falloff", "inputs:shadow:falloffGamma", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness", "inputs:shaping:focus", "inputs:shaping:focusTint", "inputs:shaping:ies:file", "inputs:shaping:ies:angleScale", "inputs:shaping:ies:normalize"};
 constexpr std::string_view DistantNames[]{"inputs:angle"};
 constexpr std::string_view SphereLightNames[]{"inputs:radius", "treatAsPoint"};
 constexpr std::string_view RectNames[]{"inputs:width", "inputs:height", "inputs:texture:file"};
@@ -77,8 +77,7 @@ struct Mapping {
         if (std::ranges::any_of(Lists, [&](Names names) { return std::ranges::contains(names, name); })) return true;
         if (IsPhysicsJoint(Type) && (name.starts_with("limit:") || name.starts_with("drive:"))) return true;
         if (Group && name.starts_with("collection:colliders:")) return true;
-        if (Light && name.starts_with("collection:shadowLink:")) return true;
-        if (Light && name.starts_with("collection:lightLink:")) return true;
+        if (Light && (name.starts_with("collection:shadowLink:") || name.starts_with("collection:lightLink:") || LightInput(name))) return true;
         // Parametric shapes accept static constants. Keep other shape properties in the layer.
         if (Primvars && name.starts_with("primvars:")) {
             const auto value_name = name.ends_with(":indices") ? name.substr(0, name.size() - 8u) : name;
@@ -116,8 +115,7 @@ Mapping MappingOf(Prim prim) {
     else if (type == "GeomSubset" && TokenOf(prim, "familyName") == "materialBind") add(SubsetNames);
     else if (type == "GeomSubset" && IsElementSet(prim)) add(ElementSetNames);
     else if (IsPhysicsJoint(type)) add(JointNames);
-    m.Light = found != std::ranges::end(TypeNames) && (type.ends_with("Light") || type == "DomeLight_1");
-    if (m.Light) add(LightNames);
+    m.Light = found != std::ranges::end(TypeNames) && (type.ends_with("Light") || type == "DomeLight_1" || (type == "Mesh" && HasApiSchema(prim, "LightAPI")));
     m.Group = type == "PhysicsCollisionGroup";
     if (m.Has("SkelBindingAPI")) add(SkelBindingNames);
     if (m.Has("PhysicsRigidBodyAPI")) add(BodyNames);
@@ -178,7 +176,7 @@ bool Mapped(Prim prim, std::string_view property) { return MappingOf(prim).Maps(
 KeptPrim Keep(Prim prim, std::span<const std::string> property_names, bool unread) {
     auto mapping = MappingOf(prim);
     if (unread) {
-        mapping.Primvars = false;
+        mapping.Primvars = mapping.Light = false;
         std::erase_if(mapping.Lists, [](Names names) { return names.data() == GprimNames || names.data() == MeshNames || names.data() == CurveNames || names.data() == PointNames || names.data() == InstancerNames || names.data() == ExtentNames || names.data() == SplatNames; });
     }
     KeptPrim kept{.Type = mapping.Type};

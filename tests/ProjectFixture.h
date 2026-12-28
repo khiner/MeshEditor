@@ -82,6 +82,12 @@ inline Shape Describe(const MeshStore &meshes, uint32_t id) { return Describe(me
 // Only model tests run models, so no other test depends on when a computation ends.
 inline void HideModels() { setenv("MESHML_NODES", "/var/empty/nodes", 1); }
 
+inline state::Entity EntityNamed(const state::Registry &r, std::string_view name) {
+    for (const auto [e, n] : r.view<const Name>().each())
+        if (n.Value == name) return e;
+    return state::Null;
+}
+
 // Start each scenario in a scratch project and audit after every action and commit.
 struct Fixture : Engine {
     // Run after actions, commits and navigation with a flag indicating whether the current node supports action replay.

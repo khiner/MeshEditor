@@ -34,7 +34,7 @@ struct MaterialSlot {
     // Of a volume, and whether it has an emission field.
     bool Volume{false}, Emission{false};
 
-    auto DisplayKey() const { return std::tuple{std::array{DisplayColor.x, DisplayColor.y, DisplayColor.z, DisplayColor.w}, DoubleSided, Translucent, HeldDisplay, InstanceReads, Volume, Emission}; }
+    auto DisplayKey(bool unbound = true) const { return std::tuple{unbound, std::array{DisplayColor.x, DisplayColor.y, DisplayColor.z, DisplayColor.w}, DoubleSided, Translucent, HeldDisplay, InstanceReads, Volume, Emission}; }
 };
 
 inline const std::string &AllMaterialPath(const MaterialSlot &slot) {
@@ -150,7 +150,7 @@ struct SceneCamera {
     CameraOptics Optics;
     std::optional<CameraPlanes> Planes;
 };
-using NodeContent = std::variant<std::monostate, uint32_t /*SceneMesh index*/, Shape, SceneCamera, Light, Instance, PointInstancer, Skeleton>;
+using NodeContent = std::variant<std::monostate, uint32_t /*SceneMesh index*/, Shape, SceneCamera, Instance, PointInstancer, Skeleton>;
 
 struct SceneNode {
     std::string Path, Name;
@@ -161,6 +161,7 @@ struct SceneNode {
     float FogVoxelSize{}; // Zero if unauthored
     bool Dropped{false}; // Skip imported ancestors and weight-only skeletons during object creation.
     NodeContent Content;
+    uint32_t LightIndex{NoIndex}; // A Mesh can also be a light.
     LocalTransformData Local;
     std::vector<AnimationChannel> Tracks;
     std::string GprimPath; // A mesh prim path when a mesh is part of its parent node
@@ -178,6 +179,8 @@ struct ScenePrototype {
 struct Scene {
     std::vector<SceneNode> Nodes; // Parents before children
     std::vector<SceneMesh> Meshes;
+    std::vector<Light> Lights;
+    const Light *LightOf(const SceneNode &node) const { return node.LightIndex == NoIndex ? nullptr : &Lights[node.LightIndex]; }
     std::vector<ScenePrototype> Prototypes;
     std::optional<Dome> DomeLight;
     SceneAnimation Animation;

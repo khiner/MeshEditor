@@ -3,10 +3,13 @@
 #include "render/LightComponents.h"
 
 namespace usd {
+inline bool MeshLightSchema(std::string_view api) { return api == "MeshLightAPI" || api == "LightAPI"; }
+void RemoveMeshLight(state::Registry &, state::Entity);
 // An authored edit replaces any imported connection to this input.
 void DisconnectLightInput(state::Registry &, state::Entity, uint32_t offset);
 
-// Indexed by LightType. A spot is a shaped sphere. The versioned dome is the last entry.
+inline constexpr std::string_view SyncModes[]{"materialGlowTintsLight", "independent", "noMaterialResponse"};
+// Intrinsic types only. A spot is a shaped sphere. The versioned dome is the last entry.
 inline constexpr std::string_view LightTypes[]{"DistantLight", "SphereLight", "SphereLight", "RectLight", "DiskLight", "CylinderLight", "DomeLight", "DomeLight_1"};
 inline constexpr std::string_view LightMaps[]{"automatic", "latlong", "mirroredBall", "angular", "cubeMapVerticalCross"};
 // USD longitude zero points along +Z. The image sampler starts at +X.
@@ -45,12 +48,19 @@ void LightFields(const SceneLight &light, double meters, auto &&visit) {
         const bool rect = type == LightType::Rectangle;
         visit.template operator()<&L::Width>(rect ? "inputs:width" : "inputs:radius", rect ? 1.f : .5f, rect ? meters : 2 * meters);
         visit.template operator()<&L::Height>(rect ? "inputs:height" : "mesheditor:height", 1.f, meters);
-    } else if (type != LightType::Dome) {
+    } else if (type != LightType::Dome && type != LightType::Mesh) {
         visit.template operator()<&L::Radius>("inputs:radius", .5f, meters);
         if (type == LightType::Cylinder) {
             visit.template operator()<&L::Length>("inputs:length", 1.f, meters);
             visit.template operator()<&L::Ideal>("treatAsLine", false, 1.);
         } else if (type != LightType::Ellipse) visit.template operator()<&L::Ideal>("treatAsPoint", false, 1.);
     }
+}
+// Common inputs also belong to mesh lights. Shape-specific fields are mapped by prim type.
+inline bool LightInput(std::string_view name) {
+    if (!name.starts_with("inputs:")) return false;
+    bool found = name == "inputs:shaping:ies:file";
+    LightFields({.Type = LightType::Mesh, .Cone = 1, .SmoothCone = 1}, 1, [&]<auto>(std::string_view input, auto...) { found |= input == name; });
+    return found;
 }
 } // namespace usd

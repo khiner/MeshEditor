@@ -214,7 +214,9 @@ void GpuBuffers::EnsureMeshletVisibilityCapacity(
 const GpuBuffers::RenderPose *GpuBuffers::RenderPoseFor(const SceneViewUBO &view) const {
     if (view.ModelSlot == Instances.TransformBuffer.Slot) return nullptr;
     const auto pose = std::ranges::find_if(BlurPoses, [&](const auto &p) { return p.Transforms->Slot == view.ModelSlot && p.Materials->Slot == view.MaterialSlot &&
-                                                                               p.ArmatureDeform->Slot == view.ArmatureDeformSlot && p.MorphWeights->Slot == view.MorphWeightsSlot; });
+                                                                               p.ArmatureDeform->Slot == view.ArmatureDeformSlot && p.MorphWeights->Slot == view.MorphWeightsSlot &&
+                                                                               p.Lights->Slot == view.LightSlot && p.Sources->Slot == view.LightSourceSlot && p.Links->Slot == view.InstanceLinkSlot &&
+                                                                               (!p.Patterns || p.Patterns->Slot == view.PatternSlot); });
     if (pose == BlurPoses.end()) throw std::runtime_error("Missing captured render pose");
     return &*pose;
 }

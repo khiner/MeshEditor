@@ -1,5 +1,6 @@
 #pragma once
 #include "MaterialX.h"
+#include "MeshLightBinding.h"
 #include "RayHistory.h"
 #include "RayRandom.h"
 #include "SurfacePoint.metal"
@@ -87,6 +88,17 @@ struct RayTriangle {
     uint Corner(const thread Scene &scene, uint i) const { return TriangleCornerHandle(scene.B, Draw.TriangleSlot, Draw.Connectivity, Triangle, i); }
     uint Face(const thread Scene &scene) const { return Draw.PointData.Slot != InvalidSlot ? Triangle : scene.TriangleFace(Draw, Triangle); }
     uint Material(const thread Scene &scene) const { return MeshletFaceMaterialIndex(scene, Draw, Face(scene)); }
+    // Light samples and cutout tests need at most one UV set and vertex opacity.
+    float3 UvOpacity(const thread Scene &scene, float2 bary, OpAttributeRef uvs, OpAttributeRef opacities = NoAttribute) const {
+        const float3 w(1.f - bary.x - bary.y, bary);
+        float3 result(0, 0, Held(opacities) ? 0.f : 1.f);
+        for (uint i = 0; i < 3; ++i) {
+            const uint corner = Corner(scene, i);
+            if (Held(uvs)) result.xy += w[i] * scene.ImageUv(Draw, uvs, corner);
+            if (Held(opacities)) result.z += w[i] * scene.OpacityAt(Draw, opacities, corner);
+        }
+        return result;
+    }
 };
 inline RayTriangle ResolveRayTriangle(const thread Scene &scene, const thread RayGeometry &rt, uint instance_id, uint primitive_id) {
     const RayTracingInstance mapping = rt.Instances[instance_id];
@@ -234,21 +246,11 @@ inline float RayLayerAlpha(const thread Scene &scene, const thread RayTriangle &
     if (!word && !textured && draw.PointData.Slot == InvalidSlot && !Held(opacities)) return m.BaseColorFactor.a;
     TiledAlphaRead tiled;
     if (word) tiled = TiledAlphaOf(scene, index, word);
-    float2 coordinates(0);
-    float vertex_alpha = 1.f;
-    if (draw.PointData.Slot != InvalidSlot) vertex_alpha = MeshFactor(m, PointColor(scene, draw, ReadPoint(scene, draw, hit.Triangle), bary.x)).a;
-    else {
-        const auto uvs = word || textured ? scene.MeshAttribute(draw, word ? tiled.Column : FirstUvColumn + tex.TexCoord) : NoAttribute;
-        const float3 weights(1.f - bary.x - bary.y, bary);
-        if (Held(opacities)) vertex_alpha = 0.f;
-        for (uint i = 0; i < 3; ++i) {
-            const uint corner = hit.Corner(scene, i);
-            if (Held(uvs)) coordinates += weights[i] * scene.ImageUv(draw, uvs, corner);
-            if (Held(opacities)) vertex_alpha += weights[i] * scene.OpacityAt(draw, opacities, corner);
-        }
-    }
-    if (!word) return RayOpacity(scene, m, vertex_alpha, coordinates);
-    return vertex_alpha * TiledAlpha(tiled, coordinates, [&](texture2d<float> image, float2 uv, uint slot) { return image.sample(scene.B.Samplers[slot], uv, level(0.f)); });
+    const auto uvs = draw.PointData.Slot == InvalidSlot && (word || textured) ? scene.MeshAttribute(draw, word ? tiled.Column : FirstUvColumn + tex.TexCoord) : NoAttribute;
+    const float3 sample = draw.PointData.Slot != InvalidSlot ?
+        float3(0, 0, MeshFactor(m, PointColor(scene, draw, ReadPoint(scene, draw, hit.Triangle), bary.x)).a) : hit.UvOpacity(scene, bary, uvs, opacities);
+    if (!word) return RayOpacity(scene, m, sample.z, sample.xy);
+    return sample.z * TiledAlpha(tiled, sample.xy, [&](texture2d<float> image, float2 uv, uint slot) { return image.sample(scene.B.Samplers[slot], uv, level(0.f)); });
 }
 inline float RayCoverage(OpPrograms programs, const thread Scene &scene, const thread RayTriangle &hit, float2 bary, uint index, device const PBRMaterial &m) {
     if (!ProceduralCoverage(m)) return RayLayerAlpha(scene, hit, bary, index, m);
@@ -288,6 +290,7 @@ bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id
     if (RayElementHidden(scene, triangle)) return false;
     const uint material_index = triangle.Material(scene);
     device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[material_index];
+    if (EnableMeshLights && LightOnly(scene, triangle.Draw.FirstInstance, material_index)) return filter.Mode != RayHitMode::Glass && (front || material.DoubleSided);
     if (!HasSurface(material) || (!front && !material.DoubleSided && !SolidMedium(material))) return false;
     return RayAcceptLayer(programs, scene, triangle, barycentric, material_index, material, filter);
 }
@@ -556,10 +559,11 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
         device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[material_index];
         // An accepted splat hides everything behind it.
         const bool splat = hit.type == intersection_type::bounding_box && IsSplat(scene, triangle.Draw);
-        const bool glass = walk_glass && !splat && Transmissive(material);
+        const bool light_only = EnableMeshLights && LightOnly(scene, triangle.Draw.FirstInstance, material_index);
+        const bool glass = walk_glass && !splat && !light_only && Transmissive(material);
         const auto coordinates = hit.type == intersection_type::bounding_box ? filter.PointCoordinates : hit.triangle_barycentric_coord;
         float alpha = 1.f;
-        if (material.AlphaMode == MaterialAlphaMode::Blend && !splat)
+        if (material.AlphaMode == MaterialAlphaMode::Blend && !splat && !light_only)
             alpha = ProceduralCoverage(material) ? as_type<float>(filter.Depth) : saturate(RayLayerAlpha(scene, triangle, coordinates, material_index, material));
         if (alpha == 0.f) continue;
         const float segment = hit.distance - previous;

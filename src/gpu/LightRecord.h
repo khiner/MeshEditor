@@ -7,6 +7,27 @@ struct LightBinding {
     uint32_t Source DEFAULT(), Receivers DEFAULT(), Casters DEFAULT();
 };
 
+GPU_CONSTANT uint32_t VolumeEmitterSamples = 4u;
+
+// All offsets count 16-byte blocks. The world header precedes one geometry header per binding.
+struct MeshLightWorld {
+    uint32_t Root, Order, Links, LinkCount;
+};
+struct MeshLightTree {
+    uint32_t Root DEFAULT(), Count DEFAULT();
+    float Area DEFAULT();
+    uint32_t Subdivision DEFAULT();
+};
+struct MeshLightNode {
+    vec3 Center;
+    float Radius, Weight, Area;
+    uint32_t Receivers, UniformCount; // Zero unless every descendant has comparable positive weight.
+};
+static_assert(sizeof(MeshLightWorld) == 16 && sizeof(MeshLightTree) == 16 && sizeof(MeshLightNode) == 32 && sizeof(LightBinding) == 16);
+struct MeshLightBuild {
+    uint32_t First, Count, Children, Live, Binding;
+};
+
 struct ShadowStyle {
     vec3 Color DEFAULT();
     float Distance DEFAULT(-1), Falloff DEFAULT(), Gamma DEFAULT(1);
@@ -26,7 +47,7 @@ struct LightSource {
     uint32_t Normalize DEFAULT(), Shadows DEFAULT(), Sampled DEFAULT(), Cone DEFAULT();
     ShadowStyle Shadow DEFAULT();
     uint32_t Texture DEFAULT(InvalidSlot), Profile DEFAULT(InvalidSlot);
-    uint32_t Pole DEFAULT(), Distribution DEFAULT(InvalidSlot);
+    uint32_t Pole DEFAULT(), Distribution DEFAULT(InvalidSlot); // Mesh lights use the dome pole word for material sync.
     float AngleScale DEFAULT(), ProfileGain DEFAULT(1);
 };
 

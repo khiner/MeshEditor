@@ -347,7 +347,7 @@ LightSource LightParameters(state::Registry &r, state::Entity e) {
     const bool shaped = cone || light.Focus > 0 || light.Profile || light.Map;
     const float radius = light.Ideal ? 0 : std::max(0.f, light.Radius);
     const bool sampled = IsAreaLight(type) ? shaped : type == LightType::Directional ? light.AngularDiameter > 0 :
-                                                                                       type == LightType::Cylinder || type == LightType::Dome || radius > 0;
+                                                                                       type == LightType::Mesh || type == LightType::Cylinder || type == LightType::Dome || radius > 0;
     LightSource result{
         .Range = light.Range,
         .Color = light.Tint(),
@@ -368,7 +368,7 @@ LightSource LightParameters(state::Registry &r, state::Entity e) {
         .Sampled = sampled,
         .Cone = cone ? light.SmoothCone ? 2u : 1u : 0u,
         .Shadow = {light.ShadowColor, light.ShadowDistance, light.Falloff, light.FalloffGamma},
-        .Pole = uint32_t(light.Pole),
+        .Pole = type == LightType::Mesh ? uint32_t(light.Sync) : uint32_t(light.Pole),
         .AngleScale = light.AngleScale,
     };
     if (light.Map || light.Profile) {
@@ -388,27 +388,33 @@ void LayoutLights(state::Registry &r, GpuBuffers &buffers) {
     for (const auto &[e, i] : indices) values[i] = LightParameters(r, e);
     // Partition once for every viewport. Group membership uses global instance slots.
     std::stable_partition(lights.begin(), lights.end(), [&](auto e) { return r.get<const SceneLight>(e).Type != LightType::Dome; });
+    const auto end = std::stable_partition(lights.begin(), lights.end(), [&](auto e) { return r.get<const SceneLight>(e).Type == LightType::Mesh; });
+    std::sort(lights.begin(), end, [&](auto a, auto b) { return r.get<const RenderInstance>(a).BufferIndex < r.get<const RenderInstance>(b).BufferIndex; });
     LightGroups groups{r, buffers.Instances.TransformBuffer.Count<Affine>()};
     uint32_t count = 0;
     for (auto scene : SortedEntities(r.view<const SceneBuffers>())) {
         auto &shown = r.edit<SceneBuffers>(scene);
         auto bindings = buffers.LightBindings.SetCount<LightBinding>(count + uint32_t(lights.size()));
         shown.Lights.Offset = count;
-        shown.DomeStart = 0;
-        shown.HasDome = false;
+        shown.DomeStart = shown.MeshCount = 0;
+        shown.HasDome = shown.HasMeshLight = shown.MeshLinks = false;
         for (auto e : lights) {
             if (!InScene(r, e, scene)) continue;
             const auto index = indices.at(source(e));
             const bool dome = values[index].Type == LightType::Dome;
             shown.HasDome |= dome;
+            const bool mesh = values[index].Type == LightType::Mesh;
+            shown.HasMeshLight |= mesh;
             const auto slot = r.get<const RenderInstance>(e).BufferIndex;
             if (slot == InvalidOffset || PlacedHidden(r, e)) continue;
             if (!dome) ++shown.DomeStart;
+            if (mesh) ++shown.MeshCount;
             auto &binding = bindings[count++];
             binding = {slot, index};
             if (const auto *links = r.try_get<const LightLinks>(PlacedSource(r, e))) {
                 binding.Receivers = groups.Add(e, links->Light);
                 binding.Casters = groups.Add(e, links->Shadow);
+                shown.MeshLinks |= mesh && (binding.Receivers || binding.Casters);
             }
         }
         shown.Lights.Count = count - shown.Lights.Offset;

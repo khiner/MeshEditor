@@ -32,7 +32,7 @@ RenderPipeline CreateMeshPipeline(
 
 // `traces` links the function that accepts the triangles its rays cross.
 FunctionRef PbrFunction(const char *name, PbrFeatureMask mask, const char *library, bool traces, mtl::IntersectionPrograms *coverage) {
-    FunctionRef function{.Path = library, .Name = name, .Intersection = traces ? "RayHitAccepted" : "", .Programs = traces ? coverage : nullptr};
+    FunctionRef function{.Path = library, .Name = name, .Intersection = traces ? "RayHitAccepted" : "", .Programs = traces || HasFeature(mask, PbrFeature::MeshLights) ? coverage : nullptr};
     for (uint32_t index = 0; index < uint32_t(PbrFeature::BoundedAreaShadows); ++index)
         function.Constants.push_back(BoolConstant(index, HasFeature(mask, PbrFeature(index))));
     return function;
@@ -74,7 +74,12 @@ RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef me
 PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask, mtl::IntersectionPrograms *coverage = nullptr) {
     // In raster shading, trace shadow rays with direct access to computed alpha.
     const bool raster_shadows = HasFeature(mask, PbrFeature::Shadows) && !HasFeature(mask, PbrFeature::RayTracing);
-    const auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections | (raster_shadows ? PbrFeatureMask{} : FeatureBit(PbrFeature::Shadows) | PbrFeature::TiledAlpha));
+    auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections);
+    if (!raster_shadows) {
+        raster &= ~FeatureBit(PbrFeature::Shadows);
+        // Sampling a mesh reads its cutouts even when no shadow ray is traced.
+        if (!HasFeature(mask, PbrFeature::MeshLights)) raster &= ~FeatureBit(PbrFeature::TiledAlpha);
+    }
     const char *raster_library = raster_shadows && HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "PbrBounded.metal" : "pbr.metal";
     const auto raster_function = [&](const char *name, PbrFeatureMask features) { return PbrFunction(name, features, raster_library, raster_shadows, coverage); };
     // Filtered surfaces write their color, and their sized and area lights' shadowed and unshadowed light.
@@ -90,6 +95,7 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
         .Visibility = visibility(raster, filtered),
         .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass, false)} : std::nullopt,
     };
+    if (HasFeature(mask, PbrFeature::MeshLights)) variant.MeshLightLeaves.emplace(libraries, PbrFunction("MeshLightLeaves", mask, "MeshLightPrepare.metal", false, coverage));
     if (!HasFeature(mask, PbrFeature::RayTracing)) variant.TransparentShade.emplace(libraries, raster_function("PbrTransparentShade", raster));
     if (HasFeature(mask, PbrFeature::Volumes)) {
         const bool traced = HasFeature(mask, PbrFeature::RayTracing);
@@ -248,6 +254,8 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       RayTemporal{libraries, {"RayTemporal.metal", "RayTemporal"}},
       LightCull{libraries, {"LightCulling.metal", "LightCull"}},
       LightPrepare{libraries, {"LightCulling.metal", "LightPrepare"}},
+      MeshLightReduce{libraries, {"LightCulling.metal", "MeshLightReduce"}},
+      MeshLightPlace{libraries, {"LightCulling.metal", "MeshLightPlace"}},
       RayShadowBounds{libraries, {"RayShadowBounds.metal", "PrepareRayShadowBounds"}},
       RayBilateral{libraries, {"RayTemporal.metal", "RayBilateral"}},
       RayAccumulate{libraries, {"RayTemporal.metal", "RayAccumulate"}},

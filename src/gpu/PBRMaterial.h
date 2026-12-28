@@ -30,6 +30,7 @@ struct PBRMaterial {
     float AlphaCutoff DEFAULT(0.5);
     uint32_t DoubleSided DEFAULT();
     uint32_t Unlit DEFAULT();
+    uint32_t DisplayFallback DEFAULT(); // An unbound surface preview generated from display primvars
     uint32_t MeshColor DEFAULT(1);
     uint32_t MeshOpacity DEFAULT(1);
     float Ior DEFAULT(1.5);

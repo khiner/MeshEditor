@@ -27,6 +27,7 @@ GltfRoots = [Path("external/glTF-Sample-Assets"), Path("external/glTF_Physics")]
 ExcludedDirs = ("/glTF_Physics/tests/", "/glTF-Binary/", "/glTF-Embedded/")
 # Use stages that match OpenUSD Storm under the same lighting and limit long animations to a few seconds.
 UsdStages = [
+    (Path("tests/fixtures/usd/mesh_light.usda"), ["--camera", "PanelView", "--shading", "rendered", "--shadow-samples", "16"]),
     (Path("external/usd-assets/full_assets/OpenChessSet/chess_set.usda"), []),
     (Path("external/usd-assets/full_assets/UsdCookie/UsdCookie.usdz"), []),
     (Path("external/usd-assets/test_assets/USDZ/AnimatedCube/AnimatedCube.usdz"), []),

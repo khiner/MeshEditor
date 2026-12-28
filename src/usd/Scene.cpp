@@ -359,8 +359,9 @@ struct Reader {
         // Converted transforms map between two converted bases. Optics and emitters have
         // intrinsic local axes, so restore their frame and cancel it for inheriting children.
         const auto frame = C.ZUp && (TypeName(prim) == "Camera" || std::ranges::contains(LightTypes, TypeName(prim)));
-        const auto parent_frame = C.ZUp && !node.Local.Reset && node.Parent != NoIndex &&
-            (std::holds_alternative<SceneCamera>(Out.Nodes[node.Parent].Content) || std::holds_alternative<Light>(Out.Nodes[node.Parent].Content));
+        const auto *parent = C.ZUp && !node.Local.Reset && node.Parent != NoIndex ? &Out.Nodes[node.Parent] : nullptr;
+        const auto *light = parent ? Out.LightOf(*parent) : nullptr;
+        const bool parent_frame = parent && (std::holds_alternative<SceneCamera>(parent->Content) || (light && light->Value.Type != LightType::Mesh));
         if (ops.empty() && frame == parent_frame) return;
         TransformStack stack;
         std::vector<std::pair<std::string, size_t>> clips;
@@ -1019,7 +1020,9 @@ struct Reader {
     }
 
     void ReadLight(Prim prim, std::string_view type, SceneNode &node) {
-        auto &data = std::get<Light>(node.Content);
+        node.LightIndex = uint32_t(Out.Lights.size());
+        auto &data = Out.Lights.emplace_back();
+        LightPrims.emplace_back(prim, Stack.back().Node);
         auto &light = data.Value;
         const auto authored = [&](std::string_view name) {
             auto attr = AttributeOf(prim, name);
@@ -1031,7 +1034,18 @@ struct Reader {
             (angle && IsAuthored(*angle) ? Get<float>(*angle) != 180.f || HasTimeSamplesOrSpline(*angle) || !Connections(*angle).empty() :
                                            std::ranges::contains(ApiSchemas(prim), "ShapingAPI"));
         light.VersionedDome = type == "DomeLight_1";
-        light.Type = light.VersionedDome ? LightType::Dome : LightType(std::ranges::find(LightTypes, type) - LightTypes);
+        light.Type = type == "Mesh" ? LightType::Mesh : light.VersionedDome ? LightType::Dome : LightType(std::ranges::find(LightTypes, type) - LightTypes);
+        if (light.Type == LightType::Mesh) {
+            const auto mode = Get<Token>(prim, "light:materialSyncMode");
+            const auto it = mode ? std::ranges::find(SyncModes, mode->Text) : std::end(SyncModes);
+            if (it != std::end(SyncModes)) light.Sync = MaterialSync(it - SyncModes);
+            else {
+                Problem(std::format("Unsupported light:materialSyncMode on {}", Path(prim)));
+                light.Sync = HasApiSchema(prim, "MeshLightAPI") ? MaterialSync::TintByMaterialGlow : MaterialSync::LightOnly;
+            }
+            if (const auto id = Get<Token>(prim, "light:shaderId"); id && !id->Text.empty() && id->Text != "MeshLight")
+                Problem(std::format("Previewing light shader {} on {} as a mesh light", id->Text, Path(prim)));
+        }
         if (light.Type == LightType::Point && cone) light.Type = LightType::Spot;
         light.Cone = cone && light.Type != LightType::Spot;
         light.SmoothCone = cone && !authored("mesheditor:innerAngle");
@@ -1143,7 +1157,7 @@ struct Reader {
     void ReadLinks() {
         std::vector<std::vector<uint32_t>> parts;
         for (const auto &[prim, node] : LightPrims) {
-            auto &light = std::get<Light>(Out.Nodes[node].Content);
+            auto &light = Out.Lights[Out.Nodes[node].LightIndex];
             light.LightLink = ReadLink(prim, "lightLink", parts);
             light.ShadowLink = ReadLink(prim, "shadowLink", parts);
         }
@@ -1182,7 +1196,6 @@ struct Reader {
             ReadField(prim, node, "gain", animation::Target<&AudioEmitter::Gain>(), gain, [](double g) { return g; }, 1.);
         }
         if (std::holds_alternative<SceneCamera>(node.Content)) ReadCamera(prim, node);
-        else if (std::holds_alternative<Light>(node.Content)) ReadLight(prim, type, node);
     }
 
     // Native prototypes use child roots and point prototypes include the root itself.
@@ -1356,6 +1369,7 @@ struct Reader {
             visit_children = false;
         } else if (type == "Mesh") {
             unread = !ReadMesh(prim, node_here(), MeshKind::Polygons);
+            if (!unread && HasApiSchema(prim, "LightAPI")) ReadLight(prim, type, node_here());
         } else if (type == "BasisCurves" || type == "HermiteCurves") {
             unread = !ReadMesh(prim, node_here(), MeshKind::Curves);
         } else if (type == "Points") {
@@ -1382,8 +1396,7 @@ struct Reader {
             ReadDome(prim);
             hold_kept = false;
         } else if (std::ranges::contains(LightTypes, type)) {
-            node_here().Content = Light{};
-            LightPrims.emplace_back(prim, Stack.back().Node);
+            ReadLight(prim, type, node_here());
         } else if (type == "PointInstancer") {
             node_here();
             ReadPointInstancer(prim, Stack.back().Node);

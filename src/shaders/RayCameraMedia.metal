@@ -28,7 +28,7 @@ kernel void RayCameraMedia(
         if (RayElementHidden(scene, triangle)) continue;
         const uint material = triangle.Material(scene);
         device const auto &m = scene.Materials(view.MaterialSlot)[material];
-        if (!SolidMedium(m)) continue;
+        if (!SolidMedium(m) || (EnableMeshLights && LightOnly(scene, triangle.Draw.FirstInstance, material))) continue;
         if (m.AlphaMode != MaterialAlphaMode::Opaque) {
             const auto uv = hit.triangle_barycentric_coord;
             const float alpha = RayCoverage(programs, scene, triangle, uv, material, m);

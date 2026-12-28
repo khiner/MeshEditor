@@ -41,12 +41,6 @@ void WriteFile(const std::filesystem::path &path, std::string_view text) {
     std::ofstream{path, std::ios::binary} << text;
 }
 
-state::Entity EntityNamed(const state::Registry &r, std::string_view name) {
-    for (const auto [e, n] : r.view<const Name>().each())
-        if (n.Value == name) return e;
-    return state::Null;
-}
-
 // An image of the whole shutter, as in a capture.
 std::vector<std::byte> CapturedImage(Fixture &f, state::Entity viewport) {
     auto &frame = f.R.Resources.get<FrameState>();
@@ -1898,6 +1892,62 @@ void CheckMaterialOwnership(Fixture &f) {
     f.Redo();
 }
 
+void MeshLights(Fixture &f, const std::filesystem::path &dir) {
+    // Give the same animated panel both schema orders and exercise a split mesh on import.
+    const auto file = dir / "panels.usda";
+    WriteFile(file, std::format(R"(#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 1
+    subLayers = [@{}@]
+)
+over "World" {{
+    over "Card" {{
+        float inputs:intensity = 2
+    }}
+    over "Panel" (append apiSchemas = ["LightAPI"]) {{}}
+    def Xform "Split" {{
+        def Mesh "Surface" (
+            inherits = </World/Panel>
+            apiSchemas = ["LightAPI", "MeshLightAPI"]
+        ) {{
+            custom bool mesheditor:partOfParent = true
+        }}
+    }}
+}}
+)", (UsdFixtures / "mesh_light.usda").string()));
+    f.Do(action::io::Load{file});
+    const auto panel = EntityNamed(f.R, "Panel"), card = EntityNamed(f.R, "Card");
+    const auto stage = SaveAndOpenUsd(f, dir / "panels.usdc");
+    for (const auto &[name, mode] : {std::pair{"Panel", MaterialSync::TintByMaterialGlow}, std::pair{"Split", MaterialSync::LightOnly}}) {
+        const auto e = EntityNamed(f.R, name);
+        expect(fatal(f.R.all_of<SceneLight, ObjectGeometry>(e)));
+        expect(f.R.get<const SceneLight>(e).Sync == mode);
+        const auto mesh = usd::PrimAt(stage, std::format("/World/{}", name));
+        expect(fatal(mesh && usd::TypeName(*mesh) == "Mesh" && usd::HasApiSchema(*mesh, "MeshLightAPI")));
+        expect(!usd::IsAuthored(*usd::AttributeOf(*mesh, "light:materialSyncMode")));
+        expect(usd::Get<usd::Token>(*mesh, "light:materialSyncMode")->Text == usd::SyncModes[uint32_t(mode)]);
+        expect(usd::TimeSamples(*usd::AttributeOf(*mesh, "inputs:exposure")).size() == 2u);
+    }
+    CheckFrames(f, {{1, 4}, {25, 8}, {1, 4}}, [&] { return f.R.get<const SceneLight>(panel).Gain(); });
+    expect(!f.R.all_of<SceneLight>(card));
+    f.Do(action::object::SetMeshLight{true, card});
+    expect(f.R.get<const SceneLight>(card).Sync == MaterialSync::Independent);
+    f.Undo();
+
+    // A linked copy keeps its own light when the original loses its light and keys.
+    f.Do(action::selection::Select{panel});
+    const auto copy = f.Add(action::object::DuplicateLinked{});
+    f.Do(action::object::SetMeshLight{false, panel});
+    expect(!f.R.all_of<SceneLight>(panel) && f.R.all_of<SceneLight, AnimationClips>(copy));
+    const auto edited = SaveAndOpenUsd(f, dir / "removed.usda");
+    const auto original = usd::PrimAt(edited, "/World/Panel");
+    expect(fatal(original.has_value()));
+    expect(!usd::HasApiSchema(*original, "LightAPI") && !usd::AttributeOf(*original, "inputs:exposure") && usd::AttributeOf(*original, "artist").has_value());
+    f.Undo();
+    expect(f.R.all_of<SceneLight, AnimationClips>(panel));
+}
+
 void CheckLoadedLighting(Fixture &f) {
     const auto dome = *f.R.view<const LightAssets>().begin();
     const auto sky_blue = [&]() {
@@ -2029,7 +2079,11 @@ def Xform "World"
     };
     const auto mesh_colored = unbound(UsdFixtures / "unbound_faces.usda");
     const auto &record = GetMaterials(f.R)[f.R.get<const Material>(mesh_colored).Index];
-    expect(record.MeshColor && record.BaseColorFactor == vec4{1});
+    expect(record.DisplayFallback && record.MeshColor && record.BaseColorFactor == vec4{1});
+    f.Do(action::nodes::AddMaterialGraph{mesh_colored});
+    expect(!GetMaterials(f.R)[f.R.get<const Material>(mesh_colored).Index].DisplayFallback);
+    f.Undo();
+    expect(GetMaterials(f.R)[f.R.get<const Material>(mesh_colored).Index].DisplayFallback);
     expect(f.R.all_of<graph::MaterialGraph>(unbound(dir / "instanced.usda")));
 }
 
@@ -2198,6 +2252,7 @@ def Xform "Group" {
         Scenario(f, other, "volume pairs", [&](Fixture &f) { VolumePairs(f, package.Path); });
         Scenario(f, other, "independent scene variants", [&](Fixture &f) { SceneBranches(f, package.Path / "branches.usdz"); });
         Scenario(f, other, "unbound faces", [&](Fixture &f) { UnboundFaces(f, package.Path); });
+        Scenario(f, other, "mesh lights", [&](Fixture &f) { MeshLights(f, package.Path); });
         Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });
         Scenario(f, other, "loaded documents material ownership", [&](Fixture &f) { MaterialVariants(f, package.Path / "finish.usdz"); });
     }

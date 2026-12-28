@@ -19,6 +19,10 @@ enum class ShadeMode : uint8_t;
 } // namespace graph
 
 namespace action::object {
+struct SetMeshLight {
+    bool Enabled;
+    Target Target{OnActive{}};
+};
 struct SetLightType {
     LightType Type;
     Target Target{OnActive{}};
@@ -170,7 +174,7 @@ using Action = std::variant<
     SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage, SetUdim,
     UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<SurfaceModel>, UpdateMaterial<ColorChannel>, SetTextureUv,
-    SetLightType, SetProjection, EditPlanes, AddOutput, EditOutput, SetActiveOutput, PatchFields<FogVoxels, float>>;
+    SetMeshLight, SetLightType, SetProjection, EditPlanes, AddOutput, EditOutput, SetActiveOutput, PatchFields<FogVoxels, float>>;
 
 void Apply(state::Registry &, const Action &);
 // Copy both geometry graph and drawn record.

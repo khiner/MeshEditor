@@ -608,7 +608,7 @@ void RenderTransformOptions(const state::Registry &r, state::Entity e) {
 
 void DrawLightMenu(std::unique_ptr<ObjectCreateInfo> info) {
     for (auto type : field::EnumValues<LightType>)
-        if (MenuItem(field::EnumLabel(type))) action::Emit(action::object::AddLight{std::move(info), type});
+        if (type != LightType::Mesh && MenuItem(field::EnumLabel(type))) action::Emit(action::object::AddLight{std::move(info), type});
 }
 
 void DrawLightColorSpace(state::Entity owner, const std::string &current) {
@@ -1061,12 +1061,25 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             }
         }
     }
+    if (is_mesh_object && r.BaseOf(active_entity) == state::Null && !r.all_of<SceneLight>(active_entity) && GetMesh(r, active_geometry->Entity).FaceCount()) {
+        if (Button("Add mesh light")) action::Emit(action::object::SetMeshLight{true, target_for(active_entity)});
+        ui::Describe("Add mesh light", "Use this object's evaluated surface to light the scene, keeping its geometry and material.");
+    }
     if (r.all_of<SceneLight>(active_entity) &&
         CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen)) {
         const auto &light = r.get<const SceneLight>(active_entity);
         auto fields = fields_for(active_entity);
-        ui::ActionField("Type", light.Type, [&](LightType type) { return action::object::SetLightType{type, target_for(active_entity)}; }, field::SpecOf<&SceneLight::Type>);
         using L = SceneLight;
+        if (light.Type == LightType::Mesh) {
+            if (Button("Remove mesh light")) action::Emit(action::object::SetMeshLight{false, target_for(active_entity)});
+            ui::Describe("Remove mesh light", "Remove this object's light controls, links and light keys. Keep its material.");
+            fields.Draw<&L::Sync>();
+        } else if (BeginCombo("Type", field::EnumLabel(light.Type))) {
+            for (auto type : field::EnumValues<LightType>)
+                if (type != LightType::Mesh && Selectable(field::EnumLabel(type), type == light.Type))
+                    action::Emit(action::object::SetLightType{type, target_for(active_entity)});
+            EndCombo();
+        }
         fields.Draw<&L::Color>();
         fields.Draw<&L::UseTemperature>();
         if (light.UseTemperature) {
@@ -1089,7 +1102,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             fields.Draw<&L::Width>();
             fields.Draw<&L::Height>();
         } else if (sun) fields.Draw<&L::AngularDiameter>();
-        else if (!dome) {
+        else if (!dome && type != LightType::Mesh) {
             if (type == LightType::Cylinder) fields.Draw<&L::Length>();
             if (type != LightType::Ellipse) fields.Draw<&L::Ideal>(point ? "Treat as point" : "Treat as line");
             fields.Draw<&L::Radius>();

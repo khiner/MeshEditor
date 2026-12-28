@@ -64,7 +64,7 @@ struct MaterialProgram : MaterialCode {
     };
     std::vector<Binding> Bindings; // Literal or port owning each value of the block
     uint32_t Flags{};
-    BoundaryProgram Coverage, Optics;
+    BoundaryProgram Coverage, Optics, Glow;
     // Direct reads use the same image table as the surface program.
     std::optional<PatternAlpha> Alpha;
 };

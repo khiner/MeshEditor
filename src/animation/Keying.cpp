@@ -236,6 +236,11 @@ void DeleteKeys(state::Registry &r, state::Entity entity, const std::optional<Ch
     if (changed) EraseChannels(r, entity, *clips, [](const auto &ch) { return ch.Times.empty(); });
 }
 
+void RemoveLightChannels(state::Registry &r, state::Entity e) {
+    if (auto *clips = r.try_edit<AnimationClips>(e))
+        EraseChannels(r, e, *clips, [](const auto &ch) { return ch.Target.Component == state::Key<SceneLight>(); });
+}
+
 void RemoveTransformChannels(state::Registry &r, state::Entity e, std::optional<uint32_t> id) {
     if (auto *clips = r.try_edit<AnimationClips>(e))
         EraseChannels(r, e, *clips, [&](auto &ch) { return ch.Target.Component == state::Key<PosedLocal>() && (!id || ch.Target.Offset == *id); });

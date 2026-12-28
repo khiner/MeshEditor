@@ -36,7 +36,7 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
     if (shadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view)) shadow_noise = ctx.LightLut.read(NoisePixel(view, uint2(ctx.In.Position.xy)), 0u).xy;
     uint rng = 0u;
     float3 direct(0), shadowed(0), unshadowed(0);
-    ForEachLight(scene, view, ctx, cl, ctx.LightLut, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
+    ForEachLight(scene, view, ctx, cl, ctx.LightLut, rays.Programs, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
         float3 visibility(1);
         bool sampled_light = record.Source.Sampled != 0;
         if (shadows && !LightVisibility(scene, ctx, rays, cl, record, light, rng, true, shadow_noise, sample, visibility, sampled_light)) return;
@@ -47,7 +47,7 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
             unshadowed += reflected;
             shadowed += reflected * visibility;
         } else direct += reflected * visibility;
-    });
+    }, sample);
     const PbrImageLight image = ImageLight(scene, view, ctx, cl);
     if constexpr (!Fragment) {
         if (EnableVolumes && EnableTransmission) refraction = {image.Refracted * PbrSurfaceScale(scene, view, ctx), image.Background, cl.N, GgxAlpha(applyIorToRoughness(cl.Roughness, cl.Ior)), cl.Ior, cl.Thickness};

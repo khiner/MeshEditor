@@ -3,6 +3,7 @@
 #include "gltf/GltfScene.h"
 #include "image/ImageEncode.h"
 #include "render/MaterialComponents.h"
+#include <numeric>
 
 namespace {
 namespace fs = std::filesystem;
@@ -18,6 +19,7 @@ enum class FixtureScene { Studio,
                           Lights64,
                           Blocker,
                           Emitter,
+                          MeshLight,
                           Skin,
                           Patterns,
                           Features,
@@ -87,7 +89,9 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
     f.Do(action::view::SetViewportShading{viewport, scene == FixtureScene::Vase || scene == FixtureScene::Studio || scene == FixtureScene::NormalTangent ? ViewportShadingMode::MaterialPreview : ViewportShadingMode::Rendered});
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
-    if (scene == FixtureScene::Studio) {
+    if (scene == FixtureScene::MeshLight) {
+        f.Do(action::UpdateOf<&RenderedLighting::Value, &PBRViewportLighting::EnvIntensity>(viewport, 0.f));
+    } else if (scene == FixtureScene::Studio) {
         // Behind the camera, the blue object is visible only in the studio mirror.
         f.Do(action::UpdateOf<&Transform::P>(Node(f, 2), vec3{2, 2, 11}));
         SetBlend(f, NamedMaterial(f, "Copper"), MaterialAlphaMode::Blend, {.9f, .32f, .12f, 1.f});
@@ -192,21 +196,27 @@ void CheckImage(Fixture &f, std::string_view name, unsigned frames = 64) {
     }
 }
 
-void CheckStability(Fixture &f, const char *path, mtl::Extent2D extent) {
+// Keep one staging buffer for all linear HDR samples in a test.
+auto LinearReader(Fixture &f, mtl::Extent2D extent) {
     const auto &ctx = f.R.Resources.get<const mtl::Context>();
     const size_t channels = size_t(extent.Width) * extent.Height * 4;
-    mtl::ResidentBuffer readback{ctx, channels * sizeof(_Float16)};
+    return [&ctx, extent, channels, buffer = mtl::ResidentBuffer{ctx, channels * sizeof(_Float16)}](const auto &image) mutable {
+        if (image.Extent != extent || !mtl::CopyTextureRegion(ctx, image, 0, 0, extent, *buffer, extent.Width * 4 * sizeof(_Float16)))
+            throw std::runtime_error("Cannot read HDR frame");
+        return std::span{reinterpret_cast<const _Float16 *>(buffer.Contents().data()), channels};
+    };
+}
+
+void CheckStability(Fixture &f, const char *path, mtl::Extent2D extent) {
+    auto read = LinearReader(f, extent);
     std::vector<_Float16> first;
     // Volumes average their refinement frames without denoising too.
     Draw(f, 1);
     ConvergeViewportImages(f.R);
     for (unsigned frame = 0; frame < 32; ++frame) {
-        const auto &image = Draw(f, 1).Targets.Screen->SceneColorImage;
-        if (image.Extent != extent || !mtl::CopyTextureRegion(ctx, image, 0, 0, extent, *readback, extent.Width * 4 * sizeof(_Float16)))
-            throw std::runtime_error(std::format("Cannot read HDR frame for {}", path));
-        const std::span pixels{reinterpret_cast<const _Float16 *>(readback.Contents().data()), channels};
+        const auto pixels = read(Draw(f, 1).Targets.Screen->SceneColorImage);
         if (first.empty()) first.assign(pixels.begin(), pixels.end());
-        for (size_t i = 0; i < channels; ++i) {
+        for (size_t i = 0; i < pixels.size(); ++i) {
             const float value = pixels[i], reference = first[i];
             if (!std::isfinite(value) || std::abs(value - reference) > .002f * (1.f + std::abs(reference))) {
                 boost::ut::expect(false) << std::format("{} frame {}, pixel ({}, {}), channel {}: {} vs {}", path, frame, i / 4 % extent.Width, i / 4 / extent.Width, i % 4, value, reference);
@@ -276,6 +286,123 @@ void TestRayTracing() {
             }
             boost::ut::expect(f.P->Close());
         }
+    };
+    boost::ut::test("mesh light linear energy") = [] {
+        using boost::ut::expect;
+        GraphFixture f;
+        const TestDir dir{"mesh-energy"};
+        f.Begin(dir);
+        constexpr mtl::Extent2D extent{256, 256};
+        Load(f, FixtureScene::MeshLight, "tests/fixtures/ray-tracing/MeshLight.usda", extent);
+        const auto viewport = FirstViewport(f.R);
+        const auto panel = EntityNamed(f.R, "Panel");
+        f.Do(action::UpdateOf<&ViewportDisplay::Shadows, &ShadowSettings::RefinementFrames>(viewport, 1u));
+        f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Denoise>(viewport, false));
+        auto linear = LinearReader(f, extent);
+        // Diffuse view factor at unit distance from the center of a rectangle with half-extents x, z.
+        const auto rectangle = [](double x, double z) {
+            const auto side = [](double a, double b) {
+                const double r = std::sqrt(1 + a * a);
+                return a / r * std::atan(b / r);
+            };
+            return 2 * (side(x, z) + side(z, x)) / std::numbers::pi;
+        };
+        const double unit = rectangle(1, 1);
+        const auto measure = [&](std::optional<double> expected = {}) {
+            const auto &view = Draw(f, 1);
+            if (view.Targets.Fragments) ConvergeViewportImages(f.R);
+            const auto pixels = linear(view.Targets.Screen->SceneColorImage);
+            // Require both the bias and three standard errors to fit within one percent.
+            constexpr unsigned count = extent.Width * extent.Height;
+            std::array<double, 32> batches{};
+            for (unsigned i = 0; i < count; ++i) batches[i % batches.size()] += double(pixels[i * 4]) * batches.size() / count;
+            const double mean = std::accumulate(batches.begin(), batches.end(), 0.) / batches.size();
+            if (expected) {
+                double sum = 0;
+                for (auto x : batches) sum += (x - mean) * (x - mean);
+                const double error = std::sqrt(sum / (batches.size() * (batches.size() - 1)));
+                const double limit = std::max(1.e-5, .01 * *expected);
+                expect(std::abs(mean - *expected) <= limit && 3 * error < limit) << mean << *expected << error;
+            }
+            return mean;
+        };
+        const auto sync = [&](MaterialSync mode) { f.Do(action::UpdateOf<&SceneLight::Sync>(panel, mode)); };
+        const auto lamp = NamedMaterial(f, "Lamp");
+        for (bool ray : {false, true}) {
+            f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, ray));
+            for (auto samples : {1u, 16u}) {
+                f.Do(action::UpdateOf<&ViewportDisplay::Shadows, &ShadowSettings::Samples>(viewport, samples));
+                measure(unit);
+            }
+            const auto start = *f.P->History.Present;
+            f.Do(action::UpdateOf<&Transform::S>(panel, vec3{2, 1, 1}));
+            f.Do(action::UpdateOf<&SceneLight::Normalize>(panel, 1u));
+            measure(rectangle(2, 1) / 8.);
+            f.Navigate(start);
+
+            sync(MaterialSync::TintByMaterialGlow);
+            measure(rectangle(.125, .125)); // Only the central 16 of 128 texels emit along each axis.
+            sync(MaterialSync::Independent);
+            // Cutouts remove light, clear glass still emits, and presence scales it once.
+            for (auto [cutoff, presence, alpha, weight] : {std::tuple{.5f, 0u, .25f, 0.}, {0.f, 0u, 0.f, 1.}, {0.f, 1u, .25f, .25}}) {
+                f.Do(action::object::UpdateMaterial<uint32_t>{lamp, offsetof(PBRMaterial, Presence), presence});
+                f.Do(action::object::UpdateMaterial<float>{lamp, offsetof(PBRMaterial, AlphaCutoff), cutoff});
+                SetBlend(f, lamp, cutoff ? MaterialAlphaMode::Mask : MaterialAlphaMode::Blend, {1, 1, 1, alpha});
+                measure(unit * weight);
+            }
+            // Face the camera. The uncovered 75% sees a half-strength light using the same material.
+            f.Do(action::UpdateOf<&Transform::R>(panel, quat{0, 1, 0, 0}));
+            f.Do(action::UpdateOf<&Transform::P>(panel, vec3{0, 1.25f, 0}));
+            f.Do(action::selection::Select{panel});
+            const auto behind = f.Add(action::object::DuplicateLinked{});
+            f.Do(action::UpdateOf<&Transform::P>(behind, vec3{0, 1.125f, 0}));
+            f.Do(action::UpdateOf<&SceneLight::Sync>(behind, MaterialSync::LightOnly));
+            f.Do(action::UpdateOf<&SceneLight::Intensity>(behind, .5f));
+            measure(.25 + .75 * .5);
+            f.Navigate(start);
+        }
+        const auto start = *f.P->History.Present;
+        // Equal, coincident panels add one unit each. Include shared and separate geometry.
+        using Link = action::scene::EditLightLink;
+        const auto card = EntityNamed(f.R, "Card");
+        f.Do(action::selection::Select{panel});
+        std::vector<state::Entity> panels{panel};
+        for (unsigned i = 1; i < 5; ++i) panels.push_back(i % 2 ? f.Add(action::object::DuplicateLinked{}) : f.Add(action::object::Duplicate{}));
+        for (auto p : panels) f.Do(Link{p, false, Link::Root, false, {}});
+        measure(0.);
+        for (unsigned i = 0; i < panels.size(); ++i) {
+            f.Do(Link{panels[i], false, Link::Set, true, {card}});
+            measure(unit * (i + 1));
+        }
+        f.Navigate(start);
+
+        // Use the same receiver to compare uniform and directional MaterialX emission.
+        sync(MaterialSync::TintByMaterialGlow);
+        f.Do(action::nodes::AddMaterialGraph{lamp});
+        const auto surface = graph::SurfaceNodeOf(f.R, lamp);
+        const auto edf = f.Append(lamp, "uniform_edf");
+        f.Do(action::nodes::Link{lamp, edf, f.Out(edf), surface, graph::detail::EdfSocket});
+        measure(unit);
+        const auto glow = f.Append(lamp, "generalized_schlick_edf", {From("base", edf), Literal("exponent", 1.f)});
+        f.Do(OpInputOf(glow, "color0", action::nodes::OpLiteral{mx::Type::Color3, std::vector<uint32_t>(3u)}));
+        f.Do(action::nodes::Link{lamp, glow, f.Out(glow), surface, graph::detail::EdfSocket});
+        const auto grazing = measure();
+        expect(grazing > 0. && grazing < unit / 2) << grazing;
+        f.Navigate(start);
+
+        // A smooth coat reflects the panel at zero direct specular gain. The trace fades at half the roughness limit.
+        const auto matte = NamedMaterial(f, "Matte");
+        f.Do(action::object::UpdateMaterial<vec4>{matte, offsetof(PBRMaterial, BaseColorFactor), {0, 0, 0, 1}});
+        f.Do(action::object::UpdateMaterial<float>{matte, offsetof(PBRMaterial, Ior), 1.5f});
+        f.Do(action::object::UpdateMaterial<float>{matte, offsetof(PBRMaterial, Clearcoat) + offsetof(Clearcoat, Factor), 1.f});
+        constexpr auto roughness = offsetof(PBRMaterial, Clearcoat) + offsetof(Clearcoat, RoughnessFactor);
+        f.Do(action::object::UpdateMaterial<float>{matte, roughness, 0.f});
+        const auto coat = measure();
+        expect(coat > .035 && coat < .045) << coat;
+        f.Do(action::object::UpdateMaterial<float>{matte, roughness, .02f});
+        f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::MaxRoughness>(viewport, .04f));
+        measure(.5 * coat);
+        expect(f.P->Close());
     };
     // Check shared bottom-level acceleration structures by comparing viewport shadows after moving cube vertices.
     boost::ut::test("ray tracing shared geometry") = [] {

@@ -1,0 +1,54 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+    startTimeCode = 1
+    endTimeCode = 25
+    timeCodesPerSecond = 24
+)
+
+def Xform "World"
+{
+    def Mesh "Panel" (
+        prepend apiSchemas = ["MeshLightAPI"]
+    )
+    {
+        uniform token subdivisionScheme = "none"
+        point3f[] points = [(-1,1,-1), (1,1,-1), (1,1,1), (-1,1,1)]
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0,1,2,3]
+        color3f inputs:color = (1, 0.15, 0.02)
+        float inputs:intensity = 4
+        float inputs:exposure.timeSamples = { 1: 0, 25: 1 }
+        custom string artist = "panel"
+    }
+    def Mesh "Card"
+    {
+        uniform token subdivisionScheme = "none"
+        point3f[] points = [(-3,0,-3), (-3,0,3), (3,0,3), (3,0,-3)]
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0,1,2,3]
+        color3f[] primvars:displayColor = [(0.5,0.5,0.5)] (interpolation = "constant")
+    }
+    def Cube "Blocker"
+    {
+        double size = 0.55
+        double3 xformOp:translate = (0.6, 0.275, 0.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Camera "Camera"
+    {
+        float focalLength = 30
+        double3 xformOp:translate = (0, 2.7, 5)
+        float xformOp:rotateX = -24
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+    def Camera "PanelView"
+    {
+        float focalLength = 28
+        double3 xformOp:translate = (0, 0.56, 4.3)
+        float xformOp:rotateX = -2
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+}

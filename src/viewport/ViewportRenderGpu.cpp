@@ -1109,12 +1109,167 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     const auto &values = ShadingRegistry(r).Resources.get<const GpuBuffers>().OpValues;
     for (const auto range : patterns.Values) append(values.Get(range));
     const auto shading_hash = std::exchange(hash, {});
+    if (view.MeshLightCount) {
+        append(r.Epoch);
+        append(buffers.RayLayoutRevision);
+        append(PositionRevision(*buffers.RayGeometry));
+        append(view.MeshLightCount);
+        append(view.LightOffset);
+    }
     append(buffers.LightSources.GetSpan<std::byte>());
     const auto transforms = buffers.Instances.TransformBuffer.GetSpan<Affine>();
     const auto lights = buffers.LightBindings.GetSpan<LightBinding>(shown.Lights);
     append(lights);
     for (const auto &light : lights) append(transforms[light.Transform]);
     return {shading_hash, hash};
+}
+
+// Keep light bindings in slot order for surface hits. Partition only the placement leaves,
+// splitting on the largest translation extent at a boundary between complete subtrees.
+void OrderMeshLights(std::span<uint32_t> order, std::span<const LightBinding> lights, std::span<const Affine> transforms) {
+    if (order.size() <= 4) return;
+    const auto position = [&](uint32_t i) { return transforms[lights[i].Transform].P; };
+    auto lo = position(order.front()), hi = lo;
+    for (auto i : order) {
+        lo = Min(lo, position(i));
+        hi = Max(hi, position(i));
+    }
+    const auto d = hi - lo;
+    const int axis = d.x >= d.y && d.x >= d.z ? 0 : d.y >= d.z ? 1 : 2;
+    if (!(d[axis] > 0)) return;
+    const auto split = std::bit_floor(order.size() - 1);
+    std::ranges::nth_element(order, order.begin() + split, {}, [&](uint32_t i) { return position(i)[axis]; });
+    OrderMeshLights(order.first(split), lights, transforms);
+    OrderMeshLights(order.subspan(split), lights, transforms);
+}
+
+// Invert only complete, sparse, include-only groups. Empty rows then prove exclusion.
+// Store indices in spatial order so a short row uses the same weights as a tree node.
+using MeshLightLink = std::array<uint32_t, 2>;
+std::optional<std::vector<MeshLightLink>> MeshLightLinks(std::span<const uint32_t> order, std::span<const LightBinding> lights, std::span<const uint32_t> groups) {
+    std::vector<MeshLightLink> edges;
+    for (uint32_t i = 0; i < order.size(); ++i) {
+        const uint32_t group = lights[order[i]].Receivers;
+        if (group == InvalidOffset) continue;
+        if (!group || !groups[group] || (groups[group] & 1u)) return {};
+        const auto bounds = groups.subspan(group + 1u, groups[group] >> 1u);
+        for (size_t j = 0; j < bounds.size(); j += 2) {
+            if (edges.size() + (bounds[j + 1] - bounds[j]) > 4 * order.size()) return {};
+            for (auto slot = bounds[j]; slot < bounds[j + 1]; ++slot) edges.push_back({slot, i});
+        }
+    }
+    std::ranges::sort(edges);
+    return edges;
+}
+
+void PrepareMeshLights(state::Registry &r, Viewport &viewport, mtl::PassChain &chain, SceneViewUBO &ray_view, uint32_t ubo_offset, uint32_t canonical_view_index, const mtl::ComputePipeline &leaves, std::optional<store::Hash128> inputs) {
+    auto &targets = viewport.Targets;
+    auto &trees = targets.MeshLightTrees;
+    if (trees.size() <= canonical_view_index) trees.resize(canonical_view_index + 1u);
+    auto &storage = trees[canonical_view_index];
+    if (storage && inputs && targets.MeshLightInputs == inputs) {
+        ray_view.MeshLightSlot = storage->Slot;
+        return;
+    }
+    targets.MeshLightInputs = inputs;
+    const auto &slots = r.Resources.get<const mtl::BindlessSet>();
+    const auto &buffers = r.Resources.get<const GpuBuffers>();
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto &main = GetPipelines(r).Main;
+    const uint32_t count = ray_view.MeshLightCount;
+    const auto *pose = buffers.RenderPoseFor(ray_view);
+    const auto lights = (pose ? *pose->Lights : buffers.LightBindings).GetSpan<LightBinding>({ray_view.LightOffset, count});
+    const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
+    const auto &triangles = meshes.Arenas().Triangles;
+    const auto sources = (pose ? *pose->Sources : buffers.LightSources).GetSpan<LightSource>();
+    const auto materials = MaterialsFor(r, ray_view);
+    const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
+    std::vector<MeshLightTree> headers(count);
+    std::vector<std::vector<MeshLightBuild>> levels;
+    uint64_t size = count + 1;
+    const auto allocate = [&](uint64_t blocks) {
+        const auto first = uint32_t(size);
+        size += blocks;
+        if (size > InvalidOffset) throw std::length_error("Mesh light sampling exceeds its address space");
+        return first;
+    };
+    // Build all geometry trees side by side, then the placement tree. Only successive levels need a barrier.
+    const auto build_tree = [&](uint32_t n, uint32_t binding = InvalidOffset) {
+        const bool world = binding == InvalidOffset;
+        size_t level = world ? levels.size() : 0;
+        auto children = allocate((n + 3ull) / 4); // Patch weights or placement indices.
+        auto nodes = world ? n : (n - 1) / 4 + 1;
+        for (;;) {
+            if (level == levels.size()) levels.emplace_back();
+            const auto first = allocate(2ull * nodes);
+            levels[level++].push_back({first, n, children, triangles.Live.Buffer.Slot, binding});
+            if (nodes == 1) return first;
+            children = first;
+            n = nodes;
+            nodes = (n - 1) / 4 + 1;
+        }
+    };
+
+    // Share the posed triangle tree and its estimate across placements. Material overrides
+    // still evaluate at the sampled endpoint. Only small textured meshes need finer patches.
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> roots;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &instance = instances[lights[i].Transform];
+        if (instance.Mesh == InvalidOffset) continue;
+        auto &tree = headers[i];
+        const auto [it, added] = roots.try_emplace({instance.Mesh, instance.FirstPosition}, i);
+        if (!added) {
+            tree = headers[it->second];
+            continue;
+        }
+        const auto *record = meshes.TryGet(instance.Mesh);
+        if (!record || !record->TriangleData.Count) continue;
+        tree.Count = triangles.LiveBound(record->TriangleData);
+        if (!tree.Count) continue;
+        if (tree.Count <= 1024 && MaterialSync(sources[lights[i].Source].Pole) == MaterialSync::TintByMaterialGlow) {
+            bool textured = false;
+            ForEachTriangleMaterial(meshes, buffers, *record, instance.MaterialOffset, [&](uint32_t m) {
+                textured |= (m < materials.size() && materials[m].EmissiveTexture.Slot != InvalidSlot) || (m < patterns.size() && patterns[m].Glow.Index != InvalidOffset);
+            });
+            while (textured && tree.Count <= 1024 && tree.Subdivision < 5) {
+                tree.Count *= 4;
+                ++tree.Subdivision;
+            }
+        }
+        tree.Root = build_tree(tree.Count, i);
+    }
+
+    std::vector<uint32_t> order(count);
+    std::iota(order.begin(), order.end(), 0u);
+    OrderMeshLights(order, lights, (pose ? *pose->Transforms : buffers.Instances.TransformBuffer).GetSpan<Affine>());
+    const auto place = levels.size();
+    const auto root = build_tree(count);
+    MeshLightWorld world{root, levels[place].front().Children, 0, 0};
+    const auto edges = MeshLightLinks(order, lights, (pose ? *pose->Links : buffers.LightGroups).GetSpan<uint32_t>());
+    if (edges) {
+        world.Links = allocate((edges->size() + 1) / 2);
+        world.LinkCount = uint32_t(edges->size());
+    }
+    const uint64_t bytes = size * sizeof(MeshLightTree);
+    if (!storage) storage = std::make_unique<mtl::Buffer>(buffers.Ctx, bytes);
+    storage->SetUsedSize(bytes);
+    ray_view.MeshLightSlot = storage->Slot;
+    storage->GetMutableSpan<MeshLightWorld>()[0] = world;
+    std::ranges::copy(headers, storage->GetMutableSpan<MeshLightTree>().begin() + 1);
+    std::ranges::copy(order, storage->GetMutableSpan<uint32_t>().begin() + world.Order * 4u);
+    if (edges) std::ranges::copy(*edges, storage->GetMutableSpan<MeshLightLink>().begin() + world.Links * 2u);
+    const auto build = chain.BeginCompute("MeshLightPrepare", MTL::StageAll);
+    encode::BindScene(build, slots, buffers, viewport, ubo_offset);
+    for (size_t i = 0; i < levels.size(); ++i) {
+        if (i) mtl::ComputeBarrier(build);
+        (i == place ? main.MeshLightPlace : i == 0 ? leaves : main.MeshLightReduce).Bind(build);
+        for (const auto &job : levels[i]) {
+            encode::SetPushConstants(build, job);
+            if (i == place) build->dispatchThreadgroups({count, 1, 1}, {32, 1, 1});
+            else build->dispatchThreads({(job.Count - 1u) / 4u + 1u, 1, 1}, {64, 1, 1});
+        }
+    }
+    profile::RecordCounter("MeshLightTreeBytes", bytes);
 }
 
 void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassChain &chain, const PreludeSource &prelude, RenderPhase phase, uint32_t ubo_offset, uint32_t sample_weight = 1u, uint32_t sequence = 0, uint32_t max_lights = 0, bool same_scene = false) {
@@ -1191,7 +1346,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool fill_splats = has_splats && lists_volumes; // Of an earlier shutter sample when the frame draws no scene
     if (!fill_splats) targets.Splats.reset();
     if (!has_splats) buffers.Splats.reset();
-    const bool prepare_lights = canonical.SampleLighting || HasFeature(pbr_features, PbrFeature::AreaLights);
+    const bool prepare_lights = (canonical.SampleLighting && canonical.LightCount) || HasFeature(pbr_features, PbrFeature::AreaLights);
     if (!prepare_lights && phase == RenderPhase::Full) targets.PreparedAreaLights.reset();
     const bool real_transmission = !ray_tracing && RealTransmission(r, viewport_entity, settings, pbr_features);
     const auto &samplers = viewport.Samplers;
@@ -1371,7 +1526,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     bool history_valid = false, object_motion = false, scene_changed = false, shading_changed = false;
     vec2 film_jitter{};
     const auto [shading_hash, light_hash] = [&] -> std::pair<store::Hash128, store::Hash128> {
-        if (!trace_surface && !filter_shadows && !volumes) return {};
+        if (!trace_surface && !filter_shadows && !volumes && !ray_view.MeshLightCount) return {};
         const std::array refined{
             uint32_t(denoise), uint32_t(traced_diffuse), ray_view.RayFastGI ? uint32_t(settings.RayTracing.FastGiResolution) : 0u,
             uint32_t(settings.Shadows.Samples), ray_tracing ? 0u : settings.Shadows.RefinementFrames
@@ -1457,6 +1612,13 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         buffer->SetUsedSize(std::max(bytes, buffer->UsedSize));
         return buffer->Slot;
     };
+    if (trace_lights && ray_view.MeshLightCount) {
+        const bool settled = phase == RenderPhase::Full && !is_edit_mode && !canonical_view_index;
+        PrepareMeshLights(r, viewport, chain, ray_view, ubo_offset, canonical_view_index, *pbr->MeshLightLeaves, settled ? std::optional{shading_key} : std::nullopt);
+    } else if (phase == RenderPhase::Full && !ray_view.MeshLightCount && !canonical_view_index) {
+        targets.MeshLightTrees.clear();
+        targets.MeshLightInputs.reset();
+    }
     if (trace_lights && prepare_lights) {
         auto &prepared = targets.PreparedAreaLights;
         const uint64_t bytes = uint64_t(max_lights) * sizeof(PreparedAreaLight) + sizeof(AreaShadowBounds);
@@ -1815,7 +1977,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             copy_image(MTL::StageDispatch | MTL::StageFragment, targets.Screen->SceneColorImage, rt.SampleBase);
         }
         const auto glass_direct = [&] {
-            if (HasFeature(pbr_features, PbrFeature::SceneLights) && ray_view.LightCount) return true;
+            if (HasFeature(pbr_features, PbrFeature::SceneLights) && (ray_view.LightCount || ray_view.MeshLightCount)) return true;
             if (canonical.MaterialSlot == r.Resources.get<const MaterialRecords>().Slot) return usage.GlassDirect;
             // A captured shutter sample can have different material values.
             const auto records = PatternRecords(patterns);
@@ -1829,6 +1991,11 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         // Reuse queue storage for one deformed surface per pixel between shading and accumulation.
         const auto queue_bytes = std::max(uint64_t(rt.RayCapacity) * ray_lobes * sizeof(RayLightingSample), viewport.Rays->HasDeformationHistory() ? uint64_t(main_extent.Width) * main_extent.Height * sizeof(RayDeformedSurface) : 0u);
         if (!rt.RayQueue || rt.RayQueue.Length() != queue_bytes) rt.RayQueue = mtl::ResidentBuffer{chain.Cmd.Ctx, queue_bytes};
+        const auto gi_step = uint32_t(settings.RayTracing.FastGiResolution);
+        if (ray_view.RayFastGI) {
+            if (!rt.FastGI || rt.FastGI->Radiance.Extent != main_extent.Blocks(gi_step))
+                rt.FastGI = std::make_unique<RenderTargets::RayTracingResourcesT::FastGiT>(chain.Cmd.Ctx, main_extent, gi_step);
+        } else rt.FastGI.reset();
         rt.Sampled = true;
         for (uint32_t sample = 0; sample < samples; ++sample) {
             if (sample) {
@@ -1846,6 +2013,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             BindTextures(chain.Cmd, 10, {*rt.ReflectionWeight, *rt.TransmissionWeight});
             BindTextures(chain.Cmd, 16, {*rt.ClosureNormal, *next.Geometry, *next.Normal});
             BindTextures(chain.Cmd, 20, {*targets.Screen->VisibilityDepth, *(rt.GlassShape ? rt.GlassShape : rt.ClosureNormal)});
+            if (HasFeature(pbr_features, PbrFeature::MeshLights)) chain.Cmd.SetTexture(*(rt.FastGI ? rt.FastGI->RadianceMips[0] : rt.SpatialInfo), 9);
             // Each kernel reads the extra lobes' weights at its own slots.
             const auto bind_extra_lobes = [&](uint32_t coat, uint32_t diffuse_transmission, uint32_t sheen) {
                 if (rt.CoatWeight) BindTextures(chain.Cmd, coat, {*rt.CoatWeight, *rt.CoatNormal});
@@ -1853,7 +2021,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 if (rt.SheenWeight) chain.Cmd.SetTexture(*rt.SheenWeight, sheen);
             };
             bind_extra_lobes(5, 7, 8);
-            const RayLightingPushConstants ray_pc{visibility_pc, clip_to_world, sample, uint32_t(denoise), previous_view_proj, uint32_t(denoise && (sample || history_valid)), uint32_t(sample == 0 && object_motion), Inverse(previous_view_proj), 0u, uint32_t(opaque_layer), uint32_t(quincunx_glass), diffuse_tiles};
+            const RayLightingPushConstants ray_pc{visibility_pc, clip_to_world, sample, uint32_t(denoise), previous_view_proj, uint32_t(denoise && (sample || history_valid)), uint32_t(sample == 0 && object_motion), Inverse(previous_view_proj), 0u, uint32_t(opaque_layer), uint32_t(quincunx_glass), diffuse_tiles, gi_step};
             trace.Cmd->SetBytes(ray_pc, BufferIndex_PushConstants);
             if (pbr->PreparePrimary) {
                 main.RayReset.Bind(trace);
@@ -2005,17 +2173,13 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             }
             if (reuse_radiance) std::swap(rt.Radiance, rt.History[0].Radiance);
             if (ray_view.RayFastGI) {
-                const auto gi_step = uint32_t(settings.RayTracing.FastGiResolution);
-                const auto gi_extent = main_extent.Blocks(gi_step);
-                if (!rt.FastGI || rt.FastGI->Radiance.Extent != gi_extent)
-                    rt.FastGI = std::make_unique<RenderTargets::RayTracingResourcesT::FastGiT>(chain.Cmd.Ctx, main_extent, gi_step);
                 auto world_to_view = numeric::ToMat4(ray_view.ViewRotation);
                 world_to_view[3] = vec4{-(ray_view.ViewRotation * ray_view.CameraPosition), 1};
                 const mat4 projection = current_view_proj * Inverse(world_to_view);
                 const float radius = Length(vec2{2.f / (projection[0].x * main_extent.Width), 2.f / (projection[1].y * main_extent.Height)});
                 const FastGiPushConstants gi_pc{clip_to_world, previous_view_proj, ray_pc.PreviousClipToWorld, projection, Inverse(projection), world_to_view, gi_step, ray_view.RayFrame + sample, ray_pc.HistoryValid, ray_pc.ApplyMotion, radius};
                 RecordFastGi(chain, main, rt, *targets.Screen, previous, next, gi_pc);
-            } else rt.FastGI.reset();
+            }
             if (denoise) copy_image(MTL::StageDispatch, targets.Screen->SceneColorImage, rt.Feedback);
             if (jitter_splats) WeighScene(r, chain, viewport, ubo_offset, draw_splats ? splats->Front : splats->Shown(), show_rendered);
             if (denoise) {
@@ -2669,6 +2833,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
     const auto ibl = use_scene_world ? MakeIblSamplers(SceneWorld(environments, image_light)) : StudioIbl(r, r.get<const StudioEnvironment>(viewport_entity).Name);
     const auto &scene_buffers = r.get<const SceneBuffers>(scene);
     const auto visible = scene_buffers.VisibleLights(use_scene_lights, use_scene_world);
+    const auto mesh_lights = use_scene_lights ? scene_buffers.MeshCount : 0u;
     const vec3 env_intensity = use_scene_world && image_light ? image_light->Intensity * image_light->Tint :
         use_scene_world && scene_buffers.HasDome              ? vec3{} :
                                                                 vec3{active_lighting.EnvIntensity};
@@ -2689,11 +2854,12 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .RayGiThickness = settings.RayTracing.FastGiThickness,
         .RayReflections = settings.RayTracing.Reflections,
         .RayTransmissionShadows = settings.Shadows.Transmission,
-        .LightCount = visible.Count,
-        .DomeStart = use_scene_lights ? scene_buffers.DomeStart : 0u,
+        .LightCount = visible.Count - mesh_lights,
+        .DomeStart = use_scene_lights ? scene_buffers.DomeStart - mesh_lights : 0u,
+        .MeshLightCount = mesh_lights,
         .LightSlot = buffers.LightBindings.Slot,
         .LightSourceSlot = buffers.LightSources.Slot,
-        .SampleLighting = std::ranges::any_of(buffers.LightBindings.GetSpan<LightBinding>(visible), [&](const auto &l) { return buffers.LightSources.GetSpan<LightSource>()[l.Source].Sampled; }),
+        .SampleLighting = mesh_lights || std::ranges::any_of(buffers.LightBindings.GetSpan<LightBinding>(visible), [&](const auto &l) { return buffers.LightSources.GetSpan<LightSource>()[l.Source].Sampled; }),
         .InstanceLinkSlot = buffers.LightGroups.Slot,
         .WorldDistribution = settings.RayTracing.Enabled && is_pbr_mode ? EnvironmentDistribution(r, ibl.SpecularEnvSamplerSlot) : InvalidSlot,
         .LightOffset = visible.Offset,
@@ -2813,8 +2979,15 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     const bool animated = r.Resources.get<const AnimationChanges>().SceneAnimated && EffectiveMotionBlur(display).Shutter > 0;
     const bool possible = animated && ((lighting.UseSceneWorld && scene_buffers.HasDome) || (lighting.UseSceneLights && !sources.empty()));
     if (lighting.UseSceneLights || possible || !lights.empty()) features |= PbrFeature::SceneLights;
-    bool sampled = false, sized_lights = false;
-    for (const auto &binding : lights) {
+    const auto mesh_lights = lighting.UseSceneLights ? scene_buffers.MeshCount : 0u;
+    if (mesh_lights || (animated && lighting.UseSceneLights && scene_buffers.HasMeshLight)) {
+        features |= PbrFeature::MeshLights;
+        if (usage.ComputedGlow) features |= PbrFeature::GraphCoverage;
+        features &= ~FeatureBit(PbrFeature::UnlitOnly);
+        if (scene_buffers.MeshLinks) features |= PbrFeature::LightLinks;
+    }
+    bool sampled = mesh_lights != 0, sized_lights = false;
+    for (const auto &binding : lights.subspan(mesh_lights)) {
         const auto &light = sources[binding.Source];
         sampled |= light.Sampled != 0;
         sized_lights |= IsAreaLight(light.Type) || light.ShadowSize > 0;
@@ -2822,7 +2995,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
         if (light.Profile != InvalidSlot) features |= PbrFeature::EmitterSampling;
         if (IsAreaLight(light.Type)) features |= PbrFeature::AreaLights;
         if (binding.Receivers || binding.Casters) features |= PbrFeature::LightLinks;
-        if (lights.size() >= 32 && light.Type != LightType::Directional && light.Range > 0 && std::isfinite(light.Range)) features |= PbrFeature::TiledLights;
+        if (lights.size() - mesh_lights >= 32 && light.Type != LightType::Directional && light.Range > 0 && std::isfinite(light.Range)) features |= PbrFeature::TiledLights;
     }
     if (animated && lighting.UseSceneWorld && scene_buffers.HasDome) features |= PbrFeature::DomeSampling;
     if (possible || sampled) features |= PbrFeature::EmitterSampling;
@@ -2856,8 +3029,8 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
                 if (!is_edit_mode && HasFeature(features, PbrFeature::AreaLights) && (blended || HasFeature(features, PbrFeature::Transmission)) && !usage.ComplexCasterSlots.empty()) features |= PbrFeature::BoundedAreaShadows;
             }
         }
-    } else {
-        // Only rays read a computed alpha as data.
+    } else if (!HasFeature(features, PbrFeature::MeshLights)) {
+        // Rays and sampled mesh surfaces read computed alpha as data.
         features &= ~(FeatureBit(PbrFeature::TiledAlpha) | PbrFeature::GraphCoverage);
     }
     return shading;

@@ -50,7 +50,7 @@ struct MaterialUsage {
     std::vector<uint8_t> Intersection;
     bool Coverage{}, BlendedTransmission{}, Opaque{}, Traceable{};
     bool Splats{}; // Rays meet splats, but none start at them.
-    bool OpaqueShadows{}, GlassDirect{};
+    bool OpaqueShadows{}, GlassDirect{}, ComputedGlow{};
     // The other casters share one opaque triangle culling policy.
     std::vector<uint32_t> ComplexCasterSlots;
     bool CullOpaqueBackfaces{};
@@ -63,8 +63,8 @@ struct SceneBuffers {
     mtl::Buffer States;
     // This scene's range in the shared binding buffer, with dome lights last.
     Range Lights;
-    uint32_t DomeStart{};
-    bool HasDome{};
+    uint32_t DomeStart{}, MeshCount{};
+    bool HasDome{}, HasMeshLight{}, MeshLinks{};
 
     Range VisibleLights(bool lights, bool world) const {
         const auto start = lights ? 0u : DomeStart;

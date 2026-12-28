@@ -78,7 +78,7 @@ struct MaterialPattern {
     uint64_t Inputs DEFAULT(); // A bit per PbrInput
     uint32_t Words DEFAULT();
     uint32_t Alpha DEFAULT(), AlphaNeeds DEFAULT();
-    BoundaryProgram Optics DEFAULT();
+    BoundaryProgram Optics DEFAULT(), Glow DEFAULT();
     uint32_t BindingOffset DEFAULT(InvalidOffset); // Shared PatternBinding array in the columns buffer, in words, or none
 };
 

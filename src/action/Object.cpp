@@ -32,7 +32,9 @@
 #include "scene/TransformStack.h"
 #include "scene/WorldTransform.h"
 #include "selection/SelectionState.h"
+#include "state/EntityReferences.h"
 #include "usd/Kept.h"
+#include "usd/LightFields.h"
 #include "viewport/InteractionComponents.h"
 
 namespace {
@@ -133,10 +135,7 @@ state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, 
             return copy;
         }
         if (const auto *light = r.try_get<const SceneLight>(e)) {
-            const auto result = ::AddLight(r, create_info, *light);
-            if (auto *assets = r.try_get<const LightAssets>(e)) r.store<LightAssets>(result, *assets);
-            if (auto *links = r.try_get<const LightLinks>(e)) r.store<LightLinks>(result, *links);
-            return result;
+            return ::AddLight(r, create_info, *light);
         }
         return ::AddEmpty(r, create_info);
     }
@@ -322,11 +321,14 @@ void Apply(state::Registry &r, const Action &action) {
         }
         auto made = DuplicateObjects(r, together, linked);
         auto next = made.begin();
+        const bool remap_links = std::ranges::any_of(entities, [&](auto e) { return r.all_of<LightLinks>(e); });
+        std::unordered_map<state::Entity, state::Entity> copied_objects;
         for (uint32_t i = 0u; i < groups.size(); ++i) {
             const bool selects = has_instance(groups[i].front()) || copied(groups[i]);
             if (copied(groups[i])) duplicates[i] = std::move(*next++);
             for (size_t m = 0; m < groups[i].size(); ++m) {
                 const auto src = groups[i][m], duplicate = duplicates[i][m];
+                if (remap_links) copied_objects.emplace(src, duplicate);
                 // Preserve parent, local transform and containing subgraph.
                 if (const auto parent = ParentOrNull(r, src); m == 0u && parent != state::Null) {
                     ::SetParent(r, duplicate, parent);
@@ -336,6 +338,11 @@ void Apply(state::Registry &r, const Action &action) {
                     if (auto *s = r.try_get<const TransformStack>(src)) r.emplace<TransformStack>(duplicate, *s);
                     if (r.all_of<ResetTransform>(src)) r.emplace<ResetTransform>(duplicate);
                     if (const auto *voxels = r.try_get<const FogVoxels>(src)) r.emplace<FogVoxels>(duplicate, *voxels);
+                    if (const auto *light = r.try_get<const SceneLight>(src)) {
+                        if (light->Type == LightType::Mesh) r.store<SceneLight>(duplicate, *light);
+                        if (const auto *assets = r.try_get<const LightAssets>(src)) r.store<LightAssets>(duplicate, *assets);
+                        if (const auto *links = r.try_get<const LightLinks>(src)) r.store<LightLinks>(duplicate, *links);
+                    }
                     if (auto *sound = r.try_get<const AudioEmitter>(src)) r.emplace_or_replace<AudioEmitter>(duplicate, *sound);
                     if (auto *clips = r.try_get<const AnimationClips>(src)) r.emplace_or_replace<AnimationClips>(duplicate, *clips);
                     if (auto *edit = r.try_get<const UnkeyedPose>(src)) r.emplace_or_replace<UnkeyedPose>(duplicate, *edit);
@@ -348,6 +355,13 @@ void Apply(state::Registry &r, const Action &action) {
                 }
                 r.remove<Selected>(src);
             }
+        }
+        // Redirect routes only within this duplication. Rules on external objects stay shared.
+        for (const auto &[src, duplicate] : copied_objects) {
+            if (!r.stores<LightLinks>(duplicate)) continue;
+            state::ForEachEntity(r.edit<LightLinks>(duplicate), [&](state::Entity &reference) {
+                if (const auto it = copied_objects.find(reference); it != copied_objects.end()) reference = it->second;
+            });
         }
         FinishClones(r, copies, clones);
         begin_translate();
@@ -497,7 +511,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (a.Info->BeginTranslate) begin_translate();
             },
             [&](const AddCamera &a) { ::AddCamera(r, *a.Info, Defaults::Camera); if (a.Info->BeginTranslate) begin_translate(); },
-            [&](const AddLight &a) { ::AddLight(r, *a.Info, Defaults::MakeLight(a.Type)); if (a.Info->BeginTranslate) begin_translate(); },
+            [&](const AddLight &a) { if (a.Type == LightType::Mesh) return; ::AddLight(r, *a.Info, Defaults::MakeLight(a.Type)); if (a.Info->BeginTranslate) begin_translate(); },
             [&](const AddMeshPrimitive &a) {
                 ::AddMeshPrimitive(r, a.Parameters, *a.Info);
                 if (a.Info->BeginTranslate) begin_translate();
@@ -510,7 +524,9 @@ void Apply(state::Registry &r, const Action &action) {
             [&]<typename T>(const UpdateMaterial<T> &a) {
                 const auto *material = r.valid(a.Material) ? r.try_get<const Material>(a.Material) : nullptr;
                 if (!material) return Fail(r, "The material does not exist");
-                r.Resources.get<MaterialRecords>().Update(std::as_bytes(std::span{&a.Value, 1}), uint64_t(material->Index) * sizeof(PBRMaterial) + a.Offset);
+                auto &records = r.Resources.get<MaterialRecords>();
+                records.GetMutableSpan<PBRMaterial>({material->Index, 1}).front().DisplayFallback = 0;
+                records.Update(std::as_bytes(std::span{&a.Value, 1}), uint64_t(material->Index) * sizeof(PBRMaterial) + a.Offset);
                 if constexpr (std::same_as<T, SurfaceModel>) r.Resources.get<graph::GraphChanges>().Pages.emplace(a.Material);
                 r.Resources.get<RenderChanges>().Materials.emplace(a.Material);
                 // Present unsigned texture slot fields as references on the document page.
@@ -630,8 +646,25 @@ void Apply(state::Registry &r, const Action &action) {
                     r.store<CameraOptics>(e, c);
                 });
             },
+            [&](const SetMeshLight &a) {
+                ForEachObjectTarget(r, a.Target, [&](auto e) {
+                    const auto *kind = r.try_get<const ObjectKind>(e);
+                    if (!kind || kind->Value != ObjectType::Mesh || r.BaseOf(e) != state::Null || r.all_of<SceneLight>(e) == a.Enabled) return;
+                    if (a.Enabled) {
+                        const auto *geometry = r.try_get<const ObjectGeometry>(e);
+                        if (!geometry || !HasMesh(r, geometry->Entity) || !GetMesh(r, geometry->Entity).FaceCount()) return;
+                        r.store<SceneLight>(e, SceneLight{.Type = LightType::Mesh, .Normalize = 0});
+                    } else {
+                        animation::RemoveLightChannels(r, e);
+                        usd::RemoveMeshLight(r, e);
+                        r.remove<SceneLight, LightAssets, LightLinks>(e);
+                    }
+                });
+            },
             [&](const SetLightType &a) {
+                if (a.Type == LightType::Mesh) return;
                 ForEachComponentTarget<SceneLight>(r, a.Target, [&](auto e) {
+                    if (r.get<const SceneLight>(e).Type == LightType::Mesh) return;
                     r.patch<SceneLight>(e, [&](auto &light) { Defaults::SetLightType(light, a.Type); });
                 });
             },

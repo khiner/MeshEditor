@@ -10,9 +10,13 @@ inline float3 safeNormalize(float3 v, float3 fallback) {
     return len > LIGHT_EPSILON ? (v / len) : fallback;
 }
 
-inline LightRecord LightAt(device const BindlessSet &b, constant SceneViewUBO &view, uint i) {
+inline LightRecord LightBindingAt(device const BindlessSet &b, constant SceneViewUBO &view, uint i) {
     device const LightBinding &binding = BindlessBuffer(LightBinding, b, view.LightSlot)[view.LightOffset + i];
     return {binding, BindlessBuffer(LightSource, b, view.LightSourceSlot)[binding.Source]};
+}
+
+inline LightRecord LightAt(device const BindlessSet &b, constant SceneViewUBO &view, uint i) {
+    return LightBindingAt(b, view, view.MeshLightCount + i);
 }
 
 inline float LightFalloff(float range, float distance) {
