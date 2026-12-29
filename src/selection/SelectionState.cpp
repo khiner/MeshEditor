@@ -239,35 +239,87 @@ EditPrimaries ComputeEditPrimaries(const state::Registry &r) {
     return primaries;
 }
 
-std::optional<uint32_t> OutlinerRows::Find(state::Entity e) const {
-    const auto index = state::Index(e);
-    if (index >= RowOf.size() || RowOf[index] >= Rows.size() || Rows[RowOf[index]].Entity != e) return {};
-    return RowOf[index];
+bool MatchesSearch(std::string_view name, std::string_view filter, bool prefix) {
+    const auto lower = [](unsigned char c) { return std::tolower(c); };
+    return prefix ? std::ranges::starts_with(name, filter, {}, lower, lower) : std::ranges::contains_subrange(name, filter, {}, lower, lower);
 }
 
-void BuildOutlinerRows(const state::Registry &r, OutlinerRows &out) {
-    const auto scene = out.Scene = FrameScene(r);
-    out.Rows.clear();
-    out.RowOf.assign(r.DocumentCapacity(), UINT32_MAX);
-    // Keep each open subtree contiguous in depth-first order.
-    const bool alphabetical = out.Sort == OutlinerRows::SortKind::Alphabetical;
+// Scene and collection branches use the same parent links, ordering and disclosure state.
+static void ObjectRows(const state::Registry &r, const OutlinerRows &tree, std::vector<OutlinerRows::Row> &rows, std::optional<std::span<const state::Entity>> roots, const state::IndexSet *matches = nullptr, const state::IndexSet *grouped = nullptr) {
     std::vector<std::pair<state::Entity, uint32_t>> pending;
     std::vector<std::pair<std::string, state::Entity>> level;
-    const auto push_level = [&](auto &&entities, uint32_t depth) {
+    const auto push = [&](auto &&entities, uint32_t depth) {
+        const auto start = pending.size();
         level.clear();
-        for (const auto e : entities) level.emplace_back(alphabetical ? GetName(r, e) : std::string{}, e);
-        if (alphabetical) std::ranges::stable_sort(level, [](const auto &a, const auto &b) { return CompareNames(a.first, b.first) < 0; });
-        for (const auto &[_, e] : level | std::views::reverse) pending.emplace_back(e, depth);
+        const auto append = [&](this const auto &self, state::Entity e) -> void {
+            const bool assigned = depth == 0 && grouped && grouped->contains_index(state::Index(e));
+            if (!assigned && (!matches || matches->contains_index(state::Index(e)))) {
+                if (tree.Alphabetical) level.emplace_back(GetName(r, e), e);
+                else pending.emplace_back(e, depth);
+            }
+            // Promote ungrouped children through grouped parents. Flat scene views promote every child.
+            if (assigned || (!tree.ShowChildren && !roots))
+                for (auto child : Children{&r, e})
+                    if (!tree.ShowChildren || !r.all_of<BoneIndex>(child)) self(child);
+        };
+        for (auto e : entities) append(e);
+        if (tree.Alphabetical) {
+            std::ranges::stable_sort(level, [](const auto &a, const auto &b) { return CompareNames(a.first, b.first) < 0; });
+            for (const auto &[_, e] : level) pending.emplace_back(e, depth);
+        }
+        std::ranges::reverse(std::span{pending}.subspan(start));
     };
-    push_level(Children{&r, state::Null} | std::views::filter([&](state::Entity e) { return InScene(r, e, scene); }), 0u);
+    if (roots) push(*roots, 0u);
+    else push(Children{&r, state::Null} | std::views::filter([&](state::Entity e) { return InScene(r, e, tree.Scene); }), 0u);
     while (!pending.empty()) {
         const auto [e, depth] = pending.back();
         pending.pop_back();
-        const bool has_children = !std::ranges::empty(Children{&r, e});
-        out.RowOf[state::Index(e)] = uint32_t(out.Rows.size());
-        out.Rows.push_back({e, depth, has_children});
-        if (has_children && out.Open.contains(e)) push_level(Children{&r, e}, depth + 1u);
+        const bool children = tree.ShowChildren && !std::ranges::empty(Children{&r, e});
+        rows.push_back({e, depth, children});
+        if (children && (matches || tree.Open.contains(e))) push(Children{&r, e}, depth + 1u);
     }
+}
+
+void BuildOutlinerRows(const state::Registry &r, OutlinerRows &out) {
+    out.Scene = FrameScene(r);
+    ++out.Revision;
+    out.Rows.clear();
+    state::IndexSet matches;
+    if (!out.Search.empty())
+        for (auto e : r.view<const Name>(state::Documents))
+            if (MatchesSearch(GetName(r, e), out.Search)) {
+                for (; e != state::Null && !matches.contains_index(state::Index(e)); e = ParentOrNull(r, e)) {
+                    matches.emplace(e);
+                    if (!out.ShowChildren) break;
+                }
+            }
+    ObjectRows(r, out, out.Rows, {}, out.Search.empty() ? nullptr : &matches);
+}
+
+std::vector<OutlinerRows::Row> UngroupedObjectRows(const state::Registry &r, const OutlinerRows &tree, const state::IndexSet &grouped) {
+    std::vector<OutlinerRows::Row> rows;
+    ObjectRows(r, tree, rows, {}, nullptr, &grouped);
+    return rows;
+}
+
+std::vector<OutlinerRows::Row> CollectionObjectRows(const state::Registry &r, const OutlinerRows &tree, std::span<const state::Entity> members, std::vector<uint32_t> &sceneOrder) {
+    // A child already shown through its parent must not appear a second time at the same level.
+    std::vector<state::Entity> roots;
+    roots.reserve(members.size());
+    for (auto e : members) {
+        auto parent = !tree.ShowChildren ? state::Null : ParentOrNull(r, e);
+        while (parent != state::Null && !std::ranges::binary_search(members, parent)) parent = ParentOrNull(r, parent);
+        if (parent == state::Null) roots.push_back(e);
+    }
+    if (!tree.Alphabetical && roots.size() > 1) {
+        if (sceneOrder.empty()) sceneOrder = SceneOrder(r);
+        const auto order = [&](state::Entity e) { return state::IsDerived(e) ? UINT32_MAX : sceneOrder[state::Index(e)]; };
+        if (!std::ranges::is_sorted(roots, {}, order)) std::ranges::stable_sort(roots, {}, order);
+    }
+    std::vector<OutlinerRows::Row> rows;
+    rows.reserve(roots.size());
+    ObjectRows(r, tree, rows, roots);
+    return rows;
 }
 
 std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {

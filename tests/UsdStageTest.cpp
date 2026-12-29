@@ -859,8 +859,12 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
                     continue;
                 }
                 std::vector<std::string_view> systems;
-                if (collider->Filter) {
-                    for (const auto s : physics.Filters[*collider->Filter].Systems) systems.push_back(physics.Systems[s]);
+                for (const auto &filter : physics.Filters) {
+                    const auto definition = scene.Collections.find(filter.GroupPath + ".collection:colliders");
+                    if (definition == scene.Collections.end()) return fail("collision group has no collection");
+                    const auto group = usd::PrimAt(stage, filter.GroupPath);
+                    if (!group || usd::CollectionsOf(*group).at(definition->first) != definition->second) return fail("group rules differ");
+                    if (usd::Includes(usd::MembershipOf(*group, "colliders"), path)) systems.push_back(filter.Name);
                 }
                 std::ranges::sort(groups), std::ranges::sort(systems);
                 if (groups != systems) return fail("collision groups differ");
@@ -1030,6 +1034,20 @@ std::string CoverageDifference(const usd::Stage &stage, const usd::Scene &scene)
                 const auto relationship = attribute ? std::nullopt : usd::RelationshipOf(prim, name);
                 const bool authored = attribute ? usd::IsAuthored(*attribute) : relationship && usd::IsAuthored(*relationship);
                 if (!authored || usd::Mapped(prim, name) || (kept && kept->Properties.contains(name))) continue;
+                if (name.starts_with("collection:")) {
+                    const auto split = name.rfind(':');
+                    const auto key = path + "." + name.substr(0, split);
+                    const auto field = name.substr(split + 1);
+                    if (auto at = scene.Collections.find(key); at != scene.Collections.end()) {
+                        const auto &data = at->second;
+                        if (relationship && field == "includes" && usd::Targets(*relationship) == data.Includes) continue;
+                        if (relationship && field == "excludes" && usd::Targets(*relationship) == data.Excludes) continue;
+                        if (attribute && (field == "mode" || field == "expansionRule" || field == "includeRoot" || field == "membershipExpression")) {
+                            const auto authored = usd::CollectionsOf(prim);
+                            if (authored.contains(key) && authored.at(key) == data) continue;
+                        }
+                    }
+                }
                 const auto space = std::string_view{name}.substr(0, name.find(':'));
                 if (reported("", std::format("{}.{}", path, name)) || (space.size() < name.size() && reported("", std::format("{} ", space)))) continue;
                 failure = std::format("the property {}.{} is neither mapped nor kept", path, name);

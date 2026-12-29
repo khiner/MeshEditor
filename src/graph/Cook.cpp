@@ -6220,8 +6220,8 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
         if (TexcoordsRead(r, mesh, changes.Readers)) return true;
         if (!material_coordinate_readers) {
             material_coordinate_readers.emplace();
-            for (const auto [_, materials] : r.view<const ObjectMaterialVariants>().each()) {
-                ForEachMaterialBinding(materials, [&](const MaterialBindingSlot &slot, state::Entity material) {
+            for (const auto [owner, materials] : r.view<const ObjectMaterialVariants>().each()) {
+                ForEachMaterialBinding(r, owner, materials, [&](const MaterialBindingSlot &slot, state::Entity material) {
                     if (!std::ranges::contains(MaterialReadsOf(r, MaterialIndexOf(r, material), 0u), UvSetName(0))) return;
                     if (const auto *geometry = r.try_get<const ObjectGeometry>(slot.Object)) material_coordinate_readers->push_back(geometry->Entity);
                 });

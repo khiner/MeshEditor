@@ -83,17 +83,32 @@ void ReserveEntityNames(state::Registry &r, size_t additional) {
     auto &counts = r.Resources.get<EntityNameCounts>().Counts;
     counts.reserve(counts.size() + additional);
 }
+
+static std::string NumberedName(std::string_view prefix, uint64_t highest, auto taken) {
+    for (auto suffix = highest + 1;; ++suffix)
+        if (auto candidate = std::format("{}_{}", prefix, suffix); !taken(candidate)) return candidate;
+}
+
+std::string UniqueName(std::string_view prefix, std::span<const std::string_view> names) {
+    const auto taken = [&](std::string_view name) { return std::ranges::contains(names, name); };
+    if (!taken(prefix)) return std::string{prefix};
+    const auto stem = NameStem(prefix);
+    uint64_t highest = 0;
+    for (auto name : names)
+        if (const auto parsed = ParseSuffix(name); parsed && parsed->Stem == stem) highest = std::max(highest, parsed->Suffix);
+    return NumberedName(stem, highest, taken);
+}
+
 Name &EmplaceUniqueName(state::Registry &r, state::Entity e, std::string_view prefix) {
     auto &names = r.Resources.get<EntityNameCounts>();
     if (names.Stale) {
         Reset(names, r);
         for (const auto &[_, name] : r.view<const Name>(state::Stored).each()) Track(names, name.Value);
     }
-    if (!names.Counts.contains(prefix)) return r.emplace<Name>(e, std::string{prefix});
+    const auto taken = [&](std::string_view name) { return names.Counts.contains(name); };
+    if (!taken(prefix)) return r.emplace<Name>(e, std::string{prefix});
     const auto it = names.Suffixes.find(prefix);
-    for (auto suffix = (it != names.Suffixes.end() ? *it->second.rbegin() : 0u) + 1u;; ++suffix) {
-        if (auto candidate = std::format("{}_{}", prefix, suffix); !names.Counts.contains(candidate)) return r.emplace<Name>(e, std::move(candidate));
-    }
+    return r.emplace<Name>(e, NumberedName(prefix, it != names.Suffixes.end() ? *it->second.rbegin() : 0, taken));
 }
 
 std::string_view NameStem(std::string_view name) {

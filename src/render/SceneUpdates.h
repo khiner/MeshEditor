@@ -1,7 +1,11 @@
 #pragma once
 
 #include "selection/Selection.h"
+#include <unordered_set>
 struct GpuBuffers;
+namespace state {
+struct IndexSet;
+}
 namespace mtl {
 struct ComputeChain;
 } // namespace mtl
@@ -40,16 +44,9 @@ void DeriveRenderInstances(state::Registry &);
 // Allocate slots for new document instances and drawing nodes in new blocks and compact released slots.
 // Mark affected buffers for layout and rebuild draw order after slot changes.
 SyncResult SyncModelsBuffers(state::Registry &);
-// Return sorted armatures requiring bone and joint updates and the union of changed state bits.
-struct SlotStateWrites {
-    std::vector<state::Entity> Armatures;
-    uint8_t Changed{};
-};
-// Update only changed state bytes in affected slots or check every slot with all.
-// Include the selected object's own slot and all placements at any depth.
-// Include all referencing blocks for visibility changes.
-// Delegate affected bones and joints to the bone pass, including stale PlacedHidden bits with all.
-SlotStateWrites WriteSlotStates(state::Registry &, std::span<const state::Entity> selected, std::span<const state::Entity> hidden, std::span<const state::Entity> placed, bool all);
+// Write marked document owners and their placements, or every slot on a rescope.
+// Queue affected armatures for the bone pass and return the union of changed bits.
+uint8_t WriteSlotStates(state::Registry &, const state::IndexSet &owners, bool all, std::unordered_set<state::Entity> &armatures);
 // Wait for live consumers before resizing, retain required transmission targets and rebind changed samplers.
 // Returns whether a target changed.
 bool SyncViewportRenderResources(state::Registry &, state::Entity viewport, numeric::uvec2 render_extent);
@@ -58,11 +55,11 @@ bool SyncViewportRenderResources(state::Registry &, state::Entity viewport, nume
 bool PlacedHidden(const state::Registry &, state::Entity);
 // Include the visibility held at the start and end of the shot.
 bool VisibleDuring(const state::Registry &, state::Entity, double start, double end);
-// Whether the node draws hidden in the scene: PlacedHidden, or outside the scene.
+// Combine authored visibility, scene membership and workspace filters.
 bool HiddenIn(const state::Registry &, state::Entity, state::Entity scene);
 // Return Selected and Active bits for the object or its placement according to SelectionOwner.
 uint8_t SelectionBits(const state::Registry &, std::pair<state::Entity, uint32_t> owner);
-// Write changed states in each shown scene from first, hide entities outside that scene and return the union of changed bits.
-uint8_t WriteInstanceState(const state::Registry &, state::Entity, uint32_t first, std::span<const uint8_t> base);
+// Combine selection and visibility in each shown scene from first and return the union of changed bits.
+uint8_t WriteInstanceState(const state::Registry &, state::Entity, uint32_t first, std::span<const uint8_t> selection);
 // Use screen-space outlines only for selected face meshes.
 bool IsSilhouetteEligible(const state::Registry &, state::Entity mesh_entity);

@@ -46,28 +46,31 @@ struct SelectedKeyframes {
     std::vector<double> Frames;
 };
 
+namespace state {
+struct IndexSet;
+}
+
 // List open subtrees depth first in scene or name order at each level.
 struct OutlinerRows {
-    enum class SortKind : uint8_t {
-        SceneOrder,
-        Alphabetical,
-    };
     struct Row {
         state::Entity Entity;
         uint32_t Depth;
         bool HasChildren;
     };
     std::vector<Row> Rows;
-    std::vector<uint32_t> RowOf; // Row index by entity index, UINT32_MAX for an entity without a row.
+    std::string Search;
     std::unordered_set<state::Entity> Open;
     std::unordered_set<state::Entity> SelectedAncestors;
     state::Entity Scene{state::Null};
-    SortKind Sort{SortKind::SceneOrder};
-
-    std::optional<uint32_t> Find(state::Entity) const;
+    bool Alphabetical{}, ShowChildren{true};
+    uint64_t Revision{};
 };
 
+bool MatchesSearch(std::string_view name, std::string_view filter, bool prefix = false);
 void BuildOutlinerRows(const state::Registry &, OutlinerRows &);
+std::vector<OutlinerRows::Row> UngroupedObjectRows(const state::Registry &, const OutlinerRows &, const state::IndexSet &grouped);
+// Members are in entity order. Reuse scene order across branches.
+std::vector<OutlinerRows::Row> CollectionObjectRows(const state::Registry &, const OutlinerRows &, std::span<const state::Entity> members, std::vector<uint32_t> &sceneOrder);
 
 // After updating world transforms, refresh changed aggregates and return meshes whose primary edit object changed.
 std::vector<state::Entity> UpdateSelectionState(state::Registry &);

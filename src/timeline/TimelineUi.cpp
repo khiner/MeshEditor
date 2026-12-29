@@ -169,7 +169,7 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
     changed |= Combo("Segment", &knot.Interpolation, "Blocked\0Held\0Linear\0Curve\0");
     config |= Combo("Curve", &options.Type, "Bezier\0Hermite\0");
     auto tangent = [&](const char *label, usd::Tangent &t) {
-        PushID(label);
+        ui::ScopedID itemID{label};
         changed |= Combo(label, &t.Algorithm, "None\0Custom\0Auto ease\0");
         if (t.Algorithm == 1) {
             changed |= number("Slope", t.Slope);
@@ -178,12 +178,11 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
                 t.Width = std::max(0., t.Width);
             }
         }
-        PopID();
     };
     tangent("Incoming", knot.In);
     tangent("Outgoing", knot.Out);
     auto end = [&](const char *label, usd::End &e, double edge) {
-        PushID(label);
+        ui::ScopedID itemID{label};
         config |= Combo(label, &e.Mode, "Blocked\0Held\0Linear\0Sloped\0Repeat with offset\0Reset\0Oscillate\0");
         if (e.Mode == 3) config |= number("Slope", e.Slope);
         if (e.Mode >= 4) {
@@ -194,7 +193,6 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
             }
             if (e.Boundary) config |= number("Seconds", *e.Boundary);
         }
-        PopID();
     };
     end("Before", options.Before, ch->Times.back());
     end("After", options.After, ch->Times.front());
@@ -353,22 +351,22 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
         const auto transport_p = ImVec2{record_p.x + h * RecordSlots + spacing.x, record_p.y};
         SetCursorScreenPos(transport_p);
         ui::BeginIconButtonGroup(ImGuiAxis_X, {h, h}, playback.Playing ? 5 : 6, rounding);
-        if (ui::IconButton("##jump_start", icons.JumpStart.get())) emit(action::timeline::JumpToStart{});
-        if (ui::IconButton("##prev_keyframe", icons.PrevKeyframe.get())) emit(action::timeline::JumpKeyframe{.Next = false});
+        if (ui::IconButton("##jump_start", &icons.JumpStart)) emit(action::timeline::JumpToStart{});
+        if (ui::IconButton("##prev_keyframe", &icons.PrevKeyframe)) emit(action::timeline::JumpKeyframe{.Next = false});
         if (playback.Playing) {
-            if (ui::IconButton("##pause", icons.Pause.get(), false, true, h * 2 + ui::IconButtonSeam)) emit(action::timeline::TogglePlay{playback.CurrentFrame});
+            if (ui::IconButton("##pause", &icons.Pause, false, true, h * 2 + ui::IconButtonSeam)) emit(action::timeline::TogglePlay{playback.CurrentFrame});
         } else {
-            if (ui::IconButton("##play_reverse", icons.PlayReverse.get())) emit(action::timeline::TogglePlay{playback.CurrentFrame, /*Reverse=*/true});
-            if (ui::IconButton("##play", icons.Play.get())) emit(action::timeline::TogglePlay{playback.CurrentFrame});
+            if (ui::IconButton("##play_reverse", &icons.PlayReverse)) emit(action::timeline::TogglePlay{playback.CurrentFrame, /*Reverse=*/true});
+            if (ui::IconButton("##play", &icons.Play)) emit(action::timeline::TogglePlay{playback.CurrentFrame});
         }
-        if (ui::IconButton("##next_keyframe", icons.NextKeyframe.get())) emit(action::timeline::JumpKeyframe{.Next = true});
-        if (ui::IconButton("##jump_end", icons.JumpEnd.get())) emit(action::timeline::JumpToEnd{});
+        if (ui::IconButton("##next_keyframe", &icons.NextKeyframe)) emit(action::timeline::JumpKeyframe{.Next = true});
+        if (ui::IconButton("##jump_end", &icons.JumpEnd)) emit(action::timeline::JumpToEnd{});
         ui::EndIconButtonGroup();
 
         SetCursorScreenPos({GetItemRectMax().x + spacing.x, transport_p.y});
         ui::BeginIconButtonGroup(ImGuiAxis_X, {h, h}, 3, rounding);
-        if (ui::IconButton("##jump_back", icons.FramePrev.get())) emit(action::timeline::JumpTime{.Backward = true});
-        if (ui::IconButton("##jump_forward", icons.FrameNext.get())) emit(action::timeline::JumpTime{.Backward = false});
+        if (ui::IconButton("##jump_back", &icons.FramePrev)) emit(action::timeline::JumpTime{.Backward = true});
+        if (ui::IconButton("##jump_forward", &icons.FrameNext)) emit(action::timeline::JumpTime{.Backward = false});
         if (ui::IconButton("##playback_options", nullptr)) OpenPopup("##PlaybackOptions");
         ui::DropdownArrow();
         ui::EndIconButtonGroup();

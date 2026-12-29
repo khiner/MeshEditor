@@ -1,5 +1,6 @@
 #pragma once
 
+#include "scene/Collections.h"
 #include "scene/TransformStack.h"
 #include "usd/Stage.h"
 #include "usd/UsdSchema.h"
@@ -49,6 +50,7 @@ struct ValueClips {
 ValueClips ReadClips(Prim, ClipSets, const StageTime &, bool converted);
 // Dormant branches keep document objects out of the active scene. Common paths retain only varying fields.
 struct VariantBranch {
+    std::map<std::string, Collection> Collections{}; // Varying rules keyed by the original collection property path.
     std::map<std::string, LocalTransformData> Transforms{};
     std::map<std::string, bool> Visibility{};
     std::map<std::string, ValueClips> Clips{};
@@ -60,6 +62,7 @@ struct KeptVariantSet {
     std::string Selection;
     std::map<std::string, std::string, std::less<>> Variants; // Editable name to source name.
     std::map<std::string, VariantBranch> Inactive{}; // Key edits by source name so renaming only changes the label.
+    std::vector<std::string> RemovedCollections{}; // Source definitions to omit on subsequent reads of this subtree.
     const std::string &Source(const std::string &choice) const {
         const auto found = Variants.find(choice);
         return found == Variants.end() ? choice : found->second;
@@ -89,10 +92,10 @@ struct KeptPrims {
         const auto set = prim->second.VariantSets.find(name);
         return set == prim->second.VariantSets.end() ? nullptr : &set->second;
     }
-    void ForEachBranch(auto &&visit) const {
-        for (const auto &[path, prim] : Prims)
-            for (const auto &[_, set] : prim.VariantSets)
-                for (const auto &[_, branch] : set.Inactive) visit(path, branch);
+    void ForEachBranch(this auto &self, auto &&visit) {
+        for (auto &[path, prim] : self.Prims)
+            for (auto &[_, set] : prim.VariantSets)
+                for (auto &[_, branch] : set.Inactive) visit(path, branch);
     }
     bool operator==(const KeptPrims &) const = default;
 };

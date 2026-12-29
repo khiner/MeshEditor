@@ -4,6 +4,7 @@
 #include "mesh/MeshComponents.h"
 #include "mesh/Primitives.h"
 #include "object/ObjectOps.h"
+#include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/Defaults.h"
 #include "scene/SceneGraph.h"
@@ -87,6 +88,10 @@ state::Entity AddMeshData(state::Registry &r, uint32_t store_id) {
     const auto mesh_entity = r.create();
     RootGraph(r, mesh_entity, source, KindOf<Source>);
     r.emplace<EvaluatedMesh>(mesh_entity, store_id, std::vector{source});
+    if (const auto count = r.Resources.get<const MeshStore>().Get(store_id).PrimitiveMaterials.Count; count > 1) {
+        auto &paths = r.emplace<MaterialSubsets>(mesh_entity).Paths;
+        for (uint32_t slot = 1; slot < count; ++slot) paths.push_back("/subset_" + std::to_string(slot));
+    }
     return mesh_entity;
 }
 

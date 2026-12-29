@@ -119,6 +119,19 @@ std::optional<std::string_view> AxisOf(quat rotation) {
     return {};
 }
 
+bool VersionedDome(const SceneLight &light) { return light.VersionedDome || light.Pole != DomePole::Scene; }
+
+std::string MeshPrimType(const MeshStore &store, uint32_t id, bool cached) {
+    const Mesh mesh{store, id};
+    if (const auto shape = store.Points(mesh.GetStoreId())) {
+        if (shape->Basis == PointBasis::Points) return "Points";
+        if (shape->Basis == PointBasis::Gaussians) return "ParticleField3DGaussianSplat";
+        return shape->Basis == PointBasis::Hermite ? "HermiteCurves" : "BasisCurves";
+    }
+    return mesh.FaceCount() || cached ? "Mesh" : mesh.EdgeCount() ? "BasisCurves" :
+                                                                    "Points";
+}
+
 // Recognize generators with optional axis alignment and smooth shading from import.
 struct GprimShape {
     std::string_view Type;
@@ -635,45 +648,134 @@ struct Writer {
         }
     }
 
-    static bool VersionedDome(const SceneLight &light) { return light.VersionedDome || light.Pole != DomePole::Scene; }
-    std::string_view LightTypeOf(state::Entity e) {
-        const auto &light = R.get<const SceneLight>(e);
-        return light.Type == LightType::Dome && VersionedDome(light) ? "DomeLight_1" : LightTypes[uint32_t(light.Type)];
+    std::map<state::Entity, std::string> CollectionGeometry;
+    std::map<CollectionKey, std::string> CollectionSites;
+    std::map<std::string, const SceneCollection *> SourceCollections;
+    bool RenamedCollections{};
+
+    std::string CollectionObject(state::Entity e, bool shape) const {
+        if (shape)
+            if (const auto at = CollectionGeometry.find(e); at != CollectionGeometry.end()) return at->second;
+        if (const auto at = Paths.find(e); at != Paths.end()) return at->second;
+        return {};
     }
-    void WriteLink(PrimSpec prim, std::string_view name, const LinkCollection &link) {
-        if (link == LinkCollection{}) return;
-        if (!link.Expression.empty()) {
-            Put(prim, std::format("collection:{}:mode", name), "token", Token{"expression"}, true);
-            Put(prim, std::format("collection:{}:membershipExpression", name), "pathExpression", PathExpression{link.Expression}, true);
-            return;
+    std::string ResolveTarget(const CollectionTarget &t, bool shape) const {
+        if (t.Set.Owner == state::Null && t.Route.empty()) return t.Path;
+        std::string path;
+        if (t.Set.Owner != state::Null) {
+            const auto it = CollectionSites.find(t.Set);
+            if (it == CollectionSites.end()) return {};
+            path = it->second;
         }
-        if (link.ExplicitOnly) Put(prim, std::format("collection:{}:expansionRule", name), "token", Token{"explicitOnly"}, true);
-        std::vector<std::string> includes, excludes;
-        for (const auto &[route, included] : link.Rules) {
-            if (!Paths.contains(route.front())) continue;
-            auto path = Paths.at(route.front());
-            for (size_t i = 1; i < route.size(); ++i) {
-                const auto *instance = R.try_get<const ::Instance>(route[i - 1]);
-                if (!instance || !Paths.contains(route[i])) {
-                    path.clear();
-                    break;
-                }
-                const auto base = PrototypePaths.find(instance->Primary().Subgraph);
-                if (base == PrototypePaths.end() || !Paths.at(route[i]).starts_with(base->second + "/")) {
-                    path.clear();
-                    break;
-                }
-                path += Paths.at(route[i]).substr(base->second.size());
+        for (auto e : std::views::reverse(t.Route)) {
+            if (path.empty()) {
+                path = CollectionObject(e, shape || !t.Path.empty());
+                if (path.empty()) return {};
+                continue;
             }
-            if (!path.empty()) (included ? includes : excludes).push_back(path);
+            const auto *instance = R.try_get<const ::Instance>(e);
+            if (!instance || !Paths.contains(e)) return {};
+            const auto base = PrototypePaths.find(instance->Primary().Subgraph);
+            if (base == PrototypePaths.end() || !path.starts_with(base->second + "/")) return {};
+            path = Paths.at(e) + path.substr(base->second.size());
         }
-        // An exclusion outside all includes implies an implicit root in USD.
-        if (!link.IncludeRoot) std::erase_if(excludes, [&](const std::string &path) {
-            return std::ranges::none_of(includes, [&](const auto &ancestor) { return path.starts_with(ancestor + "/"); });
+        return path + t.Path;
+    }
+    void WriteCollection(PrimSpec prim, const std::string &path, const std::string &name, CollectionRole role, const Collection &data, const SceneCollection *set) {
+        if (set) {
+            Apply(prim, "CollectionAPI:" + name);
+            if (!set->DisplayName.empty())
+                SetMetadata(MakeAttribute(prim, "collection:" + name, "opaque", false, true), "displayName", ScalarValue(set->DisplayName));
+        }
+        const auto prefix = "collection:" + name + ":";
+        if (data.Mode != CollectionMode::Automatic || role == CollectionRole::Colliders) PutToken(prim, prefix + "mode", CollectionModes[uint32_t(data.Mode)]);
+        if (data.Expand != Expansion::Prims) PutToken(prim, prefix + "expansionRule", ExpansionRules[uint32_t(data.Expand)]);
+        if (data.IncludeRoot) Put(prim, prefix + "includeRoot", "bool", *data.IncludeRoot, true);
+        auto fields = data.Transform([&](const CollectionTarget &target) {
+            auto value = ResolveTarget(target, data.Expand == Expansion::Exact);
+            if (value.empty()) Problem("Collection " + path + ".collection:" + name + " has a target outside the exported scene");
+            return value;
         });
-        Put(prim, std::format("collection:{}:includeRoot", name), "bool", link.IncludeRoot, true);
-        if (!includes.empty()) Bind(prim, std::format("collection:{}:includes", name), includes);
-        if (!excludes.empty()) Bind(prim, std::format("collection:{}:excludes", name), excludes);
+        const auto write = [&](const char *field, auto &values) {
+            std::erase(values, std::string{});
+            if (!values.empty()) Bind(prim, prefix + field, values);
+        };
+        write("includes", fields.Includes);
+        write("excludes", fields.Excludes);
+        if (!fields.Expression.empty()) Put(prim, prefix + "membershipExpression", "pathExpression", PathExpression{PrintPattern(fields.Expression, fields.References, path)}, true);
+    }
+    void WriteCollections() {
+        if (R.view<const SceneCollection>().empty() && R.view<const LightLinks>().empty() && GroupPaths.empty()) return;
+        for (const auto &job : Jobs)
+            if (job.Geometry != job.Path) CollectionGeometry.emplace(job.Entity, job.Geometry);
+        std::string scope;
+        auto &sites = CollectionSites;
+        for (auto e : SortedEntities(R.view<const SceneCollection>())) {
+            const auto &set = R.get<const SceneCollection>(e);
+            SourceCollections.emplace(CollectionPath(R, {e}, true), &set);
+            RenamedCollections |= !set.SourceName.empty() && set.Name != set.SourceName;
+            auto path = set.Site;
+            if (set.Owner != state::Null) {
+                path = CollectionObject(set.Owner, !set.Site.empty());
+                if (path.empty()) continue;
+                for (const auto &suffix : MaterialSubsetsOf(R, set.Owner).Paths)
+                    if (set.Site.ends_with(suffix)) path += suffix;
+            } else if (path.empty()) {
+                if (scope.empty()) scope = UniquePath("", "Collections");
+                path = scope;
+            }
+            sites.emplace(CollectionKey{e}, path + ".collection:" + set.Name);
+        }
+        for (const auto &[e, path] : Paths) {
+            if (!R.all_of<SceneLight>(e)) continue;
+            const auto owner = CollectionObject(e, true);
+            sites.emplace(CollectionKey{e, CollectionRole::Receivers}, owner + ".collection:lightLink");
+            sites.emplace(CollectionKey{e, CollectionRole::Casters}, owner + ".collection:shadowLink");
+        }
+        for (const auto &[id, path] : GroupPaths)
+            if (const auto *filter = R.try_get<const CollisionFilter>(id); filter && filter->Members)
+                sites.emplace(CollectionKey{id, CollectionRole::Colliders}, path + ".collection:colliders");
+        for (const auto &[key, property] : sites) {
+            const auto *data = DefinitionOf(R, key);
+            if (!data || (CollectionDefaultsToAll(key.Role) && *data == Collection{})) continue;
+            const auto path = property.substr(0, property.find('.'));
+            const auto existing = PrimAt(S, path);
+            WriteCollection(existing ? *existing : DefinePrim(S, path, "Scope"), path, std::string{CollectionName(property)}, key.Role, *data, key.Role == CollectionRole::Named ? &R.get<const SceneCollection>(key.Owner) : nullptr);
+        }
+        for (const auto &[owner, path] : Paths) {
+            const auto *bindings = R.try_get<const ObjectMaterialVariants>(owner);
+            if (!bindings || bindings->Site.empty()) continue;
+            for (auto opinions : bindings->Site | std::views::chunk_by([](const auto &a, const auto &b) { return a.Slot == b.Slot; })) {
+                const auto slot = opinions.front().Slot;
+                const auto prim = PrimAt(S, slot ? CollectionObject(owner, true) + MaterialSubsetsOf(R, owner).Path(slot) : path);
+                if (!prim) continue;
+                Apply(*prim, "MaterialBindingAPI");
+                std::vector<std::string> order;
+                for (const auto &binding : opinions) {
+                    std::vector<std::string> targets;
+                    if (binding.Set != state::Null) {
+                        const auto set = sites.find({binding.Set});
+                        if (set == sites.end()) {
+                            Problem("Missing collection for " + path + "." + binding.Relationship);
+                            continue;
+                        }
+                        targets.push_back(set->second);
+                        order.push_back(binding.Relationship);
+                    }
+                    if (binding.Material != state::Null && R.valid(binding.Material)) targets.push_back(MaterialPath(binding.Material));
+                    const auto rel = MakeRelationship(*prim, binding.Relationship, false);
+                    SetTargets(rel, targets);
+                    if (binding.Strong) SetMetadata(rel, "bindMaterialAs", ScalarValue(Token{"strongerThanDescendants"}));
+                }
+                if (order.empty()) continue;
+                auto &metadata = S.Specs[prim->Index].Metadata;
+                auto &names = metadata.try_emplace("propertyOrder", Value{.Type = UsdStorageTokenList, .IsArray = true}).first->second.Texts;
+                auto next = order.begin();
+                for (auto &name : names)
+                    if (name.starts_with("material:binding:collection:") && next != order.end()) name = *next++;
+                names.insert(names.end(), next, order.end());
+            }
+        }
     }
     void WriteMeshLight(PrimSpec prim, state::Entity e, MaterialSync mode) {
         std::optional<MaterialSync> fallback;
@@ -694,10 +796,6 @@ struct Writer {
         using L = SceneLight;
         const auto light = At(e, R.get<const L>(e));
         if (light.Type == LightType::Mesh) WriteMeshLight(prim, e, light.Sync);
-        if (const auto *links = R.try_get<const LightLinks>(e)) {
-            WriteLink(prim, "lightLink", links->Light);
-            WriteLink(prim, "shadowLink", links->Shadow);
-        }
         bool shaping = false, shadow = false;
         auto write = [&]<auto M>(std::string_view name, std::string_view type, auto convert, bool skip = false, double factor = 1) -> std::optional<AttributeSpec> {
             const auto *ch = ChannelOf(e, animation::Target<M>());
@@ -1818,8 +1916,8 @@ struct Writer {
     std::map<state::Entity, GeometryPlan> Geometries;
 
     void PlanGeometrySources() {
-        for (const auto [_, materials] : R.view<const ObjectMaterialVariants>().each()) {
-            ForEachMaterialBinding(materials, [&](const MaterialBindingSlot &slot, state::Entity material) {
+        for (const auto [owner, materials] : R.view<const ObjectMaterialVariants>().each()) {
+            ForEachMaterialBinding(R, owner, materials, [&](const MaterialBindingSlot &slot, state::Entity material) {
                 if (material == state::Null || !R.all_of<Material>(material)) return;
                 if (const auto *geometry = R.try_get<const ObjectGeometry>(slot.Object)) Geometries[geometry->Entity].Materials.push_back(material);
             });
@@ -1852,8 +1950,8 @@ struct Writer {
                 case Kind::Xform: return job.Type;
                 case Kind::Mesh: return GeometryType(R.get<const ObjectGeometry>(e).Entity);
                 case Kind::Shape: return std::string{shape->Type};
-                case Kind::Camera: return "Camera";
-                case Kind::Light: return std::string{LightTypeOf(e)};
+                case Kind::Camera:
+                case Kind::Light: return ObjectPrimType(R, e);
                 case Kind::Instance: return job.Type;
                 case Kind::Instancer: return "PointInstancer";
                 case Kind::Skeleton: return SkeletonPaths.at(e) == job.Path ? "Skeleton" : job.Type;
@@ -1923,15 +2021,7 @@ struct Writer {
     bool IsVolume(state::Entity mesh_entity) const { return CachedFields.contains(mesh_entity) || !R.Resources.get<const MeshStore>().Get(MeshRecordOf(mesh_entity)).Grids.empty(); }
     std::string GeometryType(state::Entity mesh_entity) const {
         if (IsVolume(mesh_entity)) return Package ? "Xform" : "Volume";
-        const Mesh mesh{R.Resources.get<const MeshStore>(), MeshRecordOf(mesh_entity)};
-        const auto &store = R.Resources.get<const MeshStore>();
-        if (const auto shape = store.Points(mesh.GetStoreId())) {
-            if (shape->Basis == PointBasis::Points) return "Points";
-            if (shape->Basis == PointBasis::Gaussians) return "ParticleField3DGaussianSplat";
-            return shape->Basis == PointBasis::Hermite ? "HermiteCurves" : "BasisCurves";
-        }
-        return mesh.FaceCount() || Caches.contains(mesh_entity) ? "Mesh" : mesh.EdgeCount() ? "BasisCurves" :
-                                                                                              "Points";
+        return MeshPrimType(R.Resources.get<const MeshStore>(), MeshRecordOf(mesh_entity), Caches.contains(mesh_entity));
     }
 
     void WriteGeometry(PrimSpec prim, const std::string &path, const std::string &type, state::Entity mesh_entity, const std::optional<GprimShape> &generator, state::Entity object = state::Null) {
@@ -3145,7 +3235,7 @@ struct Writer {
             }
         }
         const auto gravity = R.get<const PhysicsSimulationSettings>(state::Document).Gravity;
-        if (scene_path.empty() && (!colliders.empty() || !bodies.empty() || !joints.empty() || !R.view<const CollisionSystem>().empty() || gravity != PhysicsSimulationSettings{}.Gravity)) scene_path = PhysicsPath("PhysicsScene");
+        if (scene_path.empty() && (!colliders.empty() || !bodies.empty() || !joints.empty() || !R.view<const CollisionSystem>().empty() || !R.view<const CollisionFilter>().empty() || gravity != PhysicsSimulationSettings{}.Gravity)) scene_path = PhysicsPath("PhysicsScene");
         if (!scene_path.empty()) {
             Used.insert(scene_path);
             const auto prim = DefinePrim(S, scene_path, "PhysicsScene");
@@ -3402,103 +3492,71 @@ struct Writer {
         }
     }
 
-    // Group colliders by system when the union of system rules reproduces each filter.
-    // Otherwise group by filter and store explicit system indices into the physics scene.
+    // Each filter owns one group. Keep direct assignments separate from authored membership rules.
     void WriteCollisionGroups(const KeptPrims *kept, const std::string &scene_path) {
         const auto filters = R.view<const CollisionFilter>();
-        std::set<state::Entity> used_filters;
-        for (const auto &[filter, _] : FilteredColliders) used_filters.insert(filter);
-        std::map<state::Entity, std::pair<CollideMode, std::set<state::Entity>>> filtered;
-        for (const auto [_, filter] : filters.each()) {
-            if (filter.Mode == CollideMode::All) continue;
-            for (const auto system : filter.Systems) {
-                auto &[mode, systems] = filtered[system];
-                mode = filter.Mode;
-                systems.insert_range(filter.CollideSystems);
-            }
-        }
-        const bool by_system = [&] {
-            for (const auto [_, filter] : filters.each()) {
-                std::optional<CollideMode> mode;
-                std::set<state::Entity> collide;
-                for (const auto system : filter.Systems) {
-                    if (const auto found = filtered.find(system); found != filtered.end()) {
-                        mode = found->second.first;
-                        collide.insert_range(found->second.second);
-                    }
-                }
-                if (mode.value_or(CollideMode::All) != filter.Mode || collide != std::set<state::Entity>(filter.CollideSystems.begin(), filter.CollideSystems.end())) return false;
-            }
-            // System groups alone lose filter names, unused filters, duplicate memberships and compound trigger filters.
-            std::set<std::set<state::Entity>> memberships;
-            for (const auto [e, filter] : filters.each()) {
-                if (!filter.Name.empty() || !used_filters.contains(e) || !memberships.emplace(filter.Systems.begin(), filter.Systems.end()).second) return false;
-            }
-            return !std::ranges::any_of(R.view<const TriggerNodes>().each(), [](const auto &entry) { return std::get<1>(entry).CollisionFilterEntity != state::Null; });
-        }();
-        auto &group_paths = GroupPaths;
-        std::map<state::Entity, std::vector<std::string>> group_colliders;
-        for (const auto &[filter, path] : FilteredColliders) {
-            if (!by_system) group_colliders[filter].push_back(path);
-            else
-                for (const auto system : R.get<const CollisionFilter>(filter).Systems) group_colliders[system].push_back(path);
-        }
-        const auto define = [&](state::Entity group, std::string_view name, std::string_view fallback) {
-            std::string path;
-            if (kept) {
-                for (const auto &[kept_path, prim] : kept->Prims) {
-                    if (prim.Type == "PhysicsCollisionGroup" && kept_path.substr(kept_path.rfind('/') + 1u) == PrimName(name) && !Used.contains(kept_path)) path = kept_path;
-                }
-            }
-            if (path.empty()) path = PhysicsPath(name.empty() ? fallback : name);
+        if (filters.empty() && R.view<const CollisionSystem>().empty()) return;
+        std::map<state::Entity, std::vector<std::string>> direct;
+        for (const auto &[filter, path] : FilteredColliders) direct[filter].push_back(path);
+        std::map<state::Entity, size_t> uses;
+        bool native = direct.empty();
+        for (const auto [e, filter] : filters.each()) {
+            std::string path = filter.GroupPath;
+            if (path.empty() && kept)
+                for (const auto &[candidate, prim] : kept->Prims)
+                    if (prim.Type == "PhysicsCollisionGroup" && candidate.substr(candidate.rfind('/') + 1u) == PrimName(filter.Name) && !Used.contains(candidate)) path = candidate;
+            if (path.empty() || Used.contains(path)) path = PhysicsPath(filter.Name.empty() ? "CollisionFilter" : filter.Name);
             Used.insert(path);
-            group_paths.emplace(group, path);
+            GroupPaths.emplace(e, path);
             const auto prim = DefinePrim(S, path, "PhysicsCollisionGroup");
-            PutDisplayName(prim, path, name);
-            if (const auto found = group_colliders.find(group); found != group_colliders.end()) Bind(prim, "collection:colliders:includes", found->second);
-        };
-        const auto write_filter = [&](state::Entity group, CollideMode mode, std::set<std::string> paths) {
-            const auto prim = *PrimAt(S, group_paths.at(group));
-            if (mode == CollideMode::Allowlist) Put(prim, "physics:invertFilteredGroups", "bool", true);
-            Bind(prim, "physics:filteredGroups", paths | std::ranges::to<std::vector>());
-        };
-        if (by_system) {
-            for (const auto [system, collision] : R.view<const CollisionSystem>().each()) define(system, collision.Name, "CollisionGroup");
-            for (const auto &[system, entry] : filtered) {
-                std::set<std::string> paths;
-                for (const auto other : entry.second) {
-                    if (const auto path = group_paths.find(other); path != group_paths.end()) paths.insert(path->second);
+            PutDisplayName(prim, path, filter.Name);
+            if (const auto found = direct.find(e); found != direct.end()) {
+                // A USD list cannot include an expression. Merge a second group so both definitions remain independent.
+                auto assignments = prim;
+                if (filter.Members) {
+                    assignments = DefinePrim(S, UniquePath(path, "Direct"), "PhysicsCollisionGroup");
+                    Put(prim, "physics:mergeGroup", "string", path);
+                    Put(assignments, "physics:mergeGroup", "string", path);
+                    Bind(assignments, "mesheditor:directFilter", std::array{path});
                 }
-                write_filter(system, entry.first, std::move(paths));
+                Bind(assignments, "collection:colliders:includes", found->second);
             }
-        } else {
-            for (const auto [e, filter] : filters.each()) define(e, filter.Name, "CollisionFilter");
-            std::vector<state::Entity> systems;
-            std::vector<std::string> names;
-            for (const auto [system, collision] : R.view<const CollisionSystem>().each()) systems.push_back(system), names.push_back(collision.Name);
+            if (filter.Members && filter.Systems.size() == 1) ++uses[filter.Systems.front()];
+            else native = false;
+        }
+        // Preserve independent system names, unused systems and multi-system assignments where USD has no equivalent.
+        std::vector<state::Entity> systems;
+        std::vector<std::string> names;
+        for (const auto [system, collision] : R.view<const CollisionSystem>().each()) systems.push_back(system), names.push_back(collision.Name);
+        native &= uses.size() == systems.size();
+        if (!native)
             if (const auto scene = PrimAt(S, scene_path)) SetArray(Custom(*scene, "collisionSystems", "string[]"), std::span<const std::string>{names});
-            const auto indices = [&](std::span<const state::Entity> of) {
-                std::vector<int32_t> out;
-                for (const auto system : of) {
-                    if (const auto found = std::ranges::find(systems, system); found != systems.end()) out.push_back(int32_t(found - systems.begin()));
-                }
-                return out;
-            };
-            for (const auto [e, filter] : filters.each()) {
-                const auto prim = *PrimAt(S, group_paths.at(e));
+        const auto indices = [&](std::span<const state::Entity> of) {
+            std::vector<int32_t> out;
+            for (const auto system : of) {
+                if (const auto found = std::ranges::find(systems, system); found != systems.end()) out.push_back(int32_t(found - systems.begin()));
+            }
+            return out;
+        };
+        for (const auto [e, filter] : filters.each()) {
+            const auto prim = *PrimAt(S, GroupPaths.at(e));
+            if (!native) {
                 SetArray(Custom(prim, "systems", "int[]"), std::span<const int32_t>{indices(filter.Systems)});
                 SetArray(Custom(prim, "collideSystems", "int[]"), std::span<const int32_t>{indices(filter.CollideSystems)});
                 PutCustom(prim, "collideMode", "token", Token{std::string{CollideModeTokens[uint8_t(filter.Mode)]}});
+            } else {
+                const auto system = filter.Systems.front();
+                const auto &name = R.get<const CollisionSystem>(system).Name;
+                if (uses.at(system) > 1 || filter.Name != name) Put(prim, "physics:mergeGroup", "string", name);
             }
-            // Match a filter if any of its systems permits collision.
-            for (const auto [e, filter] : filters.each()) {
-                if (filter.Mode == CollideMode::All) continue;
-                std::set<std::string> paths;
-                for (const auto [other, other_filter] : filters.each()) {
-                    if (std::ranges::any_of(other_filter.Systems, [&](state::Entity system) { return std::ranges::contains(filter.CollideSystems, system); })) paths.insert(group_paths.at(other));
-                }
-                write_filter(e, filter.Mode, std::move(paths));
-            }
+            if (filter.Mode == CollideMode::All) continue;
+            if (filter.Mode == CollideMode::Allowlist) Put(prim, "physics:invertFilteredGroups", "bool", true);
+            std::vector<std::string> paths;
+            for (const auto [other, other_filter] : filters.each())
+                if (std::ranges::any_of(other_filter.Systems, [&](state::Entity system) { return std::ranges::contains(filter.CollideSystems, system); }))
+                    paths.push_back(GroupPaths.at(other));
+            std::ranges::sort(paths);
+            Bind(prim, "physics:filteredGroups", paths);
         }
     }
 
@@ -3728,23 +3786,59 @@ struct Writer {
     }
 
     using Branch = std::map<std::string, KeptPrim>;
-    Branch ReadBranch(Prim root, std::string_view exported_root = {}) const {
+    // Unvisited choices still use source names. Remap references and field names before comparing branches.
+    bool RenameCollection(std::string &path) const {
+        if (!RenamedCollections) return false;
+        const auto it = SourceCollections.find(path);
+        if (it == SourceCollections.end() || CollectionName(path) == it->second->Name) return false;
+        path.replace(path.find('.') + 1, std::string::npos, "collection:" + it->second->Name);
+        return true;
+    }
+
+    Branch ReadBranch(Prim root, std::string_view exported_root = {}, const VariantBranch &edits = {}, std::span<const std::string> removed = {}) const {
         const auto time = TimeOf(*root.Owner);
+        const auto rootPath = Path(root);
         Branch branch;
         const Conversion conversion{MetersPerUnit(*root.Owner), UpAxis(*root.Owner) == "Z"};
         const auto visit = [&](this auto &&self, Prim prim, const std::string &suffix, std::string prototype, std::string destination) -> void {
             auto &data = branch.emplace(suffix, ComposedPrim(prim)).first->second;
             if (!IsActive(prim)) data.Metadata["active"] = ScalarValue(false);
             if (conversion.Scale != 1 || conversion.ZUp) ConvertBranchPrim(prim, data, conversion);
-            for (auto &[name, property] : data.Properties) {
+            const auto owner = rootPath + suffix;
+            std::vector<decltype(data.Properties)::node_type> renamed;
+            for (auto it = data.Properties.begin(); it != data.Properties.end();) {
+                auto current = it++;
+                auto &[name, property] = *current;
                 // Prototype identifiers are private to the source stage. Keep internal targets local to this branch.
-                if (!prototype.empty())
-                    for (auto &target : property.Targets)
-                        if (target.starts_with(prototype)) target.replace(0, prototype.size(), destination);
-                if (property.Samples.empty()) continue;
-                for (auto &[code, value] : std::exchange(property.Samples, {}))
-                    property.Samples.emplace(StartCode + (code - time.Start) * CodesPerSecond / time.TimeCodesPerSecond, std::move(value));
+                for (auto &target : property.Targets) {
+                    RenameCollection(target);
+                    if (!prototype.empty() && target.starts_with(prototype)) target.replace(0, prototype.size(), destination);
+                }
+                if (RenamedCollections && property.Default && property.Default->Type == UsdStoragePathExpression)
+                    for (auto &text : property.Default->Texts) {
+                        CollectionFields fields;
+                        if (!ParsePattern(text, owner, fields).empty()) continue;
+                        bool changed = false;
+                        for (auto &ref : fields.References) changed |= RenameCollection(ref);
+                        if (changed) text = PrintPattern(fields.Expression, fields.References, owner);
+                    }
+                if (!property.Samples.empty())
+                    for (auto &[code, value] : std::exchange(property.Samples, {}))
+                        property.Samples.emplace(StartCode + (code - time.Start) * CodesPerSecond / time.TimeCodesPerSecond, std::move(value));
+                if (name.starts_with("collection:")) {
+                    const auto group = PropertyGroup(name);
+                    auto path = owner + "." + std::string(group);
+                    if (edits.Collections.contains(path) || std::ranges::contains(removed, path)) {
+                        data.Properties.erase(current);
+                        continue;
+                    }
+                    if (RenameCollection(path)) {
+                        auto &node = renamed.emplace_back(data.Properties.extract(current));
+                        node.key().replace(0, group.size(), path.substr(owner.size() + 1));
+                    }
+                }
             }
+            for (auto &node : renamed) data.Properties.insert(std::move(node));
             if (auto source = Prototype(prim)) {
                 prim = *source;
                 prototype = Path(prim) + "/";
@@ -3756,8 +3850,8 @@ struct Writer {
                 auto name = PrimIdentifier(child);
                 if (!exported_root.empty() && IsSchema(child, "GeomSubset") && IsActive(child) && TokenOf(child, "familyName") == "materialBind" &&
                     !Get<bool>(child, "mesheditor:inheritsMeshMaterial").value_or(false)) {
-                    const auto subset = SubsetName(++slot);
-                    if (PrimAt(S, std::format("{}{}/{}", exported_root, suffix, subset))) name = subset;
+                    const auto subset = std::format("subset_{}", ++slot);
+                    if (!PrimAt(S, exported_root + suffix + "/" + name) && PrimAt(S, exported_root + suffix + "/" + subset)) name = subset;
                 }
                 self(child, suffix + "/" + name, prototype, destination);
             }
@@ -3767,9 +3861,43 @@ struct Writer {
     }
 
     // A transform stack varies as a unit, including operations shared with the base.
-    static std::string_view PropertyGroup(std::string_view name) { return name.starts_with("xformOp") ? "xformOp" : name; }
+    static std::string_view PropertyGroup(std::string_view name) {
+        if (name.starts_with("xformOp")) return "xformOp";
+        if (name.starts_with("collection:")) {
+            const auto split = name.rfind(':');
+            if (std::ranges::contains(CollectionProperties, name.substr(split + 1))) return name.substr(0, split);
+        }
+        return name;
+    }
+    // A cleared opinion must override a weaker value from the unselected stage.
+    void ResetCollectionDefaults(PrimSpec site, const KeptPrim &base, const std::string &group, bool root) {
+        for (const auto &[name, _] : base.Properties) {
+            if (name.size() <= group.size() || PropertyGroup(name) != group || AttributeOf(site, name) || RelationshipOf(site, name)) continue;
+            const auto field = std::string_view(name).substr(group.size() + 1);
+            if (field == "includes" || field == "excludes") Bind(site, name, {});
+            else if (field == "mode") PutToken(site, name, "automatic", true);
+            else if (field == "expansionRule") PutToken(site, name, "expandPrims", true);
+            else if (field == "includeRoot") Put(site, name, "bool", root, true);
+            else if (field == "membershipExpression") Block(Attr(site, name, "pathExpression", true));
+        }
+    }
     using ChangedProperties = std::map<std::string, std::set<std::string, std::less<>>>;
     void WriteBranchEdits(PrimSpec variant, const std::string &path, const std::string &target_path, const VariantBranch &edits, const Branch &base, ChangedProperties &changed) {
+        for (const auto &[property, rules] : edits.Collections) {
+            const auto child = property.substr(0, property.find('.'));
+            if (!HasPrefix(child, path)) continue;
+            const auto suffix = child.substr(path.size());
+            if (!base.contains(suffix) && edits.Subgraphs.contains(child)) continue;
+            const auto it = SourceCollections.find(property);
+            const auto role = it != SourceCollections.end() ? CollectionRole::Named : LightLinkRole(CollectionName(property));
+            if (it == SourceCollections.end() && role == CollectionRole::Named) continue;
+            const auto name = it != SourceCollections.end() ? it->second->Name : std::string{CollectionName(property)};
+            changed[suffix].insert("collection:" + name);
+            const auto site = Below(variant, suffix);
+            WriteCollection(site, target_path + suffix, name, role, rules, it != SourceCollections.end() ? it->second : nullptr);
+            if (const auto weak = base.find(suffix); weak != base.end())
+                ResetCollectionDefaults(site, weak->second, "collection:" + name, CollectionDefaultsToAll(role));
+        }
         for (const auto &[child, graph] : edits.Subgraphs) {
             if (!HasPrefix(child, path)) continue;
             const auto suffix = child.substr(path.size());
@@ -3881,7 +4009,7 @@ struct Writer {
                     if (!selected && !stored) SetSpecifier(DefinePrim(S, branch_path, "Xform"), UsdSpecifierClass);
                     AddReference(variant, "", branch_path);
                 }
-                for (const auto &[suffix, data] : ReadBranch(*at, target_path)) {
+                for (const auto &[suffix, data] : ReadBranch(*at, target_path, edits, definition.RemovedCollections)) {
                     const bool proxy = instance && !suffix.empty();
                     if (proxy && stored) continue;
                     const auto child_path = path + suffix;
@@ -3901,6 +4029,24 @@ struct Writer {
                         SetSpecifier(child, UsdSpecifierDef);
                         S.Specs[child.Index].TypeName = data.Type;
                         WritePrimMetadata(child, &data);
+                    } else {
+                        // A collection applied by a choice must disappear with that choice, even if it has no authored fields.
+                        for (const auto &api : data.ApiSchemas) {
+                            if (!api.starts_with("CollectionAPI:") || std::ranges::contains(original->second.ApiSchemas, api)) continue;
+                            auto name = api.substr(14);
+                            const auto property = child_path + ".collection:" + name;
+                            if (std::ranges::contains(definition.RemovedCollections, property)) continue;
+                            if (const auto it = SourceCollections.find(property); it != SourceCollections.end()) name = it->second->Name;
+                            else if (selected) continue;
+                            const auto schema = "CollectionAPI:" + name;
+                            changed[suffix].insert("collection:" + name);
+                            Apply(dest(), schema);
+                            if (selected)
+                                if (const auto live = PrimAt(S, target_path + suffix)) {
+                                    auto &apis = S.Specs[live->Index].ApiSchemas;
+                                    if (apis && std::erase(*apis, schema) && apis->empty()) apis.reset();
+                                }
+                        }
                     }
                     const auto differs = [&](const auto &entry) {
                         const auto &props = original->second.Properties;
@@ -3978,6 +4124,13 @@ struct Writer {
                     const auto &name = S.Specs[index].Name;
                     if (varied(name)) MoveSpec(*from, item.Selection.empty() ? fallback() : Below(active, suffix), index);
                 }
+                if (const auto original = base.find(suffix); !item.Selection.empty() && original != base.end())
+                    for (const auto &group : names) {
+                        if (!group.starts_with("collection:")) continue;
+                        const auto source_prim = PrimAt(*source, path + suffix);
+                        const bool light = (group == "collection:lightLink" || group == "collection:shadowLink") && source_prim && HasApiSchema(*source_prim, "LightAPI");
+                        ResetCollectionDefaults(Below(active, suffix), original->second, group, light);
+                    }
             }
         }
         return {};
@@ -4099,8 +4252,11 @@ struct Writer {
         return primitive < mappings.size() && *selection < mappings[primitive].size() && mappings[primitive][*selection].has_value();
     }
 
-    static std::string SubsetName(size_t slot) { return std::format("subset_{}", slot); }
-    static std::string BindingPath(const std::string &gprim, size_t slot) { return slot == 0u ? gprim : gprim + "/" + SubsetName(slot); }
+    std::string SubsetName(state::Entity mesh, size_t slot) const {
+        if (const auto *subsets = R.try_get<const MaterialSubsets>(mesh); subsets && !subsets->Path(slot).empty()) return subsets->Path(slot).substr(1);
+        return std::format("subset_{}", slot);
+    }
+    std::string BindingPath(state::Entity mesh, const std::string &gprim, size_t slot) const { return slot == 0u ? gprim : gprim + "/" + SubsetName(mesh, slot); }
 
     static std::string VariantName(std::string_view name) {
         auto variant = std::string{name};
@@ -4135,7 +4291,7 @@ struct Writer {
             // Bind the first primitive on the gprim and others on subsets.
             std::vector<std::string> subsets(mappings->DefaultMaterials.size());
             for (size_t p = 0; p < subsets.size(); ++p) {
-                if (auto subset = BindingPath(job.Geometry, p); PrimAt(S, subset)) subsets[p] = std::move(subset);
+                if (auto subset = BindingPath(mesh_entity, job.Geometry, p); PrimAt(S, subset)) subsets[p] = std::move(subset);
             }
             for (uint32_t p = 0; p < mappings->Mappings.size() && p < subsets.size(); ++p) {
                 if (!subsets[p].empty() && std::ranges::any_of(mappings->Mappings[p], [](const auto &m) { return m.has_value(); })) Apply(*PrimAt(S, subsets[p]), "MaterialBindingAPI");
@@ -4148,7 +4304,7 @@ struct Writer {
                 SetVariantSelection(prim, set, variant);
                 for (uint32_t p = 0; p < mappings->Mappings.size() && p < subsets.size(); ++p) {
                     if (v >= mappings->Mappings[p].size() || !mappings->Mappings[p][v] || subsets[p].empty()) continue;
-                    const auto target = p == 0 ? in_variant : OverChild(in_variant, SubsetName(p));
+                    const auto target = p == 0 ? in_variant : OverChild(in_variant, SubsetName(mesh_entity, p));
                     // Use an empty binding for the display color variant.
                     const auto material = *mappings->Mappings[p][v];
                     if (DisplayColorOf(material)) Bind(target, "material:binding", {});
@@ -4177,7 +4333,7 @@ struct Writer {
             const auto jobs = targets.find(slot.Object);
             if (!geometry || jobs == targets.end()) return {};
             for (const auto *target : jobs->second) {
-                auto path = BindingPath(target->Geometry, slot.Slot);
+                auto path = BindingPath(geometry->Entity, target->Geometry, slot.Slot);
                 if (!PrimAt(S, path)) continue;
                 if (path == owner.Path || path.starts_with(owner.Path + "/")) return Site{std::move(path), geometry->Entity};
                 if (owner.Kind == Kind::Instance) {
@@ -4630,7 +4786,7 @@ struct Writer {
         PutToken(prim, "subsetFamily:materialBind:familyType", partition ? "partition" : "nonOverlapping");
         for (uint32_t p = partition ? 0u : 1u; p < materials.size(); ++p) {
             if (faces[p].empty() && !animated) continue;
-            const auto subset_path = UniquePath(path, SubsetName(p));
+            const auto subset_path = UniquePath(path, SubsetName(mesh_entity, p));
             const auto subset = DefinePrim(S, subset_path, "GeomSubset");
             PutToken(subset, "elementType", !shape ? "face" : shape->Basis == PointBasis::Points ? "point" :
                                                                                                    "curve");
@@ -5086,6 +5242,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     if (!w.Error.empty()) return std::unexpected{w.Error};
     if (preview_size) w.WritePreviews(r);
     w.WriteKept();
+    w.WriteCollections();
     w.WriteOutputs();
     for (const auto &[owner, clips] : r.view<const ValueClips>().each())
         if (const auto path = w.Paths.find(owner); path != w.Paths.end())
@@ -5118,6 +5275,28 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     return std::move(w.Problems);
 }
 } // namespace
+
+std::string ObjectPrimType(const state::Registry &r, state::Entity object) {
+    const auto kind = r.get<const ObjectKind>(object).Value;
+    if (kind == ObjectType::Camera) return "Camera";
+    if (kind == ObjectType::Light) {
+        const auto *light = r.try_get<const SceneLight>(object);
+        if (!light || light->Type == LightType::Mesh) return "Mesh";
+        if (light->Type == LightType::Dome && VersionedDome(*light)) return "DomeLight_1";
+        return std::string{LightTypes[uint32_t(light->Type)]};
+    }
+    if (kind != ObjectType::Mesh) return "Xform";
+    const auto *geometry = r.try_get<const ObjectGeometry>(object);
+    if (!geometry) return "Mesh";
+    const auto mesh = geometry->Entity;
+    if (!r.all_of<SceneLight>(object))
+        if (const auto shape = ShapeOf(r, mesh)) return std::string{shape->Type};
+    const auto id = DrawnStoreId(r, mesh);
+    if (!id) return "Mesh";
+    const auto &store = r.Resources.get<const MeshStore>();
+    if (!store.Get(*id).Grids.empty()) return "Volume";
+    return MeshPrimType(store, *id, false);
+}
 
 std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesystem::path &path, state::Registry &r, uint32_t samples_per_frame, uint32_t preview_size) {
     const profile::CpuScope scope{"SaveStage"};

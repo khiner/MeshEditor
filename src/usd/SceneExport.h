@@ -6,9 +6,13 @@
 #include <expected>
 #include <filesystem>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace usd {
+// Return the USD prim type for the current object before export-specific overrides.
+std::string ObjectPrimType(const state::Registry &, state::Entity);
+
 // Installed by the windowed editor to review omissions before replacing a file.
 struct ExportReview {
     bool (*Confirm)(const std::filesystem::path &, std::span<const std::string>);

@@ -26,6 +26,7 @@
 #include "metal/Image.h"
 #include "project/store/Hash.h"
 #include "render/RenderSchema.h"
+#include "state/Table.h"
 
 #include <map>
 struct RayGeometryCache;
@@ -61,6 +62,10 @@ struct SceneBuffers {
     // Store one state byte per instance slot with the hidden bit set outside the scene.
     // Use zero for unused slots.
     mtl::Buffer States;
+    state::IndexSet FilterMatches;
+    uint64_t FilterRevision{};
+    bool Isolated{};
+    bool Filtered(const state::Registry &, state::Entity) const;
     // This scene's range in the shared binding buffer, with dome lights last.
     Range Lights;
     uint32_t DomeStart{}, MeshCount{};

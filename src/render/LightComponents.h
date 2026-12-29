@@ -3,6 +3,7 @@
 #include "Field.h"
 #include "gpu/LightType.h"
 #include "render/RenderSchema.h"
+#include "scene/Collections.h"
 
 #include <cmath>
 #include <map>
@@ -105,22 +106,6 @@ struct LightAssets {
         return uint32_t(items.size());
     }
     bool operator==(const LightAssets &) const = default;
-};
-
-// A route starts with a document object and descends through zero or more instances.
-template<class T> struct LightCollection {
-    bool IncludeRoot{true};
-    std::map<std::vector<T>, bool> Rules;
-    std::string Expression;
-    bool ExplicitOnly{};
-
-    bool operator==(const LightCollection &) const = default;
-};
-using LinkCollection = LightCollection<state::Entity>;
-struct LightLinks {
-    LinkCollection Light, Shadow;
-
-    bool operator==(const LightLinks &) const = default;
 };
 
 // Prefiltered cubemaps: the specular faces of each mip level, and the irradiance as spherical harmonics.

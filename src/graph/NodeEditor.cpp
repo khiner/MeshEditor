@@ -24,6 +24,7 @@
 #include "ml/Models.h"
 #include "render/ObjectGeometry.h"
 #include "selection/SelectionComponents.h"
+#include "selection/SelectionState.h"
 #include "timeline/TimelineUi.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/InterfaceUi.h"
@@ -1705,9 +1706,6 @@ void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, co
     }
 }
 
-char Lower(char c) { return char(std::tolower(static_cast<unsigned char>(c))); }
-bool Matches(std::string_view label, std::string_view text) { return text.empty() || !std::ranges::search(label, text, {}, Lower, Lower).empty(); }
-bool StartsWith(std::string_view label, std::string_view text) { return std::ranges::starts_with(label, text, {}, Lower, Lower); }
 // Index individual operations for search and group them by kind in the menu.
 struct AddEntry {
     action::nodes::NodeSpec Node;
@@ -1765,8 +1763,8 @@ std::vector<const AddEntry *> SearchEntries(std::span<const AddEntry *const> ent
     const auto node_of = [](const AddEntry &entry) { return IsOp(entry) ? std::string_view{std::get<action::nodes::OpNode>(entry.Node).Node} : std::string_view{}; };
     std::vector<const AddEntry *> found;
     for (const auto *entry : entries)
-        if (Matches(entry->Title, text) || (IsOp(*entry) && Matches(node_of(*entry), text))) found.push_back(entry);
-    std::ranges::stable_partition(found, [&](const AddEntry *entry) { return StartsWith(entry->Title, text) || (IsOp(*entry) && StartsWith(node_of(*entry), text)); });
+        if (MatchesSearch(entry->Title, text) || (IsOp(*entry) && MatchesSearch(node_of(*entry), text))) found.push_back(entry);
+    std::ranges::stable_partition(found, [&](const AddEntry *entry) { return MatchesSearch(entry->Title, text, true) || (IsOp(*entry) && MatchesSearch(node_of(*entry), text, true)); });
     return found;
 }
 
@@ -1896,7 +1894,7 @@ void DrawAddMenu(const state::Registry &r, NodesPanel &panel, const NodeView &vi
         std::vector<const LinkingEntry *> sockets;
         for (const auto *offered : {&FixedSockets(), &std::as_const(own_sockets)}) {
             for (const auto &socket : *offered) {
-                if ((!only_ops || action::nodes::IsOps(r, socket.Node)) && action::nodes::IsAudio(socket.Node) == audio && Joins(held, socket.Shown) && Matches(socket.Label, search.Text)) sockets.push_back(&socket);
+                if ((!only_ops || action::nodes::IsOps(r, socket.Node)) && action::nodes::IsAudio(socket.Node) == audio && Joins(held, socket.Shown) && MatchesSearch(socket.Label, search.Text)) sockets.push_back(&socket);
             }
         }
         float width = GetFontSize() * 14.f;

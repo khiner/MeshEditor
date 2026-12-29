@@ -1,11 +1,12 @@
 #include "render/SvgResource.h"
 
+#include "Paths.h"
 #include "lunasvg.h"
 
 #include <algorithm>
 #include <cmath>
 
-SvgResource::SvgResource(std::filesystem::path path) : Path(std::move(path)) {}
+SvgResource::SvgResource(std::string filename) : Filename(std::move(filename)) {}
 SvgResource::~SvgResource() = default;
 
 void SvgResource::DrawIcon(ImVec2 center, float size, ImU32 tint) const {
@@ -24,9 +25,9 @@ void SvgResource::DrawIcon(ImVec2 center, float size, ImU32 tint) const {
     if (it != Rasters.end() && atlas.GetCustomRect(it->Id, &rect)) {
         it->Frame = frame;
     } else {
-        if (!Path.empty()) {
-            Document = lunasvg::Document::loadFromFile(Path);
-            Path.clear();
+        if (!Filename.empty()) {
+            Document = lunasvg::Document::loadFromFile(Paths::Res() / "svg" / Filename);
+            Filename.clear();
         }
         if (!Document) return;
         // Keep sizes already drawn this frame if an icon appears at more than one scale.

@@ -363,17 +363,27 @@ void TestRayTracing() {
         }
         const auto start = *f.P->History.Present;
         // Equal, coincident panels add one unit each. Include shared and separate geometry.
-        using Link = action::scene::EditLightLink;
+        using Link = action::scene::EditCollection;
         const auto card = EntityNamed(f.R, "Card");
         f.Do(action::selection::Select{panel});
         std::vector<state::Entity> panels{panel};
         for (unsigned i = 1; i < 5; ++i) panels.push_back(i % 2 ? f.Add(action::object::DuplicateLinked{}) : f.Add(action::object::Duplicate{}));
-        for (auto p : panels) f.Do(Link{p, false, Link::Root, false, {}});
+        for (auto p : panels) f.Do(Link{{p, CollectionRole::Receivers}, Link::Root});
         measure(0.);
         for (unsigned i = 0; i < panels.size(); ++i) {
-            f.Do(Link{panels[i], false, Link::Set, true, {card}});
+            f.Do(Link{{panels[i], CollectionRole::Receivers}, Link::Set, true, 0, {card}});
             measure(unit * (i + 1));
         }
+        using Text = action::scene::CollectionText;
+        f.Do(Text{{}, "Cards", Text::New});
+        const auto cards = *f.R.view<const SceneCollection>().begin();
+        for (auto p : panels) f.Do(Link{{p, CollectionRole::Receivers}, Link::Share, true, 0, {cards}});
+        measure(0.);
+        f.Do(Link{{cards}, Link::Set, true, 0, {card}});
+        measure(unit * panels.size());
+        f.Do(Link{{panels.front(), CollectionRole::Receivers}, Link::Local});
+        f.Do(Link{{cards}, Link::Remove, true});
+        measure(unit);
         f.Navigate(start);
 
         // Use the same receiver to compare uniform and directional MaterialX emission.

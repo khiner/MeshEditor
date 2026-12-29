@@ -13,13 +13,17 @@
 #include "materialx/Library.h"
 #include "mesh/Neighborhood.h"
 #include "ml/Models.h"
+#include "physics/PhysicsSystem.h"
 #include "project/Assets.h"
 #include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
+#include "render/SceneUpdates.h"
 #include "selection/SelectionState.h"
 #include "usd/LightFields.h"
+#include "usd/Scene.h"
 #include "usd/SceneExport.h"
+#include "usd/SceneImport.h"
 #include "usd/ShapeFields.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
@@ -280,6 +284,18 @@ void ViewportBackfacePolicy(Fixture &f) {
     r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{0, -5, .1f}, vec3{}, v.Active.Data}; });
     f.Do(action::object::AddMaterial{0u});
     const auto material = SortedEntities(r.view<const Material>()).back();
+    const auto scene = FrameScene(r);
+    f.Do(action::scene::CollectionText{{}, "Plane", action::scene::CollectionText::FromSelection});
+    const auto original = f.Image();
+    for (bool mute : {true, false}) {
+        r.patch<CollectionView>(scene, [&](auto &v) {
+            if (mute) v.Muted.push_back(v.Focus);
+            else v.Muted.clear();
+        });
+        f.P->Settle();
+        expect((f.Image() == original) != mute);
+        expect(PickObject(r, viewport, {32, 32}).has_value() != mute);
+    }
     for (const auto mode : {ViewportShadingMode::Solid, ViewportShadingMode::Wireframe, ViewportShadingMode::MaterialPreview, ViewportShadingMode::Rendered}) {
         f.Do(action::view::SetViewportShading{viewport, mode});
         for (const bool cull : {false, true}) {
@@ -343,6 +359,23 @@ void SceneOrderRows(Fixture &f, const std::filesystem::path &file) {
         below[parent].push_back(e);
     };
     expect_rows();
+    {
+        auto &tree = r.edit<OutlinerRows>(state::Document);
+        std::vector<uint32_t> order;
+        std::array members{group, item2};
+        std::ranges::sort(members);
+        state::IndexSet grouped;
+        for (auto e : members) grouped.emplace(e);
+        const auto branch = CollectionObjectRows(r, tree, members, order);
+        expect(branch.size() == 3 && branch[1].Entity == item10 && branch[2].Entity == item2 && branch[2].Depth == 1);
+        tree.Open.erase(group);
+        const auto loose = UngroupedObjectRows(r, tree, grouped);
+        expect(loose.size() == before.size() + 2 && loose.back().Entity == item10 && !loose.back().Depth);
+        tree.ShowChildren = false;
+        const auto flat = CollectionObjectRows(r, tree, members, order);
+        expect(flat.size() == 2 && flat.back().Entity == item2 && !flat.back().Depth);
+        tree.ShowChildren = true;
+    }
     move(f.AddEmpty("Added"), state::Null);
     expect_rows();
     f.Do(action::selection::Select{item10});
@@ -355,11 +388,11 @@ void SceneOrderRows(Fixture &f, const std::filesystem::path &file) {
     move(item10, state::Null);
     expect_rows();
     const auto document = f.P->History.MaterializeLive();
-    r.edit<OutlinerRows>(state::Document).Sort = OutlinerRows::SortKind::Alphabetical;
+    r.edit<OutlinerRows>(state::Document).Alphabetical = true;
     const auto sorted = rows() | std::views::drop(before.size()) | std::views::transform([&](state::Entity e) { return GetName(r, e); }) | std::ranges::to<std::vector>();
     expect(sorted == std::vector<std::string>{"Added", "Group", "Item2", "item10_1", "Zed", "item10"}) << file.string();
     expect(f.P->History.MaterializeLive() == document);
-    r.edit<OutlinerRows>(state::Document).Sort = OutlinerRows::SortKind::SceneOrder;
+    r.edit<OutlinerRows>(state::Document).Alphabetical = false;
     expect_rows();
 }
 
@@ -595,10 +628,10 @@ const InstanceRecord &PlacedInstance(const Fixture &f, state::Entity object) {
     return gpu.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(Drawer(f.R, object)).BufferIndex];
 }
 
-uint32_t PlacedMaterial(Fixture &f, state::Entity object) {
+uint32_t PlacedMaterial(Fixture &f, state::Entity object, uint32_t slot = 0) {
     const auto &record = PlacedInstance(f, object);
     const auto &gpu = f.R.Resources.get<const GpuBuffers>();
-    return InstancePrimitiveMaterials(f.Store(), gpu, f.Store().Get(record.Mesh).PrimitiveMaterials, record.MaterialOffset).front();
+    return InstancePrimitiveMaterials(f.Store(), gpu, f.Store().Get(record.Mesh).PrimitiveMaterials, record.MaterialOffset)[slot];
 }
 
 auto SaveAndOpenUsd(Fixture &f, const std::filesystem::path &file) {
@@ -1878,6 +1911,10 @@ void CheckMaterialOwnership(Fixture &f) {
     // Keep the child choice and camera while switching away from an edited parent variant.
     const auto prop = named("Prop"), viewport = FirstViewport(f.R);
     f.SelectVariant(named("Box"), "shape", "tall", "/World/Prop/Box");
+    using Text = action::scene::CollectionText;
+    f.Do(action::selection::Select{named("View")});
+    f.Do(Text{{}, "Cameras", Text::FromSelection});
+    const auto cameras = *f.R.view<const SceneCollection>().begin();
     f.Do(action::view::SetLookThroughCamera{viewport, named("View")});
     f.Do(action::selection::Select{prop});
     f.Do(action::view::TransformSelection{Transform{.P = {5, 0, 0}}});
@@ -1887,9 +1924,319 @@ void CheckMaterialOwnership(Fixture &f) {
     expect(large.Linear[0].x == 2.f && large.P.x == 0.f);
     expect(LocalAffine(f.R, named("Box"))->Linear[1].y == 3.f);
     expect(named("View") != state::Null && LookThroughCamera(f.R, viewport) == named("View"));
+    expect(ResolveCollection(f.R, {cameras}).Contains(f.R, named("View")));
     f.Undo();
     expect(LocalAffine(f.R, prop)->P.x == 5.f);
     f.Redo();
+}
+
+void BoundCollection(Fixture &f, const std::filesystem::path &dir) {
+    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/usd-museum/materials/binding/binding/parts/bowl.usda"});
+    const auto apple = EntityNamed(f.R, "Apple2"), bowl = EntityNamed(f.R, "Bowl");
+    expect(fatal(apple != state::Null && f.R.all_of<ObjectMaterialVariants>(bowl)));
+    const auto &bindings = f.R.get<const ObjectMaterialVariants>(bowl).Site;
+    expect(fatal(!bindings.empty() && bindings.front().Set != state::Null));
+    const CollectionKey fruit{bindings.front().Set};
+    state::Entity body = state::Null;
+    for (auto e : Children{&f.R, apple})
+        if (f.R.all_of<RenderInstance>(e)) {
+            body = e;
+            break;
+        }
+    expect(fatal(body != state::Null));
+    const auto orange = PlacedMaterial(f, body);
+    using Edit = action::scene::EditCollection;
+    f.Do(Edit{fruit, Edit::Set, false, 0, {apple}});
+    const auto red = PlacedMaterial(f, body);
+    expect(red != orange);
+    f.Undo();
+    expect(PlacedMaterial(f, body) == orange);
+    f.Redo();
+    expect(PlacedMaterial(f, body) == red);
+    f.Do(Edit{fruit, Edit::Remove, false});
+    expect(PlacedMaterial(f, body) == orange);
+    const auto stage = SaveAndOpenUsd(f, dir / "fruit.usda");
+    const auto path = usd::PrimPathOf(f.R, body);
+    const auto material = usd::BoundMaterial(stage, path, usd::MaterialPurpose::All);
+    expect(material && usd::Path(*material).ends_with("/Orange")) << path;
+}
+
+void Collections(Fixture &f, const std::filesystem::path &dir) {
+    const auto file = dir / "sets.usda";
+    WriteFile(file, R"(#usda 1.0
+def Scope "Sets" (prepend apiSchemas = ["CollectionAPI:windows", "CollectionAPI:exact", "CollectionAPI:trees", "CollectionAPI:watch", "CollectionAPI:later"]) {
+    rel collection:later:includes = </Rack.collection:onlyRight>
+    uniform pathExpression collection:watch:membershipExpression = "/Rack{variant(side=left)}//{hasAPI(CollectionAPI, instanceName=lightLink)}"
+    rel collection:windows:includes = [</Sets.collection:trees>, </Sets.collection:exact>]
+    uniform token collection:exact:expansionRule = "explicitOnly"
+    rel collection:exact:includes = [</World/Pane>, </Future>]
+    rel collection:trees:includes = [</World/Pane>, </Left/Glass>]
+}
+def Xform "Unit" {
+    def Cube "Glass" {}
+}
+def Xform "Left" (
+    instanceable = true
+    references = </Unit>
+) {}
+def Xform "Right" (
+    instanceable = true
+    references = </Unit>
+) {}
+def PhysicsCollisionGroup "Windows" {
+    rel collection:colliders:includes = </Sets.collection:windows>
+    rel physics:filteredGroups = </Windows>
+}
+def Material "Blue" {
+    token outputs:surface.connect = </Blue/Surface.outputs:surface>
+    def Shader "Surface" {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0, 0, 1)
+        token outputs:surface
+    }
+}
+def Mesh "Sheet" (prepend apiSchemas = ["CollectionAPI:paint", "MaterialBindingAPI"]) {
+    point3f[] points = [(0,0,0), (1,0,0), (1,1,0), (0,1,0)]
+    int[] faceVertexCounts = [3,3]
+    int[] faceVertexIndices = [0,1,2, 0,2,3]
+    rel collection:paint:includes = </Sheet/Patch>
+    rel material:binding:collection:paint = [</Sheet.collection:paint>, </Blue>]
+    def GeomSubset "Patch" {
+        uniform token familyName = "materialBind"
+        uniform token elementType = "face"
+        int[] indices = [1]
+    }
+}
+def Xform "Rack" (
+    prepend apiSchemas = ["CollectionAPI:lit"]
+    prepend variantSets = "side"
+    variants = {string side = "left"}
+) {
+    def Cube "PanelA" {}
+    def Cube "PanelB" {}
+    def SphereLight "Lamp" {
+        uniform bool collection:lightLink:includeRoot = false
+    }
+    variantSet "side" = {
+        "left" (prepend apiSchemas = ["CollectionAPI:onlyLeft"]) {
+            rel collection:onlyLeft:includes = </Rack/PanelB>
+            rel collection:lit:includes = </Rack/PanelA>
+            over "Lamp" {
+                rel collection:lightLink:includes = </Rack.collection:lit>
+            }
+        }
+        "right" (prepend apiSchemas = ["CollectionAPI:onlyRight"]) {
+            rel collection:onlyRight:includes = </Rack/PanelA>
+            rel collection:lit:includes = </Rack/PanelB>
+            over "Lamp" {
+                rel collection:lightLink:includes = </Rack/PanelB>
+            }
+        }
+    }
+}
+def Xform "World" (kind = "assembly") {
+    def Xform "Pane" (kind = "component") {
+        def Cube "Frame" (prepend apiSchemas = ["PhysicsCollisionAPI"]) {}
+    }
+    def SphereLight "Key" {
+        uniform bool collection:lightLink:includeRoot = false
+        rel collection:lightLink:includes = </Sets.collection:windows>
+    }
+}
+)");
+    f.Do(action::io::Load{file});
+    const auto pane = EntityNamed(f.R, "Pane"), frame = EntityNamed(f.R, "Frame");
+    const CollectionKey key{EntityNamed(f.R, "Key"), CollectionRole::Receivers};
+    const auto *link = DefinitionOf(f.R, key);
+    expect(fatal(link && link->Includes.size() == 1u));
+    const auto windows = link->Includes.front().Set;
+    expect(fatal(windows.Owner != state::Null && CollectionLabel(f.R, windows) == "windows"));
+    const auto check = [&](bool child, bool collider) {
+        const auto query = ResolveCollection(f.R, key);
+        expect(query.Contains(f.R, pane) && query.Contains(f.R, frame) == child);
+        auto groups = f.R.view<const CollisionFilter>();
+        expect(fatal(!groups.empty()));
+        expect(physics::DoesFilterAllow(f.R, *groups.begin(), frame) != collider);
+    };
+    using Edit = action::scene::EditCollection;
+    using Text = action::scene::CollectionText;
+    const auto sheet = EntityNamed(f.R, "Sheet");
+    const auto &materials = f.R.get<const ObjectMaterialVariants>(sheet);
+    expect(fatal(MaterialSubsetsOf(f.R, sheet).Path(1) == "/Patch" && !materials.Site.empty()));
+    const CollectionKey paint{materials.Site.front().Set};
+    const auto blue = PlacedMaterial(f, sheet, 1), plain = PlacedMaterial(f, sheet);
+    expect(blue != plain && ResolveCollection(f.R, paint).Members(f.R, FrameScene(f.R)).empty());
+    f.Do(action::selection::Select{sheet});
+    f.Do(Text{paint, "/Patch", Text::ExcludePath});
+    expect(PlacedMaterial(f, sheet, 1) == plain);
+    f.Undo();
+    f.Do(Edit{paint, Edit::Expand, false, uint32_t(Expansion::Properties)});
+    f.Do(Text{paint, ".points", Text::IncludePath});
+    const auto painted = ResolveCollection(f.R, paint);
+    expect(painted.Contains(f.R, sheet, ".points") && painted.Contains(f.R, sheet, "/Patch.indices") && !painted.Contains(f.R, sheet, ".extent"));
+    f.Do(Text{paint, "//{isa:GeomSubset}", Text::Expression});
+    expect(PlacedMaterial(f, sheet, 1) == blue && PlacedMaterial(f, sheet) == plain);
+    f.Undo();
+    check(false, false);
+    const auto visible = ResolveCollection(f.R, key).Members(f.R, FrameScene(f.R));
+    const auto proxy = std::ranges::find_if(visible, state::IsDerived);
+    expect(fatal(proxy != visible.end() && std::ranges::count_if(visible, state::IsDerived) == 1));
+    const auto route = action::scene::CollectionRoute(f.R, *proxy);
+    expect(route.size() == 2u && usd::PrimPathOf(f.R, route.front()) == "/Left") << route.size() << usd::PrimPathOf(f.R, *proxy);
+    expect(usd::PrimPathOf(f.R, *proxy) == "/Left/Glass") << usd::PrimPathOf(f.R, *proxy);
+    const auto future = f.AddEmpty("Future");
+    expect(ResolveCollection(f.R, key).Contains(f.R, future));
+    f.Do(Edit{windows, Edit::Later});
+    check(true, true);
+    f.Undo();
+    check(false, false);
+    f.Redo();
+    f.Do(Edit{windows, Edit::Select});
+    expect(f.R.all_of<Selected>(pane) && f.R.all_of<Selected>(frame));
+    f.Do(Text{{}, "  3 Red Lights  ", Text::FromSelection});
+    const CollectionKey lights{f.R.get<const CollectionView>(FrameScene(f.R)).Focus};
+    f.Do(Text{{}, {}, Text::New});
+    const CollectionKey empty{f.R.get<const CollectionView>(FrameScene(f.R)).Focus};
+    expect(CollectionLabel(f.R, empty) == "Collection");
+    f.Do(Text{empty, "3 Red Lights", Text::Rename});
+    expect(CollectionLabel(f.R, empty) == "3 Red Lights_1" && ResolveCollection(f.R, lights).Contains(f.R, frame));
+    f.Undo();
+    f.Undo();
+    f.Do(Text{windows, "glass", Text::Rename});
+    for (const auto ext : {"usda", "usdc", "usdz"}) {
+        const auto stage = SaveAndOpenUsd(f, dir / (std::string{"nested."} + ext));
+        const auto labels = usd::CollectionsOf(*usd::PrimAt(stage, "/Collections"));
+        expect(labels.at("/Collections.collection:_3_Red_Lights").DisplayName == "3 Red Lights");
+        const auto light = *usd::PrimAt(stage, "/World/Key");
+        const auto includes = usd::MembershipOf(light, "lightLink");
+        const auto patch = usd::BoundMaterial(stage, "/Sheet/Patch", usd::MaterialPurpose::All);
+        expect(patch && usd::Path(*patch).ends_with("/Blue"));
+        const auto paintSet = usd::MembershipOf(*usd::PrimAt(stage, "/Sheet"), "paint");
+        for (const auto suffix : {".points", "/Patch", "/Patch.indices", ".extent", ""})
+            expect(usd::Includes(paintSet, std::string{"/Sheet"} + suffix) == painted.Contains(f.R, sheet, suffix)) << suffix;
+        expect(usd::Includes(includes, "/World/Pane/Frame"));
+        expect(usd::Includes(includes, "/Left/Glass") && !usd::Includes(includes, "/Right/Glass"));
+        expect(usd::Includes(usd::MembershipOf(*usd::PrimAt(stage, "/Windows"), "colliders"), "/World/Pane/Frame"));
+        expect(usd::CollectionsOf(light).at("/World/Key.collection:lightLink").Includes.front() == "/Sets.collection:glass");
+    }
+    f.Do(Text{windows, "//{model and not group}", Text::Expression});
+    expect(ResolveCollection(f.R, windows).Members(f.R, FrameScene(f.R)) == std::vector{pane});
+    f.Do(Text{windows, "//{hasAPI:PhysicsCollisionAPI and isa:Mesh,Cube}", Text::Expression});
+    expect(ResolveCollection(f.R, windows).Members(f.R, FrameScene(f.R)) == std::vector{frame});
+    f.Do(Text{windows, "/World//Pane*", Text::Expression});
+    f.Do(Edit{key, Edit::Share, true, 0, {windows.Owner}});
+    check(false, true);
+    expect(!ResolveCollection(f.R, windows).Contains(f.R, future));
+    f.Do(Edit{windows, Edit::Mode, false, uint32_t(CollectionMode::Relationship)});
+    expect(ResolveCollection(f.R, windows).Contains(f.R, future));
+    check(false, true); // An expression reference reads the expression independently of the source's mode.
+    f.Do(Text{windows, "/World//Pane*//", Text::Expression});
+    check(true, true);
+    const auto stage = SaveAndOpenUsd(f, dir / "pattern.usdc");
+    const auto light = *usd::PrimAt(stage, "/World/Key");
+    expect(usd::Includes(usd::MembershipOf(light, "lightLink"), "/World/Pane/Frame"));
+    const auto before = SortedEntities(f.R.view<const SceneCollection>());
+    f.Do(Edit{windows, Edit::Duplicate});
+    const auto sets = f.R.view<const SceneCollection>();
+    const auto created = std::ranges::find_if(sets, [&](auto id) { return !std::ranges::contains(before, id); });
+    expect(fatal(created != sets.end()));
+    const auto copy = *created;
+    f.Do(Edit{windows, Edit::ReplaceUsers, false, 0, {copy}});
+    check(true, true);
+    f.Do(Edit{{copy}, Edit::DetachUsers});
+    expect(ResolveCollection(f.R, key).Root);
+    f.Undo();
+    check(true, true);
+
+    const auto lamp = [&] { return CollectionKey{EntityNamed(f.R, "Lamp"), CollectionRole::Receivers}; };
+    const auto lit = DefinitionOf(f.R, lamp())->Includes.at(0).Set;
+    const auto select = [&](const char *side) { f.SelectVariant(EntityNamed(f.R, "Rack"), "side", side, "/Rack"); };
+    const auto matches = [&](CollectionKey k, const char *panel) { return ResolveCollection(f.R, k).Contains(f.R, EntityNamed(f.R, panel)); };
+    const auto find = [&](const char *name) {
+        const auto it = std::ranges::find_if(sets, [&](auto id) { return CollectionLabel(f.R, {id}) == name; });
+        expect(fatal(it != sets.end())) << name;
+        return CollectionKey{*it};
+    };
+    const auto watch = find("watch"), left = find("onlyLeft"), later = find("later");
+    const auto scene = FrameScene(f.R);
+    const auto hidden = [&](state::Entity e) { return HiddenIn(f.R, e, scene); };
+    expect(!matches(later, "PanelA"));
+    expect(matches(watch, "Lamp") && matches(left, "PanelB"));
+    f.Do(Text{lit, "rackLit", Text::Rename});
+    const auto choices = dir / "choices.usdc";
+    SaveAndOpenUsd(f, choices);
+    {
+        const auto unseen = usd::Open(choices, true, std::array{usd::VariantChoice{"/Rack", "side", "right"}});
+        expect(fatal(bool(unseen)));
+        const auto members = usd::MembershipOf(*usd::PrimAt(*unseen, "/Rack"), "rackLit");
+        expect(!usd::Includes(members, "/Rack/PanelA") && usd::Includes(members, "/Rack/PanelB"));
+    }
+    f.Do(Edit{lit, Edit::Set, true, 0, {EntityNamed(f.R, "PanelB")}});
+    f.R.patch<CollectionView>(scene, [&](auto &v) { v.Solo = left.Owner; });
+    f.P->Settle();
+    expect(hidden(sheet) && !hidden(EntityNamed(f.R, "PanelB")));
+    select("right");
+    expect(!hidden(sheet));
+    expect(!matches(watch, "Lamp") && !DefinitionOf(f.R, left) && matches(later, "PanelA"));
+    expect(!matches(lit, "PanelA") && matches(lit, "PanelB"));
+    f.Do(Text{lit, "/Rack/PanelA", Text::Expression});
+    f.Do(Edit{lamp(), Edit::Share, true, 0, {lit.Owner}});
+    select("left");
+    expect(hidden(sheet));
+    f.R.patch<CollectionView>(scene, [](auto &v) { v.Solo = state::Null; });
+    f.P->Settle();
+    expect(matches(watch, "Lamp") && matches(left, "PanelB"));
+    expect(matches(lamp(), "PanelA") && matches(lamp(), "PanelB") && !matches(later, "PanelA"));
+    const auto visited = dir / "visited.usdc";
+    SaveAndOpenUsd(f, visited);
+    for (const auto side : {"left", "right"}) {
+        const auto saved = usd::Open(visited, true, std::array{usd::VariantChoice{"/Rack", "side", side}});
+        expect(fatal(bool(saved)));
+        const bool selected = std::string_view{side} == "left";
+        expect(usd::CollectionsOf(*usd::PrimAt(*saved, "/Rack")).contains("/Rack.collection:onlyLeft") == selected) << side;
+        expect(usd::Includes(usd::MembershipOf(*usd::PrimAt(*saved, "/Sets"), "watch"), "/Rack/Lamp") == selected) << side;
+        const auto members = usd::MembershipOf(*usd::PrimAt(*saved, "/Rack/Lamp"), "lightLink");
+        expect(usd::Includes(members, "/Rack/PanelA") && usd::Includes(members, "/Rack/PanelB") == (std::string_view{side} == "left")) << side;
+    }
+    select("right");
+    expect(matches(lamp(), "PanelA") && !matches(lamp(), "PanelB"));
+    expect(!CollectionUsers(f.R, lit).Inactive.empty());
+    f.Do(Edit{lit, Edit::DetachUsers});
+    select("left");
+    expect(ResolveCollection(f.R, lamp()).Root);
+    expect(std::ranges::none_of(sets, [&](auto id) { return CollectionLabel(f.R, {id}) == "lit"; }));
+
+    const auto filter = *f.R.view<const CollisionFilter>().begin();
+    f.Do(action::UpdateOf<&ColliderMaterial::CollisionFilterEntity>(frame, filter));
+    f.Do(Text{{filter, CollectionRole::Colliders}, "/World/Pane", Text::Expression});
+    const auto mixed = SaveAndOpenUsd(f, dir / "mixed.usdc");
+    expect(usd::Includes(usd::MembershipOf(*usd::PrimAt(mixed, "/Rack/Lamp"), "lightLink"), "/Sheet"));
+    const auto direct = usd::PrimAt(mixed, "/Windows/Direct");
+    expect(fatal(bool(direct)));
+    expect(usd::Includes(usd::MembershipOf(*direct, "colliders"), "/World/Pane/Frame"));
+    expect(!usd::Includes(usd::MembershipOf(*usd::PrimAt(mixed, "/Windows"), "colliders"), "/World/Pane/Frame"));
+    const auto read = usd::ReadScene(mixed);
+    expect(fatal(read && read->Physics.Filters.size() == 1u && !read->Physics.Colliders.empty()));
+    expect(read->Physics.Colliders.front().Filter == 0u);
+
+    // An included empty list leaves automatic mode on the expression.
+    f.Do(Text{{}, "EmptySet", Text::New});
+    f.Do(Text{watch, "/World/Pane", Text::Expression});
+    f.Do(Edit{watch, Edit::Include, true, 0, {find("EmptySet").Owner}});
+    f.Do(Edit{watch, Edit::Mode, false, uint32_t(CollectionMode::Automatic)});
+    f.Do(Edit{key, Edit::Share, true, 0, {watch.Owner}});
+    expect(matches(watch, "Pane") && matches(key, "Pane"));
+    f.Do(Edit{key, Edit::Include, true, 0, {watch.Owner}});
+    f.Do(Edit{watch, Edit::Mode, false, uint32_t(CollectionMode::Relationship)});
+    f.Do(Edit{key, Edit::Local});
+    expect(!matches(watch, "Pane") && matches(key, "Pane"));
+    f.Do(Text{watch, "%/World/Key:lightLink + /Rack/PanelB", Text::Expression});
+    expect(matches(watch, "Pane") && matches(watch, "PanelB"));
+    f.Do(action::selection::Select{key.Owner});
+    f.Do(action::object::Delete{});
+    expect(!f.R.valid(key.Owner) && DefinitionOf(f.R, watch)->References.empty() && matches(watch, "PanelB"));
+    f.Undo();
+    expect(matches(watch, "Pane"));
 }
 
 void MeshLights(Fixture &f, const std::filesystem::path &dir) {
@@ -2252,6 +2599,13 @@ def Xform "Group" {
         Scenario(f, other, "volume pairs", [&](Fixture &f) { VolumePairs(f, package.Path); });
         Scenario(f, other, "independent scene variants", [&](Fixture &f) { SceneBranches(f, package.Path / "branches.usdz"); });
         Scenario(f, other, "unbound faces", [&](Fixture &f) { UnboundFaces(f, package.Path); });
+        boost::ut::test("bound collection") = [&] {
+            const TestDir project{"/tmp/mesheditor-scratch/bound-collection"};
+            f.Begin(project.Path);
+            BoundCollection(f, package.Path);
+            f.Audit();
+        };
+        Scenario(f, other, "editable collections", [&](Fixture &f) { Collections(f, package.Path); });
         Scenario(f, other, "mesh lights", [&](Fixture &f) { MeshLights(f, package.Path); });
         Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });
         Scenario(f, other, "loaded documents material ownership", [&](Fixture &f) { MaterialVariants(f, package.Path / "finish.usdz"); });

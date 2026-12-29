@@ -1,6 +1,7 @@
 #include "SortUnique.h"
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
+#include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
@@ -220,4 +221,28 @@ bool ParentCycle(const state::Registry &r, state::Entity child, state::Entity pa
             if (SubgraphPlaces(r, graph, child)) return true;
     }
     return false;
+}
+
+const MaterialSubsets &MaterialSubsetsOf(const state::Registry &r, state::Entity object) {
+    static const MaterialSubsets empty;
+    if (const auto *geometry = r.try_get<const ObjectGeometry>(object))
+        if (const auto *subsets = r.try_get<const MaterialSubsets>(geometry->Entity)) return *subsets;
+    return empty;
+}
+
+std::vector<state::Entity> BindingSubjects(const state::Registry &r, state::Entity owner) {
+    std::vector<state::Entity> pending{owner}, result;
+    state::IndexSet seen;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const auto e = pending[i];
+        if (!r.valid(e) || seen.contains_index(state::Index(e))) continue;
+        seen.emplace(e);
+        if (r.all_of<ObjectGeometry>(e)) result.push_back(e);
+        for (auto child : Children{&r, e}) pending.push_back(child);
+        if (const auto *instance = r.try_get<const Instance>(e))
+            instance->ForEachBranch([&](const auto &branch) {
+                if (branch.Subgraph != state::Null) pending.append_range(SubgraphObjects(r, branch.Subgraph));
+            });
+    }
+    return result;
 }

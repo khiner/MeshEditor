@@ -267,6 +267,7 @@ mesheditor_library(MeshEditorEditor
     src/action/Object.cpp
     src/action/Physics.cpp
     src/action/Scene.cpp
+    src/scene/Collections.cpp
     src/action/Selection.cpp
     src/action/Timeline.cpp
     src/action/View.cpp
@@ -320,6 +321,7 @@ mesheditor_library(MeshEditorUi
     src/graph/SceneNodes.cpp
     src/render/SvgResource.cpp
     src/scene/SceneControlsUi.cpp
+    src/scene/CollectionUi.cpp
     src/ui/FieldEdit.cpp
     src/ui/InterfaceUi.cpp
     src/ui/ReportsUi.cpp

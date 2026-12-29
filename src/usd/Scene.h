@@ -97,11 +97,8 @@ struct Shape {
     std::vector<CustomAttribute> Attributes;
 };
 
-// Use the nearest node or ancestor rule for light links and IncludeRoot otherwise.
-using Link = LightCollection<uint32_t>;
 struct Light {
     SceneLight Value;
-    Link LightLink, ShadowLink;
     std::vector<std::string> Images, Profiles;
     std::string ColorSpace;
     HeldImage Image;
@@ -180,6 +177,8 @@ struct Scene {
     std::vector<SceneNode> Nodes; // Parents before children
     std::vector<SceneMesh> Meshes;
     std::vector<Light> Lights;
+    std::map<std::string, std::vector<SiteBinding>> Bindings;
+    std::map<std::string, CollectionFields> Collections; // Collection property path to ordered inputs
     const Light *LightOf(const SceneNode &node) const { return node.LightIndex == NoIndex ? nullptr : &Lights[node.LightIndex]; }
     std::vector<ScenePrototype> Prototypes;
     std::optional<Dome> DomeLight;

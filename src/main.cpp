@@ -43,6 +43,7 @@
 #include "render/SceneUpdates.h"
 #include "render/Textures.h"
 #include "scene/Entity.h"
+#include "scene/SceneChanges.h"
 #include "scene/SceneControlsUi.h"
 #include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
@@ -1255,63 +1256,6 @@ void ReportScreenshot(state::Registry &r, state::Entity viewport, const fs::path
     else action::Fail(r, "Screenshot: " + saved.error());
 }
 
-// Fit the scene into the middle half of the view and return false while GPU bounds are pending.
-bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) {
-    const auto &cam = r.get<const ViewCameraState>(viewport).Active;
-    const auto *persp = std::get_if<Perspective>(&cam.Data);
-    if (!persp) return true;
-
-    const vec3 right = cam.Orientation * vec3{1, 0, 0}, up = cam.Orientation * vec3{0, 1, 0}, away = cam.Forward();
-    const float ty = 0.5f * std::tan(persp->FieldOfViewRad * 0.5f), tx = aspect_ratio * ty;
-    constexpr float lowest = std::numeric_limits<float>::lowest();
-    float top = lowest, bottom = lowest, rgt = lowest, lft = lowest;
-    const auto &buffers = r.Resources.get<const GpuBuffers>();
-    AABB scene;
-    bool any_bounded_instance = false;
-    const auto frame = [&](uint32_t slot, const Affine &world) {
-        any_bounded_instance = true;
-        const auto &local = buffers.Instances.GetBounds(slot);
-        if (local.Min.x > local.Max.x || local.Min.y > local.Max.y || local.Min.z > local.Max.z) return;
-
-        const auto m = ToMatrix(world);
-        for (int c = 0; c < 8; ++c) {
-            const vec3 v{m * vec4{(c & 1) ? local.Max.x : local.Min.x, (c & 2) ? local.Max.y : local.Min.y, (c & 4) ? local.Max.z : local.Min.z, 1.f}};
-            scene.Min = Min(scene.Min, v);
-            scene.Max = Max(scene.Max, v);
-            const float a = Dot(v, right), b = Dot(v, up), f = Dot(v, away);
-            top = std::max(top, b / ty + f);
-            bottom = std::max(bottom, -b / ty + f);
-            rgt = std::max(rgt, a / tx + f);
-            lft = std::max(lft, -a / tx + f);
-        }
-    };
-    // Include visible placements once their GPU bounds are available.
-    for (const auto [e, ri, kind] : r.view<const RenderInstance, const ObjectKind>(state::Documents, state::Exclude<Hidden>).each()) {
-        if (const auto *world = WorldTransformOf(r, e); kind.Value == ObjectType::Mesh && ri.BufferIndex != UINT32_MAX && world) frame(ri.BufferIndex, *world);
-    }
-    const auto worlds = buffers.Instances.TransformBuffer.GetSpan<Affine>();
-    for (const auto &block : r.Blocks) {
-        ForEachDrawingNode(r, block, [&](state::Entity first, const RenderInstance &ri) {
-            if (!HasMesh(r, ri.Entity) || PlacedHidden(r, first)) return;
-            for (uint32_t p = 0; p < block.Count; ++p) frame(ri.BufferIndex + p, worlds[ri.BufferIndex + p]);
-        });
-    }
-    if (scene.Min.x > scene.Max.x || scene.Min.y > scene.Max.y || scene.Min.z > scene.Max.z) return !any_bounded_instance || !TimeDependentMeshes(r).empty();
-
-    const auto center = (scene.Min + scene.Max) * 0.5f;
-    const float ca = Dot(center, right), cb = Dot(center, up), cf = Dot(center, away);
-    const float distance = std::max({top - cb / ty, bottom + cb / ty, rgt - ca / tx, lft + ca / tx}) - cf;
-    if (distance <= 0.f) return true;
-
-    // Preserve orientation so repeated framing gives the same view.
-    r.patch<ViewCameraState>(viewport, [&](ViewCameraState &camera) {
-        camera.Active.StopMoving();
-        camera.Active.Target = center;
-        camera.Active.Distance = distance;
-    });
-    return true;
-}
-
 constexpr uvec2 DefaultWindowSize{1280, 800};
 
 constexpr std::string_view Usage{
@@ -1672,7 +1616,7 @@ struct CaptureDriver {
         settled = settled && MediaReady(r);
         if (!ViewFramed && Presenting() && extent != uvec2{}) {
             const bool framed = !r.view<const CameraOptics>().empty() ||
-                FrameScene(r, viewport, float(extent.x) / float(extent.y));
+                action::scene::FrameGeometry(r, viewport, float(extent.x) / float(extent.y));
             ViewFramed = settled && framed;
         }
         // Arm the recorder before the first playback tick can reach the audio device.
@@ -1808,6 +1752,11 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
     if (capture.LodErrorPixels >= 0.f) {
         Perform(r, action::UpdateOf<&ViewportDisplay::LodErrorPixels>(viewport, capture.LodErrorPixels));
     }
+    // Authored renders and disposable headless jobs bypass workspace visibility. Screenshots of the live viewport keep it.
+    auto &changes = r.Resources.get<SceneChanges>();
+    changes.IgnoreFilters = fixed_step || driver.RenderMode();
+    if (changes.IgnoreFilters)
+        for (auto scene : r.view<const CollectionView>()) changes.Filters.emplace(scene);
     r.Resources.get<FrameState>().FixedFrameStep = driver.FixedStep;
     // The viewport determines motion blur support for the active renderer.
     r.Resources.get<FrameState>().Capturing = driver.RecordingMode() && !driver.AudioOnly();

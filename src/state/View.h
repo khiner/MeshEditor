@@ -78,7 +78,7 @@ struct View<R, ExcludeList<X...>, L, C...> : std::ranges::view_interface<View<R,
 };
 
 // Visit the intersection of the view and marked indices by page.
-void ForEachMarked(const auto &view, const DirtySet &set, auto &&fn) {
+void ForEachMarked(const auto &view, const IndexSet &set, auto &&fn) {
     set.ForEachPage(~uint64_t{0}, [&](uint32_t page, uint32_t mask) {
         for (auto slots = view.mask(page) & mask; slots; slots &= slots - 1u) fn(view.entity(page, uint32_t(std::countr_zero(slots))));
     });

@@ -46,7 +46,8 @@ std::expected<std::pair<state::Entity, state::Entity>, std::string> ImportMesh(s
 void RequestImportMesh(state::Registry &, std::filesystem::path, MeshObjectCreateInfo);
 
 void Destroy(state::Registry &, state::Entity);
-void Destroy(state::Registry &, std::span<const state::Entity>);
+// A subtree replacement redirects collection routes to new identities after import.
+void Destroy(state::Registry &, std::span<const state::Entity>, std::span<const state::Entity> replacing = {});
 void ProcessObjectRemovals(state::Registry &);
 void ClearMeshes(state::Registry &);
 

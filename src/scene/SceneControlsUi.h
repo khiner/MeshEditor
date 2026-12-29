@@ -2,6 +2,11 @@
 
 #include "state/Entity.h"
 
+struct CollectionKey;
+void CollectionEditor(state::Registry &, CollectionKey);
+const CollectionKey *PendingCollectionControl(const state::Registry &);
+void SceneBrowser(state::Registry &);
+
 struct ObjectCreateInfo;
 void DrawLightMenu(std::unique_ptr<ObjectCreateInfo>);
 void DrawLightColorSpace(state::Entity, const std::string &);

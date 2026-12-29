@@ -47,6 +47,10 @@ template<typename T> inline constexpr bool Recordable = true;
 template<> inline constexpr bool Recordable<io::SaveGltf> = false;
 template<> inline constexpr bool Recordable<io::SaveUsd> = false;
 template<> inline constexpr bool Recordable<io::SaveMaterialX> = false;
+template<> inline constexpr bool Recordable<scene::Browse> = false;
+template<> inline constexpr bool Recordable<scene::ExpandCollections> = false;
+template<> inline constexpr bool Recordable<scene::ExpandObject> = false;
+template<> inline constexpr bool Recordable<scene::BrowserText> = false;
 template<> inline constexpr bool Recordable<view::SetNodeSearch> = false;
 template<> inline constexpr bool Recordable<view::LatchTransform> = false;
 // View values belong to the workspace.

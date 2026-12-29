@@ -28,8 +28,10 @@ struct UnkeyedPose;
 struct TransformStack;
 struct StackPose;
 struct ResetTransform;
+struct SceneCollection;
+struct CollectionView;
 
-using SceneSchema = state::Schema<state::SceneBase, state::SceneCount, CameraOptics, CameraPlanes, RenderOutputs, Path, EntityNameCounts, Name, Scene, SceneMembership, Selected, Active, MeshActiveElement, SubElementOf, ScaleLocked, ObjectKind, SceneChanges, SceneParent, SceneChildren, WorldTransform, PosedLocal, Instance, InstanceChanges, PlacedEntities, UnkeyedPose, TransformStack, StackPose, ResetTransform>;
+using SceneSchema = state::Schema<state::SceneBase, state::SceneCount, CameraOptics, CameraPlanes, RenderOutputs, Path, EntityNameCounts, Name, Scene, SceneMembership, Selected, Active, MeshActiveElement, SubElementOf, ScaleLocked, ObjectKind, SceneChanges, SceneParent, SceneChildren, WorldTransform, PosedLocal, Instance, InstanceChanges, PlacedEntities, UnkeyedPose, TransformStack, StackPose, ResetTransform, SceneCollection, CollectionView>;
 template<typename T>
     requires SceneSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = SceneSchema::Of<T>();

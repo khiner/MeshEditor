@@ -29,6 +29,7 @@
 #include "render/RenderStores.h"
 #include "render/SceneUpdates.h"
 #include "render/Textures.h"
+#include "scene/Collections.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
@@ -146,6 +147,26 @@ template<typename C> void EmplaceAbsent(state::Registry &r, state::Entity e) {
     if (!r.all_of<C>(e)) r.emplace<C>(e, ViewDefault<C>());
 }
 
+void EmplaceCollectionView(state::Registry &r, state::Entity scene) {
+    snapshot::ReturnRetained(r, scene);
+    EmplaceAbsent<CollectionView>(r, scene);
+}
+void RemoveCollectionView(state::Registry &r, state::Entity scene) { r.remove<CollectionView>(scene); }
+
+// Undo can return the allocator to the same slot and generation on a fresh branch.
+// Preserve the workspace when restoring a collection, but never apply its filters to a new one.
+void ForgetReusedCollection(state::Registry &r, state::Entity id) {
+    if (r.Restoring) return;
+    for (const auto [scene, view] : r.view<const CollectionView>().each()) {
+        if (view.Focus != id && view.Solo != id && !std::ranges::contains(view.Muted, id)) continue;
+        r.patch<CollectionView>(scene, [&](auto &v) {
+            if (v.Focus == id) v.Focus = state::Null;
+            if (v.Solo == id) v.Solo = state::Null;
+            std::erase(v.Muted, id);
+        });
+    }
+}
+
 void EmplaceViewport(state::Registry &r, state::Entity viewport) {
     snapshot::ReturnRetained(r, viewport);
     [&]<typename... Cs>(TypeList<Cs...>) { (EmplaceAbsent<Cs>(r, viewport), ...); }(ViewValues{});
@@ -162,6 +183,9 @@ void WaitForViewportConsumer(state::Registry &r, state::Entity) {
 }
 
 void RegisterViewportHandlers(state::Registry &r) {
+    r.on_construct<SceneCollection, &ForgetReusedCollection>();
+    r.on_construct<Scene, &EmplaceCollectionView>();
+    r.on_destroy<Scene, &RemoveCollectionView>();
     r.on_construct<ViewportScene, &EmplaceViewport>();
     r.on_destroy<ViewportScene, &RemoveViewport>();
     r.on_destroy<Viewport, &WaitForViewportConsumer>();
@@ -219,6 +243,7 @@ void ReconcileWorkspace(state::Registry &r) {
         entries[state::Type<C>()].Return(r, e, true);
         EmplaceAbsent<C>(r, e);
     };
+    for (auto e : r.view<const Scene>()) restore.template operator()<CollectionView>(e);
     for (auto e : r.view<const ViewportScene>()) {
         [&]<typename... Cs>(TypeList<Cs...>) { (restore.template operator()<Cs>(e), ...); }(ViewValues{});
     }

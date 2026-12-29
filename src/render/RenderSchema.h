@@ -38,6 +38,7 @@ struct MeshMaterialSlotSelection;
 struct MaterialVariants;
 struct ObjectMaterialVariants;
 struct MaterialVariantMappings;
+struct MaterialSubsets;
 struct Pipelines;
 struct RenderChanges;
 struct ActiveSamplerAnisotropy;
@@ -49,7 +50,7 @@ struct EmbeddedImageNames;
 struct ViewportRenderResources;
 struct MaterialPatterns;
 
-using RenderSchema = state::Schema<state::RenderBase, state::RenderCount, GpuBuffers, PosedLayout, MeshDisplacement, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord, MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, GpuSceneState, ObjectGeometry, Hidden, Visibility, SceneLight, LightAssets, LightLinks, ImageLight, Material, MaterialPreview, TextureUvs, MaterialSource, MeshMaterialAssignment, MeshMaterialSlotSelection, MaterialVariants, ObjectMaterialVariants, MaterialVariantMappings, Pipelines, RenderChanges, ActiveSamplerAnisotropy, TextureStore, EnvironmentStore, Image, EmbeddedImageNames, ViewportRenderResources, MaterialPatterns, SceneBuffers, PatternPasses, SplatPasses, EeveeLut, MaterialRecords, ShadingOwner, Udim>;
+using RenderSchema = state::Schema<state::RenderBase, state::RenderCount, GpuBuffers, PosedLayout, MeshDisplacement, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord, MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, GpuSceneState, ObjectGeometry, Hidden, Visibility, SceneLight, LightAssets, LightLinks, ImageLight, Material, MaterialPreview, TextureUvs, MaterialSource, MeshMaterialAssignment, MeshMaterialSlotSelection, MaterialVariants, ObjectMaterialVariants, MaterialVariantMappings, Pipelines, RenderChanges, ActiveSamplerAnisotropy, TextureStore, EnvironmentStore, Image, EmbeddedImageNames, ViewportRenderResources, MaterialPatterns, SceneBuffers, PatternPasses, SplatPasses, EeveeLut, MaterialRecords, ShadingOwner, Udim, MaterialSubsets>;
 template<typename T>
     requires RenderSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = RenderSchema::Of<T>();

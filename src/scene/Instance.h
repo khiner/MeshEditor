@@ -107,6 +107,21 @@ struct PlacedAt {
     const PlacedEntities *Placed;
 };
 std::optional<PlacedAt> PlacedAtOf(const state::Registry &, state::Entity);
+// Match a drawing occurrence, its part owner or one of its placers, independently of the prototype.
+bool MatchesPlacement(const state::Registry &r, state::Entity e, auto &&matches) {
+    if (matches(e)) return true;
+    if (auto at = PlacedAtOf(r, e)) {
+        if (matches(at->Owner)) return true;
+        const auto &nodes = at->Placed->Nodes;
+        for (auto k = at->Node; k != InvalidOffset;) {
+            // A point placement's parent is the instancer. Its Placer skips to the enclosing instance.
+            k = nodes[k].At == InvalidOffset ? nodes[k].Placer : nodes[k].Parent;
+            if (k != InvalidOffset && matches(r.BlockEntity(r.BlockAt(at->Placed->First), k, at->Placement))) return true;
+        }
+    }
+    const auto *part = r.try_get<const SubElementOf>(e);
+    return part && matches(part->Parent);
+}
 // Return the source or the entity itself outside a placement.
 state::Entity PlacedSource(const state::Registry &, state::Entity);
 // Resolve the source at the specified placement within `placer` or return the original source.

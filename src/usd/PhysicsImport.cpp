@@ -7,11 +7,11 @@
 #include "scene/SceneGraphOps.h"
 
 namespace usd {
-std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene, std::span<const state::Entity> objects, std::span<const state::Entity> meshes) {
+std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene, std::span<const state::Entity> objects, std::span<const state::Entity> meshes, std::vector<state::Entity> &filters) {
     std::vector<state::Entity> frames;
     const auto &physics = scene.Physics;
     if (physics.Gravity) r.patch<PhysicsSimulationSettings>(state::Document, [&](auto &settings) { settings.Gravity = *physics.Gravity; });
-    std::vector<state::Entity> materials, systems, filters;
+    std::vector<state::Entity> materials, systems;
     for (const auto &material : physics.Materials) {
         materials.push_back(r.create());
         r.emplace<PhysicsMaterial>(materials.back(), material);
@@ -27,7 +27,7 @@ std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene,
     };
     for (const auto &filter : physics.Filters) {
         filters.push_back(r.create());
-        r.emplace<CollisionFilter>(filters.back(), CollisionFilter{.Systems = systems_of(filter.Systems), .Mode = filter.Mode, .CollideSystems = systems_of(filter.CollideSystems), .Name = filter.Name});
+        r.emplace<CollisionFilter>(filters.back(), CollisionFilter{.Systems = systems_of(filter.Systems), .Mode = filter.Mode, .CollideSystems = systems_of(filter.CollideSystems), .Name = filter.Name, .GroupPath = filter.GroupPath});
     }
     std::map<uint32_t, state::Entity> physics_entities;
     for (const auto &body : physics.Bodies) {

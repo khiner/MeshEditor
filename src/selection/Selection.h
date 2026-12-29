@@ -16,6 +16,7 @@ struct StartPivot;
 
 // The selected nodes in the frame's scene, in entity index order.
 std::vector<state::Entity> SelectedIn(const state::Registry &);
+bool HasSelectedIn(const state::Registry &);
 
 bool IsBoneEditMode(const state::Registry &);
 bool CanDuplicate(const state::Registry &);

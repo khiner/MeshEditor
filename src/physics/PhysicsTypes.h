@@ -5,6 +5,7 @@
 #include "numeric/quat.h"
 #include "numeric/vec3.h"
 #include "physics/PhysicsSchema.h"
+#include "scene/Collections.h"
 
 #include <vector>
 
@@ -60,6 +61,8 @@ struct CollisionFilter {
     CollideMode Mode{CollideMode::All};
     std::vector<state::Entity> CollideSystems{};
     std::string Name{};
+    std::optional<Collection> Members;
+    std::string GroupPath;
 };
 
 struct PhysicsJointLimit {

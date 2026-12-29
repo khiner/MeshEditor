@@ -321,7 +321,7 @@ void Apply(state::Registry &r, const Action &action) {
         }
         auto made = DuplicateObjects(r, together, linked);
         auto next = made.begin();
-        const bool remap_links = std::ranges::any_of(entities, [&](auto e) { return r.all_of<LightLinks>(e); });
+        const bool remap_links = !r.view<const SceneCollection>().empty() || std::ranges::any_of(entities, [&](auto e) { return r.all_of<LightLinks>(e); });
         std::unordered_map<state::Entity, state::Entity> copied_objects;
         for (uint32_t i = 0u; i < groups.size(); ++i) {
             const bool selects = has_instance(groups[i].front()) || copied(groups[i]);
@@ -343,6 +343,8 @@ void Apply(state::Registry &r, const Action &action) {
                         if (const auto *assets = r.try_get<const LightAssets>(src)) r.store<LightAssets>(duplicate, *assets);
                         if (const auto *links = r.try_get<const LightLinks>(src)) r.store<LightLinks>(duplicate, *links);
                     }
+                    if (const auto *materials = r.try_get<const ObjectMaterialVariants>(src); materials && !materials->Site.empty())
+                        r.get_or_emplace<ObjectMaterialVariants>(duplicate).Site = materials->Site;
                     if (auto *sound = r.try_get<const AudioEmitter>(src)) r.emplace_or_replace<AudioEmitter>(duplicate, *sound);
                     if (auto *clips = r.try_get<const AnimationClips>(src)) r.emplace_or_replace<AnimationClips>(duplicate, *clips);
                     if (auto *edit = r.try_get<const UnkeyedPose>(src)) r.emplace_or_replace<UnkeyedPose>(duplicate, *edit);
@@ -356,12 +358,21 @@ void Apply(state::Registry &r, const Action &action) {
                 r.remove<Selected>(src);
             }
         }
-        // Redirect routes only within this duplication. Rules on external objects stay shared.
+        // Remap local sets and their users together. External collections stay shared.
+        const auto remap = [&](state::Entity &reference) {
+            if (const auto it = copied_objects.find(reference); it != copied_objects.end()) reference = it->second;
+        };
+        for (const auto src : SortedEntities(r.view<const SceneCollection>())) {
+            const auto &set = r.get<const SceneCollection>(src);
+            if (!copied_objects.contains(set.Owner)) continue;
+            const auto id = r.create();
+            copied_objects.emplace(src, id);
+            r.emplace<SceneCollection>(id, set);
+        }
         for (const auto &[src, duplicate] : copied_objects) {
-            if (!r.stores<LightLinks>(duplicate)) continue;
-            state::ForEachEntity(r.edit<LightLinks>(duplicate), [&](state::Entity &reference) {
-                if (const auto it = copied_objects.find(reference); it != copied_objects.end()) reference = it->second;
-            });
+            if (r.stores<LightLinks>(duplicate)) state::ForEachEntity(r.edit<LightLinks>(duplicate), remap);
+            if (r.stores<ObjectMaterialVariants>(duplicate)) state::ForEachEntity(r.edit<ObjectMaterialVariants>(duplicate).Site, remap);
+            if (r.stores<SceneCollection>(duplicate)) state::ForEachEntity(r.edit<SceneCollection>(duplicate), remap);
         }
         FinishClones(r, copies, clones);
         begin_translate();
@@ -655,6 +666,8 @@ void Apply(state::Registry &r, const Action &action) {
                         if (!geometry || !HasMesh(r, geometry->Entity) || !GetMesh(r, geometry->Entity).FaceCount()) return;
                         r.store<SceneLight>(e, SceneLight{.Type = LightType::Mesh, .Normalize = 0});
                     } else {
+                        if (CollectionUsers(r, {e, CollectionRole::Receivers}).Count() || CollectionUsers(r, {e, CollectionRole::Casters}).Count())
+                            return Fail(r, "Remove references to this mesh light’s receiver and shadow collections first.");
                         animation::RemoveLightChannels(r, e);
                         usd::RemoveMeshLight(r, e);
                         r.remove<SceneLight, LightAssets, LightLinks>(e);

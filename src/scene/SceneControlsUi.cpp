@@ -30,8 +30,10 @@
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
+#include "scene/Collections.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
+#include "selection/SelectionComponents.h"
 #include "selection/SelectionState.h"
 #include "timeline/TimelineUi.h"
 #include "ui/ChoiceCombo.h"
@@ -53,7 +55,6 @@ using numeric::Degrees;
 
 using namespace ImGui;
 
-static void RenderObjectTree(state::Registry &);
 
 namespace {
 
@@ -453,13 +454,6 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
     PopID();
     PopID();
 }
-const char *ObjectTypeLabel(const state::Registry &r, state::Entity object) {
-    const auto *geometry = r.try_get<const ObjectGeometry>(object);
-    if (geometry && HasMesh(r, geometry->Entity) && !RecordOf(r, geometry->Entity).Grids.empty()) return "Volume";
-    const auto *kind = r.try_get<const ObjectKind>(object);
-    return field::EnumLabel(kind ? kind->Value : ObjectType::Empty);
-}
-
 void DrawGrids(const VolumeStore &store, std::span<const VoxelGrid> grids) {
     MetaTable("Grids", {"Grid", "Type", "Class", "Voxel size", "Active voxels"}, grids.size(), [&](size_t i) {
         const auto &grid = grids[i];
@@ -619,77 +613,6 @@ void DrawLightColorSpace(state::Entity owner, const std::string &current) {
         EndCombo();
     }
     ui::Describe("Source color space", "Decode the image from its source color space before filtering its lighting.");
-}
-
-static void LightRules(const state::Registry &r, state::Entity owner, bool casters) {
-    const char *label = casters ? "Shadow casters" : "Receivers";
-    if (!TreeNode(label)) return;
-    using Edit = action::scene::EditLightLink;
-    const auto edit = [&](Edit::Op op, bool included, std::vector<state::Entity> route = {}) {
-        action::Emit(Edit{owner, casters, op, included, std::move(route)});
-    };
-    const auto *links = r.try_get<const LightLinks>(owner);
-    static const LinkCollection empty;
-    const auto &group = links ? (casters ? links->Shadow : links->Light) : empty;
-    if (!group.Expression.empty()) {
-        TextWrapped("%s", group.Expression.c_str());
-        TextWrapped("Editing replaces the expression with its current object rules.");
-    }
-    if (group.ExplicitOnly) TextDisabled("Explicit objects only");
-    int root = group.IncludeRoot;
-    if (Combo("Default", &root, "None\0All\0")) edit(Edit::Root, root);
-    ui::Describe("Default", "Apply this rule wherever the object or an ancestor has no explicit rule. A closer rule takes precedence.");
-    int row = 0;
-    for (const auto &[route, included] : group.Rules) {
-        PushID(row++);
-        if (ui::BeginEditPopup(r, "Edit rule", group.ExplicitOnly ? "Choose whether to include this object." : "Choose whether to include this object and its descendants.")) {
-            if (Selectable("Include", included)) edit(Edit::Set, true, route);
-            if (Selectable("Exclude", !included)) edit(Edit::Set, false, route);
-            EndPopup();
-        }
-        SameLine();
-        if (ui::RemoveButton("Clear rule", "Resume the inherited rule for this subtree.")) edit(Edit::Remove, false, route);
-        SameLine();
-        auto text = std::string{included ? "Include  " : "Exclude  "};
-        for (auto part : route) {
-            if (part != route.front()) text += " / ";
-            text += GetName(r, part);
-        }
-        if (Selectable(text.c_str())) action::Emit(action::selection::Select{route.back()});
-        PopID();
-    }
-    for (bool include : {true, false}) {
-        const auto *name = include ? "Include" : "Exclude";
-        PushID(name);
-        if (Button("Selection")) edit(Edit::Selection, include);
-        SameLine();
-        if (BeginCombo(name, "Choose object")) {
-            std::vector<state::Entity> key(1);
-            for (auto e : SortedEntities(r.view<const ObjectKind>(state::Documents))) {
-                if (e == owner || r.any_of<SubElementOf, BoneIndex>(e)) continue;
-                bool current = group.IncludeRoot;
-                for (auto at = e; at != state::Null; at = group.ExplicitOnly ? state::Null : ParentOrNull(r, at)) {
-                    key.front() = at;
-                    if (auto it = group.Rules.find(key); it != group.Rules.end()) {
-                        current = it->second;
-                        break;
-                    }
-                }
-                PushID(int(state::Integral(e)));
-                if (Selectable(GetName(r, e).c_str(), current == include)) edit(Edit::Set, include, {e});
-                PopID();
-            }
-            EndCombo();
-        }
-        if (BeginDragDropTarget()) {
-            if (const auto *payload = AcceptDragDropPayload("ObjectTreeItem"))
-                edit(Edit::Set, include, {*static_cast<const state::Entity *>(payload->Data)});
-            EndDragDropTarget();
-        }
-        ui::Describe(name, "Choose an object or drop it here from the object tree. Checkmarks show effective membership including inherited rules.");
-        PopID();
-    }
-    TreePop();
 }
 
 void RenderBlendShapes(const state::Registry &r, state::Entity object, state::Entity mesh) {
@@ -856,7 +779,6 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
     }
     const auto *active_geometry = r.try_get<ObjectGeometry>(active_entity);
     const bool is_mesh_object = active_geometry && HasMesh(r, active_geometry->Entity);
-    Text("Object type: %s", ObjectTypeLabel(r, active_entity));
     if (is_mesh_object) {
         const auto active_mesh_entity = active_geometry->Entity;
         const auto active_mesh = GetMesh(r, active_mesh_entity);
@@ -1042,7 +964,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
                     action::Emit(action::object::SetMaterialAssignment{slot_primitive, e, target_for(active_mesh_entity)});
                 });
                 const auto *icons = r.Resources.find<ViewportIcons>();
-                ui::GoToButton(icons ? icons->GoTo.get() : nullptr, "Material", material);
+                ui::GoToButton(icons ? &icons->GoTo : nullptr, "Material", material);
                 if (Button("New material")) action::Emit(action::object::AddMaterial{slot_primitive, target_for(active_mesh_entity)});
                 ui::Describe("New material", "Add a material and assign it to this slot.");
             }
@@ -1165,11 +1087,20 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             }
             TreePop();
         }
+        const auto *pending = PendingCollectionControl(r);
+        const bool reveal = pending && pending->Owner == active_entity;
+        if (reveal) SetNextItemOpen(true);
         if (TreeNode("Influence")) {
             fields.Draw<&L::Diffuse>();
             fields.Draw<&L::Specular>();
-            LightRules(r, active_entity, false);
-            LightRules(r, active_entity, true);
+            for (bool casters : {false, true}) {
+                const CollectionKey key{active_entity, casters ? CollectionRole::Casters : CollectionRole::Receivers};
+                if (reveal && *pending == key) SetNextItemOpen(true);
+                if (TreeNode(casters ? "Shadow casters" : "Receivers")) {
+                    CollectionEditor(r, key);
+                    TreePop();
+                }
+            }
             TreePop();
         }
         fields.Draw<&L::Shadows>();
@@ -1262,7 +1193,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
 
 void DrawObjectMenu(state::Registry &r) {
     const auto item = [](const char *label, bool enabled) { return MenuItem(label, nullptr, false, enabled); };
-    const bool selected = !SelectedIn(r).empty(), meshes = !r.get<const SelectionFlags>(state::Document).Meshes.empty();
+    const bool selected = HasSelectedIn(r), meshes = !r.get<const SelectionFlags>(state::Document).Meshes.empty();
     if (item("Duplicate Objects", CanDuplicate(r))) Duplicate(r);
     if (item("Duplicate Linked", CanDuplicateLinked(r))) action::Emit(action::object::DuplicateLinked{}, action::Phase::Stage);
     Separator();
@@ -1473,7 +1404,7 @@ void RenderControls(state::Registry &r) {
                 const auto viewport = FindActiveViewport(r);
                 ui::ChoiceCombo("Scene", FrameScene(r), scenes, [&](state::Entity e) { return SceneLabel(r, e); }, [viewport](state::Entity e) { action::Emit(action::view::SetViewportScene{viewport, e}); });
             }
-            if (CollapsingHeader("Object tree", ImGuiTreeNodeFlags_DefaultOpen)) RenderObjectTree(r);
+            SceneBrowser(r);
             EndTabItem();
         }
 
@@ -1633,131 +1564,4 @@ void RenderDocumentControls(state::Registry &r) {
 void DrawViewportStyle(state::Registry &r) {
     if (Button("Reset")) action::Emit(action::view::ResetViewportTheme{});
     ui::DrawFields<ViewportTheme>(ui::Edit{r, state::Document});
-}
-
-static void RenderObjectTree(state::Registry &r) {
-    ui::ChoiceCombo("Sort", r.get<const OutlinerRows>(state::Document).Sort, field::EnumValues<OutlinerRows::SortKind>, [](auto sort) { return field::EnumLabel(sort); }, [&](auto sort) {
-        auto &edited = r.edit<OutlinerRows>(state::Document);
-        edited.Sort = sort;
-        BuildOutlinerRows(r, edited); });
-    ui::Describe("Sort", "Order each level's rows by scene order or by name");
-    PushStyleVar(ImGuiStyleVar_ItemSpacing, {GetStyle().ItemSpacing.x, 0.f});
-
-    const auto ToSelectionUserData = [](state::Entity e) -> ImGuiSelectionUserData { return ImGuiSelectionUserData(uint32_t(e)); };
-    const auto FromSelectionUserData = [&](ImGuiSelectionUserData data) -> state::Entity {
-        if (data == ImGuiSelectionUserData_Invalid) return state::Null;
-        const auto e = state::Entity(uint32_t(data));
-        return r.valid(e) ? e : state::Null;
-    };
-
-    const auto GetEntityTypeName = [&](state::Entity e) -> std::string_view {
-        return r.all_of<BoneIndex>(e) ? "Bone" : ObjectTypeLabel(r, e);
-    };
-    const auto &outliner = r.get<const OutlinerRows>(state::Document);
-    const auto &rows = outliner.Rows;
-    using Clear = action::selection::ApplyTreeSelection::ClearKind;
-    const auto resolve_into = [&](action::selection::ApplyTreeSelection &out, std::span<const ImGuiSelectionRequest> requests, ImGuiSelectionUserData nav_item) {
-        const auto add_target = [&](state::Entity e, bool selected) {
-            if (e == state::Null) return;
-            out.Add(e, selected);
-        };
-        for (const auto &request : requests) {
-            if (request.Type == ImGuiSelectionRequestType_SetAll) {
-                if (request.Selected) {
-                    for (const auto &row : rows) add_target(row.Entity, true);
-                    if (const auto nav = FromSelectionUserData(nav_item); nav != state::Null) out.NavToActive = nav;
-                } else {
-                    const auto nav = FromSelectionUserData(nav_item);
-                    out.Clear = nav != state::Null && r.all_of<BoneIndex>(nav) ? Clear::BonesOnly : Clear::All;
-                }
-                continue;
-            }
-            if (request.Type != ImGuiSelectionRequestType_SetRange) continue;
-
-            // Use the request this frame because ImGui updates NavIdItem next frame.
-            if (request.Selected) out.NavToActive = FromSelectionUserData(request.RangeDirection >= 0 ? request.RangeLastItem : request.RangeFirstItem);
-
-            const auto first = FromSelectionUserData(request.RangeFirstItem), last = FromSelectionUserData(request.RangeLastItem);
-            const auto first_row = outliner.Find(first), last_row = outliner.Find(last);
-            if (!first_row || !last_row) {
-                add_target(first, request.Selected);
-                add_target(last, request.Selected);
-                continue;
-            }
-            const auto [i0, i1] = std::minmax(*first_row, *last_row);
-            for (auto i = i0; i <= i1; ++i) add_target(rows[i].Entity, request.Selected);
-        }
-    };
-
-    const int total_selected = SelectedIn(r).size() + r.view<const BoneSelection>().size();
-    const auto *ms_begin = BeginMultiSelect(ImGuiMultiSelectFlags_None, total_selected, -1);
-    std::vector<ImGuiSelectionRequest> begin_requests;
-    begin_requests.reserve(ms_begin->Requests.Size);
-    for (const auto &request : ms_begin->Requests) begin_requests.emplace_back(request);
-    const auto begin_nav_item = ms_begin->NavIdItem;
-
-    const auto &theme = r.get<const ViewportTheme>(state::Document);
-    const float row_x = GetCursorPosX(), indent = GetStyle().IndentSpacing;
-    std::vector<state::Entity> toggled;
-    const auto render_row = [&](const OutlinerRows::Row &row) {
-        const auto e = row.Entity;
-        const bool is_selected = r.any_of<Selected, BoneSelection>(e);
-        const bool is_ancestor_selected = !is_selected && outliner.SelectedAncestors.contains(e);
-
-        auto flags =
-            ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick | ImGuiTreeNodeFlags_SpanFullWidth |
-            ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-        if (!row.HasChildren) flags |= ImGuiTreeNodeFlags_Leaf;
-        if (is_selected || is_ancestor_selected) flags |= ImGuiTreeNodeFlags_Selected;
-
-        if (is_ancestor_selected) {
-            const auto col = GetStyleColorVec4(ImGuiCol_Header);
-            PushStyleColor(ImGuiCol_Header, ImVec4{col.x, col.y, col.z, col.w * 0.4f});
-            PushStyleColor(ImGuiCol_HeaderHovered, ImVec4{col.x, col.y, col.z, col.w * 0.6f});
-        }
-
-        SetCursorPosX(row_x + float(row.Depth) * indent);
-        SetNextItemSelectionUserData(ToSelectionUserData(e));
-        const bool open = TreeNodeEx(reinterpret_cast<void *>(uintptr_t(uint32_t(e))), flags, "%s", GetName(r, e).c_str());
-        if (BeginDragDropSource()) {
-            SetDragDropPayload("ObjectTreeItem", &e, sizeof(e));
-            TextUnformatted(GetName(r, e).c_str());
-            EndDragDropSource();
-        }
-        if (row.HasChildren && open != outliner.Open.contains(e)) toggled.push_back(e);
-        SameLine();
-        if (const auto type_suffix = GetEntityTypeName(e); r.any_of<Active, BoneActive>(e)) {
-            const auto color = r.all_of<BoneActive>(e) ? DeriveThemeColors(theme).BoneActive : theme.Colors.ObjectActive;
-            TextColored(ImVec4{color.x, color.y, color.z, 1.f}, "[%s]", type_suffix.data());
-        } else {
-            TextDisabled("[%s]", type_suffix.data());
-        }
-        if (is_ancestor_selected) PopStyleColor(2);
-    };
-
-    ImGuiListClipper clipper;
-    clipper.Begin(int(rows.size()));
-    if (const auto source = outliner.Find(FromSelectionUserData(ms_begin->RangeSrcItem))) clipper.IncludeItemByIndex(int(*source));
-    while (clipper.Step()) {
-        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) render_row(rows[i]);
-    }
-    if (rows.empty()) TextDisabled("No objects");
-
-    action::selection::ApplyTreeSelection tree_selection;
-    resolve_into(tree_selection, begin_requests, begin_nav_item);
-    const auto *ms_end = EndMultiSelect();
-    resolve_into(tree_selection, {ms_end->Requests.Data, size_t(ms_end->Requests.Size)}, ms_end->NavIdItem);
-    if (!tree_selection.Entities.empty() ||
-        tree_selection.Clear != Clear::None || tree_selection.NavToActive != state::Null) {
-        action::Emit(std::move(tree_selection));
-    }
-    if (!toggled.empty()) {
-        auto &edited = r.edit<OutlinerRows>(state::Document);
-        for (const auto e : toggled) {
-            if (!edited.Open.erase(e)) edited.Open.insert(e);
-        }
-        BuildOutlinerRows(r, edited);
-    }
-
-    PopStyleVar();
 }

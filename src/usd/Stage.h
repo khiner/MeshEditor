@@ -3,6 +3,7 @@
 // Use borrowed handles only on the stage thread and fetched arrays on any thread.
 
 #include "animation/Curve.h"
+#include "scene/CollectionData.h"
 #include "usd/ClipSet.h"
 #include "usd/Storage.h"
 
@@ -362,11 +363,40 @@ std::string ColorSpaceOf(Attribute);
 
 struct CollectionQuery;
 using Membership = std::shared_ptr<const CollectionQuery>;
-struct CollectionRules {
-    std::set<std::string, std::less<>> Paths;
-    std::string Expression;
-    bool ExplicitOnly{};
+struct SiteBinding {
+    std::string Name, Collection, Material;
+    MaterialPurpose Purpose;
+    bool Strong;
 };
-Membership MembershipOf(Prim, std::string_view name, CollectionRules * = nullptr);
+std::vector<SiteBinding> SiteBindingsOf(Prim);
+inline constexpr std::string_view CollectionModes[]{"automatic", "relationship", "expression"};
+inline constexpr std::string_view ExpansionRules[]{"expandPrims", "explicitOnly", "expandPrimsAndProperties"};
+inline constexpr std::string_view CollectionProperties[]{"includes", "excludes", "includeRoot", "expansionRule", "mode", "membershipExpression"};
+inline std::string_view CollectionName(std::string_view path) {
+    constexpr std::string_view prefix = ".collection:";
+    const auto dot = path.find('.');
+    return dot != path.npos && path.substr(dot).starts_with(prefix) ? path.substr(dot + prefix.size()) : std::string_view{};
+}
+struct CollectionFields : CollectionData<std::string> {
+    std::string DisplayName;
+    bool operator==(const CollectionFields &) const = default;
+};
+std::map<std::string, CollectionFields> CollectionsOf(Prim);
+bool ValidCollectionName(std::string_view);
+std::string ParsePattern(std::string_view text, const std::string &owner, CollectionFields &);
+std::vector<size_t> RemovePatternReferences(std::string &expression, std::span<const size_t> slots);
+std::string PrintPattern(const std::string &text, std::span<const std::string> references, const std::string &owner);
+struct PatternSite {
+    std::string Path, Type;
+    std::vector<std::string> Apis;
+    std::string Kind;
+    std::map<std::string, std::string> Variants;
+};
+std::vector<std::string> SchemaProperties(const PatternSite &);
+struct PatternIndex;
+std::shared_ptr<const PatternIndex> IndexPatternSites(std::vector<PatternSite>, bool predicates);
+std::string ValidatePattern(const std::string &text);
+std::string MatchPattern(const std::string &text, const std::shared_ptr<const PatternIndex> &index, std::span<const std::span<const uint8_t>> references, std::vector<uint8_t> &matches);
+Membership MembershipOf(Prim, std::string_view name);
 bool Includes(const Membership &, const std::string &path);
 } // namespace usd

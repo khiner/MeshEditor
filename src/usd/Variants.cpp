@@ -12,7 +12,7 @@ bool SameExceptBindings(Prim a, Prim b) {
         const auto path = Path(prim);
         if (path.starts_with("/__Prototype")) data.MakeTargetsRelative(path.substr(0, path.find('/', 1) + 1));
         std::erase(data.ApiSchemas, "MaterialBindingAPI");
-        std::erase_if(data.Properties, [](const auto &p) { return p.first.starts_with("material:binding"); });
+        std::erase_if(data.Properties, [](const auto &p) { return p.first.starts_with("material:binding") && !p.first.contains(":collection:"); });
         return data;
     };
     if (content(a) != content(b)) return false;

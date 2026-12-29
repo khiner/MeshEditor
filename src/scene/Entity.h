@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <ranges>
+#include <span>
 #include <vector>
 
 struct Name {
@@ -17,6 +18,7 @@ void ReserveEntityNames(state::Registry &, size_t additional);
 
 // On conflict choose a suffix above every live number for this prefix.
 Name &EmplaceUniqueName(state::Registry &, state::Entity, std::string_view prefix);
+std::string UniqueName(std::string_view prefix, std::span<const std::string_view> names);
 // Remove one trailing `_<digits>` suffix before renumbering.
 std::string_view NameStem(std::string_view);
 

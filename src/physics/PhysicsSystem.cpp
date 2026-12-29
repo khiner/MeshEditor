@@ -7,6 +7,7 @@
 #include "RbpShape.h"
 #include "Solver.h"
 #include "TransformMath.h"
+#include "action/Errors.h"
 #include "graph/Cook.h"
 #include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
@@ -15,6 +16,8 @@
 #include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
 #include "viewport/ViewportEvents.h"
+
+#include <set>
 
 using state::On;
 
@@ -115,7 +118,7 @@ state::Entity MotionOwner(const state::Registry &r, state::Entity e) {
     return BodyAncestor(r, e, [&](auto node) { return r.all_of<PhysicsMotion>(node); });
 }
 
-void UpdateMasks(PhysicsState &s, const state::Registry &r) {
+void UpdateMasks(PhysicsState &s, state::Registry &r) {
     std::map<state::Entity, uint32_t> bits;
     for (const auto e : SortedEntities(r.view<const CollisionSystem>())) {
         if (bits.size() == 32) throw std::runtime_error("RBP supports at most 32 collision systems.");
@@ -128,12 +131,32 @@ void UpdateMasks(PhysicsState &s, const state::Registry &r) {
         }
         return result;
     };
+    // Group keys and collider keys occupy disjoint document identities.
     s.Masks.clear();
-    for (auto [e, filter] : r.view<const CollisionFilter>().each()) {
-        const auto collide = filter.Mode == CollideMode::All ? ~0u : filter.Mode == CollideMode::Allowlist ? mask(filter.CollideSystems) :
-                                                                                                             ~mask(filter.CollideSystems);
-        s.Masks.emplace(e, rbp::CollisionMask{mask(filter.Systems), collide});
+    state::IndexSet inverted;
+    bool mixed = false;
+    for (const auto [e, filter] : r.view<const CollisionFilter>().each()) {
+        const bool allow = filter.Mode == CollideMode::Allowlist;
+        const auto systems = mask(filter.CollideSystems);
+        const rbp::CollisionMask group{mask(filter.Systems), filter.Mode == CollideMode::All ? ~0u : allow ? systems :
+                                                                                                             ~systems};
+        s.Masks.emplace(e, group);
+        if (!filter.Members) continue;
+        const auto query = ResolveCollection(r, {e, CollectionRole::Colliders}, state::Null, {CollectionSubjects::Colliders});
+        for (const auto collider : r.view<const ColliderShape>()) {
+            if (!query.Contains(r, collider)) continue;
+            const auto [it, first] = s.Masks.try_emplace(collider, rbp::CollisionMask{0u, ~0u});
+            auto &effective = it->second;
+            const bool was_inverted = inverted.contains_index(state::Index(collider));
+            mixed |= !first && was_inverted != allow;
+            effective.Layer |= group.Layer;
+            if (allow) {
+                inverted.emplace(collider);
+                effective.Collides = was_inverted ? effective.Collides | group.Collides : group.Collides;
+            } else if (!was_inverted) effective.Collides &= group.Collides;
+        }
     }
+    if (mixed) action::Warn(r, "Colliders in both ordinary and inverted collision groups use the inverted groups' allowlists.");
     s.Scenes = r.view<const Scene>() | std::views::take(MaxScenes) | std::ranges::to<std::vector>();
 }
 
@@ -186,12 +209,18 @@ std::optional<BodyInput> ReadBody(const PhysicsState &s, const state::Registry &
     leaves.reserve(body.Colliders.size());
     for (const auto collider : body.Colliders) {
         auto &leaf = leaves.emplace_back(ColliderInput{.Shape = r.get<const ColliderShape>(collider), .Local = local_transform(collider)});
+        bool direct = false;
         if (const auto *material = r.try_get<const ColliderMaterial>(collider)) {
             if (const auto *definition = r.try_get<const PhysicsMaterial>(material->PhysicsMaterialEntity)) leaf.Material = *definition;
             if (const auto it = s.Masks.find(material->CollisionFilterEntity); it != s.Masks.end()) {
+                direct = true;
                 leaf.Layer = it->second.Layer;
                 leaf.Collides = it->second.Collides;
             }
+        }
+        if (const auto it = s.Masks.find(collider); it != s.Masks.end()) {
+            leaf.Layer = direct ? leaf.Layer | it->second.Layer : it->second.Layer;
+            leaf.Collides &= it->second.Collides;
         }
         leaf.Material.Name.clear();
     }

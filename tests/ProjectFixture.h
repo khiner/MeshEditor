@@ -221,8 +221,11 @@ inline void CheckLayout(Fixture &f) {
     for (const auto [entity, models] : r.view<const ModelsBuffer>().each()) {
         const auto *record = TryRecordOf(r, entity);
         if (!record) continue;
-        const auto states = r.get<const SceneBuffers>(*r.view<const SceneBuffers>().begin()).States.GetSpan<uint8_t>({models.InstanceRange.Offset, models.InstanceCount});
-        if (std::ranges::any_of(states, [](uint8_t state) { return (state & InstanceStateHidden) == 0u; }) && record->MeshletData.Count > 0u) {
+        const auto visible = [&](state::Entity scene) {
+            const auto states = r.get<const SceneBuffers>(scene).States.GetSpan<uint8_t>({models.InstanceRange.Offset, models.InstanceCount});
+            return std::ranges::any_of(states, [](uint8_t state) { return (state & InstanceStateHidden) == 0u; });
+        };
+        if (record->MeshletData.Count && std::ranges::any_of(r.view<const SceneBuffers>(), visible)) {
             for (uint32_t topology = 0u; topology < 3u; ++topology) topology_meshes[topology] += (record->RenderTopologies >> topology) & 1u;
             const auto flags = record->RenderTopologies ? render.MeshRecords.Get({record->StoreId, 1u})[0].Display.Flags : 0u;
             if ((flags & uint32_t(MeshletInstanceFlag::EditOverlay)) && meshes.HasSharpEdges(record->StoreId)) ++sharp_meshes;
@@ -355,7 +358,7 @@ inline std::vector<state::Entity> AllPlaced(const state::Registry &r) {
 // Visibility depends on the source, placement and instancer, independently of the member's parent.
 struct NaiveExpansion {
     struct Drawn {
-        state::Entity Mesh, Source;
+        state::Entity Mesh, Source, Shown;
         mat4 World;
         bool Hidden;
         uint32_t Placement;
@@ -382,7 +385,7 @@ struct NaiveExpansion {
     bool SourceHidden(state::Entity e) const { return R.all_of<::Hidden>(e) || (R.BaseOf(e) != state::Null && R.all_of<::Hidden>(R.BaseOf(e))); }
     // Apply the world transform and propagate hidden state through Instance and graph placements within scope.
     void Entity(state::Entity e, state::Entity shown, const Scope &scope, const mat4 &world, bool hidden, uint32_t placement) {
-        if (const auto *geometry = R.try_get<const ObjectGeometry>(shown)) Out.push_back({geometry->Entity, e, world, hidden, placement});
+        if (const auto *geometry = R.try_get<const ObjectGeometry>(shown)) Out.push_back({geometry->Entity, e, shown, world, hidden, placement});
         if (const auto *instance = R.try_get<const Instance>(e)) instance->ForEachPlacement([&](auto graph) { Subgraph(graph, scope, world, hidden, placement); });
         const auto *placements = PlacementsOf(R, shown);
         for (uint32_t i = 0; placements && i < placements->Transforms.size(); ++i) {
@@ -390,7 +393,7 @@ struct NaiveExpansion {
             const auto at = e == Object ? i : placement;
             const auto placed = e == Object ? Scope{scope.Placed, i, InvalidOffset}.Below(e, OwnPlacement) : Scope{scope.Placed, scope.Placement, scope.Placed ? scope.Placed->Nodes[scope.Node].Placer : InvalidOffset}.Below(e, i);
             if (placements->Subgraph != state::Null) Subgraph(placements->Subgraph, placed, frame, hidden, at);
-            else Out.push_back({placements->MeshEntity, e, frame, hidden, at});
+            else Out.push_back({placements->MeshEntity, e, shown, frame, hidden, at});
         }
     }
     void Subgraph(state::Entity subgraph, const Scope &scope, const mat4 &frame, bool placed_hidden, uint32_t placement) {
@@ -516,7 +519,7 @@ inline void CheckInstances(Fixture &f) {
             const bool selected = !bone_part && (r.all_of<Selected>(e) || (placements && placements->Placements.contains(drawn.Placement)));
             const bool active = !bone_part && (r.all_of<Active>(e) || (placements && drawn.Placement != InvalidOffset && placements->Active == drawn.Placement));
             const auto bits = uint8_t((selected ? ElementStateSelected : 0) | (active ? ElementStateActive : 0) | (drawn.Hidden ? InstanceStateHidden : 0));
-            auto states = scenes | std::views::transform([&](state::Entity scene) { return uint8_t(bits | (InScene(r, e, scene) ? 0u : InstanceStateHidden)); }) | std::ranges::to<std::vector>();
+            auto states = scenes | std::views::transform([&](state::Entity scene) { return uint8_t(bits | (InScene(r, e, scene) && !r.get<const SceneBuffers>(scene).Filtered(r, drawn.Shown) ? 0u : InstanceStateHidden)); }) | std::ranges::to<std::vector>();
             expected[e].push_back({drawn.Mesh, std::move(states), bone_part ? mat4{1.f} : drawn.World});
         }
     }

@@ -1109,6 +1109,18 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Regis
                     if (other.Pattern.empty()) set.Pattern.clear();
                     return table[id].EqualThrough(&set, &other, agrees);
                 }
+                if (name == "AudioEmitter") {
+                    // USDZ embeds external audio. Compare its bytes and the entire playback record.
+                    auto emitter = a.get<const AudioEmitter>(ea);
+                    const auto &other = b.get<const AudioEmitter>(eb);
+                    if (emitter.Clip.File != other.Clip.File) {
+                        const auto source = usd::MapAsset(project::ResolveAsset(a, emitter.Clip.File).string());
+                        const auto saved = usd::MapAsset(project::ResolveAsset(b, other.Clip.File).string());
+                        if (!source || !saved || !std::ranges::equal(source->Bytes, saved->Bytes)) return false;
+                        emitter.Clip.File = other.Clip.File;
+                    }
+                    return table[id].EqualThrough(&emitter, &other, agrees);
+                }
                 if (name == "VertexSamples") {
                     const auto frames = [](const state::Registry &r, const VertexSamples &samples) {
                         std::map<uint32_t, std::tuple<ClipRange, float, std::vector<float>>> by_vertex;

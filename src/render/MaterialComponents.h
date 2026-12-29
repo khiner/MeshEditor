@@ -3,6 +3,8 @@
 #include "render/RenderSchema.h"
 #include "scene/VariantSet.h"
 
+#include <algorithm>
+#include <span>
 #include <vector>
 
 #include "gpu/PBRMaterial.h"
@@ -103,14 +105,43 @@ using MaterialBindings = std::map<MaterialBindingSlot, state::Entity>;
 
 using MaterialVariantSet = VariantSet<MaterialBindings>;
 // A placed object owns its base binding overrides and independently selected sets.
+struct SiteMaterialBinding {
+    state::Entity Set{state::Null}, Material{state::Null}; // Null set denotes the direct opinion at this site.
+    BindingPurpose Purpose{};
+    bool Strong{};
+    std::string Relationship;
+    uint32_t Slot{}; // Zero for the object, otherwise the materialBind subset at this site.
+};
 struct ObjectMaterialVariants {
     MaterialBindings Base;
     std::vector<MaterialVariantSet> Sets; // Strongest first
+    std::vector<SiteMaterialBinding> Site; // Sorted by slot, then USD property order within each site.
+    std::span<const SiteMaterialBinding> BindingsAt(uint32_t slot) const {
+        return std::ranges::equal_range(Site, slot, {}, &SiteMaterialBinding::Slot);
+    }
+    bool Empty() const { return Base.empty() && Sets.empty() && Site.empty(); }
 };
 
+// Slot zero addresses the gprim. All placements of a mesh share the same materialBind subset names.
+struct MaterialSubsets {
+    std::vector<std::string> Paths;
+    const std::string &Path(size_t slot) const {
+        static const std::string empty;
+        return slot && slot <= Paths.size() ? Paths[slot - 1] : empty;
+    }
+};
+const MaterialSubsets &MaterialSubsetsOf(const state::Registry &, state::Entity object);
+
+// Reachable sources before cook, including inactive branches.
+std::vector<state::Entity> BindingSubjects(const state::Registry &, state::Entity);
 // All authored opinions, including unselected finishes that may need geometry attributes.
 template<class Visit>
-void ForEachMaterialBinding(const ObjectMaterialVariants &materials, Visit visit) {
+void ForEachMaterialBinding(const state::Registry &r, state::Entity owner, const ObjectMaterialVariants &materials, Visit visit) {
+    if (!materials.Site.empty()) {
+        for (auto subject : BindingSubjects(r, owner))
+            for (const auto &binding : materials.Site)
+                if (binding.Material != state::Null && (!binding.Slot || subject == owner)) visit(MaterialBindingSlot{subject, binding.Slot, binding.Purpose}, binding.Material);
+    }
     const auto apply = [&](const MaterialBindings &bindings) {
         for (const auto &[slot, material] : bindings) visit(slot, material);
     };

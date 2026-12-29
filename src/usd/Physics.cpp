@@ -340,7 +340,7 @@ struct Reader {
     }
 
     // Read filter system indices from custom group attributes.
-    void ReadHeldGroups(std::span<const PhysicsPrim> groups, std::span<const Membership> memberships) {
+    void ReadHeldGroups(std::span<const PhysicsPrim> groups) {
         P.Systems = *HeldSystems;
         const auto systems = [&](Prim prim, std::string_view name) {
             const auto attribute = AttributeOf(prim, name);
@@ -351,28 +351,41 @@ struct Reader {
             }
             return out;
         };
+        std::vector<std::pair<std::string, Membership>> direct;
         for (const auto &group : groups) {
+            if (auto owner = FirstTarget(group.P, "mesheditor:directFilter")) {
+                direct.emplace_back(*owner, MembershipOf(group.P, "colliders"));
+                continue;
+            }
+            // Direct assignments are plain lists. Live groups always author their collection mode.
+            const auto path = Path(group.P);
+            const auto name = path + ".collection:colliders";
+            const auto field = AttributeOf(group.P, "collection:colliders:mode");
+            if (field && IsAuthored(*field)) Out.Collections.merge(CollectionsOf(group.P));
+            else {
+                Out.Collections.erase(name);
+                direct.emplace_back(path, MembershipOf(group.P, "colliders"));
+            }
             const auto mode = std::ranges::find(CollideModeTokens, TokenOf(group.P, "mesheditor:collideMode", CollideModeTokens[0]));
-            FilterByGroup.emplace(Path(group.P), uint32_t(P.Filters.size()));
+            FilterByGroup.emplace(path, uint32_t(P.Filters.size()));
             P.Filters.push_back({
                 .Systems = systems(group.P, "mesheditor:systems"),
                 .Mode = mode == CollideModeTokens.end() ? CollideMode::All : CollideMode(mode - CollideModeTokens.begin()),
                 .CollideSystems = systems(group.P, "mesheditor:collideSystems"),
                 .Name = DisplayName(group.P),
+                .GroupPath = Out.Collections.contains(name) ? path : std::string{},
             });
         }
-        for (auto &collider : P.Colliders) {
-            for (uint32_t g = 0; g < groups.size(); ++g) {
-                if (!Includes(memberships[g], collider.Path)) continue;
-                collider.Filter = FilterByGroup.at(Path(groups[g].P));
-                break;
-            }
-        }
+        for (auto &collider : P.Colliders)
+            for (const auto &[path, membership] : direct)
+                if (Includes(membership, collider.Path)) {
+                    if (const auto it = FilterByGroup.find(path); it != FilterByGroup.end()) collider.Filter = it->second;
+                    break;
+                }
     }
 
     void ReadGroups(std::span<const PhysicsPrim> groups) {
-        const auto memberships = groups | std::views::transform([](const PhysicsPrim &group) { return MembershipOf(group.P, "colliders"); }) | std::ranges::to<std::vector>();
-        if (HeldSystems) return ReadHeldGroups(groups, memberships);
+        if (HeldSystems) return ReadHeldGroups(groups);
         // Groups with the same merge name share a system.
         std::vector<uint32_t> system_of_group;
         std::map<std::string, uint32_t> system_by_merge;
@@ -389,33 +402,20 @@ struct Reader {
         }
         std::map<std::string, uint32_t, std::less<>> group_by_path;
         for (uint32_t g = 0; g < groups.size(); ++g) group_by_path.emplace(Path(groups[g].P), g);
-        // Treat filteredGroups as a blocklist unless inverted, then as an allowlist.
-        std::map<PhysicsFilter, uint32_t, decltype([](const PhysicsFilter &a, const PhysicsFilter &b) { return std::tie(a.Systems, a.Mode, a.CollideSystems) < std::tie(b.Systems, b.Mode, b.CollideSystems); })> filters;
-        for (auto &collider : P.Colliders) {
-            const auto &path = collider.Path;
-            PhysicsFilter filter;
-            std::set<uint32_t> collide;
-            bool inverted{false}, plain{false};
-            for (uint32_t g = 0; g < groups.size(); ++g) {
-                if (!Includes(memberships[g], path)) continue;
-                if (!std::ranges::contains(filter.Systems, system_of_group[g])) filter.Systems.push_back(system_of_group[g]);
-                const bool invert = ValueOf<bool>(groups[g].P, "physics:invertFilteredGroups", false);
-                (invert ? inverted : plain) = true;
-                if (const auto filtered = RelationshipOf(groups[g].P, "physics:filteredGroups")) {
-                    for (const auto &target : Targets(*filtered)) {
-                        if (const auto found = group_by_path.find(target); found != group_by_path.end()) collide.insert(system_of_group[found->second]);
-                    }
-                }
-            }
-            if (filter.Systems.empty()) continue;
-            if (inverted && plain) Problem("Colliders in both inverted and plain collision groups take the inverted groups' filter");
-            std::ranges::sort(filter.Systems);
-            filter.CollideSystems.assign(collide.begin(), collide.end());
-            filter.Mode = inverted ? CollideMode::Allowlist : filter.CollideSystems.empty() ? CollideMode::All :
-                                                                                              CollideMode::Blocklist;
-            const auto [it, inserted] = filters.try_emplace(filter, uint32_t(P.Filters.size()));
-            if (inserted) P.Filters.push_back(filter);
-            collider.Filter = it->second;
+        // Keep each group's collection editable, even when several groups share one system.
+        for (uint32_t g = 0; g < groups.size(); ++g) {
+            const auto prim = groups[g].P;
+            const auto path = Path(prim);
+            const bool invert = ValueOf<bool>(prim, "physics:invertFilteredGroups", false);
+            PhysicsFilter filter{.Systems = {system_of_group[g]}, .Name = DisplayName(prim), .GroupPath = path};
+            if (const auto rel = RelationshipOf(prim, "physics:filteredGroups"))
+                for (const auto &target : Targets(*rel))
+                    if (const auto it = group_by_path.find(target); it != group_by_path.end()) filter.CollideSystems.push_back(system_of_group[it->second]);
+            filter.Mode = invert ? CollideMode::Allowlist : filter.CollideSystems.empty() ? CollideMode::All :
+                                                                                            CollideMode::Blocklist;
+            FilterByGroup.emplace(path, uint32_t(P.Filters.size()));
+            P.Filters.push_back(std::move(filter));
+            Out.Collections.merge(CollectionsOf(prim));
         }
     }
 };

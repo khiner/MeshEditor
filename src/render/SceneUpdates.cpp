@@ -23,6 +23,7 @@
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
 #include "render/RenderStores.h"
+#include "scene/Collections.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
@@ -95,7 +96,15 @@ bool VisibleDuring(const state::Registry &r, state::Entity e, double start, doub
     return false;
 }
 
-bool HiddenIn(const state::Registry &r, state::Entity e, state::Entity scene) { return PlacedHidden(r, e) || !InScene(r, e, scene); }
+bool SceneBuffers::Filtered(const state::Registry &r, state::Entity e) const {
+    if (FilterMatches.empty()) return false;
+    return Isolated != MatchesPlacement(r, e, [&](state::Entity site) { return FilterMatches.contains_index(state::Index(site)); });
+}
+
+bool HiddenIn(const state::Registry &r, state::Entity e, state::Entity scene) {
+    const auto *shown = r.try_get<const SceneBuffers>(scene);
+    return PlacedHidden(r, e) || !InScene(r, e, scene) || (shown && shown->Filtered(r, e));
+}
 
 uint8_t SelectionBits(const state::Registry &r, std::pair<state::Entity, uint32_t> owner) {
     const auto [object, placement] = owner;
@@ -105,13 +114,14 @@ uint8_t SelectionBits(const state::Registry &r, std::pair<state::Entity, uint32_
     return (selected ? ElementStateSelected : 0) | (active ? ElementStateActive : 0);
 }
 
-uint8_t WriteInstanceState(const state::Registry &r, state::Entity e, uint32_t first, std::span<const uint8_t> base) {
+uint8_t WriteInstanceState(const state::Registry &r, state::Entity e, uint32_t first, std::span<const uint8_t> selection) {
+    const bool hidden = PlacedHidden(r, e);
     uint8_t changed = 0u;
     for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
-        const auto outside = uint8_t(InScene(r, e, scene) ? 0u : InstanceStateHidden);
-        const auto states = shown.States.GetMutableSpan<uint8_t>({first, uint32_t(base.size())});
-        for (size_t i = 0; i < base.size(); ++i) {
-            if (const auto next = uint8_t(base[i] | outside); next != states[i]) {
+        const auto visibility = uint8_t(!hidden && InScene(r, e, scene) && !shown.Filtered(r, e) ? 0u : InstanceStateHidden);
+        const auto states = shown.States.GetMutableSpan<uint8_t>({first, uint32_t(selection.size())});
+        for (size_t i = 0; i < selection.size(); ++i) {
+            if (const auto next = uint8_t(selection[i] | visibility); next != states[i]) {
                 changed |= states[i] ^ next;
                 states[i] = next;
             }
@@ -120,8 +130,9 @@ uint8_t WriteInstanceState(const state::Registry &r, state::Entity e, uint32_t f
     return changed;
 }
 
-SlotStateWrites WriteSlotStates(state::Registry &r, std::span<const state::Entity> selected, std::span<const state::Entity> hidden, std::span<const state::Entity> placed, bool all) {
-    SlotStateWrites writes;
+uint8_t WriteSlotStates(state::Registry &r, const state::IndexSet &owners, bool all, std::unordered_set<state::Entity> &armatures) {
+    if (!all && owners.empty()) return 0u;
+    uint8_t changed = 0u;
     std::vector<state::Entity> retallied;
     const auto &slot_owners = r.Resources.get<const GpuBuffers>().Instances.Owners;
     // The armature of a bone or joint, whose slot state the bone pass writes, or null for another entity.
@@ -138,66 +149,40 @@ SlotStateWrites WriteSlotStates(state::Registry &r, std::span<const state::Entit
     };
     // Write consecutive selection states from first, either a document entity or the first placement of a block node.
     // Delegate bone and joint slots to the bone pass on rescope only for stale hidden bits.
-    std::vector<uint8_t> bases;
     const auto restate = [&](state::Entity first, const RenderInstance &ri, std::span<const uint8_t> selection) {
         if (const auto armature = armature_of(first); armature != state::Null) {
             for (uint32_t p = 0; p < selection.size(); ++p) {
-                if (!all || stale(ri.BufferIndex + p)) writes.Armatures.push_back(p == 0 ? armature : armature_of(slot_owners[ri.BufferIndex + p]));
+                if (!all || stale(ri.BufferIndex + p)) armatures.insert(p == 0 ? armature : armature_of(slot_owners[ri.BufferIndex + p]));
             }
             return;
         }
-        const auto hidden = uint8_t(PlacedHidden(r, first) ? InstanceStateHidden : 0u);
-        bases.resize(selection.size());
-        std::ranges::transform(selection, bases.begin(), [hidden](uint8_t bits) { return uint8_t(bits | hidden); });
-        if (const auto changed = WriteInstanceState(r, first, ri.BufferIndex, bases)) {
-            writes.Changed |= changed;
+        if (const auto bits = WriteInstanceState(r, first, ri.BufferIndex, selection)) {
+            changed |= bits;
             retallied.push_back(ri.Entity);
         }
     };
+    const auto each = [&](const auto &view, auto &&write) {
+        if (all) std::ranges::for_each(view, write);
+        else state::ForEachMarked(view, owners, write);
+    };
+    each(r.view<const RenderInstance>(state::Documents), [&](state::Entity owner) {
+        const auto &ri = r.get<const RenderInstance>(owner);
+        if (ri.BufferIndex == UINT32_MAX) return;
+        const auto bits = SelectionBits(r, {owner, InvalidOffset});
+        restate(owner, ri, {&bits, 1u});
+    });
     // Inherit object or placement selection within a block.
     std::vector<uint8_t> selection;
-    const auto restate_block = [&](state::Entity object) {
-        const auto *placed_entities = r.valid(object) ? r.try_get<const PlacedEntities>(object) : nullptr;
-        if (!placed_entities) return;
-        const auto &block = r.BlockAt(placed_entities->First);
+    each(r.view<const PlacedEntities>(state::Documents), [&](state::Entity object) {
+        const auto &block = r.BlockAt(r.get<const PlacedEntities>(object).First);
         const bool by_placement = !r.all_of<Instance>(object);
         selection.resize(block.Count);
         for (uint32_t p = 0; p < block.Count; ++p) selection[p] = SelectionBits(r, {object, by_placement ? p : InvalidOffset});
         ForEachDrawingNode(r, block, [&](state::Entity first, const RenderInstance &ri) { restate(first, ri, selection); });
-    };
-    // Update the entity slot and block on selection and also all referencing blocks on visibility changes.
-    std::vector<state::Entity> owners{placed.begin(), placed.end()}, blocks{placed.begin(), placed.end()};
-    for (const auto e : selected) {
-        owners.push_back(e);
-        blocks.push_back(e);
-    }
-    for (const auto e : hidden) {
-        owners.push_back(e);
-        blocks.push_back(e);
-        if (const auto *held = r.valid(e) ? r.Places.at<const std::vector<state::Place>>(e) : nullptr) {
-            for (const auto &place : *held) blocks.push_back(r.BlockAt(place.First).Owner);
-        }
-    }
-    // A rescope writes every slot.
-    if (all) {
-        owners.clear();
-        blocks.clear();
-        owners.append_range(r.view<const RenderInstance>(state::Documents));
-        for (const auto &block : r.Blocks) blocks.push_back(block.Owner);
-    }
-    SortUnique(owners);
-    for (const auto owner : owners) {
-        const auto *ri = r.valid(owner) ? r.try_get<const RenderInstance>(owner) : nullptr;
-        if (!ri || ri->BufferIndex == UINT32_MAX) continue;
-        const auto bits = SelectionBits(r, {owner, InvalidOffset});
-        restate(owner, *ri, {&bits, 1u});
-    }
-    SortUnique(blocks);
-    for (const auto object : blocks) restate_block(object);
+    });
     SortUnique(retallied);
     for (const auto mesh_entity : retallied) RetallyMesh(r, mesh_entity);
-    SortUnique(writes.Armatures);
-    return writes;
+    return changed;
 }
 
 bool IsSilhouetteEligible(const state::Registry &r, state::Entity mesh_entity) {
@@ -389,10 +374,13 @@ void SyncInstanceMaterials(state::Registry &r) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto records = buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>();
     std::vector<uint32_t> material_indices;
+    std::map<state::Entity, CollectionQuery> memberships;
+    std::vector<const ObjectMaterialVariants *> sites;
     std::vector<const MaterialBindings *> bindings, source_bindings;
     const auto gather = [&](std::vector<const MaterialBindings *> &ordered, state::Entity object) {
         const auto *owner = r.try_get<const ObjectMaterialVariants>(object);
         if (!owner) return;
+        if (!owner->Site.empty()) sites.push_back(owner);
         for (const auto &set : owner->Sets) {
             if (const auto selected = set.Variants.find(set.Selection); selected != set.Variants.end()) ordered.push_back(&selected->second);
         }
@@ -411,21 +399,44 @@ void SyncInstanceMaterials(state::Registry &r) {
         if (defaults.empty()) continue;
         bindings.clear();
         source_bindings.clear();
+        sites.clear();
         for (auto owner = object; owner != state::Null; owner = ParentOrNull(r, owner)) {
             gather(bindings, owner);
             if (const auto base = r.BaseOf(owner); base != state::Null) gather(source_bindings, base);
         }
         bindings.append_range(source_bindings);
-        if (bindings.empty()) continue;
+        if (bindings.empty() && sites.empty()) continue;
         sources.assign({object});
         if (const auto base = r.BaseOf(object); base != state::Null) sources.push_back(base);
+        const auto placed_source = PlacedSource(r, object);
+        const auto *subject = r.try_get<const ObjectMaterialVariants>(placed_source);
+        const auto &subsets = MaterialSubsetsOf(r, placed_source);
         const auto opinion = [&](uint32_t slot, BindingPurpose purpose) -> std::optional<state::Entity> {
             for (const auto *opinions : bindings) {
                 for (const auto source : sources) {
                     if (const auto found = opinions->find({source, slot, purpose}); found != opinions->end()) return found->second;
                 }
             }
-            return {};
+            std::optional<state::Entity> winner;
+            const auto &path = subsets.Path(slot);
+            const auto resolve = [&](const ObjectMaterialVariants *site, uint32_t at) {
+                // A strong direct binding can displace a descendant, then a collection at the same site outranks it.
+                const auto opinions = site->BindingsAt(at);
+                const auto direct = std::ranges::find_if(opinions, [&](const auto &b) { return b.Purpose == purpose && b.Set == state::Null && b.Material != state::Null; });
+                const bool local = direct != opinions.end() && (!winner || direct->Strong);
+                if (local) winner = direct->Material;
+                for (const auto &binding : opinions) {
+                    if (binding.Purpose != purpose || binding.Set == state::Null || (winner && !local && !binding.Strong)) continue;
+                    auto [it, first] = memberships.try_emplace(binding.Set);
+                    if (first) it->second = ResolveCollection(r, {binding.Set}, state::Null, {CollectionSubjects::Materials});
+                    if (!it->second.Contains(r, object, path)) continue;
+                    winner = binding.Material;
+                    break;
+                }
+            };
+            if (subject && !path.empty()) resolve(subject, slot);
+            for (const auto *site : sites) resolve(site, 0);
+            return winner;
         };
         material_indices.assign(defaults.begin(), defaults.end());
         bool changed = false;
@@ -517,8 +528,8 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
     auto &render = meshes.Render();
     std::unordered_map<state::Entity, std::unordered_map<uint32_t, uint32_t>> placement_attributes;
     // Include all selectable finishes in the shared hierarchy to preserve the cut across switches.
-    for (const auto [_, overrides] : r.view<const ObjectMaterialVariants>().each()) {
-        ForEachMaterialBinding(overrides, [&](const MaterialBindingSlot &slot, state::Entity material) {
+    for (const auto [owner, overrides] : r.view<const ObjectMaterialVariants>().each()) {
+        ForEachMaterialBinding(r, owner, overrides, [&](const MaterialBindingSlot &slot, state::Entity material) {
             if (slot.Purpose == BindingPurpose::Preview || material == state::Null || !r.valid(slot.Object)) return;
             const auto *geometry = r.try_get<const ObjectGeometry>(slot.Object);
             if (!geometry) return;

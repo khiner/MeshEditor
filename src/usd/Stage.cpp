@@ -1,9 +1,15 @@
 #include "usd/Stage.h"
 #include "usd/Package.h"
 
+#include <charconv>
 #include <deque>
+#include <pxr/base/arch/regex.h>
 #include <pxr/base/ts/binary.h>
+#include <pxr/usd/kind/registry.h>
 #include <pxr/usd/sdf/fileIO_Common.h>
+#include <pxr/usd/sdf/pathExpressionEval.h>
+#include <pxr/usd/usd/collectionAPI.h>
+#include <unordered_map>
 
 #include <pxr/base/gf/matrix2d.h>
 #include <pxr/base/gf/matrix3d.h>
@@ -23,6 +29,7 @@
 #include <pxr/usd/usd/attributeQuery.h>
 #include <pxr/usd/usd/clipSetDefinition.h>
 #include <pxr/usd/usd/colorSpaceAPI.h>
+#include <pxr/usd/usd/primDefinition.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/primTypeInfo.h>
 #include <pxr/usd/usd/variantSets.h>
@@ -724,18 +731,333 @@ std::optional<File::Mapping> detail::OpenPackageMember(const std::string &path) 
 struct CollectionQuery {
     UsdCollectionMembershipQuery Query;
 };
-Membership MembershipOf(Prim prim, std::string_view name, CollectionRules *rules) {
+Membership MembershipOf(Prim prim, std::string_view name) {
     auto membership = std::make_shared<CollectionQuery>();
-    const UsdCollectionAPI collection(Native(prim), Name(name));
-    auto &query = membership->Query;
-    collection.ComputeMembershipQuery(&query);
-    if (rules) {
-        rules->ExplicitOnly = query.GetTopExpansionRule() == UsdTokens->explicitOnly;
-        for (const auto &[path, _] : query.GetAsPathExpansionRuleMap()) rules->Paths.insert(path.GetString());
-        SdfPathExpression expr;
-        if (!query.UsesPathExpansionRuleMap() && query.HasExpression() && collection.GetMembershipExpressionAttr().Get(&expr)) rules->Expression = expr.GetText();
-    }
+    UsdCollectionAPI(Native(prim), Name(name)).ComputeMembershipQuery(&membership->Query);
     return membership;
+}
+
+namespace {
+using Expr = SdfPathExpression;
+size_t ReferenceIndex(const Expr::ExpressionReference &ref) {
+    size_t i = SIZE_MAX;
+    if (ref.name.starts_with('r')) std::from_chars(ref.name.data() + 1, ref.name.data() + ref.name.size(), i);
+    return i;
+}
+
+Expr ReferenceSlot(size_t i) {
+    Expr::ExpressionReference slot;
+    slot.name = "r" + std::to_string(i);
+    return Expr::MakeAtom(std::move(slot));
+}
+
+void SplitPattern(const Expr &expr, const std::string &owner, CollectionFields &fields) {
+    if (!expr.ContainsExpressionReferences()) {
+        fields.Expression = expr.GetText();
+        return;
+    }
+    const auto capture = [&](const Expr::ExpressionReference &ref) {
+        if (ref == Expr::ExpressionReference::Weaker()) return Expr::Nothing();
+        fields.References.push_back((ref.path.IsEmpty() ? owner : ref.path.GetString()) + ".collection:" + ref.name);
+        return ReferenceSlot(fields.References.size() - 1);
+    };
+    fields.Expression = expr.ResolveReferences(capture).GetText();
+}
+} // namespace
+
+bool ValidCollectionName(std::string_view name) {
+    const std::string text{name};
+    return name != "_" && SdfPath::IsValidNamespacedIdentifier(text) &&
+        !UsdCollectionAPI::IsSchemaPropertyBaseName(TfToken(text.substr(text.rfind(':') + 1)));
+}
+
+std::string ParsePattern(std::string_view text, const std::string &owner, CollectionFields &fields) {
+    TfErrorMark errors;
+    Expr expr{std::string{text}};
+    if (!errors.IsClean()) {
+        errors.Clear();
+        return expr.GetParseError();
+    }
+    if (!expr.IsAbsolute() || expr.ContainsWeakerExpressionReference()) return "Use absolute paths and explicit collection references.";
+    SplitPattern(expr, owner, fields);
+    return {};
+}
+
+// Sdf can fold away whole subexpressions during substitution. Renumber only the surviving references.
+std::vector<size_t> RemovePatternReferences(std::string &expression, std::span<const size_t> slots) {
+    const auto prune = [&](const Expr::ExpressionReference &ref) {
+        return std::ranges::binary_search(slots, ReferenceIndex(ref)) ? Expr::Nothing() : Expr::MakeAtom(ref);
+    };
+    std::vector<size_t> kept;
+    const auto renumber = [&](const Expr::ExpressionReference &ref) {
+        kept.push_back(ReferenceIndex(ref));
+        return ReferenceSlot(kept.size() - 1);
+    };
+    expression = Expr(expression).ResolveReferences(prune).ResolveReferences(renumber).GetText();
+    return kept;
+}
+
+std::string PrintPattern(const std::string &text, std::span<const std::string> references, const std::string &owner) {
+    if (references.empty()) return text;
+    const auto restore = [&](const Expr::ExpressionReference &slot) {
+        const auto i = ReferenceIndex(slot);
+        if (i >= references.size()) return Expr::Nothing();
+        const auto &target = references[i];
+        Expr::ExpressionReference ref;
+        ref.name = CollectionName(target);
+        if (ref.name.empty()) return Expr::Nothing();
+        if (const auto site = target.substr(0, target.find('.')); site != owner) ref.path = SdfPath(site);
+        return Expr::MakeAtom(std::move(ref));
+    };
+    return Expr(text).ResolveReferences(restore).GetText();
+}
+
+std::vector<SiteBinding> SiteBindingsOf(Prim prim) {
+    const UsdShadeMaterialBindingAPI api(Native(prim));
+    std::vector<SiteBinding> result;
+    const TfToken purposes[]{UsdShadeTokens->allPurpose, UsdShadeTokens->full, UsdShadeTokens->preview};
+    for (auto purpose : ShadingPurposes) {
+        const auto &token = purposes[uint8_t(purpose)];
+        const auto add = [&](const auto &candidate, std::string collection) {
+            const auto &rel = candidate.GetBindingRel();
+            if (!rel || !rel.IsAuthored()) return;
+            const bool strong = UsdShadeMaterialBindingAPI::GetMaterialBindingStrength(rel) == UsdShadeTokens->strongerThanDescendants;
+            result.push_back({rel.GetName().GetString(), std::move(collection), candidate.GetMaterialPath().GetString(), purpose, strong});
+        };
+        add(api.GetDirectBinding(token), {});
+        for (const auto &binding : api.GetCollectionBindings(token)) add(binding, binding.GetCollectionPath().GetString());
+    }
+    return result;
+}
+
+std::map<std::string, CollectionFields> CollectionsOf(Prim prim) {
+    std::map<std::string, CollectionFields> result;
+    for (const auto &api : UsdCollectionAPI::GetAllCollections(Native(prim))) {
+        const auto name = api.GetName();
+        const bool link = name == TfToken("lightLink") || name == TfToken("shadowLink");
+        CollectionFields fields;
+        fields.DisplayName = api.GetCollectionAttr().GetDisplayName();
+        const auto index = [](const UsdAttribute &attr, const auto &tokens) {
+            TfToken token;
+            if (!attr.Get(&token)) return 0u;
+            const auto it = std::ranges::find(tokens, token.GetString());
+            return it == std::end(tokens) ? 0u : uint32_t(it - tokens);
+        };
+        fields.Mode = CollectionMode(index(api.GetModeAttr(), CollectionModes));
+        fields.Expand = Expansion(index(api.GetExpansionRuleAttr(), ExpansionRules));
+        bool root;
+        const auto attr = api.GetIncludeRootAttr();
+        if (attr.HasAuthoredValueOpinion() && attr.Get(&root)) fields.IncludeRoot = root;
+        SdfPathVector paths;
+        if (api.GetIncludesRel().GetTargets(&paths)) fields.Includes = Strings(paths);
+        if (api.GetExcludesRel().GetTargets(&paths)) fields.Excludes = Strings(paths);
+        Expr expr;
+        if (api.GetMembershipExpressionAttr().Get(&expr)) SplitPattern(expr, Path(prim), fields);
+        if (link && fields == CollectionFields{} && Native(prim).HasAPI(TfToken("LightAPI"))) continue;
+        result.emplace(api.GetCollectionPath().GetString(), std::move(fields));
+    }
+    return result;
+}
+
+static std::vector<std::string> SchemaNames(const PatternSite &site, auto names) {
+    TfTokenVector applied;
+    for (const auto &api : site.Apis) applied.emplace_back(api);
+    const auto &registry = UsdSchemaRegistry::GetInstance();
+    const auto type = TfToken(site.Type);
+    if (applied.empty()) {
+        if (const auto *definition = registry.FindConcretePrimDefinition(type)) return Strings(names(*definition));
+    } else if (const auto definition = registry.BuildComposedPrimDefinition(type, applied)) return Strings(names(*definition));
+    return {};
+}
+
+std::vector<std::string> SchemaProperties(const PatternSite &site) {
+    return SchemaNames(site, [](const auto &definition) -> const auto & { return definition.GetPropertyNames(); });
+}
+
+struct PatternIndex {
+    using Subject = const PatternSite *;
+    std::vector<SdfPath> Paths;
+    std::unordered_map<SdfPath, PatternSite, SdfPath::Hash> Facts;
+    SdfPredicateLibrary<Subject> Library;
+    PatternIndex();
+    PatternIndex(const PatternIndex &) = delete;
+    Subject Lookup(const SdfPath &path) const {
+        const auto it = Facts.find(path);
+        return it == Facts.end() ? nullptr : &it->second;
+    }
+};
+
+std::shared_ptr<const PatternIndex> IndexPatternSites(std::vector<PatternSite> sites, bool predicates) {
+    auto index = std::make_shared<PatternIndex>();
+    index->Paths.reserve(sites.size());
+    if (predicates) index->Facts.reserve(sites.size());
+    // Compose built-in and explicit APIs once per distinct schema signature, including multiple-apply instances.
+    std::map<std::pair<std::string, std::vector<std::string>>, std::vector<std::string>> applied;
+    for (auto &site : sites) {
+        const auto &path = index->Paths.emplace_back(site.Path);
+        if (!predicates) continue;
+        if (!site.Type.empty() || !site.Apis.empty()) {
+            const auto [it, first] = applied.try_emplace({site.Type, site.Apis});
+            if (first) it->second = SchemaNames(site, [](const auto &definition) -> const auto & { return definition.GetAppliedAPISchemas(); });
+            site.Apis = it->second;
+        }
+        index->Facts.emplace(path, std::move(site));
+    }
+    return index;
+}
+
+std::string ValidatePattern(const std::string &text) {
+    // Parsing checked the syntax. Only predicates require binding against the supported library.
+    if (!text.contains('{')) return {};
+    std::vector<uint8_t> unused;
+    return MatchPattern(text, {}, {}, unused);
+}
+
+// Bind the predicate names once per index. Each expression only binds its arguments.
+PatternIndex::PatternIndex() {
+    using Result = SdfPredicateFunctionResult;
+    // The native namespace contains concrete, defined prims.
+    Library.Define("defined", [](Subject site, bool value) { return Result::MakeVarying(site && value); }, {{"isDefined", true}});
+    Library.Define("abstract", [](Subject site, bool value) { return Result::MakeVarying(site && !value); }, {{"isAbstract", true}});
+    const auto prim = [](Subject site) { return site && !site->Path.contains('.'); };
+    // Model hierarchy is contiguous. A component cannot make a model of its children.
+    const auto isModel = [this](Subject site, bool group) {
+        if (site->Kind.empty()) return false;
+        const auto kind = TfToken(site->Kind);
+        if (!(group ? KindRegistry::IsGroup(kind) : KindRegistry::IsModel(kind))) return false;
+        for (auto path = SdfPath(site->Path).GetParentPath(); !path.IsAbsoluteRootPath() && !path.IsEmpty(); path = path.GetParentPath()) {
+            const auto *parent = Lookup(path);
+            if (!parent || !KindRegistry::IsGroup(TfToken(parent->Kind))) return false;
+        }
+        return true;
+    };
+    Library.Define("model", [prim, isModel](Subject site, bool value) { return Result::MakeVarying(prim(site) && isModel(site, false) == value); }, {{"isModel", true}});
+    Library.Define("group", [prim, isModel](Subject site, bool value) { return Result::MakeVarying(prim(site) && isModel(site, true) == value); }, {{"isGroup", true}});
+    using Arguments = std::vector<SdfPredicateExpression::FnArg>;
+    using Predicate = SdfPredicateLibrary<Subject>::PredicateFunction;
+    // Bind the requested names once. USD accepts several alternatives in one predicate call.
+    const auto forPrim = [prim](auto match) -> Predicate {
+        return [prim, match = std::move(match)](Subject site) { return Result::MakeVarying(prim(site) && match(site)); };
+    };
+    const auto anyName = [&](const char *token, auto make) {
+        Library.DefineBinder(token, [make](const Arguments &args) -> Predicate {
+            std::vector<std::string> names;
+            std::string instance;
+            bool strict = false;
+            for (const auto &arg : args) {
+                if (arg.argName == "strict") {
+                    if (arg.value.IsHolding<bool>()) strict = arg.value.UncheckedGet<bool>();
+                    else if (arg.value.IsHolding<int>()) strict = arg.value.UncheckedGet<int>() != 0;
+                    else if (arg.value.IsHolding<std::string>()) strict = arg.value.UncheckedGet<std::string>().find_first_of("1yY") == 0;
+                } else if (!arg.value.IsHolding<std::string>()) return nullptr;
+                else if (arg.argName == "instanceName") instance = arg.value.UncheckedGet<std::string>();
+                else if (arg.argName.empty()) names.push_back(arg.value.UncheckedGet<std::string>());
+                else return nullptr;
+            }
+            return names.empty() ? Predicate{} : make(names, strict, instance);
+        });
+    };
+    anyName("specifier", [forPrim](const auto &names, bool, const auto &) -> Predicate {
+        for (const auto &name : names)
+            if (name != "def" && name != "over" && name != "class") return {};
+        return forPrim([defined = std::ranges::contains(names, "def")](Subject) { return defined; });
+    });
+    anyName("kind", [forPrim](const auto &names, bool strict, const auto &) -> Predicate {
+        TfTokenVector kinds;
+        for (const auto &name : names)
+            if (KindRegistry::HasKind(TfToken(name))) kinds.emplace_back(name);
+        if (kinds.empty()) return {};
+        return forPrim([kinds = std::move(kinds), strict](Subject site) {
+            const auto actual = TfToken(site->Kind);
+            return !actual.IsEmpty() && std::ranges::any_of(kinds, [&](const auto &kind) { return strict ? actual == kind : KindRegistry::IsA(actual, kind); });
+        });
+    });
+    anyName("isa", [forPrim](const auto &names, bool strict, const auto &) -> Predicate {
+        std::vector<TfType> types;
+        for (const auto &name : names)
+            if (const auto type = UsdSchemaRegistry::GetTypeFromSchemaTypeName(TfToken(name))) types.push_back(type);
+        return forPrim([types = std::move(types), strict](Subject site) {
+            const auto actual = UsdSchemaRegistry::GetTypeFromSchemaTypeName(TfToken(site->Type));
+            return actual && std::ranges::any_of(types, [&](const auto &type) { return strict ? actual == type : actual.IsA(type); });
+        });
+    });
+    anyName("hasAPI", [forPrim](const auto &names, bool, const auto &instance) -> Predicate {
+        return forPrim([names, instance](Subject site) {
+            return std::ranges::any_of(site->Apis, [&](std::string_view api) {
+                const auto colon = api.find(':');
+                return std::ranges::contains(names, api.substr(0, colon)) && (instance.empty() || (colon != api.npos && api.substr(colon + 1) == instance));
+            });
+        });
+    });
+    Library.DefineBinder("variant", [forPrim](const Arguments &args) -> Predicate {
+        std::vector<std::pair<std::string, ArchRegex>> patterns;
+        for (const auto &arg : args) {
+            if (arg.argName.empty() || !arg.value.IsHolding<std::string>()) return nullptr;
+            auto &pattern = patterns.emplace_back(arg.argName, ArchRegex(arg.value.UncheckedGet<std::string>(), ArchRegex::GLOB));
+            if (!pattern.second) return nullptr;
+        }
+        return forPrim([patterns = std::move(patterns)](Subject site) {
+            return std::ranges::all_of(patterns, [&](const auto &p) {
+                const auto it = site->Variants.find(p.first);
+                return p.second.Match(it == site->Variants.end() ? std::string{} : it->second);
+            });
+        });
+    });
+}
+
+std::string MatchPattern(const std::string &text, const std::shared_ptr<const PatternIndex> &index, std::span<const std::span<const uint8_t>> references, std::vector<uint8_t> &matches) {
+    using Bits = std::vector<uint8_t>;
+    TfErrorMark errors;
+    Expr expr(text);
+    if (!errors.IsClean()) {
+        errors.Clear();
+        return expr.GetParseError();
+    }
+    static const PatternIndex empty;
+    const auto &sites = index ? *index : empty;
+    const auto &paths = sites.Paths;
+    const auto lookup = [&](const SdfPath &path) { return sites.Lookup(path); };
+    bool invalid = false;
+    auto evaluate = [&](const Expr &part) {
+        Bits result(paths.size());
+        if (part.IsEmpty()) return result;
+        const auto eval = SdfMakePathExpressionEval(part, sites.Library);
+        if (eval.IsEmpty()) invalid = true;
+        else
+            for (size_t i = 0; i < paths.size(); ++i) result[i] = bool(eval.Match(paths[i], lookup));
+        return result;
+    };
+    if (!expr.ContainsExpressionReferences()) matches = evaluate(expr);
+    else {
+        // Keep references shared. Sdf supplies the parse order and matches each path pattern.
+        std::vector<Bits> stack;
+        const auto logic = [&](Expr::Op op, int index) {
+            if (op == Expr::Complement) {
+                if (index == 1)
+                    for (auto &x : stack.back()) x ^= 1;
+            } else if (index == 2) {
+                auto rhs = std::move(stack.back());
+                stack.pop_back();
+                auto &lhs = stack.back();
+                for (size_t i = 0; i < paths.size(); ++i)
+                    lhs[i] = op == Expr::Difference ? lhs[i] && !rhs[i] : op == Expr::Intersection ? lhs[i] && rhs[i] :
+                                                                                                     lhs[i] || rhs[i];
+            }
+        };
+        const auto reference = [&](const Expr::ExpressionReference &ref) {
+            const auto i = ReferenceIndex(ref);
+            if (i < references.size() && references[i].size() == paths.size()) stack.emplace_back(references[i].begin(), references[i].end());
+            else stack.emplace_back(paths.size());
+        };
+        const auto atom = [&](const Expr::PathPattern &pattern) { stack.push_back(evaluate(Expr::MakeAtom(pattern))); };
+        expr.Walk(logic, reference, atom);
+        if (!stack.empty()) matches = std::move(stack.back());
+    }
+    if (!errors.IsClean() || invalid) {
+        errors.Clear();
+        return "Invalid USD pattern or unsupported predicate.";
+    }
+    return {};
 }
 bool Includes(const Membership &membership, const std::string &path) { return membership->Query.IsPathIncluded(SdfPath(path)); }
 

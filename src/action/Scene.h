@@ -1,6 +1,7 @@
 #pragma once
 
 #include "action/Core.h"
+#include "scene/Collections.h"
 
 #include <filesystem>
 #include <vector>
@@ -26,15 +27,102 @@ struct UnlinkSelected {
     Target Target{OnSelected{}};
 };
 
-struct EditLightLink {
+// Translate a live proxy to a route of persistent objects for an action or captured list.
+std::vector<state::Entity> CollectionRoute(const state::Registry &, state::Entity);
+bool FrameGeometry(state::Registry &, state::Entity viewport, float aspect_ratio, const CollectionQuery *members = nullptr);
+
+std::string_view TrimCollectionName(std::string_view);
+struct Browse {
+    enum Op : uint8_t { Focus,
+                        Reveal,
+                        Rules,
+                        Rename,
+                        ShowObject,
+                        OpenBranch,
+                        Collections,
+                        Objects,
+                        Children,
+                        CurrentScene,
+                        Alphabetical,
+                        Resize,
+                        Mute,
+                        Isolate,
+                        Clear } Operation;
+    state::Entity Target{state::Null};
+    bool Enabled{};
+    uint64_t Path{};
+    float Rows{};
+    int Row{};
+    CollectionRole Role{};
+};
+struct ExpandCollections {
+    std::vector<uint64_t> Paths;
+};
+struct ExpandObject {
     state::Entity Owner;
-    bool Casters;
+    bool Open;
+    uint32_t Node{UINT32_MAX}, Placement{};
+};
+CollectionQuery QueryPattern(const state::Registry &, CollectionKey, std::string_view);
+struct BrowserText {
+    enum Field : uint8_t { Search,
+                           Name,
+                           Pattern } Input;
+    std::string Text;
+    CollectionKey Preview{};
+};
+struct EditCollection {
+    CollectionKey Key;
     enum Op : uint8_t { Root,
                         Set,
                         Selection,
-                        Remove } Operation;
-    bool Include;
+                        Remove,
+                        Share,
+                        Include,
+                        Earlier,
+                        Later,
+                        Expand,
+                        Mode,
+                        Local,
+                        Reset,
+                        Delete,
+                        ReplaceUsers,
+                        DetachUsers,
+                        Duplicate,
+                        Promote,
+                        Capture,
+                        UnlinkSelection,
+                        Frame,
+                        Select,
+                        AddSelection,
+                        Deselect } Operation;
+    bool IncludeValue{};
+    uint32_t Row{};
     std::vector<state::Entity> Route;
+};
+struct CollectionText {
+    CollectionKey Key;
+    std::string Text;
+    enum Op : uint8_t { New,
+                        FromSelection,
+                        IncludePath,
+                        ExcludePath,
+                        Rename,
+                        Expression } Operation;
+    state::Entity Single{state::Null}; // Create from an unselected object row.
+};
+struct EditSiteBinding {
+    state::Entity Owner;
+    enum Op : uint8_t { Add,
+                        Remove,
+                        Earlier,
+                        Later,
+                        Strength,
+                        Purpose,
+                        Assign } Operation;
+    uint32_t Row{};
+    state::Entity Set{state::Null}, Material{state::Null};
+    BindingPurpose PurposeValue{};
 };
 struct SetEnvironmentImage {
     state::Entity Scene;
@@ -79,7 +167,7 @@ struct BindVariantMaterial {
     std::optional<state::Entity> Material;
 };
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, EditLightLink, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant>;
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, Browse, ExpandCollections, ExpandObject, BrowserText, EditCollection, CollectionText, EditSiteBinding, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

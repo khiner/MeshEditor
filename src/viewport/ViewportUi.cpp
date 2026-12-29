@@ -726,7 +726,7 @@ void Interact(state::Registry &r, FrameState &frame) {
         } else if (ctrl_key(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_L)) {
             action::Emit(action::object::AddLight{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Select = MeshObjectCreateInfo::SelectBehavior::Exclusive})});
         }
-        if (!SelectedIn(r).empty()) {
+        if (HasSelectedIn(r)) {
             if (!bone_edit && !mesh_edit && key(ImGuiMod_Shift | ImGuiKey_D)) Duplicate(r);
             else if (!bone_edit && !mesh_edit && key(ImGuiMod_Alt | ImGuiKey_D)) action::Emit(action::object::DuplicateLinked{}, action::Phase::Stage);
             else if (!bone_edit && !mesh_edit && CanDelete(r) && (key(ImGuiKey_Delete) || key(ImGuiKey_Backspace))) Delete(r);
@@ -873,10 +873,9 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
 
         const auto mode_icon = [&](InteractionMode mode) {
             const auto &m = icons.Mode;
-            return (mode == InteractionMode::Object ? m.Object : mode == InteractionMode::Edit ? m.Edit :
-                        mode == InteractionMode::Pose                                          ? m.Pose :
-                                                                                                 m.Excite)
-                .get();
+            if (mode == InteractionMode::Object) return &m.Object;
+            if (mode == InteractionMode::Edit) return &m.Edit;
+            return mode == InteractionMode::Pose ? &m.Pose : &m.Excite;
         };
         const auto mode_label = [](InteractionMode mode) { return std::string{field::EnumLabel(mode)} + " Mode"; };
         const float h = header_button_size.y, mode_padding = h * (1 - ui::IconScale) * .5f;
@@ -904,10 +903,9 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
             const float row_width = std::ranges::max(modes | std::views::transform(mode_width));
             for (const auto mode : modes) {
                 if (!CanEnterInteractionMode(r, mode, scope.Armature)) continue;
-                PushID(int(mode));
+                ui::ScopedID modeID{int(mode)};
                 if (Selectable("##Mode", mode == scope.Mode, 0, {row_width, header_button_size.y}) && mode != scope.Mode) action::Emit(action::view::SetInteractionMode{.Mode = mode});
                 draw_mode(GetItemRectMin(), mode);
-                PopID();
             }
             EndPopup();
         }
@@ -972,9 +970,9 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
             SetCursorScreenPos({mode_right + gap, mode_min.y});
             const auto points = ActivePoints(r);
             ui::BeginIconButtonGroup(ImGuiAxis_X, header_button_size, points ? 1 : 3, rounding);
-            element_button("##Vertex", icons.Element.Vertex.get(), Element::Vertex);
-            if (!points) element_button("##Edge", icons.Element.Edge.get(), Element::Edge);
-            if (!points) element_button("##Face", icons.Element.Face.get(), Element::Face);
+            element_button("##Vertex", &icons.Element.Vertex, Element::Vertex);
+            if (!points) element_button("##Edge", &icons.Element.Edge, Element::Edge);
+            if (!points) element_button("##Face", &icons.Element.Face, Element::Face);
             ui::EndIconButtonGroup();
             if (IsItemHovered()) frame.OverlayControlsHovered = true;
             if (!r.all_of<graph::SelectionEditing>(state::Document)) {
@@ -994,17 +992,17 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
 
         SetCursorScreenPos({mode_min.x, below_header});
         ui::BeginIconButtonGroup(ImGuiAxis_Y, tool_button_size, 2, rounding);
-        if (ui::IconButton("##SelectBox", icons.Transform.SelectBox.get(), transform_type == None && gesture == SelectionGesture::Box)) action::Emit(action::view::SetActiveTool{Tool::SelectBox});
-        if (ui::IconButton("##SelectClick", icons.Transform.Select.get(), transform_type == None && gesture == SelectionGesture::Click)) action::Emit(action::view::SetActiveTool{Tool::SelectClick});
+        if (ui::IconButton("##SelectBox", &icons.Transform.SelectBox, transform_type == None && gesture == SelectionGesture::Box)) action::Emit(action::view::SetActiveTool{Tool::SelectBox});
+        if (ui::IconButton("##SelectClick", &icons.Transform.Select, transform_type == None && gesture == SelectionGesture::Click)) action::Emit(action::view::SetActiveTool{Tool::SelectClick});
         ui::EndIconButtonGroup();
         if (IsItemHovered()) frame.OverlayControlsHovered = true;
 
         SetCursorScreenPos({GetItemRectMin().x, GetItemRectMax().y + gap});
         ui::BeginIconButtonGroup(ImGuiAxis_Y, tool_button_size, 4, rounding);
-        if (ui::IconButton("##Translate", icons.Transform.Move.get(), transform_type == Translate, flags.Transformable)) action::Emit(action::view::SetActiveTool{Tool::Translate});
-        if (ui::IconButton("##Rotate", icons.Transform.Rotate.get(), transform_type == Rotate, flags.Transformable)) action::Emit(action::view::SetActiveTool{Tool::Rotate});
-        if (ui::IconButton("##Scale", icons.Transform.Scale.get(), transform_type == Scale, flags.Scalable)) action::Emit(action::view::SetActiveTool{Tool::Scale});
-        if (ui::IconButton("##Universal", icons.Transform.Universal.get(), transform_type == Universal, flags.Transformable)) action::Emit(action::view::SetActiveTool{Tool::Universal});
+        if (ui::IconButton("##Translate", &icons.Transform.Move, transform_type == Translate, flags.Transformable)) action::Emit(action::view::SetActiveTool{Tool::Translate});
+        if (ui::IconButton("##Rotate", &icons.Transform.Rotate, transform_type == Rotate, flags.Transformable)) action::Emit(action::view::SetActiveTool{Tool::Rotate});
+        if (ui::IconButton("##Scale", &icons.Transform.Scale, transform_type == Scale, flags.Scalable)) action::Emit(action::view::SetActiveTool{Tool::Scale});
+        if (ui::IconButton("##Universal", &icons.Transform.Universal, transform_type == Universal, flags.Transformable)) action::Emit(action::view::SetActiveTool{Tool::Universal});
         ui::EndIconButtonGroup();
         if (IsItemHovered()) frame.OverlayControlsHovered = true;
     }
@@ -1022,10 +1020,10 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         };
         SetCursorScreenPos(shading_start);
         ui::BeginIconButtonGroup(ImGuiAxis_X, header_button_size, 5, rounding);
-        shading_button("##Wireframe", icons.Shading.Wireframe.get(), ViewportShadingMode::Wireframe);
-        shading_button("##Solid", icons.Shading.Solid.get(), ViewportShadingMode::Solid);
-        shading_button("##MaterialPreview", icons.Shading.MaterialPreview.get(), ViewportShadingMode::MaterialPreview);
-        shading_button("##Rendered", icons.Shading.Rendered.get(), ViewportShadingMode::Rendered);
+        shading_button("##Wireframe", &icons.Shading.Wireframe, ViewportShadingMode::Wireframe);
+        shading_button("##Solid", &icons.Shading.Solid, ViewportShadingMode::Solid);
+        shading_button("##MaterialPreview", &icons.Shading.MaterialPreview, ViewportShadingMode::MaterialPreview);
+        shading_button("##Rendered", &icons.Shading.Rendered, ViewportShadingMode::Rendered);
         if (ui::IconButton("##ShadingArrow", nullptr, IsPopupOpen("##ShadingDropdown"), true, shading_arrow_w)) OpenPopup("##ShadingDropdown");
         ui::DropdownArrow();
         ui::EndIconButtonGroup();
@@ -1040,7 +1038,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 const auto current_mode = settings.ViewportShading;
 
                 const auto render_pbr_controls = [&]<typename T>(const char *id) {
-                    PushID(id);
+                    ui::ScopedID popoverID{id};
                     const auto &lighting = r.get<const T>(viewport).Value;
                     if (Button("Reset")) action::Emit(action::view::ResetPbrLighting{.Viewport = viewport, .Rendered = std::same_as<T, RenderedLighting>});
                     auto edit = ui::Edit{r, viewport}.template Sub<&T::Value>();
@@ -1050,7 +1048,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                         const auto hdris = GetHdriRefs(r, r.get<const StudioEnvironment>(viewport).Name);
                         ui::ChoiceCombo("Environment", hdris.Names[hdris.ActiveIndex], hdris.Names, std::identity{}, [&](const std::string &name) { action::Emit(action::view::SetStudioEnvironment{viewport, name}); });
                     }
-                    PopID();
                 };
 
                 if (WorkbenchShading(current_mode)) {
@@ -1098,7 +1095,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                     for (int i = 0; i < 4; i++) {
                         auto &light = lights.Lights[i];
                         if (CollapsingHeader(light_names[i])) {
-                            PushID(i);
+                            ui::ScopedID itemID{i};
                             if (SliderFloat3("Direction", &light.Direction[0], -1, 1)) {
                                 const float len = sqrtf(light.Direction[0] * light.Direction[0] + light.Direction[1] * light.Direction[1] + light.Direction[2] * light.Direction[2]);
                                 if (len > 0.0001f) {
@@ -1111,7 +1108,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                             changed |= linear_color_edit("Diffuse color", light.DiffuseColor);
                             changed |= linear_color_edit("Specular color", light.SpecularColor);
                             changed |= SliderFloat("Wrap", &light.Wrap, 0, 1);
-                            PopID();
                         }
                     }
                     if (changed) action::Emit(action::view::SetWorkspaceLights{viewport, std::make_unique<WorkspaceLights>(lights)});
@@ -1211,7 +1207,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         SetCursorScreenPos(shading_start - ImVec2{buttons_gap + header_button_size.x, 0.f});
         ui::BeginIconButtonGroup(ImGuiAxis_X, header_button_size, 1, rounding);
         if (!applies) PushStyleVar(ImGuiStyleVar_Alpha, GetStyle().Alpha * 0.5f);
-        if (ui::IconButton("##XRay", icons.XRay.get(), XRayFlag(settings))) action::Emit(action::view::ToggleXRay{viewport});
+        if (ui::IconButton("##XRay", &icons.XRay, XRayFlag(settings))) action::Emit(action::view::ToggleXRay{viewport});
         if (!applies) PopStyleVar();
         ui::EndIconButtonGroup();
         if (IsItemHovered()) frame.OverlayControlsHovered = true;
@@ -1222,7 +1218,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         const auto group_start = shading_start - ImVec2{2.f * buttons_gap + header_button_size.x + overlay_group_width, 0.f};
         SetCursorScreenPos(group_start);
         ui::BeginIconButtonGroup(ImGuiAxis_X, header_button_size, 2, rounding);
-        if (ui::IconButton("##Overlays", icons.Overlay.get(), settings.ShowOverlays)) action::Emit(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, !settings.ShowOverlays));
+        if (ui::IconButton("##Overlays", &icons.Overlay, settings.ShowOverlays)) action::Emit(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, !settings.ShowOverlays));
         if (ui::IconButton("##OverlayArrow", nullptr, IsPopupOpen("##OverlayDropdown"), true, shading_arrow_w)) OpenPopup("##OverlayDropdown");
         ui::DropdownArrow();
         ui::EndIconButtonGroup();
@@ -1236,7 +1232,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 Separator();
                 ui::Edit edit{r, viewport};
                 ui::DrawFields<ViewportOverlays>(edit.Sub<&ViewportDisplay::Overlays>());
-                if (!SelectedIn(r).empty()) {
+                if (HasSelectedIn(r)) {
                     edit.Section<&ViewportDisplay::Selection>();
                     ui::DrawFields<SelectionOverlays>(edit.Sub<&ViewportDisplay::Selection>());
                 }

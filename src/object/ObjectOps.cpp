@@ -39,7 +39,7 @@ void Destroy(state::Registry &r, state::Entity e) {
     Destroy(r, std::span{&e, 1u});
 }
 
-void Destroy(state::Registry &r, std::span<const state::Entity> entities) {
+void Destroy(state::Registry &r, std::span<const state::Entity> entities, std::span<const state::Entity> replacing) {
     if (entities.empty()) return;
     const profile::CpuScope scope{"DestroyObjects"};
     DestroyBlocksOf(r, entities);
@@ -76,14 +76,7 @@ void Destroy(state::Registry &r, std::span<const state::Entity> entities) {
     }
     SortUnique(destroyed);
     const profile::CpuScope component_scope{"DestroyObjectComponents"};
-    for (const auto [owner, links] : r.view<const LightLinks>(state::Stored).each()) {
-        const auto removed = [&](const auto &rule) { return std::ranges::any_of(rule.first, [&](auto e) { return std::ranges::binary_search(destroyed, e); }); };
-        if (std::ranges::any_of(links.Light.Rules, removed) || std::ranges::any_of(links.Shadow.Rules, removed))
-            r.patch<LightLinks>(owner, [&](auto &changed) {
-                std::erase_if(changed.Light.Rules, removed);
-                std::erase_if(changed.Shadow.Rules, removed);
-            });
-    }
+    RemoveCollectionTargets(r, destroyed, replacing);
     // Recorded strikes are document entities owned by the object or placement being removed.
     const auto owners = destroyed.size();
     for (const auto &[id, hit] : r.view<const AudioStrike>().each())

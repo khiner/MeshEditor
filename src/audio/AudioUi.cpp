@@ -287,7 +287,7 @@ void EditRegion(state::Registry &r, SoundVoice voice, ClipRange &range, const Li
     const auto *icons = r.Resources.find<ViewportIcons>();
     const auto button = [&](const char *label, const char *help, auto icon, bool active = false, bool enabled = true) {
         BeginDisabled(!enabled);
-        const bool clicked = ui::IconButton(label, icons ? (icons->Timeline.*icon).get() : nullptr, active);
+        const bool clicked = ui::IconButton(label, icons ? &(icons->Timeline.*icon) : nullptr, active);
         EndDisabled();
         ui::Describe(label, help);
         return clicked;

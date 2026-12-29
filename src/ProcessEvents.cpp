@@ -50,6 +50,7 @@
 #include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
 #include "timeline/Timeline.h"
+#include "usd/Kept.h"
 #include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/RenderExtent.h"
@@ -283,43 +284,58 @@ struct LightGroups {
     const state::Registry &R;
     uint32_t Slots;
     std::vector<uint32_t> Words;
-    std::map<std::tuple<bool, bool, std::map<state::Entity, bool>>, uint32_t> Groups;
+    using Rules = decltype(CollectionQuery::Rules);
+    std::map<std::pair<bool, Rules>, uint32_t> Groups;
+    std::map<std::tuple<CollectionKey, state::Entity, bool>, uint32_t> Shared;
     std::vector<uint32_t> Exceptions;
 
-    uint32_t Add(state::Entity owner, const LinkCollection &collection) {
-        const auto all = collection.IncludeRoot;
-        const auto fallback = all ? 0u : InvalidOffset;
-        if (collection.Rules.empty()) return fallback;
-        const auto placement = PlacedAtOf(R, owner);
-        std::map<state::Entity, bool> rules;
-        for (const auto &[route, include] : collection.Rules) {
-            auto current = route.front();
-            if (placement) current = PlacedFor(R, placement->Owner, current, placement->Placement, placement->Placed->Nodes[placement->Node].Placer);
-            for (auto source : std::span{route}.subspan(1)) {
-                const auto at = PlacedAtOf(R, current);
-                current = at ? PlacedFor(R, at->Owner, source, at->Placement, at->Node) : PlacedFor(R, current, source);
-                if (current == source) {
-                    current = state::Null;
-                    break;
-                }
+    uint32_t Add(state::Entity owner, CollectionRole role, const LightLinks &links) {
+        const auto &data = links.Rules(role);
+        const bool root = data.Root(true);
+        if (data.Includes.empty() && data.Excludes.empty() && data.Expression.empty())
+            return root && data.Mode != CollectionMode::Expression ? 0u : InvalidOffset;
+        const auto occurrence = state::IsDerived(owner) ? owner : state::Null;
+        const CollectionKey key{PlacedSource(R, owner), role};
+        // Share before matching. A reference always reads the selected field of its target.
+        const bool expression = data.Mode == CollectionMode::Expression;
+        if (expression || data.Expression.empty())
+            if (const auto *ref = SharedCollectionInput(data, role, expression); ref && ref->Route.empty()) {
+                const auto [it, first] = Shared.try_emplace({ref->Set, occurrence, expression});
+                if (first) it->second = Pack(ResolveCollection(R, key, occurrence, {CollectionSubjects::Drawn}));
+                return it->second;
             }
-            if (current != state::Null) rules[current] = include;
-        }
-        const auto [it, fresh] = Groups.try_emplace(std::tuple{all, collection.ExplicitOnly, std::move(rules)}, fallback);
+        return Pack(ResolveCollection(R, key, occurrence, {CollectionSubjects::Drawn}));
+    }
+
+    uint32_t Pack(CollectionQuery query) {
+        const bool all = query.Root;
+        const auto fallback = all ? 0u : InvalidOffset;
+        if (query.Rules.empty()) return fallback;
+        const auto [it, fresh] = Groups.try_emplace(std::pair{all, std::move(query.Rules)}, fallback);
         auto &offset = it->second;
         if (!fresh) return offset;
-        const auto &targets = std::get<2>(it->first);
+        const auto &targets = it->first.second;
         Exceptions.clear();
-        const auto visit = [&](this const auto &self, state::Entity e) -> void {
+        const auto append = [&](state::Entity e) {
             if (const auto *instance = R.try_get<const RenderInstance>(e); instance && instance->BufferIndex < Slots)
                 Exceptions.push_back(instance->BufferIndex);
-            if (collection.ExplicitOnly) return;
-            const auto child = [&](state::Entity c) { if (!targets.contains(c)) self(c); };
+        };
+        // Subtree rules start independent walks. Exact sites override only themselves.
+        const auto descendants = [&](this const auto &self, state::Entity e) -> void {
+            const auto child = [&](state::Entity c) {
+                const auto found = targets.find(c);
+                if (found == targets.end()) append(c);
+                else if (found->second != CollectionQuery::Exact) return;
+                self(c);
+            };
             for (auto c : Children{&R, e}) child(c);
             ForEachPlacedRoot(R, e, child);
         };
-        for (const auto &[e, include] : targets)
-            if (include != all && R.valid(e)) visit(e);
+        for (const auto &[e, rule] : targets) {
+            if ((rule != CollectionQuery::Exclude) == all || !R.valid(e)) continue;
+            append(e);
+            if (rule != CollectionQuery::Exact) descendants(e);
+        }
         if (Exceptions.empty()) return offset;
         SortUnique(Exceptions);
         if (Words.empty()) Words.push_back(0);
@@ -378,6 +394,42 @@ LightSource LightParameters(state::Registry &r, state::Entity e) {
     return result;
 }
 
+// Mark changed owners and return whether the whole scene needs a visibility update.
+bool UpdateCollectionFilters(state::Registry &r, const SceneChanges &changes, state::IndexSet &owners) {
+    bool all = false;
+    for (auto [scene, shown, view] : r.view<const SceneBuffers, const CollectionView>().each()) {
+        if (shown.FilterMatches.empty() && (changes.IgnoreFilters || (view.Solo == state::Null && view.Muted.empty()))) continue;
+        if (shown.FilterRevision == changes.Revision && !changes.Filters.contains(scene)) continue;
+        auto &out = r.edit<SceneBuffers>(scene);
+        out.FilterRevision = changes.Revision;
+        state::IndexSet matches;
+        const auto append = [&](state::Entity id) {
+            const auto *rules = DefinitionOf(r, {id});
+            if (!rules || (rules->Expand == Expansion::Exact && CheckCollectionList(r, id, {.Scene = scene, .Members = &matches}).empty())) return;
+            const auto query = ResolveCollection(r, {id});
+            if (query.Error.empty())
+                for (auto e : query.Members(r, scene)) matches.emplace(e);
+        };
+        if (!changes.IgnoreFilters) append(view.Solo);
+        const bool isolate = !matches.empty();
+        if (!isolate && !changes.IgnoreFilters)
+            for (auto id : view.Muted) append(id);
+        // Entering or leaving isolation inverts the whole scene. Otherwise touch only changed objects and placement blocks.
+        all |= isolate != out.Isolated;
+        const auto &old = out.FilterMatches;
+        if (!all)
+            for (uint32_t page = 0; page < std::max(matches.Masks.size(), old.Masks.size()); ++page)
+                owners.Mark(page, old.mask(page) ^ matches.mask(page));
+        out.Isolated = isolate;
+        out.FilterMatches = std::move(matches);
+    }
+    if (all || owners.empty()) return all;
+    // Read only placement pages while marking their owners on disjoint document pages.
+    state::ForEachMarkedBlock(r, owners, [&](const auto &block, auto, auto) { owners.emplace(block.Owner); });
+    state::ForEachMarked(r.view<const ArmatureObject>(state::Documents), owners, [&](auto) { all = true; });
+    return all;
+}
+
 void LayoutLights(state::Registry &r, GpuBuffers &buffers) {
     auto &indices = buffers.LightIndices;
     indices.clear();
@@ -399,7 +451,7 @@ void LayoutLights(state::Registry &r, GpuBuffers &buffers) {
         shown.DomeStart = shown.MeshCount = 0;
         shown.HasDome = shown.HasMeshLight = shown.MeshLinks = false;
         for (auto e : lights) {
-            if (!InScene(r, e, scene)) continue;
+            if (!InScene(r, e, scene) || shown.Filtered(r, e)) continue;
             const auto index = indices.at(source(e));
             const bool dome = values[index].Type == LightType::Dome;
             shown.HasDome |= dome;
@@ -412,8 +464,8 @@ void LayoutLights(state::Registry &r, GpuBuffers &buffers) {
             auto &binding = bindings[count++];
             binding = {slot, index};
             if (const auto *links = r.try_get<const LightLinks>(PlacedSource(r, e))) {
-                binding.Receivers = groups.Add(e, links->Light);
-                binding.Casters = groups.Add(e, links->Shadow);
+                binding.Receivers = groups.Add(e, CollectionRole::Receivers, *links);
+                binding.Casters = groups.Add(e, CollectionRole::Casters, *links);
                 shown.MeshLinks |= mesh && (binding.Receivers || binding.Casters);
             }
         }
@@ -634,6 +686,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         graph::UpdateFrameImages(r);
         redraw();
     }
+    UpdateCollectionUsers(r);
     SettleGeometryGraphs(r, pass);
     graph::SettleMaterialGraphs(r);
     if (owns_shading) state::ForEachMarked(r.view<const Material>(), render_changes.Materials, [&](state::Entity material) { graph::UpdateSurfaceModes(r, material); });
@@ -652,10 +705,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const bool displays_changed = std::exchange(scene_state.Displays, displays) != displays;
     // Later passes initialize slot and bone states for newly visible scenes.
     const bool scenes_changed = SyncShownScenes(r);
-    if (scenes_changed) {
-        for (const auto arm : r.view<const ArmatureObject>()) bone_state_dirty.insert(arm);
-        request();
-    }
+    if (scenes_changed) request();
 
     auto &frame_state = r.Resources.get<FrameState>();
     auto &gpu = r.Resources.get<mtl::Gpu>();
@@ -676,6 +726,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     animation::EvaluateOwners(r, eval_seconds, false, false);
 
     DeriveRenderInstances(r);
+    if (AnyChanged(render_changes.InstanceCreated, render_changes.InstanceDestroyed)) r.Resources.get<SceneChanges>().ClearCollectionSites();
     auto sync = SyncModelsBuffers(r);
     graph::SyncAttributeRows(r, sync.SlotsChanged);
     if (sync.SlotsChanged) {
@@ -787,7 +838,13 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             if (!error.empty()) action::Fail(r, std::format("Cannot load the image light: {}", error));
         }
     }
-    bool layout = scenes_changed || sync.SlotsChanged || AnyChanged(render_changes.LightLayout, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership);
+    state::IndexSet slot_owners;
+    const bool refilter_all = UpdateCollectionFilters(r, scene_changes, slot_owners);
+    const bool filters_changed = refilter_all || !slot_owners.empty();
+    if (filters_changed || AnyChanged(selection_changes.Selected, render_changes.InstanceVisibility))
+        ++r.Resources.get<SceneChanges>().DisplayRevision;
+    if (!selection_changes.Selected.empty()) ++r.Resources.get<SceneChanges>().SelectionRevision;
+    bool layout = filters_changed || scenes_changed || sync.SlotsChanged || AnyChanged(render_changes.LightLayout, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership);
     if (!layout) {
         for (auto e : render_changes.SceneLight) {
             const auto it = buffers.LightIndices.find(e);
@@ -866,29 +923,30 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
         if (!selected_tracker.empty() || (!active_tracker.empty() && mode != InteractionMode::Object)) redraw(mode == InteractionMode::Edit);
 
-        // Copy selection from the object and visibility from the source or owner.
-        // Refresh every slot on scope changes or when another scene becomes visible.
-        std::vector<state::Entity> reselected;
-        for (const auto *tracker : {&selected_tracker, &active_tracker}) {
-            for (const auto object_entity : *tracker) {
-                reselected.push_back(object_entity);
-                if (const auto arm = FindArmatureObject(r, object_entity); arm != state::Null) bone_state_dirty.insert(arm);
+        const bool rescoped = refilter_all || scenes_changed || AnyChanged(scene_changes.Hierarchy, scene_changes.Membership);
+        for (const auto *tracker : {&selected_tracker, &active_tracker})
+            for (auto e : *tracker) {
+                slot_owners.emplace(e);
+                if (const auto arm = FindArmatureObject(r, e); arm != state::Null) bone_state_dirty.insert(arm);
+            }
+        const auto rehidden = render_changes.InstanceVisibility.Documents();
+        if (!rescoped) {
+            for (auto e : sync.NewlyInserted) slot_owners.emplace(e);
+            for (auto e : sync.Made) slot_owners.emplace(e);
+            // Source visibility also affects every block that places the source.
+            for (auto e : rehidden) {
+                slot_owners.emplace(e);
+                if (const auto *held = r.Places.at<const std::vector<state::Place>>(e))
+                    for (const auto &place : *held) slot_owners.emplace(r.BlockAt(place.First).Owner);
             }
         }
-        SortUnique(reselected);
-        const auto rehidden = render_changes.InstanceVisibility.Documents() | to<std::vector>();
-        auto placed = sync.NewlyInserted;
-        placed.append_range(sync.Made);
-        SortUnique(placed);
-        const bool rescoped = scenes_changed || AnyChanged(scene_changes.Hierarchy, scene_changes.Membership);
-        const auto writes = WriteSlotStates(r, reselected, rehidden, placed, rescoped);
-        for (const auto arm : writes.Armatures) bone_state_dirty.insert(arm);
+        const auto changed = WriteSlotStates(r, slot_owners, rescoped, bone_state_dirty);
         // Recount all meshes when a change in visible scenes affects where slots draw.
         if (scenes_changed) {
             for (const auto mesh_entity : r.view<const ModelsBuffer>()) RetallyMesh(r, mesh_entity);
         }
-        if (writes.Changed & InstanceStateHidden) request();
-        else if (writes.Changed || !reselected.empty() || !rehidden.empty()) redraw();
+        if (changed & InstanceStateHidden) request();
+        else if (changed || AnyChanged(selected_tracker, active_tracker) || rehidden.begin() != rehidden.end()) redraw();
     }
     {
         const auto &bone_sel_tracker = selection_changes.BoneSelection;
@@ -1065,8 +1123,9 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             r.emplace_or_replace<MeshDisplayDirty>(geometry.Entity);
             if (interaction_mode == InteractionMode::Excite) dirty_sound_selection_meshes.insert(geometry.Entity);
         }
-        for (const auto arm : r.view<const ArmatureObject>()) bone_state_dirty.insert(arm);
     }
+    if (scenes_changed || mode_changed)
+        for (const auto arm : r.view<const ArmatureObject>()) bone_state_dirty.insert(arm);
 
     {
         const auto &range = r.get<const TimelineRange>(state::Document);
@@ -1115,8 +1174,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             const auto write = [&](state::Entity e, uint8_t state) {
                 const auto *ri = r.try_get<const RenderInstance>(e);
                 if (!ri) return;
-                const auto base = uint8_t(state | (PlacedHidden(r, e) ? InstanceStateHidden : 0u));
-                if (WriteInstanceState(r, e, ri->BufferIndex, {&base, 1u})) retallied.push_back(ri->Entity);
+                if (WriteInstanceState(r, e, ri->BufferIndex, {&state, 1u})) retallied.push_back(ri->Entity);
             };
             for (const auto b : bone_entities) {
                 write(b, compute_state(b, BoneSel::Body));
@@ -1369,7 +1427,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (shading_changed || animation_changes.Edited.contains(state::Document) ||
         std::ranges::any_of(animation_changes.Edited.Documents(), [&](state::Entity e) { return r.valid(e) && r.any_of<Material, graph::Op, graph::SubgraphNode, graph::SubgraphInterface>(e); }))
         DeriveMaterialFeatures(r);
-    if (sync.SlotsChanged || scenes_changed || mode_changed || mesh_layout || displays_refreshed || refit_geometry ||
+    if (filters_changed || sync.SlotsChanged || scenes_changed || mode_changed || mesh_layout || displays_refreshed || refit_geometry ||
         AnyChanged(mesh_changes.Geometry, mesh_changes.Material, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership, render_changes.ActiveMaterialVariant, render_changes.ObjectMaterials)) {
         ++buffers.RayLayoutRevision;
     } else if (!scene_changes.WorldTransform.empty()) {
@@ -1437,7 +1495,12 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     scene.Parent.bind(r).on<ResetTransform>(On::Create | On::Destroy).on<SceneParent>(On::Create | On::Update | On::Destroy);
     scene.Hierarchy.bind(r).on<SceneParent>(On::Create | On::Update | On::Destroy).on<SceneChildren>(On::Create | On::Update | On::Destroy);
     scene.Membership.bind(r).on<SceneMembership>(On::Create | On::Update | On::Destroy);
-    scene.Names.bind(r).on<Name>(On::Create | On::Destroy);
+    scene.Collections.bind(r).on<SceneCollection>(On::Create | On::Update | On::Destroy).on<LightLinks>(On::Create | On::Update | On::Destroy).on<CollisionFilter>(On::Create | On::Update | On::Destroy);
+    scene.Names.bind(r).on<Name>(On::Create | On::Update | On::Destroy);
+    // Deleted identities must still invalidate cached paths and API names.
+    scene.Filters.bind(r).on<CollectionView>(On::Create | On::Update);
+    scene.CollectionSites.bind(r, state::Clearing::Explicit).on<usd::KeptPrims>(On::Create | On::Update | On::Destroy).on<SceneCollection>(On::Destroy).on<ObjectKind>(On::Create | On::Update | On::Destroy).on<usd::PrimPath>(On::Create | On::Update | On::Destroy).on<Instance>(On::Update).on<ObjectMaterialVariants>(On::Create | On::Update | On::Destroy).on<MaterialSubsets>(On::Create | On::Update | On::Destroy).on<SceneLight>(On::Create | On::Destroy).on<ColliderShape>(On::Create | On::Destroy);
+    scene.CollectionFacts.bind(r).on<usd::KeptPrims>(On::Create | On::Update | On::Destroy).on<ArmatureModifier>(On::Create | On::Destroy).on<PhysicsMotion>(On::Create | On::Update | On::Destroy).on<CollisionExclusions>(On::Create | On::Destroy).on<ColliderShape>(On::Update).on<SceneLight>(On::Update);
     scene.Destroyed.bind(r, state::Clearing::Explicit).on<ObjectKind>(On::Destroy).on<BoneIndex>(On::Destroy);
     scene.ScaleLocked.bind(r).on<ScaleLocked>(On::Create | On::Destroy);
     for (auto *set : {&scene.TransformDirty, &scene.TransformDirtyLater}) {

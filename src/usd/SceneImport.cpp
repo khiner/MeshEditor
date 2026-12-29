@@ -221,6 +221,9 @@ struct Loader {
                 if (path) note(*path, slot);
             }
         };
+        for (const auto &[_, opinions] : In.Bindings)
+            for (const auto &op : opinions)
+                if (!op.Material.empty()) note(op.Material, MaterialSlot{});
         for (const auto &mesh : In.Meshes)
             for (const auto &slot : mesh.Slots) note_slot(slot);
 
@@ -377,14 +380,144 @@ struct Loader {
     }
 };
 
-LinkCollection ToLinkCollection(const Link &link, std::span<const state::Entity> objects) {
-    LinkCollection collection{.IncludeRoot = link.IncludeRoot, .Expression = link.Expression, .ExplicitOnly = link.ExplicitOnly};
-    for (const auto &[nodes, include] : link.Rules) {
-        std::vector<state::Entity> route;
-        for (auto n : nodes) route.push_back(objects[n]);
-        if (!std::ranges::contains(route, state::Null)) collection.Rules.emplace(std::move(route), include);
+const std::string &SitePath(const SceneNode &node) {
+    return node.GprimPath.empty() ? node.Path : node.GprimPath;
+}
+
+std::span<const std::string> Subsets(const Scene &scene, const SceneNode &node) {
+    const auto *mesh = std::get_if<uint32_t>(&node.Content);
+    return mesh ? std::span<const std::string>{scene.Meshes[*mesh].SubsetNames} : std::span<const std::string>{};
+}
+
+// A resolved collection winner cannot become the mesh's permanent fallback.
+// Keep competing opinions on their original owners, including local direct opinions that currently lose.
+void PrepareSiteBindings(const Stage &stage, Scene &scene) {
+    if (scene.Bindings.empty()) return;
+    const auto read = [&](const std::string &path) {
+        if (const auto it = scene.Bindings.find(path); it != scene.Bindings.end()) return &it->second;
+        if (auto prim = PrimAt(stage, path)) {
+            auto direct = SiteBindingsOf(*prim);
+            if (!direct.empty()) return &scene.Bindings.emplace(path, std::move(direct)).first->second;
+        }
+        return static_cast<std::vector<SiteBinding> *>(nullptr);
+    };
+    std::vector<bool> scoped(scene.Nodes.size());
+    std::set<uint32_t> ancestors;
+    for (uint32_t i = 0; i < scene.Nodes.size(); ++i) {
+        auto &node = scene.Nodes[i];
+        const auto &path = SitePath(node);
+        const auto subsets = Subsets(scene, node);
+        if (scene.Bindings.contains(path) || std::ranges::any_of(subsets, [&](const auto &name) { return scene.Bindings.contains(path + "/" + name); })) {
+            for (auto parent = node.Parent; parent != NoIndex; parent = scene.Nodes[parent].Parent)
+                if (!ancestors.insert(parent).second) break;
+        } else if (node.Parent == NoIndex || !scoped[node.Parent]) continue;
+        scoped[i] = true;
+        const auto *site = read(path);
+        auto slots = MaterialSlotsOf<MaterialSlot>(scene, node);
+        for (size_t s = 0; s < slots.size(); ++s) {
+            auto &base = slots[s].Opinions;
+            base = {};
+            const auto *opinions = s ? read(path + "/" + subsets[s - 1]) : site;
+            if (opinions)
+                for (const auto &binding : *opinions)
+                    if (binding.Collection.empty() && binding.Purpose == MaterialPurpose::All) base[0] = binding.Material;
+        }
     }
-    return collection;
+    for (auto i : ancestors) read(scene.Nodes[i].Path);
+}
+
+struct RetainedCollections {
+    std::map<std::string, CollectionKey, std::less<>> Keys;
+    std::map<std::string, Collection> Rules;
+};
+
+auto ImportCollections(state::Registry &r, const Scene &scene, std::span<const state::Entity> objects, std::span<const state::Entity> filters, RetainedCollections *retained) {
+    auto keys = retained ? std::move(retained->Keys) : decltype(retained->Keys){};
+    if (scene.Collections.empty()) return keys;
+    std::map<std::string, uint32_t, std::less<>> indices;
+    for (uint32_t n = 0; n < objects.size(); ++n) {
+        if (objects[n] == state::Null) continue;
+        const auto &node = scene.Nodes[n];
+        indices.emplace(node.Path, n);
+        if (!node.GprimPath.empty()) indices.emplace(node.GprimPath, n);
+        for (const auto &name : Subsets(scene, node)) indices.emplace(SitePath(node) + "/" + name, n);
+    }
+    // Allocate all named identities before following any reference, including forward references.
+    for (auto id : filters) {
+        const auto &filter = r.get<const CollisionFilter>(id);
+        if (!filter.GroupPath.empty()) keys.emplace(filter.GroupPath + ".collection:colliders", CollectionKey{id, CollectionRole::Colliders});
+    }
+    // Allocate a stable identity even for a definition first seen through another variant.
+    const auto define = [&](const std::string &path) {
+        const auto site = path.substr(0, path.find('.'));
+        const auto it = indices.find(site);
+        const auto owner = it == indices.end() ? state::Null : objects[it->second];
+        const auto suffix = owner == state::Null ? site : site.substr(scene.Nodes[it->second].Path.size());
+        const auto name = CollectionName(path);
+        auto [entry, added] = keys.try_emplace(path);
+        auto &key = entry->second;
+        if (added && owner != state::Null && r.all_of<SceneLight>(owner)) key = {owner, LightLinkRole(name)};
+        if (key.Role != CollectionRole::Named) return key;
+        if (added) {
+            key.Owner = r.create();
+            SceneCollection set{.Owner = owner, .Site = suffix, .Name = std::string{name}, .Dormant = true};
+            if (auto it = scene.Collections.find(path); it != scene.Collections.end()) set.DisplayName = it->second.DisplayName;
+            r.emplace<SceneCollection>(key.Owner, std::move(set));
+        } else if (owner != state::Null && r.get<const SceneCollection>(key.Owner).Dormant)
+            r.patch<SceneCollection>(key.Owner, [&](auto &set) { set.Owner = owner; set.Site = suffix; });
+        return key;
+    };
+    for (const auto &path : scene.Collections | std::views::keys) define(path);
+    std::optional<std::map<std::string, state::Entity, std::less<>>> external;
+    const auto target = [&](const std::string &path) -> CollectionTarget {
+        std::vector<state::Entity> route;
+        std::string current = path;
+        const auto name = CollectionName(path);
+        const bool collection = !name.empty() && ValidCollectionName(name);
+        while (route.size() <= scene.Prototypes.size()) {
+            if (const auto it = keys.find(current); it != keys.end()) return {std::move(route), it->second};
+            const auto prim = std::string_view(current).substr(0, current.find('.'));
+            if (const auto it = indices.find(prim); it != indices.end()) {
+                if (collection) return {std::move(route), define(current)};
+                const auto &node = scene.Nodes[it->second];
+                route.push_back(objects[it->second]);
+                return {std::move(route), {}, current.substr(prim == node.Path ? prim.size() : SitePath(node).size())};
+            }
+            // Translate the innermost represented instance to its prototype, then look up the remaining path there.
+            const auto depth = route.size();
+            for (auto end = prim.rfind('/'); end != 0 && end != prim.npos; end = prim.rfind('/', end - 1)) {
+                const auto at = indices.find(prim.substr(0, end));
+                if (at == indices.end()) continue;
+                const auto *instance = std::get_if<Instance>(&scene.Nodes[at->second].Content);
+                if (!instance || instance->Prototype == NoIndex) continue;
+                route.push_back(objects[at->second]);
+                current.replace(0, end, scene.Prototypes[instance->Prototype].Path);
+                break;
+            }
+            if (route.size() == depth) break;
+        }
+        // A subtree can still target the surrounding scene.
+        if (retained) {
+            if (!external) {
+                external.emplace();
+                const auto active = FrameScene(r);
+                for (auto e : r.view<const ObjectKind>(state::Documents, state::Exclude<SubElementOf>))
+                    if (InScene(r, e, active)) external->emplace(PrimPathOf(r, e), e);
+            }
+            const auto prim = std::string_view(path).substr(0, path.find('.'));
+            if (const auto it = external->find(prim); it != external->end()) {
+                if (LightLinkRole(name) != CollectionRole::Named && r.all_of<SceneLight>(it->second)) return {.Set = {it->second, LightLinkRole(name)}};
+                return {{it->second}, {}, path.substr(prim.size())};
+            }
+        }
+        return collection ? CollectionTarget{.Set = define(path)} : CollectionTarget{.Path = path};
+    };
+    for (const auto &[path, fields] : scene.Collections) {
+        const auto key = keys.at(path);
+        if (retained && retained->Rules.contains(path)) StoreCollection(r, key, std::move(retained->Rules.at(path)));
+        else StoreCollection(r, key, fields.Transform(target));
+    }
+    return keys;
 }
 } // namespace
 
@@ -398,7 +531,7 @@ static std::string ObjectPath(const state::Registry &r, state::Entity object, co
 }
 std::string PrimPathOf(const state::Registry &r, state::Entity object) { return ObjectPath(r, object); }
 
-std::pair<std::map<std::string, state::Entity>, std::vector<state::Entity>> MatchObjects(const state::Registry &r, const Scene &scene, state::Entity root, const std::string &clipRoot) {
+static auto PlacedPaths(const state::Registry &r, state::Entity root, const std::string &clipRoot = {}) {
     std::map<std::string, state::Entity> placed;
     const auto collect = [&](this const auto &self, state::Entity e, const std::string &path) -> void {
         placed.emplace(path, e);
@@ -406,6 +539,11 @@ std::pair<std::map<std::string, state::Entity>, std::vector<state::Entity>> Matc
             if (!r.any_of<SubElementOf>(child)) self(child, ObjectPath(r, child, path, !clipRoot.empty()));
     };
     collect(root, clipRoot.empty() ? PrimPathOf(r, root) : clipRoot);
+    return placed;
+}
+
+std::pair<std::map<std::string, state::Entity>, std::vector<state::Entity>> MatchObjects(const state::Registry &r, const Scene &scene, state::Entity root, const std::string &clipRoot) {
+    auto placed = PlacedPaths(r, root, clipRoot);
     std::vector<state::Entity> objects(scene.Nodes.size(), state::Null);
     for (auto [object, node] : std::views::zip(objects, scene.Nodes))
         if (!node.Dropped && node.Prototype == NoIndex)
@@ -476,6 +614,7 @@ std::optional<std::string> HeldName(const Stage &stage, std::string_view name) {
 struct Splice {
     state::Entity Parent;
     state::Entity Existing{state::Null};
+    RetainedCollections Collections;
     uint32_t Root{NoIndex};
     std::vector<state::Entity> Scenes;
     std::map<uint32_t, state::Entity> Meshes, Shapes;
@@ -520,9 +659,10 @@ void AddVariantSets(state::Registry &r, Scene &scene, std::span<const state::Ent
 }
 
 // Add a scene or replace the splice root and return node objects and the first camera outside prototypes.
-std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, const Stage &stage, Scene &scene, const std::filesystem::path &path, const Splice *splice, std::span<const VariantChoice> choices = {}) {
+std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, const Stage &stage, Scene &scene, const std::filesystem::path &path, Splice *splice, std::span<const VariantChoice> choices = {}) {
     for (auto &problem : scene.Problems) action::Warn(r, std::move(problem));
 
+    PrepareSiteBindings(stage, scene);
     // Use the source placement's binding with its variant set cleared.
     for (const auto &set : scene.Variants) {
         for (const auto &binding : set.Base) {
@@ -659,6 +799,11 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
         const auto m = mesh_of_source[i];
         mesh_entities[m] = e;
+        if (const auto &names = scene.Meshes[m].SubsetNames; !names.empty()) {
+            auto &paths = r.get_or_emplace<MaterialSubsets>(e).Paths;
+            paths.resize(names.size());
+            for (size_t slot = 0; slot < names.size(); ++slot) paths[slot] = "/" + names[slot];
+        }
         if (const auto &subdivision = scene.Meshes[m].Subdivision) {
             const auto node = loader.AppendNode(e, graph::KindOf<graph::SubdivisionSurface>);
             const auto &rules = subdivision->Rules;
@@ -811,8 +956,6 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             for (const auto &path : light->Profiles) assets.Profiles.push_back(project::AssetReference(r, path).string());
             r.emplace<LightAssets>(e, std::move(assets));
         }
-        if (light->LightLink != Link{} || light->ShadowLink != Link{})
-            r.emplace<LightLinks>(e, ToLinkCollection(light->LightLink, objects), ToLinkCollection(light->ShadowLink, objects));
     }
     std::vector<state::Entity> instancer_objects;
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n)
@@ -845,7 +988,9 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         else continue;
         ApplyVisibility(r, e);
     }
-    const auto frames = ImportPhysics(r, scene, objects, mesh_entities);
+    std::vector<state::Entity> filters;
+    const auto frames = ImportPhysics(r, scene, objects, mesh_entities, filters);
+    const auto collections = ImportCollections(r, scene, objects, filters, splice ? &splice->Collections : nullptr);
     if (!splice) {
         const auto acting = FrameScene(r);
         auto loaded = objects;
@@ -931,6 +1076,29 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         const auto &node = scene.Nodes[n];
         const auto object = objects[n];
         if (object == state::Null) continue;
+        const auto &site = SitePath(node);
+        const auto loadSite = [&](const std::string &path, uint32_t slot) {
+            const auto found = scene.Bindings.find(path);
+            if (found == scene.Bindings.end()) return;
+            for (const auto &binding : found->second) {
+                state::Entity set = state::Null;
+                if (!binding.Collection.empty()) {
+                    const auto key = collections.find(binding.Collection);
+                    if (key == collections.end() || key->second.Role != CollectionRole::Named) {
+                        action::Warn(r, "Cannot resolve bound collection " + binding.Collection);
+                        continue;
+                    }
+                    set = key->second.Owner;
+                }
+                const auto material = binding.Material.empty() ? state::Null : loader.MaterialOf(MaterialSlot{}, binding.Material);
+                object_materials[object].Site.push_back({set, material, BindingPurpose(binding.Purpose), binding.Strong, binding.Name, slot});
+            }
+        };
+        if (!scene.Bindings.empty()) {
+            loadSite(site, 0);
+            uint32_t slot = 0;
+            for (const auto &name : Subsets(scene, node)) loadSite(site + "/" + name, ++slot);
+        }
         const auto slots = MaterialSlotsOf(scene, node);
         if (slots.empty()) continue;
         auto defaults = slots;
@@ -967,7 +1135,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         if (const auto owner = objects[definition.Owner]; owner != state::Null) ranks.insert_or_assign(std::pair{owner, std::string_view{definition.Name}}, definition.Order);
     }
     for (auto &[object, materials] : object_materials) {
-        if (materials.Base.empty() && materials.Sets.empty()) continue;
+        if (materials.Empty()) continue;
         // Multiple prims can share one owner, with ties in authored rank resolved by name.
         std::ranges::sort(materials.Sets, {}, [&](const MaterialVariantSet &set) {
             return std::pair{ranks.at({object, set.Name}), std::string_view{set.Name}};
@@ -1083,6 +1251,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     auto read = ReadScene(*stage, root_path);
     if (!read) return std::unexpected{std::move(read.error())};
     auto &scene = *read;
+    for (const auto &property : kept->RemovedCollections) scene.Collections.erase(property);
     auto [placed, existing] = MatchObjects(r, scene, root);
 
     // Update binding-only variants in place except on instances that require rereading shared prototype prims.
@@ -1110,7 +1279,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
             });
             std::rotate(later, owner_sets.end() - 1, owner_sets.end());
             for (auto &[object, materials] : object_materials) {
-                if (materials.Base.empty() && materials.Sets.empty()) r.remove<ObjectMaterialVariants>(object);
+                if (materials.Empty()) r.remove<ObjectMaterialVariants>(object);
                 else r.emplace_or_replace<ObjectMaterialVariants>(object, std::move(materials));
             }
             r.patch<KeptPrims>(owner, [&](KeptPrims &kept_prims) {
@@ -1269,6 +1438,50 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         r.patch<KeptPrims>(owner, [&](auto &data) { data.Prims.at(prim).VariantSets.at(set) = std::move(updated); });
         return owner;
     }
+    // Keep the public key stable. Shared rules follow edits across choices, varying ones stay with their branch.
+    auto &collections = splice.Collections;
+    collections.Rules = std::move(incoming.Collections);
+    std::map<std::string, std::map<std::string, CollectionFields>> previousRules;
+    const auto keepRules = [&](const std::string &path, CollectionKey key) {
+        const auto site = path.substr(0, path.find('.'));
+        if (!HasPrefix(site, root_path)) return;
+        const auto *rules = DefinitionOf(r, key);
+        if (!rules) return;
+        auto it = previousRules.find(site);
+        if (it == previousRules.end()) {
+            const auto prev = PrimAt(*previous, site);
+            if (!prev) return;
+            it = previousRules.emplace(site, CollectionsOf(*prev)).first;
+        }
+        const auto &old = it->second;
+        const auto before = old.find(path);
+        const auto after = scene.Collections.find(path);
+        const bool named = key.Role == CollectionRole::Named;
+        if (before == old.end() && named) return;
+        const bool differs = (before == old.end()) != (after == scene.Collections.end()) ||
+            (before != old.end() && before->second != after->second);
+        if (differs) {
+            outgoing.Collections.emplace(path, *rules);
+            if (named && after == scene.Collections.end()) r.patch<SceneCollection>(key.Owner, [](auto &set) {
+                set.Dormant = true;
+                set.Rules = {};
+            });
+        } else collections.Rules.try_emplace(path, *rules);
+        if (!named && collections.Rules.contains(path)) scene.Collections.try_emplace(path);
+    };
+    for (const auto id : r.view<const SceneCollection>()) {
+        const auto path = CollectionPath(r, {id}, true);
+        collections.Keys.emplace(path, CollectionKey{id});
+        keepRules(path, {id});
+    }
+    for (const auto &[path, e] : placed) {
+        if (!r.all_of<SceneLight>(e)) continue;
+        for (auto role : {CollectionRole::Receivers, CollectionRole::Casters}) {
+            const CollectionKey key{e, role};
+            const auto property = CollectionPath(r, key);
+            if (r.all_of<LightLinks>(e) || scene.Collections.contains(property) || collections.Rules.contains(property)) keepRules(property, key);
+        }
+    }
     // Preserve the owning object when only its prototype or children change.
     const bool assembly = same_root && std::holds_alternative<std::monostate>(owner_node->Content) && r.get<const ObjectKind>(owner).Value == ObjectType::Empty &&
         !r.any_of<::Instance, PhysicsMotion, ColliderShape, PhysicsJoint, TriggerNodes, ObjectMaterialVariants>(owner);
@@ -1351,7 +1564,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         }
         if (const auto *trigger = r.try_get<const TriggerNodes>(e)) filters.insert(trigger->CollisionFilterEntity);
     }
-    Destroy(r, removed);
+    Destroy(r, removed, existing);
     // Retire only resources the replaced objects owned exclusively.
     for (const auto [_, binding] : r.view<const ColliderMaterial>().each()) {
         materials.erase(binding.PhysicsMaterialEntity);
@@ -1396,19 +1609,25 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         reattach.emplace(path, *top);
         r.destroy(graph);
     }
+    std::map<state::Entity, state::Entity> moved;
     for (const auto &[path, e] : reattach) {
         const auto parent = imported.find(path.substr(0, path.rfind('/')));
         if (parent == imported.end()) continue;
         SetParent(r, e, parent->second);
         if (const auto fresh = imported.find(path); fresh != imported.end()) {
             MoveBefore(r, e, fresh->second);
-            Destroy(r, ObjectClosure(r, fresh->second));
+            std::vector<state::Entity> replaced;
+            for (const auto &[child, saved] : PlacedPaths(r, e, path))
+                if (const auto it = imported.find(child); it != imported.end()) {
+                    moved.emplace(it->second, saved);
+                    replaced.push_back(it->second);
+                }
+            Destroy(r, ObjectClosure(r, fresh->second), replaced);
         }
     }
     if (reuses_geometry) ProcessObjectRemovals(r);
 
     // Redirect external references by prim path.
-    std::map<state::Entity, state::Entity> moved;
     for (uint32_t n = 0; n < objects.size(); ++n) {
         if (!r.valid(objects[n]) || existing[n] == state::Null) continue;
         moved.emplace(existing[n], objects[n]);
@@ -1425,7 +1644,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     for (const auto &[frame, parent] : retained) {
         if (const auto to = moved.find(parent); to != moved.end()) SetParent(r, frame, to->second);
     }
-    Repoint<CameraOptics, RenderOutputs, LightAssets, LightLinks, ObjectMaterialVariants, BoneConstraints, TriggerNodes, CollisionExclusions, PhysicsJoint, ViewCameraState>(r, moved);
+    Repoint<CameraOptics, RenderOutputs, LightAssets, LightLinks, KeptPrims, SceneCollection, ObjectMaterialVariants, CollisionFilter, BoneConstraints, TriggerNodes, CollisionExclusions, PhysicsJoint, ViewCameraState>(r, moved);
     const auto current = moved.find(owner);
     return current == moved.end() ? state::Null : current->second;
 }

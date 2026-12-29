@@ -67,7 +67,7 @@ bool BeginEditPopup(const state::Registry &r, const char *label, const char *hel
     const auto *icons = r.Resources.find<ViewportIcons>();
     const float h = GetFrameHeight();
     BeginIconButtonGroup(ImGuiAxis_X, {h, h}, 1, GetStyle().FrameRounding);
-    if (IconButton("##edit", icons ? icons->Pencil.get() : nullptr)) OpenPopup(label);
+    if (IconButton("##edit", icons ? &icons->Pencil : nullptr)) OpenPopup(label);
     EndIconButtonGroup();
     Describe(label, help);
     return BeginPopup(label);

@@ -3,6 +3,7 @@
 #include "action/Nodes.h"
 #include "action/Physics.h"
 #include "scene/Entity.h"
+#include "scene/SceneControlsUi.h"
 #include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
 #include "ui/ChoiceCombo.h"
@@ -69,7 +70,7 @@ void TargetCombo(state::Registry &r, const char *label, state::Entity current, c
     };
     ui::ChoiceCombo(label, current, choices, name, pick);
     const auto *icons = r.Resources.find<ViewportIcons>();
-    ui::GoToButton(icons ? icons->GoTo.get() : nullptr, label, current != state::Null && r.valid(current) ? current : state::Null);
+    ui::GoToButton(icons ? &icons->GoTo : nullptr, label, current != state::Null && r.valid(current) ? current : state::Null);
 }
 
 std::string SystemDisplayName(const state::Registry &r, state::Entity e) {
@@ -101,6 +102,11 @@ void RenderSystemMultiSelect(const state::Registry &r, const char *label, std::s
 
 void RenderCollisionFilterBody(state::Registry &r, state::Entity filter_e) {
     const auto &filter = r.get<const CollisionFilter>(filter_e);
+    if (const auto *key = PendingCollectionControl(r); key && key->Owner == filter_e) SetNextItemOpen(true);
+    if (TreeNode("Collider collection")) {
+        CollectionEditor(r, {filter_e, CollectionRole::Colliders});
+        TreePop();
+    }
     RenderSystemMultiSelect(r, "Member of", filter.Systems, [&](state::Entity se, bool add) {
         return action::physics::ToggleFilterEntity{filter_e, action::physics::ToggleFilterEntity::List::Systems, se, add};
     });

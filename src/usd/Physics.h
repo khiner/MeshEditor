@@ -35,6 +35,7 @@ struct PhysicsFilter {
     CollideMode Mode{CollideMode::All};
     std::vector<uint32_t> CollideSystems{};
     std::string Name{};
+    std::string GroupPath; // Authored USD colliders collection, independent of merged systems
 };
 // Compound trigger relationships identify child colliders and a shared filter.
 struct PhysicsTrigger {

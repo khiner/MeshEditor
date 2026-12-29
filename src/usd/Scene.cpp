@@ -311,7 +311,6 @@ struct Reader {
     std::vector<SoundPrim> SoundPrims;
     std::vector<VariantPrim> VariantPrims;
     std::vector<std::array<std::string, 3>> SkeletalPrims;
-    std::vector<std::pair<Prim, uint32_t>> LightPrims;
     std::string Root;
     bool Reached{false};
 
@@ -602,7 +601,10 @@ struct Reader {
         for (const auto child : Children(prim)) {
             if (!IsSchema(child, "GeomSubset") || !IsActive(child)) continue;
             // Use the parent gprim node and retain the subset prim to identify the attribute on export.
-            if (auto kept = Keep(child, *NamesOf(std::span{&child, 1u}).front()); HoldsData(kept) || IsElementSet(child)) node.Kept.Prims.emplace(Path(child), std::move(kept));
+            const auto &names = *NamesOf(std::span{&child, 1u}).front();
+            auto kept = Keep(child, names);
+            if (!Sample) ReadCollections(child, names, kept, false);
+            if (HoldsData(kept) || IsElementSet(child)) node.Kept.Prims.emplace(Path(child), std::move(kept));
             read(child);
         }
     }
@@ -1022,7 +1024,6 @@ struct Reader {
     void ReadLight(Prim prim, std::string_view type, SceneNode &node) {
         node.LightIndex = uint32_t(Out.Lights.size());
         auto &data = Out.Lights.emplace_back();
-        LightPrims.emplace_back(prim, Stack.back().Node);
         auto &light = data.Value;
         const auto authored = [&](std::string_view name) {
             auto attr = AttributeOf(prim, name);
@@ -1115,54 +1116,6 @@ struct Reader {
         if (file && !file->Authored.empty() && file->Resolved.empty()) Problem(std::format("The dome light texture '{}' does not resolve", file->Authored));
     }
 
-    // Preserve prim membership outside prototypes through node rules.
-    Link ReadLink(Prim light, std::string_view name, std::vector<std::vector<uint32_t>> &parts) {
-        CollectionRules rules;
-        const auto membership = MembershipOf(light, name, &rules);
-        // The root expansion rule applies to descendants. The pseudo-root itself is never a collection member.
-        Link link{.IncludeRoot = rules.Paths.contains("/"), .Expression = std::move(rules.Expression), .ExplicitOnly = rules.ExplicitOnly};
-        if (link.IncludeRoot && rules.Paths.size() == 1u) return {};
-        if (parts.empty() && !Out.Prototypes.empty()) {
-            parts.resize(Out.Prototypes.size());
-            for (uint32_t n = 0; n < Out.Nodes.size(); ++n)
-                if (const auto proto = Out.Nodes[n].Prototype; proto != NoIndex) parts[proto].push_back(n);
-        }
-        std::vector<bool> included(Out.Nodes.size()), proxy(Out.Nodes.size());
-        std::vector<uint32_t> route;
-        const auto visit = [&](this const auto &self, uint32_t n, const std::string &path, bool inherited) -> void {
-            const auto &node = Out.Nodes[n];
-            const bool value = Includes(membership, path);
-            (route.empty() ? included : proxy)[n] = value;
-            route.push_back(n);
-            if (value != (inherited && !link.ExplicitOnly) || rules.Paths.contains(path)) link.Rules.emplace(route, value);
-            if (const auto *instance = std::get_if<Instance>(&node.Content); instance && instance->Prototype < Out.Prototypes.size()) {
-                const auto &prefix = Out.Prototypes[instance->Prototype].Path;
-                const auto next = rules.Paths.lower_bound(path + "/");
-                if (!link.Expression.empty() || (next != rules.Paths.end() && next->starts_with(path + "/"))) {
-                    for (uint32_t child : parts[instance->Prototype]) {
-                        const auto &part = Out.Nodes[child];
-                        if (part.Path.size() <= prefix.size()) continue;
-                        self(child, path + part.Path.substr(prefix.size()), part.Parent == NoIndex ? value : bool(proxy[part.Parent]));
-                    }
-                }
-            }
-            route.pop_back();
-        };
-        for (uint32_t n = 0; n < Out.Nodes.size(); ++n) {
-            const auto &node = Out.Nodes[n];
-            visit(n, node.Path, node.Parent == NoIndex ? link.IncludeRoot : bool(included[node.Parent]));
-        }
-        return link;
-    }
-    void ReadLinks() {
-        std::vector<std::vector<uint32_t>> parts;
-        for (const auto &[prim, node] : LightPrims) {
-            auto &light = Out.Lights[Out.Nodes[node].LightIndex];
-            light.LightLink = ReadLink(prim, "lightLink", parts);
-            light.ShadowLink = ReadLink(prim, "shadowLink", parts);
-        }
-    }
-
     void ReadPointInstancer(Prim prim, uint32_t node) {
         auto samples = SamplesOf(prim, PrimvarsOf(Chain, NamesOf(Chain)));
         const auto path = PrototypeInstancePath(ProxyPath(Path(prim)));
@@ -1228,10 +1181,27 @@ struct Reader {
         return index;
     }
 
+    bool ReadCollections(Prim prim, const std::vector<std::string> &names, KeptPrim &kept, bool light) {
+        const bool binding = std::ranges::any_of(names, [](const auto &name) { return name.starts_with("material:binding:collection:"); });
+        if (binding) Out.Bindings.emplace(Path(prim), SiteBindingsOf(prim));
+        if (light || std::ranges::any_of(kept.ApiSchemas, [](const auto &api) { return api.starts_with("CollectionAPI:"); })) {
+            for (auto &[key, fields] : CollectionsOf(prim)) {
+                if (const auto error = ValidatePattern(fields.Expression); !error.empty()) Problem(key + ": " + error);
+                const std::string name{CollectionName(key)};
+                std::erase(kept.ApiSchemas, "CollectionAPI:" + name);
+                for (const auto suffix : CollectionProperties) kept.Properties.erase("collection:" + name + ":" + std::string(suffix));
+                Out.Collections.emplace(key, std::move(fields));
+            }
+        }
+        return binding;
+    }
+
     // Create nodes for unmapped data and preserve non-Xform types.
     void HoldKept(Prim prim, const std::string &type, auto &&node_here, bool unread) {
         const auto &names = *NamesOf(std::span{&prim, 1u}).front();
         auto kept = Keep(prim, names, unread);
+        const auto node = Stack.back().Node;
+        if (ReadCollections(prim, names, kept, node != NoIndex && Out.Nodes[node].LightIndex != NoIndex)) node_here();
         if (auto sets = ClipSetsOf(prim); !sets.empty()) {
             node_here();
             Out.Clips.emplace(Stack.back().Node, ReadClips(prim, std::move(sets), Timing, C.ZUp || C.Scale != 1));
@@ -1985,8 +1955,7 @@ std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view
     if (!root.empty()) {
         for (auto &node : reader.Out.Nodes) node.Dropped |= node.Prototype == NoIndex && !HasPrefix(node.Path, root);
     }
-    if (reader.Out.Nodes.empty() && !reader.Out.DomeLight) return std::unexpected{std::string{"the stage holds nothing to import"}};
-    reader.ReadLinks();
+    if (reader.Out.Nodes.empty() && reader.Out.Collections.empty() && !reader.Out.DomeLight) return std::unexpected{std::string{"the stage holds nothing to import"}};
     for (const auto &field : reader.FieldPrims)
         if (!reader.Fields.contains(field)) reader.Problem(std::format("{} is left out because no volume reads it", field));
     // Convert arrays on workers and release them on the stage thread.
