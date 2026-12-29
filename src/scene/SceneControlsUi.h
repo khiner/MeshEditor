@@ -5,6 +5,10 @@
 struct CollectionKey;
 void CollectionEditor(state::Registry &, CollectionKey);
 const CollectionKey *PendingCollectionControl(const state::Registry &);
+bool HasSelectedPlacements(const state::Registry &);
+void RequestCollectionPicker(const state::Registry &, state::Entity single = state::Null);
+void CollectionPicker(state::Registry &);
+void CollectionSummary(state::Registry &, state::Entity, bool single);
 void SceneBrowser(state::Registry &);
 
 struct ObjectCreateInfo;

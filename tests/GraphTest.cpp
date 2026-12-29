@@ -1,6 +1,7 @@
 #include "GraphFixture.h"
 #include "TopologyCases.h"
 #include "action/Audio.h"
+#include "action/Scene.h"
 #include "action/Timeline.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
@@ -1498,6 +1499,14 @@ void InstancedPlacements(GraphFixture &f) {
     const auto instance = f.Add(action::object::Instantiate{holding});
     const auto outer_plane = place(holding, {});
     const auto outer = f.Object(outer_plane);
+    // A point instancer inside a native instance is one addressable proxy, including all its placements.
+    const auto scene = FrameScene(r);
+    f.Do(action::scene::CollectionText{{}, "Nested", action::scene::CollectionText::New});
+    f.Do(action::scene::AssignCollection{r.get<const CollectionView>(scene).Focus, state::Null, {instance, instancer}});
+    r.patch<CollectionView>(scene, [](auto &v) { v.Muted = {v.Focus}; });
+    f.P->Settle();
+    const auto sites = CollectionQuery{.Root = CollectionQuery::Subtree}.Members(r, scene);
+    expect(std::ranges::all_of(sites, [&](auto e) { return !action::scene::CollectionRoute(r, e).empty(); }));
     const auto recount = [&] {
         for (const auto subdivisions : {uvec2{1u, 1u}, uvec2{3u, 2u}}) f.Do(UpdateOf<&primitive::Plane::Subdivisions>(f.Node(plane, 0u), subdivisions));
         f.Do(UpdateOf<&primitive::Plane::HalfExtents>(f.Node(plane, 0u), vec2{2.f, .5f}));
@@ -1506,6 +1515,9 @@ void InstancedPlacements(GraphFixture &f) {
         for (const bool visible : {false, true}) f.Do(action::object::SetVisible{visible, e});
     };
     recount();
+    for (auto owner : {instance, outer})
+        expect(std::ranges::all_of(PlacedPairs(r, owner), [&](auto pair) { return HiddenIn(r, pair.second, scene) == (owner == instance); }));
+    r.patch<CollectionView>(scene, [](auto &v) { v.Muted.clear(); });
     toggle(outer);
     toggle(cube);
     // Include a light to force entity placement at every point.

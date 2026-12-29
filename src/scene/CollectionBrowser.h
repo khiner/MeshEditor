@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scene/Collections.h"
+#include "action/Scene.h"
 #include "scene/Entity.h"
 #include "scene/SceneChanges.h"
 #include "selection/SelectionState.h"
@@ -43,6 +43,14 @@ struct CollectionBrowser {
     std::map<Entity, Entry> Entries; // Owns all entry pointers until the next Index().
     std::vector<Entry *> Order, Roots;
     std::map<CollectionKey, CollectionUsage> Users;
+    struct Assignment {
+        action::scene::AssignCollection Target;
+        std::map<Entity, std::string> Eligibility;
+        std::string Filter;
+        int Choice{};
+        bool Open{true}, Focus{true};
+    };
+    std::optional<Assignment> Picker;
     Entity Inspect{Null};
     std::vector<std::string> Paths;
     std::map<CollectionKey, CollectionQuery> Properties;
@@ -57,11 +65,24 @@ struct CollectionBrowser {
     std::optional<int> FocusRow, Editing; // A linked collection can appear under multiple parents.
     bool Reveal{}, ScrollToFocus{}, RenameRequested{};
     CollectionKey Pending;
+    action::scene::AssignCollection Drag;
+    size_t DragCount{};
     std::optional<std::vector<Entity>> Selection;
     const std::vector<Entity> &SelectedObjects(const state::Registry &r) {
         if (!Selection) Selection = SelectedIn(r);
         return *Selection;
     }
+    std::string DragLabel;
+    Entity SummaryObject{Null};
+    bool SummarySelected{};
+    struct Membership {
+        Entity Id;
+        std::string Detail;
+        bool Removable{};
+    };
+    std::vector<Membership> Summary;
+    float DetailWidth{};
+    bool DragTarget{}, FromTree{}, DragValid{};
     std::optional<std::vector<Entity>> Draft;
     void ClearDraft() {
         Draft.reset();

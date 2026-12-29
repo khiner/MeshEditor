@@ -31,7 +31,21 @@ struct UnlinkSelected {
 std::vector<state::Entity> CollectionRoute(const state::Registry &, state::Entity);
 bool FrameGeometry(state::Registry &, state::Entity viewport, float aspect_ratio, const CollectionQuery *members = nullptr);
 
+struct AssignCollection {
+    state::Entity To{state::Null}, From{state::Null};
+    std::vector<state::Entity> Route; // Empty means the current object selection.
+    state::Entity Link{state::Null};
+};
+std::string CheckAssignment(const state::Registry &, const AssignCollection &);
 std::string_view TrimCollectionName(std::string_view);
+struct OpenCollectionPicker {
+    AssignCollection Target;
+};
+struct FilterCollectionPicker {
+    std::string Text;
+    int Choice;
+    state::Entity To;
+};
 struct Browse {
     enum Op : uint8_t { Focus,
                         Reveal,
@@ -54,6 +68,7 @@ struct Browse {
     float Rows{};
     int Row{};
     CollectionRole Role{};
+    bool ShowRules{};
 };
 struct ExpandCollections {
     std::vector<uint64_t> Paths;
@@ -167,7 +182,7 @@ struct BindVariantMaterial {
     std::optional<state::Entity> Material;
 };
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, Browse, ExpandCollections, ExpandObject, BrowserText, EditCollection, CollectionText, EditSiteBinding, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant>;
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, Browse, ExpandCollections, ExpandObject, BrowserText, EditCollection, CollectionText, EditSiteBinding, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant, AssignCollection, OpenCollectionPicker, FilterCollectionPicker>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

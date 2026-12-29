@@ -32,7 +32,7 @@
 #include <set>
 
 using namespace ImGui;
-using action::scene::CollectionRoute;
+using action::scene::AssignCollection, action::scene::CollectionRoute, action::scene::CheckAssignment;
 using state::Entity, state::Null;
 using Edit = action::scene::EditCollection;
 using action::scene::Browse, action::scene::BrowserText;
@@ -131,6 +131,9 @@ Browser &State(const state::Registry &r) {
     if (std::exchange(b.DisplayRevision, changes.DisplayRevision) != changes.DisplayRevision || changed) b.StatsFor = Null;
     if (std::exchange(b.SelectionRevision, changes.SelectionRevision) != changes.SelectionRevision || changed) {
         b.Selection.reset();
+        b.SummaryObject = Null;
+        if (b.Picker) b.Picker->Eligibility.clear();
+        if (changed || b.FromTree) b.DragValid = false;
     }
     if (changed) Index(r, b);
     return b;
@@ -149,11 +152,11 @@ const std::vector<Entity> &Matches(const state::Registry &r, CollectionKey key, 
     return CollectionMembers(r, b.Scene, key);
 }
 
-void Reveal(state::Registry &r, Entity id) {
+void Reveal(state::Registry &r, Entity id, bool rules = false) {
     auto &b = State(r);
     const auto it = b.Entries.find(id);
     if (it == b.Entries.end()) return;
-    action::Post(Browse{Browse::Reveal, id, !it->second.Listed});
+    action::Post(Browse{.Operation = Browse::Reveal, .Target = id, .Enabled = !it->second.Listed, .ShowRules = rules});
 }
 void ShowObject(state::Registry &r, Entity e, CollectionRole role = CollectionRole::Named) {
     const auto [owner, placement] = SelectionOwner(r, e);
@@ -167,6 +170,23 @@ auto MembershipTest(const state::Registry &r, const Browser::Entry &set) {
     return [&r, &entry, q](Entity e) { return q ? q->Error.empty() && q->Contains(r, e) : entry.Includes(e); };
 }
 
+Browser::Membership MembershipOf(const state::Registry &r, const Browser::Entry &entry, std::span<const Entity> targets) {
+    const auto matches = MembershipTest(r, entry);
+    size_t direct = 0, count = 0;
+    for (auto e : targets)
+        if (matches(e)) {
+            ++count;
+            if (entry.Includes(e)) ++direct;
+        }
+    if (!count) return {};
+    const char *kind = entry.Expression ? "Expression" : direct == count ? "Direct" :
+        direct                                                           ? "Mixed" :
+                                                                           "Inherited";
+    return {entry.Id, targets.size() == 1 ? kind : std::format("{} of {} · {}", count, targets.size(), kind), entry.Simple && direct == count};
+}
+
+void PickerRequest(AssignCollection pick) { action::Emit(action::scene::OpenCollectionPicker{std::move(pick)}); }
+
 void Popup(const char *label, bool open, auto &&draw) {
     if (open) OpenPopup(label);
     if (!BeginPopup(label)) return;
@@ -174,6 +194,44 @@ void Popup(const char *label, bool open, auto &&draw) {
     EndPopup();
 }
 } // namespace
+
+static auto SelectedInstancers(const state::Registry &r) {
+    return r.view<const PlacementSelection>(state::Documents) | std::views::filter([&r, scene = FrameScene(r)](Entity e) {
+               return !r.get<const PlacementSelection>(e).Placements.empty() && InScene(r, e, scene);
+           });
+}
+
+bool HasSelectedPlacements(const state::Registry &r) { return !SelectedInstancers(r).empty(); }
+
+static AssignCollection ObjectAssignment(const state::Registry &r, Entity e) {
+    if (e == Null || r.all_of<Selected>(e)) return {};
+    return {.Route = CollectionRoute(r, e)};
+}
+
+void RequestCollectionPicker(const state::Registry &r, Entity single) { PickerRequest(ObjectAssignment(r, single)); }
+
+static Entity DraggedItem() {
+    const auto *p = GetDragDropPayload();
+    return p && p->IsDataType("CollectionItem") ? *static_cast<const Entity *>(p->Data) : Null;
+}
+
+// Capture the intent once. The source row can disappear when switching views during a drag.
+static void DragSource(const state::Registry &r, Entity e, bool fromTree = false) {
+    if (!BeginDragDropSource(ImGuiDragDropFlags_SourceNoPreviewTooltip)) return;
+    if (DraggedItem() == Null) {
+        auto &b = State(r);
+        b.DragValid = true;
+        b.FromTree = fromTree;
+        if (fromTree) b.Drag = ObjectAssignment(r, e);
+        else if (r.all_of<SceneCollection>(e)) b.Drag = {.Link = e};
+        else b.Drag = {.Route = CollectionRoute(r, e)};
+        b.DragCount = fromTree && b.Drag.Route.empty() ? b.SelectedObjects(r).size() : 1;
+        if (b.Drag.Link != Null) b.DragLabel = "Include set " + CollectionLabel(r, {e});
+        else b.DragLabel = b.DragCount > 1 ? std::format("{} objects", b.DragCount) : GetName(r, e);
+    }
+    SetDragDropPayload("CollectionItem", &e, sizeof(e));
+    EndDragDropSource();
+}
 
 static std::string VisibilityReason(const state::Registry &r, Entity e) {
     const auto *shown = r.try_get<const SceneBuffers>(FrameScene(r));
@@ -268,6 +326,68 @@ bool IconButton(const char *id, const SvgResource &icon) {
 }
 } // namespace
 
+void CollectionSummary(state::Registry &r, Entity e, bool single) {
+    if (!r.all_of<CollectionView>(FrameScene(r))) return;
+    auto &b = State(r);
+    const auto &icons = r.Resources.get<const ViewportIcons>().Outliner;
+    const bool selected = !single && r.all_of<Selected>(e);
+    if (std::exchange(b.SummaryObject, e) != e || selected != b.SummarySelected) {
+        b.SummarySelected = selected;
+        b.Summary.clear();
+        b.DetailWidth = 0;
+        const auto objects = selected ? std::span{b.SelectedObjects(r)} : std::span<const Entity>{&e, 1};
+        for (auto *entry : b.Order) {
+            auto item = MembershipOf(r, *entry, objects);
+            if (item.Detail.empty()) continue;
+            b.DetailWidth = std::max(b.DetailWidth, CalcTextSize(item.Detail.c_str()).x);
+            b.Summary.push_back(std::move(item));
+        }
+    }
+
+    const float h = GetFrameHeight(), width = GetContentRegionAvail().x;
+    const float rowWidth = std::max(1.f, width - h - GetStyle().ItemSpacing.x);
+    const auto *add = "Add to Collection...";
+    if (Button(rowWidth < CalcTextSize(add).x + 2 * GetStyle().FramePadding.x ? "Add..." : add, {rowWidth, h})) PickerRequest(selected ? AssignCollection{} : AssignCollection{.Route = CollectionRoute(r, e)});
+    ui::Describe("Add to Collection", "Choose a collection or type a new name. Press M in the viewport to open the same picker.");
+    SameLine();
+    if (IconButton("##newCollection", icons.NewCollection)) {
+        action::Emit(TextEdit{{}, {}, TextEdit::FromSelection, selected ? Null : e});
+        action::Post(Browse{Browse::Rename});
+    }
+    ui::Describe("New collection", "Add to a new collection and edit its name in the Scene panel.");
+
+    // Use a uniform height for clipped rows, even when only one needs a second line.
+    const bool stacked = rowWidth <= b.DetailWidth + 4 * h;
+    const float height = h + (stacked ? GetTextLineHeight() : 0.f);
+    ui::ClippedRows(b.Summary, [&](const Browser::Membership &item, int) {
+        const auto &entry = b.Entries.at(item.Id);
+        const auto pos = GetCursorScreenPos();
+        if (Selectable("##collection", false, 0, {rowWidth, height})) {
+            Reveal(r, item.Id, !item.Removable);
+        }
+        if (IsItemHovered()) CollectionInfo(entry.Label, item.Detail + (item.Removable ? ". Show in the Scene panel." : ". Show the collection rules."), entry.Path);
+        Icon(icons.Collection, pos, GetColorU32(ImGuiCol_Text, .8f));
+        const float x = pos.x + h, right = pos.x + width - h;
+        const auto muted = GetColorU32(ImGuiCol_Text, .65f);
+        Label(pos, x, right, entry.Label, stacked ? std::string_view{} : item.Detail, muted);
+        if (stacked) {
+            PushStyleColor(ImGuiCol_Text, muted);
+            Label({pos.x, pos.y + GetTextLineHeight()}, x, pos.x + width, item.Detail, {}, 0);
+            PopStyleColor();
+        }
+        if (item.Removable) {
+            SameLine();
+            const auto button = GetCursorScreenPos();
+            if (InvisibleButton("Remove", {h, h}, ImGuiButtonFlags_EnableNav)) {
+                if (selected) action::Emit(Edit{{item.Id}, Edit::UnlinkSelection});
+                else RemoveInclude(r, item.Id, {CollectionRoute(r, e)});
+            }
+            UnlinkIcon(icons, button, IsItemHovered());
+            ui::Describe("Remove from collection", selected ? "Remove selected objects from this collection without deleting them." : "Remove this object from the collection without deleting it.");
+        }
+    });
+}
+
 namespace {
 void Uses(state::Registry &r, Entity id, bool navigate = false, std::string *info = nullptr) {
     auto &b = State(r);
@@ -302,7 +422,133 @@ void Uses(state::Registry &r, Entity id, bool navigate = false, std::string *inf
         }
 }
 
+void Drop(state::Registry &r, CollectionKey key, std::optional<bool> rule = {}) {
+    const auto id = key.Owner;
+    if (!BeginDragDropTarget()) return;
+    auto &b = State(r);
+    if (const auto source = DraggedItem(); source != Null && (!rule || b.FromTree)) {
+        b.DragTarget = true;
+        auto a = b.Drag;
+        a.To = id;
+        std::string error;
+        if (!b.DragValid || !r.valid(source)) error = "Scene or selection changed. Drag again.";
+        else if (!rule) error = CheckAssignment(r, a);
+        const auto verb = !rule ? "Add" : *rule ? "Include" :
+                                                  "Exclude";
+        auto help = !error.empty() ? error : a.Link != Null ? b.DragLabel :
+                                                              std::format("{} {} object{}", verb, b.DragCount, b.DragCount == 1 ? "" : "s");
+        if (error.empty() && key.Role == CollectionRole::Named) Uses(r, id, false, &help);
+        CollectionInfo(CollectionLabel(r, key), std::move(help), CollectionPath(r, key));
+        if (error.empty() && AcceptDragDropPayload("CollectionItem")) {
+            if (rule) action::Emit(Edit{key, a.Route.empty() ? Edit::Selection : Edit::Set, *rule, 0, std::move(a.Route)});
+            else action::Emit(std::move(a));
+        }
+    }
+    EndDragDropTarget();
+}
 } // namespace
+
+static void AssignmentMenu(state::Registry &r, Browser &b, Browser::Assignment &menu) {
+    const auto &pick = menu.Target;
+    const auto single = pick.Route.empty() ? Null : CollectionObject(r, {pick.Route});
+    const auto objects = pick.Route.empty() ? std::span{b.SelectedObjects(r)} : std::span{&single, 1};
+    if (objects.empty()) {
+        TextUnformatted("Collections target the entire point instancer.");
+        for (auto e : SelectedInstancers(r))
+            if (Button(("Use all placements of " + GetName(r, e)).c_str())) PickerRequest({.Route = {e}});
+        if (Button("Cancel")) CloseCurrentPopup();
+        return;
+    }
+    if (!r.valid(objects.front()) || (pick.From != Null && !DefinitionOf(r, {pick.From}))) {
+        CloseCurrentPopup();
+        return;
+    }
+    const bool move = pick.From != Null;
+    if (move) Text("Move %s from %s", GetName(r, objects.front()).c_str(), Definition(r, pick.From).Label().c_str());
+    else if (objects.size() == 1) Text("Add %s", GetName(r, objects.front()).c_str());
+    else Text("Add %zu selected objects", objects.size());
+    if (pick.Route.empty() && HasSelectedPlacements(r)) TextDisabled("Individual point placements will be skipped.");
+    if (std::ranges::any_of(objects, [&](Entity e) { return HiddenIn(r, e, b.Scene); })) TextDisabled("Includes hidden objects");
+    Spacing();
+    if (std::exchange(menu.Focus, false)) SetKeyboardFocusHere();
+    const float width = std::min(GetFontSize() * 26, GetIO().DisplaySize.x - 40);
+    SetNextItemWidth(width);
+    ui::PickerSearch search{"Find a collection or type a new name", menu.Filter, menu.Choice};
+    auto to = search.Edited || search.Previous != search.Choice ? Null : pick.To;
+    const auto query = action::scene::TrimCollectionName(search.Text);
+    std::vector<Entity> choices;
+    for (auto *entry : b.Order)
+        if (entry->Id != pick.From && MatchesSearch(entry->Label, query)) choices.push_back(entry->Id);
+    // Prefer a full name over incidental substring matches.
+    if (!query.empty()) {
+        const auto match = std::ranges::find_if(choices, [&](Entity id) { return Definition(r, id).Label() == query; });
+        if (match != choices.end()) std::rotate(choices.begin(), match, match + 1);
+    }
+    if (!move && pick.Route.size() < 2) choices.insert(query.empty() ? choices.begin() : choices.end(), Null);
+    const auto assignment = [&](Entity id) { return AssignCollection{id, pick.From, pick.Route}; };
+    const auto error = [&](Entity id) -> const std::string & {
+        static const std::string empty;
+        if (id == Null) return empty;
+        // Adding to any alias has the same requirements. A move must also check the actual destination for dependencies.
+        auto [it, fresh] = menu.Eligibility.try_emplace(move ? id : b.Entries.at(id).Source->Id);
+        if (fresh) it->second = CheckAssignment(r, assignment(id));
+        return it->second;
+    };
+    const auto draw = [&](int i, bool highlighted) {
+        const auto id = choices[i];
+        const auto &message = error(id);
+        std::string label;
+        if (id == Null) label = query.empty() ? "+ New collection" : "+ Create “" + std::string{query} + "”";
+        else {
+            const auto &entry = b.Entries.at(id);
+            label = entry.Label;
+            if (auto membership = MembershipOf(r, entry, objects); !membership.Detail.empty()) label += "   " + membership.Detail;
+            if (!message.empty()) label += "   · Rules";
+        }
+        ui::ScopedID itemID{id};
+        SetCursorPosX(GetCursorPosX() + GetStyle().FramePadding.x);
+        const bool clicked = ui::SelectableRow(label.c_str(), highlighted, 0, ImGuiSelectableFlags_NoAutoClosePopups);
+        if (id == Null) ui::Describe("New collection", "Create a collection from the selection and keep existing memberships.");
+        else if (IsItemHovered()) {
+            auto help = message.empty() ? "Add the selection to this collection." : message;
+            Uses(r, id, false, &help);
+            const auto &entry = b.Entries.at(id);
+            CollectionInfo(entry.Label, std::move(help), entry.Path);
+        }
+        return clicked;
+    };
+    if (const auto chosen = search.Results(int(choices.size()), width, draw, "No matching collections")) {
+        const auto id = choices[*chosen];
+        to = Null;
+        if (id == Null) {
+            action::Emit(TextEdit{{}, std::string{query}, TextEdit::FromSelection, pick.Route.empty() ? Null : pick.Route.front()});
+            if (query.empty()) action::Post(Browse{Browse::Rename});
+        } else if (!error(id).empty()) {
+            Reveal(r, id, true);
+        } else if (move && (b.Users[{id}].Count() || b.Users[{pick.From}].Count())) to = id;
+        else action::Emit(assignment(id));
+        if (to == Null) CloseCurrentPopup();
+    }
+    if (to != Null && DefinitionOf(r, {to}) && error(to).empty()) {
+        SeparatorText("Affected users");
+        Uses(r, pick.From);
+        Uses(r, to);
+        if (Button(("Confirm move to " + Definition(r, to).Label()).c_str())) {
+            action::Emit(assignment(to));
+            CloseCurrentPopup();
+        }
+    }
+    if (search.Text != menu.Filter || search.Choice != menu.Choice || to != pick.To)
+        action::Post(action::scene::FilterCollectionPicker{std::move(search.Text), search.Choice, to});
+}
+
+void CollectionPicker(state::Registry &r) {
+    const auto &browser = r.Resources.get<const SceneChanges>().Browser;
+    if (!browser || browser->Scene != FrameScene(r) || !browser->Picker) return;
+    auto &menu = *browser->Picker;
+    Popup("Assign collection", std::exchange(menu.Open, false), [&] { AssignmentMenu(r, State(r), menu); });
+    if (!IsPopupOpen("Assign collection")) browser->Picker.reset();
+}
 
 const CollectionKey *PendingCollectionControl(const state::Registry &r) {
     const auto &b = r.Resources.get<const SceneChanges>().Browser;
@@ -477,7 +723,8 @@ void CollectionEditor(state::Registry &r, CollectionKey key) {
                 });
                 EndCombo();
             }
-            ui::Describe(name, "Choose an object. Checkmarks show effective membership.");
+            Drop(r, key, include);
+            ui::Describe(name, "Choose an object or drop it here from the object tree. Checkmarks show effective membership.");
         }
         picker("Include set", Edit::Include);
         if (expression) TreePop();
@@ -762,11 +1009,16 @@ struct CollectionPanel {
             if (context) help = "Shown here because its parent is " + GetName(r, ParentOrNull(r, e)) + ". " +
                 (entry ? "It isn’t a member of " + entry->Label + "." : "It belongs to another collection.");
             else if (owner != e) help = "Selects instance " + GetName(r, owner);
+            else if (!bone) help = "Drag to a collection or press M to add the selection.";
             if (hidden) help += "\n" + VisibilityReason(r, e);
             CollectionInfo(name, std::move(help), usd::PrimPathOf(r, e));
         }
+        const bool addressable = r.all_of<ObjectKind>(e) && !r.all_of<SubElementOf>(e) && (!state::IsDerived(e) || !CollectionRoute(r, e).empty());
+        if (addressable) DragSource(r, e, !state::IsDerived(e));
         if (BeginPopupContextItem()) {
             if (id != Null && MenuItem("Show in object hierarchy")) revealObject = e;
+            if (addressable && MenuItem("Add to collection...")) RequestCollectionPicker(r, e);
+            if (direct && addressable && MenuItem(("Move from " + Definition(r, id).Label() + "...").c_str())) PickerRequest({.From = id, .Route = CollectionRoute(r, e)});
             if (entry && !context && MenuItem("Edit rules")) {
                 action::Emit(Browse{Browse::Rules, id});
             }
@@ -811,6 +1063,8 @@ struct CollectionPanel {
             Icon(icons.Collection, {pos.x + indent + h, pos.y}, GetColorU32(ImGuiCol_Text, .8f));
             Label(pos, pos.x + indent + 2 * h, pos.x + width - h, entry.Label, detail, GetColorU32(ImGuiCol_Text, hovered ? 1.f : .65f));
             if (IsItemHovered()) CollectionInfo(entry.Label, span.Parent == Null ? "Double-click or press F2 to rename." : "Linked collection. Editing it changes every use.", entry.Path);
+            DragSource(r, id);
+            Drop(r, {id});
             if (BeginPopupContextItem()) {
                 if (MenuItem("Inspect")) focus(false);
                 if (MenuItem("Rename", "F2")) focus(true);
@@ -866,7 +1120,7 @@ struct CollectionPanel {
         });
         SameLine();
         const bool create = IconButton("##newCollection", icons.NewCollection);
-        ui::Describe("New collection", "Create an empty collection and edit its name. Press C to keep the default name.");
+        ui::Describe("New collection", "Create an empty collection and edit its name. Press C to keep the default name. Use M to group selected objects.");
         if (create || quickCreate) {
             action::Emit(TextEdit{{}, {}, TextEdit::New});
             if (create) action::Post(Browse{Browse::Rename});
@@ -1026,6 +1280,10 @@ struct CollectionPanel {
                     }
                 }
             }
+            if (Button("Add selection")) {
+                if (CheckAssignment(r, {id}).empty()) action::Emit(AssignCollection{id});
+                else action::Emit(Browse{Browse::Rules, id});
+            }
         }
         MemberCommands({id});
         if (!view.ShowObjects || !view.ShowCollections) MemberRows(r, members, false);
@@ -1038,6 +1296,7 @@ struct CollectionPanel {
         SetNextItemOpen(true, b.Rules ? ImGuiCond_Always : ImGuiCond_Once);
         const bool expanded = CollapsingHeader((entry.Label + "###Inspector").c_str());
         if (IsItemHovered()) CollectionInfo(entry.Label, "Inspect membership, rules and links.", entry.Path);
+        Drop(r, key);
         if (!expanded) return;
         ui::ScopedID inspectorID{id};
         const bool solo = view.Solo == id;
@@ -1094,6 +1353,7 @@ void SceneBrowser(state::Registry &r) {
     if (!r.all_of<CollectionView>(scene)) return;
     auto &view = View(r);
     auto &b = State(r);
+    b.DragTarget = false;
     if (std::exchange(b.LastFocus, view.Focus) != view.Focus) {
         b.Editing.reset();
         if (view.ShowCollections && view.Focus != Null) b.Reveal = b.Rebuild = true;
@@ -1133,4 +1393,5 @@ void SceneBrowser(state::Registry &r) {
         if (Button("Clear filters")) action::Emit(Browse{Browse::Clear});
     }
     if (view.Focus != Null && b.Entries.contains(view.Focus)) panel.Inspector(view.Focus);
+    if (!b.DragTarget && DraggedItem() != Null) CollectionInfo(b.DragLabel, "Drop on a collection to add it.");
 }

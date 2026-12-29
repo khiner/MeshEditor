@@ -165,6 +165,7 @@ void BrowseScene(state::Registry &r, const Browse &a) {
             view.ShowCollections = true;
             view.Focus = a.Target;
             view.All |= a.Enabled;
+            b.Rules = a.ShowRules;
             b.Reveal = b.Rebuild = true;
             if (tree.Search.empty()) return;
             tree.Search.clear();
@@ -521,11 +522,55 @@ void ChangeCollection(state::Registry &r, const Edit &a) {
     }
     StoreRules(r, key, std::move(data));
 }
+// Only collect changes during Apply. The picker and drop targets use the same validation.
+std::string PrepareAssignment(const state::Registry &r, const AssignCollection &a, std::vector<CollectionTarget> *add) {
+    state::IndexSet present;
+    if (auto error = CheckCollectionList(r, a.To, {.IndependentOf = a.From, .Members = add && a.Link == Null ? &present : nullptr}); !error.empty()) return error;
+    if (a.Link != Null) {
+        if (a.From != Null || !a.Route.empty()) return "Choose one list to link.";
+        if (auto error = CheckCollectionList(r, a.Link, {.LinkTo = a.To}); !error.empty()) return error;
+        if (std::ranges::contains(DefinitionOf(r, {a.To})->Includes, CollectionKey{a.Link}, &CollectionTarget::Set)) return "Already linked.";
+        if (add) add->push_back({.Set = {a.Link}});
+    } else if (a.Route.empty()) {
+        if (a.From != Null) return "Choose a direct member to move.";
+        auto selected = SelectedIn(r);
+        if (selected.empty()) return "Select objects to add.";
+        if (add) std::ranges::sort(selected);
+        for (auto e : selected) {
+            if (!WholeObject(r, e)) return "Select whole objects to add them.";
+            if (add && !present.contains_index(state::Index(e))) add->push_back({{e}});
+        }
+    } else {
+        for (auto e : a.Route)
+            if (!WholeObject(r, e)) return "Object no longer available.";
+        CollectionTarget item{a.Route};
+        const auto e = CollectionObject(r, item);
+        if (e == Null || !InScene(r, e, FrameScene(r)) || CollectionRoute(r, e) != a.Route) return "Select the instancer to edit all its placements.";
+        if (a.From != Null) {
+            state::IndexSet remaining;
+            if (auto error = CheckCollectionList(r, a.From, {.IndependentOf = a.To, .Omit = &item, .Members = &remaining}); !error.empty()) return error;
+            if (!std::ranges::contains(DefinitionOf(r, {a.From})->Includes, item)) return "Only direct list members can move.";
+            if (remaining.contains_index(state::Index(e))) return "Another rule keeps this member in the source. Edit Rules.";
+        }
+        if (add && !present.contains_index(state::Index(e))) add->push_back(std::move(item));
+    }
+    return {};
+}
 } // namespace
+
+std::string CheckAssignment(const state::Registry &r, const AssignCollection &a) { return PrepareAssignment(r, a, nullptr); }
 
 void Apply(state::Registry &r, const Action &action) {
     std::visit(
         overloaded{
+            [&](const OpenCollectionPicker &a) { CollectionBrowser::For(r).Picker.emplace(a.Target); },
+            [&](const FilterCollectionPicker &a) {
+                if (auto &m = CollectionBrowser::For(r).Picker) {
+                    m->Filter = a.Text;
+                    m->Choice = a.Choice;
+                    m->Target.To = a.To;
+                }
+            },
             [&](const Browse &a) { BrowseScene(r, a); },
             [&](const ExpandCollections &a) {
                 if (auto *view = r.try_edit<CollectionView>(FrameScene(r))) view->Open.insert_range(a.Paths);
@@ -562,6 +607,12 @@ void Apply(state::Registry &r, const Action &action) {
                         else b.DraftError = std::move(query.Error);
                     }
                 }
+            },
+            [&](const AssignCollection &a) {
+                std::vector<CollectionTarget> additions;
+                if (auto error = PrepareAssignment(r, a, &additions); !error.empty()) return Fail(r, error);
+                if (a.From != Null) r.patch<SceneCollection>(a.From, [&](auto &set) { std::erase(set.Rules.Includes, CollectionTarget{a.Route}); });
+                if (!additions.empty()) r.patch<SceneCollection>(a.To, [&](auto &set) { set.Rules.Includes.append_range(additions | std::views::as_rvalue); });
             },
             [&](const EditCollection &a) { ChangeCollection(r, a); },
             [&](const CollectionText &a) { EditText(r, a); },

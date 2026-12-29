@@ -2237,6 +2237,64 @@ def Xform "World" (kind = "assembly") {
     expect(!f.R.valid(key.Owner) && DefinitionOf(f.R, watch)->References.empty() && matches(watch, "PanelB"));
     f.Undo();
     expect(matches(watch, "Pane"));
+
+    using Assign = action::scene::AssignCollection;
+    const auto west = find("EmptySet").Owner;
+    f.Do(action::selection::Select{sheet});
+    // A fresh branch may reuse the exact ID of a collection whose creation was undone.
+    f.Do(Text{{}, "Discarded", Text::FromSelection});
+    f.R.patch<CollectionView>(scene, [](auto &v) { v.Muted = {v.Focus}; });
+    f.P->Settle();
+    expect(hidden(sheet));
+    f.Undo();
+    f.Do(Text{{}, "Upper", Text::FromSelection});
+    const auto upper = find("Upper").Owner;
+    expect(!hidden(sheet));
+    expect(f.R.get<const CollectionView>(scene).Focus == upper);
+    f.Do(Assign{west});
+    f.Do(Assign{west, state::Null, {pane}});
+    f.Do(Edit{{west}, Edit::UnlinkSelection});
+    expect(!matches({west}, "Sheet") && matches({west}, "Pane"));
+    f.Undo();
+    const auto setFilters = [&](std::vector<state::Entity> muted, state::Entity solo = state::Null) {
+        f.R.patch<CollectionView>(scene, [&](auto &v) { v.Muted = std::move(muted); v.Solo = solo; });
+        f.P->Settle();
+        expect(!f.R.all_of<Hidden>(sheet) && f.R.all_of<Selected>(sheet));
+    };
+    setFilters({west, upper});
+    expect(hidden(sheet));
+    setFilters({west});
+    expect(hidden(sheet));
+    f.Do(Assign{upper, west, {sheet}});
+    expect(!hidden(sheet) && matches({upper}, "Sheet"));
+    f.Undo();
+    expect(hidden(sheet));
+    f.Do(Assign{west, state::Null, route});
+    auto glass = CollectionObject(f.R, {route});
+    expect(hidden(glass) && !hidden(route.front()));
+    setFilters({west}, upper);
+    expect(!hidden(sheet) && hidden(glass) && !f.R.get<const SceneBuffers>(scene).Lights.Count);
+    setFilters({});
+    expect(!hidden(sheet) && !hidden(glass));
+    f.Do(Assign{.To = upper, .Link = west});
+    expect(!action::scene::CheckAssignment(f.R, Assign{.To = west, .Link = upper}).empty());
+    // A parent reads the child's stored list even when its visible result is an expression.
+    f.Do(Text{{west}, "/Sheet", Text::Expression});
+    expect(matches({upper}, "Pane") && !matches({west}, "Pane"));
+    expect(!action::scene::CheckAssignment(f.R, Assign{upper, state::Null, {frame}}).empty());
+    f.Undo();
+    setFilters({west}, upper);
+    f.Do(Edit{{upper}, Edit::Delete});
+    expect(hidden(sheet) && !hidden(frame));
+    f.Undo();
+    expect(!hidden(sheet) && hidden(frame));
+    f.Do(action::scene::Add{"Shared"});
+    const auto other = EntityNamed(f.R, "Shared");
+    f.Do(action::scene::LinkSelected{other});
+    setFilters({upper});
+    f.Do(action::view::AddViewport{});
+    f.Do(action::view::SetViewportScene{FindActiveViewport(f.R), other});
+    expect(hidden(sheet) && !HiddenIn(f.R, sheet, other));
 }
 
 void MeshLights(Fixture &f, const std::filesystem::path &dir) {

@@ -726,7 +726,10 @@ void Interact(state::Registry &r, FrameState &frame) {
         } else if (ctrl_key(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_L)) {
             action::Emit(action::object::AddLight{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Select = MeshObjectCreateInfo::SelectBehavior::Exclusive})});
         }
-        if (HasSelectedIn(r)) {
+        const bool selected = HasSelectedIn(r);
+        if (interaction_mode == InteractionMode::Object && !GetIO().WantTextInput && !frame.BoxDrag && !selection_task && !r.get<const GizmoInteraction>(state::Document).IsUsing() &&
+            (selected || HasSelectedPlacements(r)) && key(ImGuiKey_M)) RequestCollectionPicker(r);
+        else if (selected) {
             if (!bone_edit && !mesh_edit && key(ImGuiMod_Shift | ImGuiKey_D)) Duplicate(r);
             else if (!bone_edit && !mesh_edit && key(ImGuiMod_Alt | ImGuiKey_D)) action::Emit(action::object::DuplicateLinked{}, action::Phase::Stage);
             else if (!bone_edit && !mesh_edit && CanDelete(r) && (key(ImGuiKey_Delete) || key(ImGuiKey_Backspace))) Delete(r);

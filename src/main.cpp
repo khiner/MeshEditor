@@ -594,6 +594,7 @@ EditorPanelsFrame BeginEditorPanels(
         End();
     });
 
+    CollectionPicker(r);
     bool scrubbing = false;
     DrawPanel(panels.Timeline.Name, [&] {
         if (!panels.Timeline.Visible) return;

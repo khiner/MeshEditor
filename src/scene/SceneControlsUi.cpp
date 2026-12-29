@@ -724,6 +724,10 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
 
     PushID("EntityControls");
     if (r.all_of<ObjectKind>(active_entity) && !r.any_of<SubElementOf, BoneIndex>(active_entity)) {
+        if (TreeNodeEx("Collections", ImGuiTreeNodeFlags_FramePadding)) {
+            CollectionSummary(r, active_entity, false);
+            TreePop();
+        }
         ui::ActionField("Visible", !r.all_of<Hidden>(active_entity), [&](bool visible) { return action::object::SetVisible{visible, target_for(active_entity)}; }, {.Help = "Show this object in the viewport."});
         const auto parents = [&] {
             std::vector<state::Entity> candidates{state::Null};
@@ -1194,6 +1198,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
 void DrawObjectMenu(state::Registry &r) {
     const auto item = [](const char *label, bool enabled) { return MenuItem(label, nullptr, false, enabled); };
     const bool selected = HasSelectedIn(r), meshes = !r.get<const SelectionFlags>(state::Document).Meshes.empty();
+    if (MenuItem("Collections...", "M", false, selected || HasSelectedPlacements(r))) RequestCollectionPicker(r);
     if (item("Duplicate Objects", CanDuplicate(r))) Duplicate(r);
     if (item("Duplicate Linked", CanDuplicateLinked(r))) action::Emit(action::object::DuplicateLinked{}, action::Phase::Stage);
     Separator();
