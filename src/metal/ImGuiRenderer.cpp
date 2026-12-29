@@ -14,7 +14,8 @@ RenderPipeline ImGuiPipeline(LibraryCache &libraries, MTL::PixelFormat target) {
 ImGuiRenderer::ImGuiRenderer(LibraryCache &libraries, MTL::PixelFormat target)
     : Ctx(libraries.Ctx),
       Pipeline(ImGuiPipeline(libraries, target)),
-      Sampler(CreateSampler(Ctx, MTL::SamplerMinMagFilterLinear, MTL::SamplerMipFilterNotMipmapped, MTL::SamplerAddressModeClampToEdge)) {
+      AtlasSampler(CreateSampler(Ctx, MTL::SamplerMinMagFilterLinear, MTL::SamplerMipFilterNotMipmapped, MTL::SamplerAddressModeClampToZero)),
+      ImageSampler(CreateSampler(Ctx, MTL::SamplerMinMagFilterLinear, MTL::SamplerMipFilterNotMipmapped, MTL::SamplerAddressModeClampToEdge)) {
     auto &io = ImGui::GetIO();
     io.BackendRendererName = "MeshEditor Metal 4";
     io.BackendFlags |= BackendFlags;
@@ -82,12 +83,13 @@ void ImGuiRenderer::Render(ImDrawData *draw_data, RenderEncoder encoder) {
         {0.f, 0.f, 1.f, 0.f},
         {(right + left) / (left - right), (top + bottom) / (bottom - top), 0.f, 1.f},
     };
+    ImTextureID bound = ImTextureID_Invalid;
     const auto bind_state = [&] {
         Pipeline.Bind(encoder);
         SetCullMode(encoder, MTL::CullModeNone);
         encoder->setViewport({0.0, 0.0, double(fb_width), double(fb_height), 0.0, 1.0});
         command.SetBytes(projection, ProjectionBinding);
-        command.SetSampler(Sampler.get(), SamplerBinding);
+        bound = ImTextureID_Invalid;
     };
     bind_state();
 
@@ -108,7 +110,12 @@ void ImGuiRenderer::Render(ImDrawData *draw_data, RenderEncoder encoder) {
             const auto x1 = uint32_t(std::min(clip_max.x, float(fb_width))), y1 = uint32_t(std::min(clip_max.y, float(fb_height)));
             if (x1 <= x0 || y1 <= y0 || cmd.ElemCount == 0) continue;
             encoder->setScissorRect({x0, y0, x1 - x0, y1 - y0});
-            if (const auto texture = cmd.GetTexID(); texture != ImTextureID_Invalid) command.SetTexture(reinterpret_cast<MTL::Texture *>(texture), ImageBinding);
+            if (const auto texture = cmd.GetTexID(); texture != bound && texture != ImTextureID_Invalid) {
+                // The atlas needs the same transparent padding at its edges as between glyphs.
+                command.SetSampler(cmd.TexRef._TexData ? AtlasSampler.get() : ImageSampler.get(), SamplerBinding);
+                command.SetTexture(reinterpret_cast<MTL::Texture *>(texture), ImageBinding);
+                bound = texture;
+            }
             command.SetAddress(vertices + uint64_t(cmd.VtxOffset) * sizeof(ImDrawVert), VertexBinding);
             const auto index_offset = uint64_t(cmd.IdxOffset) * sizeof(ImDrawIdx);
             // Measure index length from the address rounded down to four bytes for Metal bounds checks.

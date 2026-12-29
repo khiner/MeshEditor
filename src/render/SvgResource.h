@@ -1,25 +1,27 @@
 #pragma once
 
-#include "numeric/vec2.h"
+#include <imgui.h>
 
 #include <filesystem>
+#include <memory>
+#include <vector>
 
-using numeric::vec2;
-
-namespace mtl {
-struct Context;
-} // namespace mtl
+namespace lunasvg {
+class Document;
+}
 
 struct SvgResource {
-    SvgResource(const mtl::Context &, const std::filesystem::path &);
+    explicit SvgResource(std::filesystem::path);
     ~SvgResource();
 
-    // Draws the icon over [min, max] in the current window's draw list.
-    void DrawIcon(vec2 min, vec2 max) const;
+    void DrawIcon(ImVec2 center, float size, ImU32 tint = ImGui::GetColorU32(IM_COL32_WHITE)) const;
 
 private:
-    struct Impl;
-    std::unique_ptr<Impl> Imp;
+    struct Raster {
+        ImFontAtlasRectId Id;
+        int Pixels, Frame;
+    };
+    mutable std::filesystem::path Path;
+    mutable std::unique_ptr<lunasvg::Document> Document;
+    mutable std::vector<Raster> Rasters;
 };
-
-std::unique_ptr<SvgResource> LoadSvg(const mtl::Context &, const std::filesystem::path &);

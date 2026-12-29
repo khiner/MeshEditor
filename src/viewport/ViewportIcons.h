@@ -30,5 +30,5 @@ struct ViewportIcons {
     TimelineIcons Timeline;
 };
 
-// Upload SVG bitmaps once per process and share mtl::Gpu icons across registries.
+// Live and validation registries share the same ImGui font atlas and SVG rectangles.
 void LoadViewportIcons(state::Registry &);

@@ -1,50 +1,49 @@
 #include "render/SvgResource.h"
 
-#include "metal/ImGuiTexture.h"
-#include "metal/Image.h"
-
-#include <cmath>
-
 #include "lunasvg.h"
 
-namespace {
-lunasvg::Bitmap RenderDocumentToBitmap(const lunasvg::Document &doc, float scale = 1.f) {
-    const int width = std::ceil(doc.width()) * scale;
-    const int height = std::ceil(doc.height()) * scale;
-    if (width == 0 || height == 0) return {};
+#include <algorithm>
+#include <cmath>
 
-    lunasvg::Bitmap bitmap{width, height};
-    doc.render(bitmap, {scale, 0, 0, scale, 0, 0});
-    return bitmap;
-}
-} // namespace
-
-struct SvgResource::Impl {
-    Impl(const mtl::Context &ctx, const std::filesystem::path &path) {
-        if ((Document = lunasvg::Document::loadFromFile(path))) {
-            if (const auto bitmap = RenderDocumentToBitmap(*Document, Scale); !bitmap.isNull()) {
-                const uint32_t width = bitmap.width(), height = bitmap.height();
-                Image = mtl::CreateTexture2D(ctx, mtl::Format::Color, {width, height}, MTL::TextureUsageShaderRead);
-                mtl::Upload(Image, 0, {reinterpret_cast<const std::byte *>(bitmap.data()), width * height * 4u}, width * 4u);
-            }
-        }
-    }
-
-    std::unique_ptr<lunasvg::Document> Document;
-    mtl::Texture Image;
-
-private:
-    static constexpr float Scale{1.5};
-};
-
-SvgResource::SvgResource(const mtl::Context &ctx, const std::filesystem::path &path)
-    : Imp(std::make_unique<SvgResource::Impl>(ctx, path)) {}
+SvgResource::SvgResource(std::filesystem::path path) : Path(std::move(path)) {}
 SvgResource::~SvgResource() = default;
 
-void SvgResource::DrawIcon(vec2 min, vec2 max) const {
-    if (Imp->Image) ImGui::GetWindowDrawList()->AddImage(mtl::ImGuiTextureId(*Imp->Image), std::bit_cast<ImVec2>(min), std::bit_cast<ImVec2>(max), {0, 0}, {1, 1}, ImGui::GetColorU32(IM_COL32_WHITE));
-}
+void SvgResource::DrawIcon(ImVec2 center, float size, ImU32 tint) const {
+    const float scale = ImGui::GetWindowViewport()->FramebufferScale.x;
+    const int pixels = std::lround(size * scale);
+    if (pixels <= 0 || !(tint & IM_COL32_A_MASK)) return;
+    const auto origin = [&](float c) { return std::round(c * scale - pixels * .5f) / scale; };
+    const ImVec2 min{origin(center.x), origin(center.y)}, max{min.x + pixels / scale, min.y + pixels / scale};
+    if (!ImGui::IsRectVisible(min, max)) return;
 
-std::unique_ptr<SvgResource> LoadSvg(const mtl::Context &ctx, const std::filesystem::path &path) {
-    return std::make_unique<SvgResource>(ctx, path);
+    auto &atlas = *ImGui::GetIO().Fonts;
+    const int frame = ImGui::GetFrameCount();
+    ImFontAtlasRect rect;
+    // Atlas growth moves rectangles. Resolve the current UVs immediately before drawing.
+    auto it = std::ranges::find(Rasters, pixels, &Raster::Pixels);
+    if (it != Rasters.end() && atlas.GetCustomRect(it->Id, &rect)) {
+        it->Frame = frame;
+    } else {
+        if (!Path.empty()) {
+            Document = lunasvg::Document::loadFromFile(Path);
+            Path.clear();
+        }
+        if (!Document) return;
+        // Keep sizes already drawn this frame if an icon appears at more than one scale.
+        std::erase_if(Rasters, [&](const Raster &raster) {
+            if (raster.Frame == frame && raster.Pixels != pixels) return false;
+            atlas.RemoveCustomRect(raster.Id);
+            return true;
+        });
+        const auto id = atlas.AddCustomRect(pixels, pixels, &rect);
+        if (id == ImFontAtlasRectId_Invalid) return;
+        auto &texture = *atlas.TexData;
+        IM_ASSERT(texture.Format == ImTextureFormat_RGBA32);
+        lunasvg::Bitmap bitmap{static_cast<uint8_t *>(texture.GetPixelsAt(rect.x, rect.y)), pixels, pixels, texture.GetPitch()};
+        bitmap.clear(0);
+        Document->render(bitmap, {pixels / Document->width(), 0, 0, pixels / Document->height(), 0, 0});
+        bitmap.convertToRGBA();
+        Rasters.push_back({id, pixels, frame});
+    }
+    ImGui::GetWindowDrawList()->AddImage(atlas.TexRef, min, max, rect.uv0, rect.uv1, tint);
 }

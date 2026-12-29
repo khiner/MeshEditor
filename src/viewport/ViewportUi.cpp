@@ -879,12 +879,11 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 .get();
         };
         const auto mode_label = [](InteractionMode mode) { return std::string{field::EnumLabel(mode)} + " Mode"; };
-        const float mode_icon_size = header_button_size.y * ui::IconScale, mode_padding = (header_button_size.y - mode_icon_size) * 0.5f;
-        const auto mode_width = [&](InteractionMode mode) { return mode_icon_size + mode_padding * 3.f + CalcTextSize(mode_label(mode).c_str()).x; };
+        const float h = header_button_size.y, mode_padding = h * (1 - ui::IconScale) * .5f;
+        const auto mode_width = [&](InteractionMode mode) { return h + mode_padding + CalcTextSize(mode_label(mode).c_str()).x; };
         const auto draw_mode = [&](ImVec2 min, InteractionMode mode) {
-            const vec2 corner{min.x + mode_padding, min.y + mode_padding};
-            mode_icon(mode)->DrawIcon(corner, corner + vec2{mode_icon_size});
-            GetWindowDrawList()->AddText({corner.x + mode_icon_size + mode_padding, min.y + (header_button_size.y - GetFontSize()) * 0.5f}, GetColorU32(ImGuiCol_Text), mode_label(mode).c_str());
+            mode_icon(mode)->DrawIcon(min + ImVec2{h, h} * .5f, h * ui::IconScale);
+            GetWindowDrawList()->AddText({min.x + h, min.y + (h - GetFontSize()) * .5f}, GetColorU32(ImGuiCol_Text), mode_label(mode).c_str());
         };
         SetCursorScreenPos(header_min + ImVec2{overlay_corner_gap, header_padding});
         ui::BeginIconButtonGroup(ImGuiAxis_X, header_button_size, 2, rounding);

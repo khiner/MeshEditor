@@ -24,7 +24,7 @@ private:
 
     const Context &Ctx;
     RenderPipeline Pipeline;
-    NS::SharedPtr<MTL::SamplerState> Sampler;
+    NS::SharedPtr<MTL::SamplerState> AtlasSampler, ImageSampler;
     std::vector<std::unique_ptr<Texture>> Textures;
 };
 } // namespace mtl

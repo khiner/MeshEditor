@@ -52,10 +52,7 @@ bool IconButton(const char *id, const SvgResource *icon, bool active, bool enabl
     const ImDrawFlags corners = !first && !last ? ImDrawFlags_RoundNone :
                                                   (first ? (horizontal ? ImDrawFlags_RoundLeft : ImDrawFlags_RoundTop) : 0) | (last ? (horizontal ? ImDrawFlags_RoundRight : ImDrawFlags_RoundBottom) : 0);
     GetWindowDrawList()->AddRectFilled(min, max, color, Group.Rounding, corners);
-    if (icon) {
-        const auto center = (min + max) * 0.5f, half = ImVec2{size.y, size.y} * IconScale * 0.5f;
-        icon->DrawIcon(std::bit_cast<vec2>(center - half), std::bit_cast<vec2>(center + half));
-    }
+    if (icon) icon->DrawIcon((min + max) * .5f, size.y * IconScale);
     Group.Next[Group.Axis] += size[Group.Axis] + IconButtonSeam;
     ++Group.Index;
     return clicked;
