@@ -2,8 +2,11 @@
 
 #include "state/Entity.h"
 
+namespace ui {
+template<auto...> struct Edit;
+}
 namespace physics_ui {
 bool RenderResourceProperties(state::Registry &, state::Entity);
 void RenderSimulation(state::Registry &);
-void RenderEntityProperties(state::Registry &, state::Entity, bool explicit_target = false);
+void RenderEntityProperties(ui::Edit<>, state::Entity);
 } // namespace physics_ui

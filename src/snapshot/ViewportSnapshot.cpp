@@ -27,7 +27,7 @@ void RegisterViewport(Tables &tables) {
     Classify(
         tables,
         TypeList<ViewportTheme, InterfaceTheme, Interaction, EditMode, ShapeTarget, AnisotropicFilter, TransformGizmoState, ViewportScene, PlacementSelection>{},
-        Concat(TypeList<ActiveViewport, ActionInputs>{}, ViewValues{}),
+        Concat(TypeList<WorkspaceFocus, ActionInputs>{}, ViewValues{}),
         TypeList<
             Viewport, AdditiveBoxSelectBaseline, ExciteSelectionBaseline,
             PendingBoxSelect, PendingViewSetup, BoxSelectState,

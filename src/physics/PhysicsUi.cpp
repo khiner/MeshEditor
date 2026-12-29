@@ -1,12 +1,11 @@
 #include "PhysicsUi.h"
 #include "PhysicsSystem.h"
-#include "action/Nodes.h"
 #include "action/Physics.h"
+#include "graph/ItemGraph.h"
+#include "graph/NodeEditor.h"
 #include "scene/Entity.h"
 #include "scene/SceneControlsUi.h"
-#include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
-#include "ui/ChoiceCombo.h"
 #include "ui/GoTo.h"
 #include "ui/InterfaceUi.h"
 #include "ui/ItemList.h"
@@ -28,7 +27,7 @@ std::string DisplayName(std::string_view name, std::string_view fmt, auto &&...a
 // Pass edit(fn) to build a Set action from a modified copy of the item.
 template<typename T>
 void RenderJointVecList(state::Entity jd_entity, const std::vector<T> &items, const char *label, const char *add_label, auto &&body) {
-    PushID(label);
+    ui::ScopedID pairID{label};
     const auto deleted = ui::ItemList(
         items.size(), [&](uint32_t i) { return std::format("{} {}", label, i); },
         [&](uint32_t i) {
@@ -42,7 +41,6 @@ void RenderJointVecList(state::Entity jd_entity, const std::vector<T> &items, co
     );
     if (deleted) action::Emit(action::physics::DeleteJointVecItem<T>{jd_entity, *deleted});
     if (Button(add_label)) action::Emit(action::physics::AddJointVecItem<T>{jd_entity});
-    PopID();
 }
 
 template<typename E> bool RadioRow(int &value) {
@@ -54,21 +52,18 @@ template<typename E> bool RadioRow(int &value) {
     return changed;
 }
 
+void EmptyCombo(const char *label, const char *preview) {
+    BeginDisabled();
+    if (BeginCombo(label, preview)) EndCombo();
+    EndDisabled();
+}
+
 template<typename Target>
-void TargetCombo(state::Registry &r, const char *label, state::Entity current, const char *empty_preview, auto &&pick) {
-    std::vector<state::Entity> choices{state::Null};
-    for (const auto e : r.view<const Target>()) choices.push_back(e);
-    if (choices.size() == 1) {
-        BeginDisabled();
-        if (BeginCombo(label, empty_preview)) EndCombo();
-        EndDisabled();
-        return;
-    }
-    const auto name = [&](state::Entity e) {
-        const auto *target = e != state::Null && r.valid(e) ? r.try_get<const Target>(e) : nullptr;
-        return target ? DisplayName(target->Name, "{:x}", uint32_t(e)) : std::string{"None"};
-    };
-    ui::ChoiceCombo(label, current, choices, name, pick);
+void TargetCombo(const state::Registry &r, graph::SceneReference reference, const char *label, state::Entity current, const char *empty_preview) {
+    ui::PropertyRow row{label, ui::PropertyRow::WithButton};
+    if (!row) return;
+    if (r.view<const Target>().empty()) return EmptyCombo(row.Label, empty_preview);
+    graph::DrawReferenceCombo(r, reference, row.Label, current);
     const auto *icons = r.Resources.find<ViewportIcons>();
     ui::GoToButton(icons ? &icons->GoTo : nullptr, label, current != state::Null && r.valid(current) ? current : state::Null);
 }
@@ -79,13 +74,7 @@ std::string SystemDisplayName(const state::Registry &r, state::Entity e) {
 
 void RenderSystemMultiSelect(const state::Registry &r, const char *label, std::span<const state::Entity> selection, auto on_toggle) {
     const auto view = r.view<const CollisionSystem>();
-    if (view.begin() == view.end()) {
-        BeginDisabled();
-        if (BeginCombo(label, "No systems defined")) EndCombo();
-        EndDisabled();
-        return;
-    }
-
+    if (view.empty()) return EmptyCombo(label, "No systems defined");
     std::string preview;
     if (selection.empty()) preview = "None";
     else if (selection.size() == 1) preview = SystemDisplayName(r, selection[0]);
@@ -145,8 +134,8 @@ std::optional<PhysicsShape> RenderShapeEditor(const PhysicsShape &in, bool auto_
     static const char *const shape_names[]{"Box", "Sphere", "Capsule", "Cylinder", "Plane", "Convex Hull", "Triangle Mesh"};
     auto out = in;
     bool changed = false;
-    if (auto shape_type_i = int(out.index());
-        Combo("Shape", &shape_type_i, shape_names, IM_ARRAYSIZE(shape_names))) {
+    int shape_type_i = int(out.index());
+    if (ui::PropertyRow row{"Shape"}; row && Combo(row.Label, &shape_type_i, shape_names, IM_ARRAYSIZE(shape_names))) {
         out = CreateVariantByIndex<PhysicsShape>(shape_type_i);
         changed = true;
     }
@@ -260,7 +249,7 @@ void physics_ui::RenderSimulation(state::Registry &r) {
                 TextUnformatted(filter_label(row).c_str());
                 for (size_t col = 0; col < n; ++col) {
                     TableSetColumnIndex(int(col) + 1);
-                    PushID(int(row * n + col));
+                    ui::ScopedID cellID{int(row * n + col)};
                     const auto a = filter_entities[row], b = filter_entities[col];
                     const bool ab = physics::DoesFilterAllow(r, a, b);
                     const bool ba = physics::DoesFilterAllow(r, b, a);
@@ -274,7 +263,6 @@ void physics_ui::RenderSimulation(state::Registry &r) {
                         help = std::format("{} {} {}. {} {} {}. The pair {}.", rn, ab ? "allows" : "vetoes", cn, cn, ba ? "allows" : "vetoes", rn, ab && ba ? "collides" : "is blocked");
                         ui::Hovered = {.Label = label.c_str(), .Help = help.c_str()};
                     }
-                    PopID();
                 }
             }
             EndTable();
@@ -282,14 +270,13 @@ void physics_ui::RenderSimulation(state::Registry &r) {
     }
 }
 
-void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity, bool explicit_target) {
-    if (!CollapsingHeader("Physics")) return;
+void physics_ui::RenderEntityProperties(ui::Edit<> fields, state::Entity entity) {
+    if (!ui::PropertySection("Physics")) return;
 
-    PushID("PhysicsEntity");
-    const action::Target active_target = explicit_target ? action::Target{entity} : action::Target{action::OnActive{}};
-    const auto scope = [&] { return explicit_target ? action::Target{entity} : ui::TargetFromAlt(); };
-    ui::Edit fields{r, explicit_target ? std::optional{entity} : std::nullopt};
-
+    ui::ScopedID physicsID{"PhysicsEntity"};
+    auto &r = fields.R;
+    using Kind = graph::ReferenceKind;
+    const auto active_target = fields.Recorded(action::OnActive{});
     const auto *motion = r.try_get<const PhysicsMotion>(entity);
     const auto *collider = r.try_get<const ColliderShape>(entity);
 
@@ -300,123 +287,75 @@ void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity
     else if (motion && motion->IsKinematic) motion_type = int(MType::Kinematic);
     else if (motion) motion_type = int(MType::Dynamic);
 
-    ui::InlineLabel("Motion type:");
-    if (RadioRow<MType>(motion_type)) action::Emit(action::physics::SetMotionType{MType(motion_type), scope()});
+    if (ui::PropertyRow row{"Motion type"}; row && Combo(row.Label, &motion_type, field::EnumLabels<MType>.data(), int(field::EnumLabels<MType>.size())))
+        action::Emit(action::physics::SetMotionType{MType(motion_type), fields.Recorded()});
 
     if (collider) {
-        Spacing();
-        SeparatorText("Collider");
+        if (ui::PropertyGroup group{"Collider", nullptr, true}) {
+            fields.Draw<&ColliderPolicy::AutoFitDims>("Auto-fit");
+            auto s = RenderShapeEditor(collider->Shape, r.get<const ColliderPolicy>(entity).AutoFitDims);
+            ui::Gesture(bool(s), [&, target = fields.Recorded()] { return action::physics::SetColliderShape{*s, s->index() != collider->Shape.index(), target}; });
 
-        fields.Draw<&ColliderPolicy::AutoFitDims>("Auto-fit");
-        auto s = RenderShapeEditor(collider->Shape, r.get<const ColliderPolicy>(entity).AutoFitDims);
-        ui::Gesture(bool(s), [&, target = scope()] { return action::physics::SetColliderShape{*s, s->index() != collider->Shape.index(), target}; });
-
-        const auto &material = r.get<const ColliderMaterial>(entity);
-        TargetCombo<PhysicsMaterial>(r, "Physics material", material.PhysicsMaterialEntity, "No materials defined", [&](state::Entity e) {
-            action::Emit(action::UpdateOf<&ColliderMaterial::PhysicsMaterialEntity>(active_target, e));
-        });
-        TargetCombo<CollisionFilter>(r, "Collision filter", material.CollisionFilterEntity, "No filters defined", [&](state::Entity e) {
-            action::Emit(action::UpdateOf<&ColliderMaterial::CollisionFilterEntity>(active_target, e));
-        });
+            const auto &material = r.get<const ColliderMaterial>(entity);
+            TargetCombo<PhysicsMaterial>(r, {entity, Kind::PhysicsMaterial}, "Physics material", material.PhysicsMaterialEntity, "No materials defined");
+            TargetCombo<CollisionFilter>(r, {entity, Kind::CollisionFilter}, "Collision filter", material.CollisionFilterEntity, "No filters defined");
+        }
     }
 
     if (motion) {
-        Spacing();
-        SeparatorText("Motion");
+        if (ui::PropertyGroup group{"Motion", nullptr, true}) {
+            // Initial velocity is editable at the authored start frame while playback is paused.
+            const auto &range = r.get<const TimelineRange>(state::Document);
+            const auto &playback = r.get<const TimelinePlayback>(state::Document);
+            const bool velocity_locked = playback.Playing || physics::BakedThrough(r) > range.StartFrame;
+            if (velocity_locked) BeginDisabled();
+            if (r.try_get<const PhysicsVelocity>(entity)) ui::DrawFields<PhysicsVelocity>(fields);
+            if (velocity_locked) EndDisabled();
 
-        // Initial velocity is editable at the authored start frame while playback is paused.
-        const auto &range = r.get<const TimelineRange>(state::Document);
-        const auto &playback = r.get<const TimelinePlayback>(state::Document);
-        const bool velocity_locked = playback.Playing || physics::BakedThrough(r) > range.StartFrame;
-        if (velocity_locked) BeginDisabled();
-        if (r.try_get<const PhysicsVelocity>(entity)) ui::DrawFields<PhysicsVelocity>(fields);
-        if (velocity_locked) EndDisabled();
-
-        if (!motion->IsKinematic) ui::DrawFields<PhysicsMotion, &PhysicsMotion::IsKinematic>(fields);
+            if (!motion->IsKinematic) ui::DrawFields<PhysicsMotion, &PhysicsMotion::IsKinematic>(fields);
+        }
     }
 
     if (motion || collider) {
-        Spacing();
-        SeparatorText("Collision exclusions");
-        PushID("Exclusions");
-        const auto *exclusions = r.try_get<const CollisionExclusions>(entity);
-        const uint32_t count = exclusions ? uint32_t(exclusions->Nodes.size()) : 0u;
-        for (uint32_t i = 0; i <= count; ++i) {
-            const graph::SceneReference reference{entity, graph::ReferenceKind::ExcludedNode, i};
-            PushID(int(i));
-            ui::ChoiceCombo(
-                graph::ReferenceLabel(r, reference).c_str(), graph::ReferenceValue(r, reference),
-                [&] {
-                    std::vector<state::Entity> nodes{state::Null};
-                    nodes.append_range(graph::ReferenceCandidates(r, reference));
-                    return nodes;
-                },
-                [&](state::Entity e) { return e == state::Null ? std::string{"None"} : GetName(r, e); },
-                [&](state::Entity e) { action::Emit(action::nodes::AssignReference{reference, e}); }
-            );
-            PopID();
+        if (ui::PropertyGroup group{"Collision exclusions", "excluded node", true}) {
+            const auto *exclusions = r.try_get<const CollisionExclusions>(entity);
+            const uint32_t count = exclusions ? uint32_t(exclusions->Nodes.size()) : 0u;
+            for (uint32_t i = 0; i <= count; ++i) {
+                const graph::SceneReference reference{entity, Kind::ExcludedNode, i};
+                const auto label = graph::ReferenceLabel(r, reference);
+                if (ui::PropertyRow row{label.c_str()}) graph::DrawReferenceCombo(r, reference, row.Label, i < count ? exclusions->Nodes[i] : state::Null);
+            }
         }
-        PopID();
     }
 
     if (const auto *joint = r.try_get<const PhysicsJoint>(entity)) {
-        Spacing();
-        SeparatorText("Joint");
+        if (ui::PropertyGroup group{"Joint", nullptr, true}) {
+            TargetCombo<JointDescription>(r, {entity, Kind::JointDescription}, "Description", joint->JointDescriptionEntity, "No joint descriptions");
+            if (const auto *def = joint->JointDescriptionEntity != state::Null && r.valid(joint->JointDescriptionEntity) ? r.try_get<const JointDescription>(joint->JointDescriptionEntity) : nullptr) {
+                if (ui::PropertyMatches("Limits drives")) Text("Limits: %zu, Drives: %zu", def->Limits.size(), def->Drives.size());
+            }
 
-        TargetCombo<JointDescription>(r, "Description", joint->JointDescriptionEntity, "No joint descriptions", [&](state::Entity e) {
-            action::Emit(action::UpdateOf<&PhysicsJoint::JointDescriptionEntity>(active_target, e));
-        });
-        if (const auto *def = joint->JointDescriptionEntity != state::Null && r.valid(joint->JointDescriptionEntity) ? r.try_get<const JointDescription>(joint->JointDescriptionEntity) : nullptr) {
-            Text("Limits: %zu, Drives: %zu", def->Limits.size(), def->Drives.size());
+            fields.DrawEach<&PhysicsJoint::EnableCollision, &PhysicsJoint::BreakForce, &PhysicsJoint::BreakTorque>();
+
+            // KHR connectedNode specifies the second attachment frame as in Blender's paired constraint objects.
+            if (ui::PropertyRow row{"Connected node"}) graph::DrawReferenceCombo(r, {entity, Kind::JointBody}, row.Label, joint->ConnectedNode);
         }
-
-        fields.Draw<&PhysicsJoint::EnableCollision>();
-        fields.Draw<&PhysicsJoint::BreakForce>();
-        fields.Draw<&PhysicsJoint::BreakTorque>();
-
-        // KHR connectedNode specifies the second attachment frame as in Blender's paired constraint objects.
-        const auto cn = joint->ConnectedNode;
-        ui::ChoiceCombo(
-            "Connected node", cn != state::Null && r.valid(cn) ? cn : state::Null,
-            [&] {
-                std::vector<state::Entity> nodes{state::Null};
-                const auto add = [&](this const auto &self, state::Entity parent) -> void {
-                    for (const auto ne : Children{&r, parent}) {
-                        if (ne != entity) nodes.push_back(ne);
-                        self(ne);
-                    }
-                };
-                add(state::Null);
-                return nodes;
-            },
-            [&](state::Entity e) { return e == state::Null ? std::string{"None"} : GetName(r, e); },
-            [&](state::Entity e) { action::Emit(action::UpdateOf<&PhysicsJoint::ConnectedNode>(active_target, e)); }
-        );
     }
 
     if (const auto *trigger_nodes = r.try_get<const TriggerNodes>(entity)) {
-        Spacing();
-        SeparatorText("Trigger (compound)");
-        PushID("Trigger");
-        Text("Compound trigger: %zu nodes", trigger_nodes->Nodes.size());
-        TargetCombo<CollisionFilter>(r, "Collision filter", trigger_nodes->CollisionFilterEntity, "No filters defined", [&](state::Entity e) {
-            action::Emit(action::UpdateOf<&TriggerNodes::CollisionFilterEntity>(active_target, e));
-        });
-        if (Button("Remove Trigger")) action::Emit(action::physics::RemoveTriggerNodes{active_target});
-        PopID();
-    } else {
-        Spacing();
-        const bool is_shape_trigger = collider && r.all_of<const TriggerTag>(entity);
+        if (ui::PropertyGroup group{"Trigger (compound)", "trigger nodes remove trigger collision filter", true}) {
+            ui::ScopedID triggerID{"Trigger"};
+            Text("Compound trigger: %zu nodes", trigger_nodes->Nodes.size());
+            TargetCombo<CollisionFilter>(r, {entity, Kind::TriggerFilter}, "Collision filter", trigger_nodes->CollisionFilterEntity, "No filters defined");
+            if (Button("Remove Trigger")) action::Emit(action::physics::RemoveTriggerNodes{active_target});
+        }
+    } else if (ui::PropertyMatches(collider ? "Convert to Trigger Convert to Collider" : "Add Trigger")) {
         if (collider) {
-            if (is_shape_trigger) {
-                if (Button("Convert to Collider")) action::Emit(action::physics::SetTrigger{false, active_target});
-            } else {
-                if (Button("Convert to Trigger")) action::Emit(action::physics::SetTrigger{true, active_target});
-            }
+            const bool trigger = r.all_of<const TriggerTag>(entity);
+            if (Button(trigger ? "Convert to Collider" : "Convert to Trigger")) action::Emit(action::physics::SetTrigger{!trigger, active_target});
         } else if (Button("Add Trigger")) {
             action::Emit(action::physics::AddTrigger{active_target});
         }
     }
 
-    PopID();
 }

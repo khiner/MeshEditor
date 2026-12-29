@@ -81,7 +81,7 @@ state::Entity FirstViewport(const state::Registry &r) {
 }
 
 state::Entity FindActiveViewport(const state::Registry &r) {
-    const auto *active = r.try_get<const ActiveViewport>(state::Document);
+    const auto *active = r.try_get<const WorkspaceFocus>(state::Document);
     const auto *live = active ? r.try_get<const Viewport>(active->Viewport) : nullptr;
     if (live && Displayed(r, active->Viewport)) return active->Viewport;
     const auto displayed = LowestViewport(r, [&](state::Entity viewport) { return Displayed(r, viewport); });
@@ -155,9 +155,16 @@ void EmplaceCollectionView(state::Registry &r, state::Entity scene) {
 }
 void RemoveCollectionView(state::Registry &r, state::Entity scene) { r.remove<CollectionView>(scene); }
 
+void ReleaseObjectPin(state::Registry &r, state::Entity id) {
+    if (r.Restoring || state::IsDerived(id)) return;
+    if (const auto *focus = r.try_get<const WorkspaceFocus>(state::Document); focus && focus->PinnedObject == id)
+        r.edit<WorkspaceFocus>(state::Document).PinnedObject = state::Null;
+}
+
 // A new collection can reuse the ID of a collection on another undo branch.
 void ForgetReusedIdentity(state::Registry &r, state::Entity id) {
     if (r.Restoring || state::IsDerived(id)) return;
+    ReleaseObjectPin(r, id);
     for (const auto [scene, view] : r.view<const CollectionView>().each())
         if (view.Focus == id) r.edit<CollectionView>(scene).Focus = state::Null;
 }
@@ -191,6 +198,7 @@ void WaitForViewportConsumer(state::Registry &r, state::Entity) {
 
 void RegisterViewportHandlers(state::Registry &r) {
     r.on_construct<ObjectKind, &ForgetReusedIdentity>();
+    r.on_destroy<ObjectKind, &ReleaseObjectPin>();
     r.on_construct<SceneCollection, &ForgetReusedIdentity>();
     r.on_destroy<ObjectKind, &RemoveViewportTarget>();
     r.on_destroy<SceneCollection, &RemoveViewportTarget>();
@@ -258,7 +266,7 @@ void ReconcileWorkspace(state::Registry &r) {
         [&]<typename... Cs>(TypeList<Cs...>) { (restore.template operator()<Cs>(e), ...); }(ViewValues{});
     }
     if (r.valid(state::Document)) {
-        restore.template operator()<ActiveViewport>(state::Document);
+        restore.template operator()<WorkspaceFocus>(state::Document);
         restore.template operator()<ActionInputs>(state::Document);
     }
 }
@@ -734,7 +742,7 @@ void DropCompiledShaders(mtl::Gpu &gpu) {
 
 void SetupDocument(state::Registry &r) {
     const auto defaults = [&]<typename... Cs>(TypeList<Cs...>) { (r.emplace_or_replace<Cs>(state::Document), ...); };
-    defaults(TypeList<ActiveViewport, Interaction, EditMode, ShapeTarget>{});
+    defaults(TypeList<WorkspaceFocus, Interaction, EditMode, ShapeTarget>{});
     r.emplace_or_replace<ViewportTheme>(state::Document, Defaults::ViewportTheme);
     defaults(TypeList<graph::NodeTheme, InterfaceTheme, TimelineTheme, TransformGizmoState, AnisotropicFilter>{});
     physics::ApplySimulationSettings(r, r.emplace_or_replace<PhysicsSimulationSettings>(state::Document));

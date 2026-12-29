@@ -11,8 +11,6 @@ struct AxesArray;
 } // namespace colors
 
 namespace TransformGizmo {
-std::string_view ToString(const GizmoInteraction &);
-
 struct Result {
     Transform Start; // Transform at interaction start
     Transform Delta; // Delta transform since interaction start

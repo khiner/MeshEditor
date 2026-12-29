@@ -60,39 +60,6 @@ struct Color {
 
 constexpr state::Style Style;
 constexpr state::Color Color;
-} // namespace
-
-namespace TransformGizmo {
-std::string_view ToString(const GizmoInteraction &g) {
-    using enum InteractionOp;
-
-    if (!g.Current) return "";
-
-    using enum TransformType;
-
-    const auto [type, op] = *g.Current;
-    if (type == Translate && op == AxisX) return "TranslateX";
-    if (type == Translate && op == AxisY) return "TranslateY";
-    if (type == Translate && op == AxisZ) return "TranslateZ";
-    if (type == Translate && op == Screen) return "TranslateScreen";
-    if (type == Translate && op == YZ) return "TranslateYZ";
-    if (type == Translate && op == ZX) return "TranslateZX";
-    if (type == Translate && op == XY) return "TranslateXY";
-    if (type == Translate && op == Action) return "TranslateAction";
-    if (type == Rotate && op == AxisX) return "RotateX";
-    if (type == Rotate && op == AxisY) return "RotateY";
-    if (type == Rotate && op == AxisZ) return "RotateZ";
-    if (type == Rotate && op == Screen) return "RotateScreen";
-    if (type == Rotate && op == Trackball) return "RotateTrackball";
-    if (type == Scale && op == AxisX) return "ScaleX";
-    if (type == Scale && op == AxisY) return "ScaleY";
-    if (type == Scale && op == AxisZ) return "ScaleZ";
-    if (type == Scale && op == Screen) return "ScaleXYZ";
-    return "";
-}
-} // namespace TransformGizmo
-
-namespace {
 using enum InteractionOp;
 
 // Match axis and plane indices to enum order, with each plane perpendicular to the corresponding axis.

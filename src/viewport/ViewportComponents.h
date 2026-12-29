@@ -13,9 +13,11 @@ struct ViewportPanel {
     bool operator==(const ViewportPanel &) const = default;
 };
 
-struct ActiveViewport {
+// Keep both panel targets in the live workspace while actions replay against recorded state.
+struct WorkspaceFocus {
     state::Entity Viewport{state::Null};
-    bool operator==(const ActiveViewport &) const = default;
+    state::Entity PinnedObject{state::Null};
+    bool operator==(const WorkspaceFocus &) const = default;
 };
 
 template<typename C> C ViewDefault() { return C{}; }

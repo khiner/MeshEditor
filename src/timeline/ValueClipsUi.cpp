@@ -163,30 +163,31 @@ void SetProperties(state::Registry &r, PanelsState &panels, Editor &editor, doub
         storage.SetInt(id, int(i));
         if (view.Owner == owner) view = {.Owner = owner, .Set = i, .Fit = true};
     };
-    ChoiceCombo("Set", index, std::views::iota(size_t{}, b.Sets.size()), [&](size_t i) -> const auto & { return b.Sets[i].Name; }, select);
-    Describe("Clip set", "Sets higher in the list take precedence when more than one supplies the same property.");
-    SameLine();
-    if (BeginEditPopup(r, "Edit clip set", "Change the name, source prim, strength or handling of missing samples.")) {
-        auto name = s.Name, prim = s.Prim;
-        if (InputText("Name", &name, ImGuiInputTextFlags_EnterReturnsTrue)) editor.Set().Name = std::move(name);
-        if (InputText("Source prim", &prim, ImGuiInputTextFlags_EnterReturnsTrue)) {
-            editor.Set().Prim = std::move(prim);
-            editor.Set().Manifest.clear();
+    if (PropertyRow row{"Set", PropertyRow::WithButton, "Clip set edit clip set"}) {
+        ChoiceCombo(row.Label, index, std::views::iota(size_t{}, b.Sets.size()), [&](size_t i) -> const auto & { return b.Sets[i].Name; }, select);
+        Describe("Clip set", "Sets higher in the list take precedence when more than one supplies the same property.");
+        SameLine();
+        if (BeginEditPopup(r, "Edit clip set", "Change the name, source prim, strength or handling of missing samples.")) {
+            auto name = s.Name, prim = s.Prim;
+            if (InputText("Name", &name, ImGuiInputTextFlags_EnterReturnsTrue)) editor.Set().Name = std::move(name);
+            if (InputText("Source prim", &prim, ImGuiInputTextFlags_EnterReturnsTrue)) {
+                editor.Set().Prim = std::move(prim);
+                editor.Set().Manifest.clear();
+            }
+            Describe("Source prim", "Absolute path in each source file that corresponds to this object. Its children map by relative path.");
+            bool interpolate = s.InterpolateMissing;
+            if (Checkbox("Interpolate missing values", &interpolate)) editor.Set().InterpolateMissing = interpolate;
+            Describe("Interpolate missing values", "Interpolate between neighboring clips when an active file has no samples for a property.");
+            if (b.Sets.size() > 1 && MenuItem("Make strongest", nullptr, false, index != 0)) {
+                auto &sets = editor.All();
+                std::rotate(sets.begin(), sets.begin() + index, sets.begin() + index + 1);
+                select(0);
+            }
+            if (MenuItem(b.Sets.size() == 1 ? "Detach and freeze geometry" : "Remove set")) editor.All().erase(editor.All().begin() + index);
+            Describe("Remove clip set", "Detaching the last set leaves the current geometry static and keeps property animation as local keys.");
+            EndPopup();
         }
-        Describe("Source prim", "Absolute path in each source file that corresponds to this object. Its children map by relative path.");
-        bool interpolate = s.InterpolateMissing;
-        if (Checkbox("Interpolate missing values", &interpolate)) editor.Set().InterpolateMissing = interpolate;
-        Describe("Interpolate missing values", "Interpolate between neighboring clips when an active file has no samples for a property.");
-        if (b.Sets.size() > 1 && MenuItem("Make strongest", nullptr, false, index != 0)) {
-            auto &sets = editor.All();
-            std::rotate(sets.begin(), sets.begin() + index, sets.begin() + index + 1);
-            select(0);
-        }
-        if (MenuItem(b.Sets.size() == 1 ? "Detach and freeze geometry" : "Remove set")) editor.All().erase(editor.All().begin() + index);
-        Describe("Remove clip set", "Detaching the last set leaves the current geometry static and keeps property animation as local keys.");
-        EndPopup();
     }
-
     const auto t = b.Time(r.get<const TimelinePlayback>(state::Document).CurrentFrame, fps);
     const auto active = size_t(s.Active[ClipIndex(s.Active, t)][1]);
     const auto label = [&](size_t i) {
@@ -194,23 +195,26 @@ void SetProperties(state::Registry &r, PanelsState &panels, Editor &editor, doub
         const bool missing = !file.contains('[') && !std::filesystem::exists(project::ResolveAsset(r, file));
         return (missing ? "Missing   " : "") + Filename(file);
     };
-    ImGui::Text("%s   ·   Source %.9g", label(active).c_str(), Mapped(s.Times, t));
-    if (Button("Edit in Timeline")) {
-        panels.Timeline.Visible = true;
-        panels.Curve = {};
-        view = {.Owner = owner, .Set = index, .Fit = true};
+    if (PropertyMatches("Edit in Timeline reload source time mapping")) {
+        ImGui::TextWrapped("%s   ·   Source %.9g", label(active).c_str(), Mapped(s.Times, t));
+        if (Button("Edit in Timeline")) {
+            panels.Timeline.Visible = true;
+            panels.Curve = {};
+            view = {.Owner = owner, .Set = index, .Fit = true};
+        }
+        Describe("Edit in Timeline", "Edit file switches above the source time curve. Scrub with the ruler.");
+        SameLine();
+        if (Button("Reload")) editor.Pending.emplace(owner, b.Sets, true);
+        Describe("Reload", "Read the clip files again and refresh geometry and property animation.");
     }
-    Describe("Edit in Timeline", "Edit file switches above the source time curve. Scrub with the ruler.");
-    SameLine();
-    if (Button("Reload")) editor.Pending.emplace(owner, b.Sets, true);
-    Describe("Reload", "Read the clip files again and refresh geometry and property animation.");
     std::string summary = std::format("Sources ({})", s.Files.size());
     if (s.Files.size() > 2) {
         const auto pattern = graph::SequencePattern(s.Files.front(), false, s.Files);
         if (pattern && pattern == graph::SequencePattern(s.Files.back(), false, s.Files))
             summary = std::format("{}   {} files", pattern->filename().string(), s.Files.size());
     }
-    if (TreeNode("files", "%s", summary.c_str())) {
+    summary += "###files";
+    if (PropertyGroup group{summary.c_str(), "Files sources relink source remove source add source"}) {
         if (s.Files.size() > 2 && s.Active.size() == s.Files.size()) {
             const auto first = b.Frame(s.Active.front()[0], fps), last = b.Frame(s.Active.back()[0], fps);
             ImGui::Text("Frames %g to %g    First step %g", first, last, b.Frame(s.Active[1][0], fps) - first);
@@ -227,39 +231,33 @@ void SetProperties(state::Registry &r, PanelsState &panels, Editor &editor, doub
                 if (interactive) action::Emit(action::animation::EditValueClips{owner, std::move(copy)});
             });
         };
-        ImGuiListClipper list;
-        list.Begin(int(s.Files.size()));
-        while (list.Step())
-            for (int i = list.DisplayStart; i < list.DisplayEnd; ++i) {
-                PushID(i);
-                const auto name = (active == size_t(i) ? "•  " : "") + label(i);
-                const float h = GetFrameHeight();
-                if (SelectableRow(name.c_str(), active == size_t(i), std::max(h, GetContentRegionAvail().x - 2 * h - 2 * GetStyle().ItemSpacing.x)))
-                    Put(editor.Set().Active, t, i);
-                Describe("Source", "Select to switch to this file at the playhead. The timing curve stays unchanged.");
-                SameLine();
-                if (BeginEditPopup(r, "Relink source", "Inspect or replace the external USD file.")) {
-                    TextUnformatted(s.Files[i].c_str());
-                    if (Button("Relink")) choose(i);
-                    EndPopup();
-                }
-                SameLine();
-                BeginDisabled(s.Files.size() == 1);
-                if (RemoveButton("Remove source", "Remove the file and its switches. The source file is untouched.")) {
-                    auto &set = editor.Set();
-                    set.Files.erase(set.Files.begin() + i);
-                    std::erase_if(set.Active, [&](auto p) { return p[1] == i; });
-                    for (auto &p : set.Active)
-                        if (p[1] > i) --p[1];
-                    if (set.Active.empty()) set.Active.push_back({t, 0});
-                    set.Manifest.clear();
-                }
-                EndDisabled();
-                PopID();
+        ClippedRows(s.Files, [&](const auto &file, int i) {
+            const auto name = (active == size_t(i) ? "•  " : "") + label(i);
+            const float h = GetFrameHeight();
+            if (SelectableRow(name.c_str(), active == size_t(i), std::max(h, GetContentRegionAvail().x - 2 * h - 2 * GetStyle().ItemSpacing.x)))
+                Put(editor.Set().Active, t, i);
+            Describe("Source", "Select to switch to this file at the playhead. The timing curve stays unchanged.");
+            SameLine();
+            if (BeginEditPopup(r, "Relink source", "Inspect or replace the external USD file.")) {
+                TextUnformatted(file.c_str());
+                if (Button("Relink")) choose(i);
+                EndPopup();
             }
+            SameLine();
+            BeginDisabled(s.Files.size() == 1);
+            if (RemoveButton("Remove source", "Remove the file and its switches. The source file is untouched.")) {
+                auto &set = editor.Set();
+                set.Files.erase(set.Files.begin() + i);
+                std::erase_if(set.Active, [&](auto p) { return p[1] == i; });
+                for (auto &p : set.Active)
+                    if (p[1] > i) --p[1];
+                if (set.Active.empty()) set.Active.push_back({t, 0});
+                set.Manifest.clear();
+            }
+            EndDisabled();
+        });
         if (Button("Add source")) choose(s.Files.size());
         Describe("Add source", "Switch to another USD file at the current frame, retaining the source time mapping.");
-        TreePop();
     }
 }
 
@@ -277,18 +275,17 @@ void Trim(ClipSet &s, double a, double b) {
 } // namespace
 
 void ValueClipProperties(state::Registry &r, state::Entity owner, bool interactive) {
-    PushID(int(owner));
-    if (CollapsingHeader("Value Clips")) {
+    if (PropertySection("Value Clips")) {
+        ui::ScopedID ownerID{int(owner)};
         auto &panels = r.Resources.get<PanelsState>();
         const auto fps = r.get<const TimelineRange>(state::Document).Fps;
         const auto *b = r.try_get<const ValueClips>(owner);
         const ValueClips empty{.Rate = fps};
         Editor editor{owner, b ? *b : empty};
         if (b) SetProperties(r, panels, editor, fps, interactive);
-        AddSet(panels, editor, fps);
+        if (PropertyMatches("Add clip set")) AddSet(panels, editor, fps);
         editor.Submit(interactive);
     }
-    PopID();
 }
 
 const ValueClips *ClipToolbar(state::Registry &r, const TimelineRange &range, double frame, bool interactive) {

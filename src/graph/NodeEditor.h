@@ -7,6 +7,7 @@ struct Registry;
 } // namespace state
 
 namespace graph {
+struct SceneReference;
 struct SubgraphRef;
 struct SubgraphPort;
 state::Entity EditorGraph(const state::Registry &, const NodesPanel &);
@@ -56,6 +57,8 @@ std::vector<action::nodes::Link> MakeLinksOf(const state::Registry &, const Node
 // Return the geometry page's mesh entity or null for other pages.
 state::Entity DrawNodeParameters(state::Registry &, NodesPanel &, bool interactive);
 // Show the active geometry node only when it draws the page's mesh.
+void DrawReferenceCombo(const state::Registry &, SceneReference, const char *label, state::Entity current);
+void DrawInstance(state::Registry &, NodesPanel &, state::Entity);
 void DrawPropertiesPanel(state::Registry &, NodesPanel &, Panel &, bool interactive);
 void DrawNodeStyle(state::Registry &);
 } // namespace graph

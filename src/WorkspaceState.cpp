@@ -71,6 +71,7 @@ State Capture(const state::Registry &r, const PanelsState &panels) {
         .Components = snapshot::SerializeWorkspace(r),
         .Panels = GetPanelVisibility(panels),
         .NodesCanvas = panels.Nodes.Canvas,
+        .PropertySearch = panels.Nodes.PropertySearch,
         .ImGuiIni = ini ? std::string{ini, ini_size} : panels.PendingIni,
         .Tabs = CaptureTabs(panels),
         .PanelStates = CapturePanels(panels),
@@ -81,6 +82,7 @@ void Apply(state::Registry &r, PanelsState &panels, const State &state) {
     snapshot::ApplyWorkspace(r, state.Components);
     SetPanelVisibility(panels, state.Panels);
     panels.Nodes.Canvas = state.NodesCanvas;
+    panels.Nodes.PropertySearch = state.PropertySearch;
     panels.PendingIni = state.ImGuiIni;
     if (!panels.PendingIni.empty()) panels.LayoutLoaded = true;
     ApplyPendingIni(panels);
@@ -127,7 +129,7 @@ void ApplyPending(PanelsState &panels) {
 std::vector<std::byte> Serialize(const State &state) {
     std::vector<std::byte> bytes;
     zpp::bits::out archive{bytes};
-    if (zpp::bits::failure(archive(state.Components, state.Panels, state.NodesCanvas, state.ImGuiIni, state.Tabs, state.PanelStates))) return {};
+    if (zpp::bits::failure(archive(state))) return {};
     bytes.resize(archive.position());
     return bytes;
 }
@@ -135,7 +137,7 @@ std::vector<std::byte> Serialize(const State &state) {
 std::optional<State> Deserialize(std::span<const std::byte> bytes) {
     auto archive = StoredInput(bytes);
     State state;
-    if (zpp::bits::failure(archive(state.Components, state.Panels, state.NodesCanvas, state.ImGuiIni, state.Tabs, state.PanelStates))) return std::nullopt;
+    if (zpp::bits::failure(archive(state))) return std::nullopt;
     return state;
 }
 

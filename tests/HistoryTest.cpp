@@ -1185,11 +1185,11 @@ void TestDocumentSwitch(HistoryFixture &f, HistoryFixture &other) {
 
     f.Begin(dir.Path);
     f.MoveCamera(FirstViewport(f.R), {1, 2, 3});
-    f.R.replace<ActiveViewport>(state::Document, ActiveViewport{FirstViewport(f.R)});
+    f.R.replace<WorkspaceFocus>(state::Document, WorkspaceFocus{FirstViewport(f.R)});
     f.Do(action::audio::SetOutputDevice{.SampleRate = 96000u});
     expect(f.P->New(next));
     expect(f.Camera(FirstViewport(f.R)) == ViewCameraState{});
-    expect(f.R.get<const ActiveViewport>(state::Document) == ActiveViewport{});
+    expect(f.R.get<const WorkspaceFocus>(state::Document) == WorkspaceFocus{});
     expect(f.R.Resources.get<const AudioOutputConfig>().SampleRate == 96000u);
 
     f.MoveCamera(FirstViewport(f.R), {1, 2, 3});
@@ -1441,9 +1441,11 @@ void TestHistory() {
         auto empty = f.AddEmpty("Empty");
         while (state::Index(empty) < state::Index(bone)) empty = f.AddEmpty("Empty");
         expect(boost::ut::fatal(empty == bone && r.get<const ObjectGeometry>(empty).Entity == bone_mesh));
+        f.Do(action::view::PinObject{empty});
         using Eye = action::scene::SetViewportVisibility;
         const auto branch = f.Do(Eye{Eye::Hide, empty});
         for (const auto node : {rig, branch, rig}) f.Navigate(node);
+        expect(r.get<const WorkspaceFocus>(state::Document).PinnedObject == state::Null);
         expect(!r.get<const ViewportFilters>(FrameScene(r)).HiddenObjects.contains(bone));
     });
     Scenario(f, other, "deleting a subgraph breaks the feedback link", [](HistoryFixture &f) {

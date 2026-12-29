@@ -111,6 +111,7 @@ struct NodesPanel : Panel {
     std::string Search;
     int SearchHighlight{}; // Enter adds this search result
     std::optional<state::Entity> Followed; // Last active node, empty before the first frame
+    std::string PropertySearch;
     state::Entity UsersOf{state::Null}; // Item whose users appear in Properties
     uint64_t UsersRevision{UINT64_MAX};
     std::vector<graph::SceneReference> Users;
@@ -169,6 +170,9 @@ struct PanelsState {
     bool LayoutLoaded{false};
     bool IniApplied{false}; // Layout loaded at the end of the previous frame
 };
+inline void Reset(PanelsState &panels, state::Registry &) {
+    panels.Nodes.PropertySearch.clear();
+}
 
 // Use Panels menu order.
 template<typename Panels> auto AllPanels(Panels &panels) {

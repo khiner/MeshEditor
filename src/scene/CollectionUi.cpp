@@ -357,6 +357,19 @@ bool IconButton(const char *id, const SvgResource &icon) {
 }
 } // namespace
 
+void ObjectIdentity(state::Registry &r, Entity e, std::string name) {
+    const auto &icons = r.Resources.get<const ViewportIcons>().Outliner;
+    const float h = GetFrameHeight();
+    Icon(DisplayOf(r, e, icons).Icon, GetCursorScreenPos(), GetColorU32(ImGuiCol_Text));
+    Dummy({h, h});
+    SameLine();
+    SetNextItemWidth(-h - GetStyle().ItemSpacing.x);
+    ui::Gesture(InputText("##name", &name), [&] { return action::nodes::RenameItem{e, name}; });
+    ui::Describe("Object name", "Rename this object.");
+    SameLine();
+    ObjectEye(r, e, !VisibleInViewport(r, e)).Draw(icons);
+}
+
 void CollectionSummary(state::Registry &r, Entity e, bool single) {
     if (!r.all_of<CollectionView>(FrameScene(r))) return;
     auto &b = State(r);

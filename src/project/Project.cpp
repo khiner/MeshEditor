@@ -20,6 +20,7 @@
 #include "render/RenderStores.h"
 #include "render/Textures.h"
 #include "scene/Collections.h"
+#include "scene/Entity.h"
 #include "selection/SelectionComponents.h"
 #include "state/Allocation.h"
 #include "viewport/FrameState.h"
@@ -355,6 +356,7 @@ void ReconcileBranch(Project &project, store::History::BranchSwitch branch) {
         const auto expected = state::Alive | state::Generation(e);
         return it->second.size() < offset + sizeof(uint32_t) || std::memcmp(&expected, it->second.data() + offset, sizeof(expected)) != 0;
     };
+    if (replaced(r.get<const WorkspaceFocus>(state::Document).PinnedObject)) r.edit<WorkspaceFocus>(state::Document).PinnedObject = state::Null;
     for (const auto &[scene, view] : r.view<const CollectionView>().each()) {
         if (replaced(view.Focus)) project.InactiveFocus[{branch.From, scene}] = std::exchange(r.edit<CollectionView>(scene).Focus, state::Null);
         if (auto incoming = project.InactiveFocus.extract({branch.To, scene}); incoming && view.Focus == state::Null)
@@ -371,6 +373,9 @@ void Project::Navigate(uint32_t node) {
     if (node == History.Present) History.Revert();
     else
         for (auto branch : History.Navigate(node) | std::views::reverse) ReconcileBranch(*this, branch);
+    // Check the final destination. A replay can temporarily visit a state before the pinned object was created.
+    const auto pin = R.get<const WorkspaceFocus>(state::Document).PinnedObject;
+    if (pin != state::Null && !R.all_of<ObjectKind>(pin)) R.edit<WorkspaceFocus>(state::Document).PinnedObject = state::Null;
     History.Evict(MemoryCap);
     ++Revision;
 }

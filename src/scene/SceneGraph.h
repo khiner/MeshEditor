@@ -50,6 +50,13 @@ struct Children {
     ChildrenIterator end() const { return {R, state::Null}; }
 };
 
+void VisitDescendants(const state::Registry &r, state::Entity parent, const auto &visit) {
+    for (const auto child : Children{&r, parent}) {
+        visit(child);
+        VisitDescendants(r, child, visit);
+    }
+}
+
 // Return depth-first indices by entity or UINT32_MAX for unlinked entities.
 std::vector<uint32_t> SceneOrder(const state::Registry &);
 

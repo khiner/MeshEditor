@@ -9,6 +9,7 @@
 #include "mesh/MeshClone.h"
 #include "mesh/Primitives.h"
 #include "render/ViewportSubmission.h"
+#include "viewport/ViewportIcons.h"
 #include <imgui.h>
 
 using Matrix33 = std::array<float, 9>;
@@ -24,12 +25,14 @@ struct PanelContext {
         auto &io = ImGui::GetIO();
         io.IniFilename = nullptr;
         io.DisplaySize = {1400, 900};
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
         io.Fonts->Build();
     }
     ~PanelContext() { ImGui::DestroyContext(Context); }
 };
 inline std::vector<std::byte> DrawPanels(Fixture &f, PanelContext &panels, bool interactive = false) {
     ImGui::SetCurrentContext(panels.Context);
+    if (!f.R.Resources.find<ViewportIcons>()) LoadViewportIcons(f.R);
     ImGui::NewFrame();
     ImGui::SetNextWindowPos({0, 0});
     ImGui::SetNextWindowSize({950, 850});

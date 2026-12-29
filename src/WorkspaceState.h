@@ -9,6 +9,7 @@ struct State {
     std::vector<std::byte> Components; // Serialized workspace for live and destroyed identities
     PanelVisibility Panels;
     NodeCanvas NodesCanvas;
+    std::string PropertySearch;
     std::string ImGuiIni;
     std::vector<TabSelection> Tabs;
     std::vector<PanelState> PanelStates;

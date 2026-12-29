@@ -538,7 +538,7 @@ std::string ViewportPanelName(const state::Registry &r, state::Entity viewport) 
 }
 
 // Activate the hovered viewport only when gestures, buttons and popups are idle.
-void FollowHoveredViewport(state::Registry &r) {
+void FollowHoveredViewport(const state::Registry &r) {
     const auto &frame = r.Resources.get<const FrameState>();
     if (frame.MeshDrag || frame.BoxDrag || r.get<const GizmoInteraction>(state::Document).IsUsing()) return;
     if (IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return;
@@ -550,7 +550,7 @@ void FollowHoveredViewport(state::Registry &r) {
     if (!hovered) return;
     const auto viewports = r.view<const Viewport>();
     const auto it = std::ranges::find(viewports, hovered->RootWindow->ID, [&](state::Entity viewport) { return ImHashStr(ViewportPanelName(r, viewport).c_str()); });
-    if (it != viewports.end()) r.replace_if_changed(state::Document, ActiveViewport{*it});
+    if (it != viewports.end() && r.get<const WorkspaceFocus>(state::Document).Viewport != *it) action::Post(action::view::FocusViewport{*it});
 }
 
 struct OpenPanel {

@@ -122,6 +122,7 @@ bool Accepts(const state::Registry &r, SceneReference reference, state::Entity e
     if (reference.Kind == Skin) return r.get<const ArmatureObject>(e).Entity == r.get<const ArmatureModifier>(reference.Owner).ArmatureEntity;
     if (reference.Kind == Geometry) return e != reference.Owner && DrawnGeometry(r, e) != state::Null;
     if (reference.Kind == ColliderMesh) return DrawnGeometry(r, e) != state::Null;
+    if (reference.Kind == JointBody) return e != reference.Owner;
     if (reference.Kind == ExcludedNode) return e != reference.Owner && r.any_of<PhysicsMotion, ColliderShape>(e);
     return true;
 }
@@ -299,10 +300,20 @@ bool ReferenceAccepts(const state::Registry &r, SceneReference reference, state:
 std::vector<state::Entity> ReferenceCandidates(const state::Registry &r, SceneReference reference) {
     std::vector<state::Entity> candidates;
     if (!HasReference(r, reference)) return candidates;
+    if (reference.Kind == ReferenceKind::JointBody) {
+        VisitDescendants(r, state::Null, [&](auto e) {
+            if (Accepts(r, reference, e)) candidates.push_back(e);
+        });
+        return candidates;
+    }
     ReferenceTarget(reference.Kind, [&]<typename T> {
-        for (const auto e : r.view<const T>())
+        for (const auto e : r.view<const T>(state::Documents))
             if (Accepts(r, reference, e)) candidates.push_back(e);
     });
+    if (reference.Kind == ReferenceKind::Parent) {
+        const auto descendants = ObjectClosure(r, reference.Owner);
+        std::erase_if(candidates, [&](auto e) { return std::ranges::binary_search(descendants, e); });
+    }
     std::ranges::sort(candidates);
     return candidates;
 }

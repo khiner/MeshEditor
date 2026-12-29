@@ -367,38 +367,37 @@ void DrawModalSettings(state::Registry &r, state::Entity e, const ModalSolveSett
     const auto &surface = r.all_of<ContactSurface>(e) ? r.get<const ContactSurface>(e) : default_surface;
     ui::PatchEdit fs{settings, e};
 
-    if (TreeNode("Material and contact")) {
-        ui::ChoiceCombo("Presets", material.Name, materials::acoustic::All | transform(&AcousticMaterial::Name), std::identity{}, [&](const std::string &name) {
+    if (ui::PropertyGroup group{"Material and contact"}) {
+        if (ui::PropertyRow row{"Presets"}) ui::ChoiceCombo(row.Label, material.Name, materials::acoustic::All | transform(&AcousticMaterial::Name), std::identity{}, [&](const std::string &name) {
             action::Emit(action::audio::SetMaterialPreset{name, false, e});
         });
         ui::DrawFields<AcousticMaterialProperties>(ui::PatchEdit{material, e}.Sub<&AcousticMaterial::Properties>());
         DrawContactSurfaceControls(r, e, surface, material);
-        TreePop();
     }
-    if (!TreeNode("Solver settings")) return;
-    SeparatorText("Modes");
+    ui::PropertyGroup solver{"Solver settings"};
+    if (!solver) return;
+    if (ui::PropertyMatches("Modes")) SeparatorText("Modes");
     ui::DrawFields<ModalSolverConfig>(fs.Sub<&ModalSolveSettings::Solve, &SurfaceSolveConfig::Modal>());
 
-    SeparatorText("Discretization");
     fs.Draw<&ModalSolveSettings::Discretization>();
     auto solve = fs.Sub<&ModalSolveSettings::Solve>();
     if (settings.Discretization == fastfem::Discretization::Tet10) {
-        SeparatorText(field::ChainLabel<&SurfaceSolveConfig::Tetrahedralization>.c_str());
+        const char *label = field::ChainLabel<&SurfaceSolveConfig::Tetrahedralization>.c_str();
+        if (ui::PropertyMatches(label)) SeparatorText(label);
         auto tet = solve.Sub<&SurfaceSolveConfig::Tetrahedralization>();
         ui::DrawFields<TetConfig, &TetConfig::Holes>(tet);
         solve.Draw<&SurfaceSolveConfig::SurfaceSimplificationRatio>();
         if (settings.Solve.Tetrahedralization.Refinement == fastfem::TetRefinement::QualityAndResolution) solve.Draw<&SurfaceSolveConfig::Resolution>();
-        tet.Run<&TetConfig::Holes>([](std::vector<dvec3> &holes) {
+        if (ui::PropertyMatches("Add hole seed remove hole seed holes")) tet.Run<&TetConfig::Holes>([](std::vector<dvec3> &holes) {
             constexpr auto &spec = field::SpecOf<&TetConfig::Holes>;
             bool changed = false;
             std::optional<size_t> removed;
             for (size_t i = 0; i < holes.size(); ++i) {
-                PushID(int(i));
+                ui::ScopedID itemID{int(i)};
                 changed |= InputScalarN(spec.Label, ImGuiDataType_Double, &holes[i].x, 3);
                 ui::Describe(spec.Label, spec.Help);
                 SameLine();
                 if (ui::RemoveButton("Remove hole seed", "Remove this point from the list of holes for tetrahedralization.")) removed = i;
-                PopID();
             }
             if (removed) holes.erase(holes.begin() + *removed);
             if (Button("Add hole seed")) {
@@ -411,13 +410,13 @@ void DrawModalSettings(state::Registry &r, state::Entity e, const ModalSolveSett
     } else {
         ui::DrawFields<SurfaceSolveConfig, &SurfaceSolveConfig::Modal, &SurfaceSolveConfig::Tetrahedralization, &SurfaceSolveConfig::SurfaceSimplificationRatio>(solve);
     }
-
-    TreePop();
 }
 
 void DrawVertexSamples(state::Registry &r, state::Entity e, const VertexSamples *samples, const std::vector<uint32_t> &selected) {
     if (selected.empty()) {
+        PushTextWrapPos(0);
         TextDisabled("Select vertices in Edit mode or strike one in Excite mode.");
+        PopTextWrapPos();
         return;
     }
     const auto assign = [e](std::vector<uint32_t> vertices, const SampleClip &clip) {
@@ -472,7 +471,7 @@ void DrawVertexSamples(state::Registry &r, state::Entity e, const VertexSamples 
         const auto matches = [&](const auto &hit) { return hit->Voice.Entity == e && std::ranges::binary_search(vertices, hit->Voice.Vertex); };
         const auto live = std::ranges::find_if(mix.Live, matches);
         const auto preview = mix.Preview && matches(mix.Preview) ? mix.Preview->Voice.Vertex : vertex;
-        PushID(int(vertex));
+        ui::ScopedID vertexID{int(vertex)};
         if (vertices.size() == 1) SeparatorText(std::format("Vertex {}", vertex).c_str());
         else if (vertices.size() <= 6) SeparatorText(std::format("Vertices {:n}", vertices).c_str());
         else SeparatorText(std::format("{} selected vertices", vertices.size()).c_str());
@@ -486,7 +485,6 @@ void DrawVertexSamples(state::Registry &r, state::Entity e, const VertexSamples 
             }
             return assign(vertices, clip);
         });
-        PopID();
     }
 }
 
@@ -544,20 +542,22 @@ void DrawClipEditor(state::Registry &r, state::Entity node) {
     auto view = input.File.empty() ? audio.Source(audio.Output(node, graph::InputCountOf(r, node))) : audio.Resolve(input);
     const auto &clip = r.get<const graph::Clip>(node);
     auto range = clip.Range;
-    PushID(int(state::Integral(node)));
+    ui::ScopedID nodeID{node};
     view.Level *= clip.Level;
     EditRegion(r, {.Clip = view, .Entity = node, .Spatial = false, .Loop = clip.Loop}, range);
     ui::Gesture(range != clip.Range, [&] { return action::audio::EditClipRange{node, range}; });
-    PopID();
 }
 
 void DrawEmitterEditor(state::Registry &r, state::Entity e) {
     const auto *sound = r.try_get<const AudioEmitter>(e);
-    if (!TreeNodeEx("Scene sound", sound ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
+    const bool nested = !sound || r.get<const ObjectKind>(e).Value != ObjectType::Empty;
+    std::optional<ui::PropertyGroup> group;
+    if (nested && !group.emplace("Scene sound", nullptr, sound)) return;
     const auto fps = r.get<const TimelineRange>(state::Document).Fps;
     const auto set = [e](AudioEmitter value) { return action::audio::SetEmitter{e, std::make_unique<AudioEmitter>(std::move(value))}; };
     const auto start = animation::CurrentSeconds(r);
-    if (Button(sound ? "Replace file…" : "Attach file…")) {
+    const auto file = sound ? "Replace file…" : "Attach file…";
+    if (ui::PropertyMatches(file) && Button(file)) {
         FileDialog::ShowOpen(AudioFileExtensions, [&r, e, epoch = r.Epoch, start, set](const fs::path &path) {
             if (r.Epoch != epoch || !r.valid(e)) return;
             const auto *current = r.try_get<const AudioEmitter>(e);
@@ -567,29 +567,23 @@ void DrawEmitterEditor(state::Registry &r, state::Entity e) {
         });
     }
     auto value = sound ? *sound : AudioEmitter{.Start = start};
-    ChooseClip(r, value.Clip);
+    if (ui::PropertyMatches("Audio clip")) ChooseClip(r, value.Clip);
     if (sound) {
-        EditSample(r, value.Clip, {.Entity = e, .Spatial = value.Spatial, .Loop = value.Loops()});
+        if (ui::PropertyMatches("Sample waveform region preview play")) EditSample(r, value.Clip, {.Entity = e, .Spatial = value.Spatial, .Loop = value.Loops()});
         int mode = int(value.Mode);
-        if (Combo("Playback", &mode, "Once\0Once to end frame\0Loop\0Loop to end frame\0Loop from stage start\0")) value.Mode = SoundMode(mode);
+        if (ui::PropertyRow row{"Playback"}; row && Combo(row.Label, &mode, "Once\0Once to end frame\0Loop\0Loop to end frame\0Loop from stage start\0")) value.Mode = SoundMode(mode);
         const auto edit_time = [&](const char *label, double &time) {
             double frame = 1. + time * fps;
-            if (InputDouble(label, &frame, 1, 10, "%.5f")) time = (frame - 1.) / fps;
+            if (ui::PropertyRow row{label}; row && InputDouble(row.Label, &frame, 1, 10, "%.5f")) time = (frame - 1.) / fps;
         };
         if (value.Mode != SoundMode::LoopStage) edit_time("Scene start frame", value.Start);
         if (value.HasEnd()) edit_time("Scene stop frame", value.End);
-        InputDouble("First pass offset (s)", &value.Offset, 0, 0, "%.6f");
-        const auto gain = animation::Target<&AudioEmitter::Gain>();
-        {
-            const ui::KeyTint tint{ui::QueryKey(r, e, gain)};
-            InputDouble("Gain", &value.Gain);
-        }
-        ui::KeyDecorator(r, e, gain);
-        Checkbox("Spatial", &value.Spatial);
+        if (ui::PropertyRow row{"First pass offset (s)"}) InputDouble(row.Label, &value.Offset, 0, 0, "%.6f");
+        ui::KeyedRow(r, e, animation::Target<&AudioEmitter::Gain>(), "Gain", [&](const char *label) { InputDouble(label, &value.Gain); });
+        if (ui::PropertyRow row{"Spatial"}) Checkbox(row.Label, &value.Spatial);
     }
-    if (sound && Button("Detach sound")) action::Emit(action::audio::DetachEmitter{e});
+    if (sound && ui::PropertyMatches("Detach sound") && Button("Detach sound")) action::Emit(action::audio::DetachEmitter{e});
     else ui::Gesture(sound ? value != *sound : value.Clip.Node != state::Null, [&] { return set(std::move(value)); });
-    TreePop();
 }
 
 namespace {
@@ -651,22 +645,26 @@ void DrawModalModel(state::Registry &r, state::Entity e, state::Entity mesh, con
         (settings.Points == ImpactPoints::ExistingModelPoints && (!modes || modes->Vertices.empty())) ||
         (settings.Points == ImpactPoints::SampleVertices && (!samples || samples->Clips.empty())) ||
         (settings.Points == ImpactPoints::SelectedVertices && SelectedSoundVertices(r, mesh).empty());
-    BeginDisabled(solving || missing);
-    if (Button(solving ? "Solving…" : modes ? "Update model" :
-                                              "Create model")) {
-        if (!modes) action::Emit(action::audio::EnsureModalSettings{e});
-        LaunchModalSolve(r, e, settings, material);
+    const char *label = solving ? "Solving…" : modes ? "Update model" :
+                                                       "Create model";
+    const bool show = ui::PropertyMatches(label);
+    if (show) {
+        BeginDisabled(solving || missing);
+        if (Button(label)) {
+            if (!modes) action::Emit(action::audio::EnsureModalSettings{e});
+            LaunchModalSolve(r, e, settings, material);
+        }
+        EndDisabled();
     }
-    EndDisabled();
-    if (modes) {
-        SameLine();
+    if (modes && ui::PropertyMatches("Remove model")) {
+        if (show && GetContentRegionAvail().x >= GetItemRectSize().x + GetStyle().ItemSpacing.x + CalcTextSize("Remove model").x + 2 * GetStyle().FramePadding.x) SameLine();
         if (Button("Remove model")) action::Emit(action::audio::RemoveModalModel{e});
         ui::Describe("Remove model", "Remove the modal response and its impact points. Keep vertex samples, solver settings and recorded strikes.");
     }
 
     ui::PatchEdit fields{settings, e};
     fields.Draw<&ModalSolveSettings::Points>();
-    if (missing) TextDisabled("No vertices available for these impact points.");
+    if (missing && ui::PropertyMatches("Impact points")) TextWrapped("No vertices available for these impact points.");
     if (count && settings.Points == ImpactPoints::Automatic) {
         fields.Draw<&ModalSolveSettings::NumVertices>([&](const char *label, uint32_t &value) {
             const uint32_t min = 1;
@@ -676,13 +674,12 @@ void DrawModalModel(state::Registry &r, state::Entity e, state::Entity mesh, con
     }
     DrawModalSettings(r, e, settings, material);
     if (!modes) return;
-    if (TreeNode("Synthesis")) {
+    if (ui::PropertyGroup group{"Synthesis"}) {
         ui::Edit fe{r, e};
         ui::DrawFields<ModalGain>(fe);
         ui::DrawFields<ModalTuning>(fe);
-        TreePop();
     }
-    if (TreeNode("Modal data charts")) {
+    if (ui::PropertyGroup group{"Modal data charts", "Mode frequencies T60s gains"}) {
         PlotModeData(modes->Freqs, "Mode frequencies", "Frequency (Hz)");
         PlotModeData(modes->T60s, "Mode T60s", "T60 decay time (s)");
         if (index && *index < modes->Shapes.size()) {
@@ -690,18 +687,16 @@ void DrawModalModel(state::Registry &r, state::Entity e, state::Entity mesh, con
             const auto gains = modes->Shapes[*index] | transform([&](const vec3 &s) { return std::abs(Dot(s, direction)); }) | to<std::vector>();
             PlotModeData(gains, "Mode gains", "Gain");
         }
-        TreePop();
     }
 }
 
 void DrawRecordedStrikes(state::Registry &r, state::Entity e) {
     const auto animation = r.get<const Animations>(state::Document).Active;
-    bool open = false;
+    std::optional<ui::PropertyGroup> strikes;
     for (auto [id, hit] : r.view<const AudioStrike>().each()) {
         if (hit.Owner != e || hit.Animation != animation) continue;
-        if (!open && !TreeNode("Recorded strikes")) return;
-        open = true;
-        PushID(int(state::Integral(id)));
+        if (!strikes && !strikes.emplace("Recorded strikes", "Scene frame delete strike")) return;
+        ui::ScopedID sampleID{id};
         const auto fps = r.get<const TimelineRange>(state::Document).Fps;
         double frame = 1. + hit.Seconds * fps;
         Text("Vertex %u   ·   %s", hit.Vertex, hit.Modal ? "Modal" : "Sample");
@@ -711,9 +706,7 @@ void DrawRecordedStrikes(state::Registry &r, state::Entity e) {
         }
         if (InputDouble("Scene frame", &frame, 1., 10., "%.5f")) action::Emit(action::audio::EditStrike{id, (frame - 1.) / fps});
         if (Button("Delete strike")) action::Emit(action::audio::EditStrike{id, {}});
-        PopID();
     }
-    if (open) TreePop();
 }
 } // namespace
 
@@ -723,16 +716,16 @@ void DrawObjectAudioControls(state::Registry &r, state::Entity e, state::Entity 
     const auto *modes = r.try_get<const ModalModes>(e);
     const auto vertex = ActiveMeshVertex(r, mesh);
     const auto point = StrikePointAt(r, e, vertex);
-    if (const auto *sound = r.try_get<const SoundVertices>(e)) DrawStrike(r, e, mesh, *sound, vertex, point);
+    if (const auto *sound = r.try_get<const SoundVertices>(e); sound && ui::PropertyMatches("Strike impact")) DrawStrike(r, e, mesh, *sound, vertex, point);
     const bool editing = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
-    if (TreeNodeEx("Vertex samples", samples || editing ? ImGuiTreeNodeFlags_DefaultOpen : 0, "Vertex samples   %zu", samples ? samples->Clips.size() : 0)) {
+    const auto sample_label = std::format("Vertex samples   {}###Vertex samples", samples ? samples->Clips.size() : 0);
+    if (ui::PropertyGroup group{sample_label.c_str(), "sample clips assign vertices load clear", samples || editing}) {
         DrawVertexSamples(r, e, samples, SelectedSoundVertices(r, mesh));
-        TreePop();
     }
     const auto points = modes ? modes->Positions.size() : 0;
-    if (TreeNodeEx("Modal model", modes ? ImGuiTreeNodeFlags_DefaultOpen : 0, "Modal model   %zu impact point%s", points, points == 1 ? "" : "s")) {
+    const auto modal_label = std::format("Modal model   {} impact point{}###Modal model", points, points == 1 ? "" : "s");
+    if (ui::PropertyGroup group{modal_label.c_str(), nullptr, bool(modes)}) {
         DrawModalModel(r, e, mesh, modes, point.ModalIndex);
-        TreePop();
     }
     DrawRecordedStrikes(r, e);
 }
@@ -833,7 +826,7 @@ void DrawModalJobsOverlay(state::Registry &r) {
         BringWindowToDisplayFront(GetCurrentWindow());
         for (const auto &job : jobs) {
             const auto &monitor = *job->Work.Monitor;
-            PushID(job.get());
+            ui::ScopedID jobID{job.get()};
             BeginGroup();
             AlignTextToFramePadding();
             ImSpinner::SpinnerRotateSegmentsPulsar("##spinner", GetTextLineHeight() * 0.5f, 2.f, GetColorU32(ImGuiCol_Text), 1.1f, 3, 3);
@@ -848,7 +841,6 @@ void DrawModalJobsOverlay(state::Registry &r) {
             EndGroup();
             const float progress = monitor.Progress.load(std::memory_order_relaxed);
             ProgressBar(progress > 0.f ? progress : -float(GetTime()), {GetItemRectSize().x, 3.f}, "");
-            PopID();
         }
     }
     End();

@@ -499,10 +499,14 @@ void IncrementalLayout(Fixture &f) {
     expect(r.get<const BoundsRun>(r.get<const ObjectGeometry>(skinned).Entity).Entries.Count == 1u);
     f.Do(action::view::TransformSelection{Transform{.P = {2, 0, 0}}});
     f.Do(action::selection::Select{skinned});
+    f.Do(action::view::PinObject{linked});
+    expect(f.P->Replay());
     f.Do(action::object::SetVisible{false});
     f.Undo();
+    expect(r.get<const WorkspaceFocus>(state::Document).PinnedObject == linked);
     f.Do(action::selection::Select{linked});
     f.Do(action::object::Delete{});
+    expect(r.get<const WorkspaceFocus>(state::Document).PinnedObject == state::Null);
     f.Undo();
     const auto cube = f.AddCube();
     f.Do(action::object::SetVisible{false});

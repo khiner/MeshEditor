@@ -17,7 +17,7 @@ struct SetEditMode {
     Element Mode;
 };
 struct EnterLookThroughCamera {
-    state::Entity Viewport;
+    state::Entity Viewport, Camera;
 };
 struct ExitLookThroughCamera {
     state::Entity Viewport;
@@ -139,6 +139,15 @@ struct SetNodeSearch {
     std::string Text;
     int Choice{};
 };
+struct SetPropertySearch {
+    std::string Text;
+};
+struct PinObject {
+    state::Entity Object;
+};
+struct FocusViewport {
+    state::Entity Viewport;
+};
 struct AddViewport {};
 // Preserve the last viewport.
 struct RemoveViewport {
@@ -152,7 +161,7 @@ using Action = std::variant<
     ResetViewCamera, ResetViewportTheme, ResetNodeTheme, ResetInterfaceTheme, ResetTimelineTheme, ResetPbrLighting, SetWorkspaceLights,
     SetViewCameraTarget, SetViewCameraLens, SetViewCameraTargetDirection,
     EditOp, MoveOp, RenameOp, RotateSelection, TransformSelection, TransformElements, SetActiveTool, LatchTransform,
-    SetStudioEnvironment, SetNodeSearch, AddViewport, RemoveViewport>;
+    SetStudioEnvironment, SetNodeSearch, SetPropertySearch, PinObject, FocusViewport, AddViewport, RemoveViewport>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::view

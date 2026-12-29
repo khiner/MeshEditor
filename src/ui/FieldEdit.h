@@ -13,7 +13,7 @@
 #include "scene/RotationUi.h"
 #include "state/Registry.h"
 
-#include <imgui.h>
+#include "ui/ScopedID.h"
 
 namespace ui {
 using numeric::Degrees;
@@ -22,12 +22,6 @@ using numeric::Degrees;
 inline float DragSpeed(float speed) { return ImGui::GetIO().KeyShift ? speed * 0.05f : speed; }
 inline bool DragFloat(const char *label, float *v, float speed = 1.f, float lo = 0.f, float hi = 0.f, const char *fmt = "%.3f") {
     return ImGui::DragFloat(label, v, DragSpeed(speed), lo, hi, fmt, ImGuiSliderFlags_NoSpeedTweaks);
-}
-inline bool DragFloat3(const char *label, float *v, float speed = 1.f, float lo = 0.f, float hi = 0.f, const char *fmt = "%.3f") {
-    return ImGui::DragFloat3(label, v, DragSpeed(speed), lo, hi, fmt, ImGuiSliderFlags_NoSpeedTweaks);
-}
-inline bool DragFloat4(const char *label, float *v, float speed = 1.f, float lo = 0.f, float hi = 0.f, const char *fmt = "%.3f") {
-    return ImGui::DragFloat4(label, v, DragSpeed(speed), lo, hi, fmt, ImGuiSliderFlags_NoSpeedTweaks);
 }
 
 // Apply Alt-modified drags as per-entity deltas and other Alt-modified edits as copied values.
@@ -47,6 +41,46 @@ inline FieldInfo Hovered{};
 inline void Describe(const char *label, const char *help) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) Hovered = {.Label = label, .Help = help};
 }
+
+// Scope the shared field widgets to the object inspector. Other editors keep their native layout.
+struct PropertyGroup;
+struct PropertySheet {
+    explicit PropertySheet(std::string_view search);
+    ~PropertySheet();
+    std::string_view Search;
+    bool Whole{}, Found{};
+    const char *Pending{};
+    PropertyGroup *Group{};
+    float Left{}, LabelWidth{}, KeyX{};
+    static inline PropertySheet *Current{};
+    static bool InRow() { return Current && Current->KeyX; }
+    bool Matches(std::string_view label, const char *terms = nullptr) const;
+    void Reveal();
+};
+
+// During search defer headers until a visible row matches. Compound editors can match as one control.
+bool PropertySection(const char *name, bool expanded = false, const char *terms = nullptr);
+bool PropertyMatches(std::string_view label);
+struct PropertyGroup {
+    explicit PropertyGroup(const char *name, const char *terms = nullptr, bool expanded = false);
+    ~PropertyGroup();
+    void Reveal();
+    explicit operator bool() const { return Open || Pending; }
+    const char *Pending{};
+    PropertyGroup *Parent{};
+    bool Open{}, Whole{};
+};
+
+struct PropertyRow {
+    enum Layout { Standard,
+                  WithButton };
+    explicit PropertyRow(const char *label, Layout layout = Standard, std::string_view terms = {});
+    ~PropertyRow();
+    const char *Label;
+    float PreviousKeyX{};
+    bool Aligned{}, Hovered{};
+    explicit operator bool() const { return Label; }
+};
 
 namespace detail {
 inline bool CompositeGestureOpen{false};
@@ -74,10 +108,17 @@ struct KeyTint {
 };
 
 // Show a dot for no channel, a diamond for a channel and a filled diamond for a key at this frame.
-// Click to toggle a key using OnActive for the active entity or the specific identity otherwise.
+// The object inspector always keys the displayed object, even while pinned or posing bones.
 void KeyDecorator(const state::Registry &, state::Entity, const ChannelTarget &, const animation::ChannelState &, bool interactive = true, const std::function<void()> &prepare = {});
-inline void KeyDecorator(const state::Registry &r, state::Entity entity, const ChannelTarget &target) {
-    if (const auto state = QueryKey(r, entity, target)) KeyDecorator(r, entity, target, *state);
+void KeyedRow(const state::Registry &r, state::Entity entity, const ChannelTarget &target, const char *label, auto draw) {
+    PropertyRow row{label};
+    if (!row) return;
+    const auto key = QueryKey(r, entity, target);
+    {
+        const KeyTint tint{key};
+        draw(row.Label);
+    }
+    if (key) KeyDecorator(r, entity, target, *key);
 }
 
 void FieldPromotionMenu(const state::Registry &, const graph::PromotedField &);
@@ -168,52 +209,69 @@ template<typename F>
 inline constexpr bool DrawableField = std::is_arithmetic_v<F> || std::is_enum_v<F> || action::VectorField<F> || std::same_as<F, quat> || std::same_as<F, mat3> || std::same_as<F, mat4>;
 template<typename T> inline constexpr bool DrawableField<std::optional<T>> = DrawableField<T>;
 
+// Keep all axes in one field for dragging, undo and keying.
+inline bool AxisFields(const char *label, std::string_view axes, auto draw) {
+    using namespace ImGui;
+    const ui::ScopedID id{label};
+    BeginGroup();
+    PushStyleVarY(ImGuiStyleVar_ItemSpacing, 1.f);
+    bool changed = false;
+    for (int i = 0; i < int(axes.size()); ++i) {
+        const ui::ScopedID component{i};
+        const ImVec2 pos = GetCursorScreenPos();
+        const float x = pos.x - GetStyle().ItemInnerSpacing.x - GetFontSize();
+        GetWindowDrawList()->AddText({x, pos.y + GetStyle().FramePadding.y}, GetColorU32(ImGuiCol_Text), &axes[i], &axes[i] + 1);
+        changed |= draw(i);
+    }
+    PopStyleVar();
+    EndGroup();
+    return changed;
+}
+
 // Preserve the last rotation representation (quaternion, XYZ Euler degrees or axis-angle).
 inline bool RotationWidget(const char *label, quat &rotation) {
     using namespace ImGui;
     auto *storage = GetStateStorage();
-    PushID(label);
+    ui::ScopedID fieldID{label};
     const auto mode_key = GetID("mode"), active_key = GetID("active"), value_key = GetID("value");
     int mode = storage->GetInt(mode_key, 0);
     static constexpr const char *Modes[]{"Quaternion (XYZW)", "XYZ Euler (deg)", "Axis Angle (deg)"};
-    if (Combo("##mode", &mode, Modes, IM_ARRAYSIZE(Modes))) storage->SetInt(mode_key, mode);
+    static constexpr const char *Compact[]{"Quaternion", "XYZ Euler", "Axis Angle"};
+    if (Combo("##mode", &mode, PropertySheet::InRow() ? Compact : Modes, IM_ARRAYSIZE(Modes))) storage->SetInt(mode_key, mode);
     if (!std::string_view{label}.starts_with("##")) {
         SameLine();
         TextUnformatted(label);
     }
     auto ui = ToUiVariant(rotation, size_t(mode));
-    // Retain indexed input values during a drag to avoid rotation conversion errors.
-    const auto numbers = [&](auto &&f) {
-        std::visit([&](auto &v) {
-            for (int i = 0; i < int(sizeof(v.Value) / sizeof(float)); ++i) f(value_key + ImGuiID(i), v.Value[i]);
-        },
-                   ui);
-    };
-    if (storage->GetBool(active_key)) numbers([&](ImGuiID key, float &x) { x = storage->GetFloat(key); });
-    bool changed = false, active = false;
-    std::visit(
-        overloaded{
-            [&](RotationQuat &v) {
-                changed = DragFloat4("##value", &v.Value[0], 0.01f);
-                active = IsItemActive();
-            },
-            [&](RotationEuler &v) {
-                changed = DragFloat3("##value", &v.Value[0], 1.f);
-                active = IsItemActive();
-            },
-            [&](RotationAxisAngle &v) {
-                changed = DragFloat3("##axis", &v.Value[0], 0.01f);
-                active = IsItemActive();
-                changed |= DragFloat("##angle", &v.Value.w, 1.f);
+    // Retain the displayed values while dragging to avoid rotation conversion errors.
+    const bool changed = std::visit([&]<typename R>(R &v) {
+        constexpr bool euler = std::same_as<R, RotationEuler>, axis_angle = std::same_as<R, RotationAxisAngle>;
+        constexpr std::string_view axes = axis_angle ? "XYZA" : (euler ? "XYZ" : "XYZW");
+        if (storage->GetBool(active_key))
+            for (ImGuiID i = 0; i < axes.size(); ++i) v.Value[i] = storage->GetFloat(value_key + i);
+
+        bool edited, active;
+        if (PropertySheet::InRow()) {
+            edited = AxisFields("##value", axes, [&](int i) {
+                const bool degrees = euler || (axis_angle && i == 3);
+                return ui::DragFloat("##component", &v.Value[i], degrees ? 1.f : .01f, 0, 0, degrees ? "%.3f°" : "%.3f");
+            });
+            active = IsItemActive();
+        } else {
+            edited = DragScalarN(axis_angle ? "##axis" : "##value", ImGuiDataType_Float, &v.Value[0], axis_angle ? 3 : int(axes.size()), DragSpeed(euler ? 1.f : .01f), nullptr, nullptr, "%.3f", ImGuiSliderFlags_NoSpeedTweaks);
+            active = IsItemActive();
+            if constexpr (axis_angle) {
+                edited |= ui::DragFloat("##angle", &v.Value.w, 1.f);
                 active |= IsItemActive();
-            },
-        },
-        ui
-    );
-    storage->SetBool(active_key, active);
-    if (active) numbers([&](ImGuiID key, float x) { storage->SetFloat(key, x); });
+            }
+        }
+        storage->SetBool(active_key, active);
+        if (active)
+            for (ImGuiID i = 0; i < axes.size(); ++i) storage->SetFloat(value_key + i, v.Value[i]);
+        return edited;
+    },
+                                    ui);
     if (changed) rotation = ToRotation(ui);
-    PopID();
     return changed;
 }
 
@@ -230,17 +288,25 @@ bool DrawChoice(const char *label, V &v, std::span<const uint32_t> values, std::
 template<typename F>
 bool DrawField(const char *label, F &v, const FieldSpec &spec) {
     if constexpr (OptionalTraits<F>::Is) {
-        ImGui::PushID(label);
+        ui::ScopedID fieldID{label};
+        ImGui::BeginGroup();
         bool present = v.has_value();
         bool changed = ImGui::Checkbox("##present", &present);
         if (changed) {
             if (present) v = InitialValue<typename F::value_type>(spec);
             else v.reset();
         }
-        ImGui::SameLine();
-        if (v) changed |= DrawField(label, *v, spec);
-        else if (!std::string_view{label}.starts_with("##")) ImGui::TextUnformatted(label);
-        ImGui::PopID();
+        if (v) {
+            if (!PropertySheet::InRow() || !action::VectorField<typename F::value_type>) {
+                ImGui::SameLine();
+                if (PropertySheet::InRow()) ImGui::SetNextItemWidth(std::max(1.f, ImGui::CalcItemWidth() - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x));
+            }
+            changed |= DrawField(label, *v, spec);
+        } else if (!std::string_view{label}.starts_with("##")) {
+            ImGui::SameLine();
+            ImGui::TextUnformatted(label);
+        }
+        ImGui::EndGroup();
         return changed;
     } else if constexpr (std::same_as<F, bool>) {
         return ImGui::Checkbox(label, &v);
@@ -265,21 +331,19 @@ bool DrawField(const char *label, F &v, const FieldSpec &spec) {
         return changed;
     } else if constexpr (std::same_as<F, mat3> || std::same_as<F, mat4>) {
         constexpr int N = std::same_as<F, mat3> ? 3 : 4;
-        ImGui::PushID(label);
+        ui::ScopedID matrixID{label};
         ImGui::BeginGroup();
         bool changed = false;
         for (int row = 0; row < N; ++row) {
             std::array<float, N> values;
             for (int column = 0; column < N; ++column) values[column] = v[column][row];
-            ImGui::PushID(row);
+            ui::ScopedID rowID{row};
             if (ImGui::DragScalarN(row == 0 ? label : "##row", ImGuiDataType_Float, values.data(), N, DragSpeed(spec.Speed), nullptr, nullptr, "%.3f", ImGuiSliderFlags_NoSpeedTweaks)) {
                 for (int column = 0; column < N; ++column) v[column][row] = values[column];
                 changed = true;
             }
-            ImGui::PopID();
         }
         ImGui::EndGroup();
-        ImGui::PopID();
         return changed;
     } else if constexpr (action::ScalarField<F> || action::VectorField<F>) {
         using C = action::Limit<F>;
@@ -293,9 +357,13 @@ bool DrawField(const char *label, F &v, const FieldSpec &spec) {
         }
         if constexpr (std::same_as<F, vec3> || std::same_as<F, vec4>) {
             if (spec.Widget == FieldWidget::Color) {
-                if constexpr (std::same_as<F, vec3>) return ImGui::ColorEdit3(label, &v.x);
-                else return ImGui::ColorEdit4(label, &v.x);
+                const auto flags = PropertySheet::InRow() ? ImGuiColorEditFlags_NoInputs : ImGuiColorEditFlags_None;
+                if constexpr (std::same_as<F, vec3>) return ImGui::ColorEdit3(label, &v.x, flags);
+                else return ImGui::ColorEdit4(label, &v.x, flags);
             }
+        }
+        if constexpr (action::VectorField<F>) {
+            if (PropertySheet::InRow()) return AxisFields(label, std::string_view{"XYZW", action::Components<F>}, [&](int i) { return DrawField("##component", v[i], spec); });
         }
         C lo = action::LowerBound<F>(spec), hi = action::UpperBound<F>(spec);
         const bool radians = spec.Unit == FieldUnit::Radians;
@@ -332,8 +400,10 @@ bool DrawField(const char *label, F &v, const FieldSpec &spec) {
 // Edits a computed value through its action, using the standard field widget and gesture handling.
 template<typename T>
 void ActionField(const char *label, T value, auto make_action, const FieldSpec &spec = {}, bool interactive = true) {
-    const bool changed = DrawField(label, value, spec);
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) Hovered = {.Label = label, .Path = label, .Type = field::TypeName<T>.c_str(), .Help = spec.Help};
+    PropertyRow row{label};
+    if (!row) return;
+    const bool changed = DrawField(row.Label, value, spec);
+    if (row.Hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) Hovered = {.Label = label, .Path = label, .Type = field::TypeName<T>.c_str(), .Help = spec.Help};
     if (interactive && detail::FieldGesture(changed, false, false)) action::Emit(make_action(value), action::Phase::Stage);
 }
 
@@ -342,25 +412,30 @@ template<auto... Prefix>
 struct FieldWidgets {
     template<auto... Ms> using Field = action::detail::last_field<Prefix..., Ms...>;
 
+    template<auto... Members>
+    void DrawEach(this auto &&self) { (self.template Draw<Members>(), ...); }
+
     template<auto... Ms>
     bool Draw(this auto &&self, const char *label = nullptr) {
         using F = Field<Ms...>;
         constexpr auto &spec = field::ChainSpecOf<Prefix..., Ms...>;
         static_assert(spec.Widget != FieldWidget::Color || std::same_as<F, vec3> || std::same_as<F, vec4>, "Edit::Draw: a color field must be a vec3 or vec4");
         static_assert(spec.Widget != FieldWidget::Slider || (spec.HasMin() && spec.HasMax()), "Edit::Draw: a slider field must declare both Min and Max");
-        return self.template Draw<Ms...>([&](const char *chain_label, F &v) { return DrawField(label ? label : chain_label, v, spec); });
+        return self.template Draw<Ms...>([&](const char *name, F &v) { return DrawField(name, v, spec); }, label);
     }
 
     template<auto... Ms, typename Widget>
         requires std::invocable<Widget &, const char *, Field<Ms...> &>
-    bool Draw(this auto &&self, Widget widget) {
+    bool Draw(this auto &&self, Widget widget, const char *label = nullptr) {
         using F = Field<Ms...>;
         constexpr auto &spec = field::ChainSpecOf<Prefix..., Ms...>;
+        PropertyRow row{label ? label : field::ChainLabel<Prefix..., Ms...>.c_str()};
+        if (!row) return false;
         detail::RunKey.reset();
         detail::RunSelection = false;
         return self.template Run<Ms...>([&](F &v) {
-            const bool changed = widget(field::ChainLabel<Prefix..., Ms...>.c_str(), v);
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            const bool changed = widget(row.Label, v);
+            if (row.Hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 Hovered = {
                     .Label = field::ChainLabel<Prefix..., Ms...>.c_str(),
                     .Path = field::ChainPath<Prefix..., Ms...>.c_str(),
@@ -403,7 +478,7 @@ struct Edit : FieldWidgets<Prefix...> {
         return E ? *E : action::ActiveUpdateTarget(R, state::Key<C>());
     }
     // Record the gesture target for active-entity edits and the specified entity otherwise.
-    action::Target Recorded(action::Target gesture) const {
+    action::Target Recorded(action::Target gesture = TargetFromAlt()) const {
         return E ? action::Target{*E} : gesture;
     }
 
@@ -428,7 +503,7 @@ struct Edit : FieldWidgets<Prefix...> {
 
     template<auto... Ms>
     void Set(action::detail::last_field<Prefix..., Ms...> value) const {
-        action::Emit(action::UpdateOf<Prefix..., Ms...>(Recorded(TargetFromAlt(false)), std::move(value)));
+        action::Emit(action::UpdateOf<Prefix..., Ms...>(Recorded(), std::move(value)));
     }
 };
 
@@ -512,15 +587,13 @@ void DrawMember(auto &e) {
         if constexpr (requires { e.template Leaf<member>(); }) {
             e.template Leaf<member>();
         } else if constexpr (requires(decltype(e.template Sub<member>()) &sub) { DrawEditor(sub, std::type_identity<F>{}); }) {
-            ImGui::PushID(int(I));
+            ui::ScopedID memberID{int(I)};
             auto sub = e.template Sub<member>();
             DrawEditor(sub, std::type_identity<F>{});
-            ImGui::PopID();
         } else if constexpr (field::Walkable<F>) {
             e.template Section<member>();
-            ImGui::PushID(int(I));
+            ui::ScopedID memberID{int(I)};
             DrawFields<F>(e.template Sub<member>());
-            ImGui::PopID();
         } else if constexpr (DrawableField<F>) {
             e.template Draw<member>();
         } else {

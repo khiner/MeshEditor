@@ -24,7 +24,7 @@ struct TimelineIcons {
 struct OutlinerIcons {
     SvgResource Empty{"empty.svg"}, Mesh{"mesh.svg"}, Bone{"bone.svg"}, Camera{"camera.svg"}, Light{"light.svg"}, Volume{"volume.svg"}, Sound{"sound.svg"};
     SvgResource Collection{"collection.svg"}, NewCollection{"new_collection.svg"}, Filter{"filter.svg"};
-    SvgResource Visible{"visible.svg"}, Hidden{"hidden.svg"}, Remove{"remove.svg"};
+    SvgResource Visible{"visible.svg"}, Hidden{"hidden.svg"}, Remove{"remove.svg"}, Pin{"pin.svg"};
 };
 
 struct ViewportIcons {

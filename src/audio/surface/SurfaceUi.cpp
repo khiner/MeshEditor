@@ -29,12 +29,12 @@ template<> inline constexpr field::SpecTable<SurfaceSoundControls> Specs<Surface
 using namespace ImGui;
 
 void DrawContactSurfaceControls(state::Registry &r, state::Entity e, const ContactSurface &surface, const AcousticMaterial &material) {
-    SeparatorText("Surface finish");
-    ui::ChoiceCombo("Presets##finish", surface.Name, surfaces::acoustic::All | std::views::transform(&ContactSurfacePreset::Name), std::identity{}, [&](const std::string &name) {
+    if (ui::PropertyRow row{"Surface finish"}) ui::ChoiceCombo(row.Label, surface.Name, surfaces::acoustic::All | std::views::transform(&ContactSurfacePreset::Name), std::identity{}, [&](const std::string &name) {
         action::Emit(action::audio::SetSurfacePreset{name, e});
     });
     ui::DrawFields<ContactSurface, &ContactSurface::Name, &ContactSurface::Profile, &ContactSurface::SampleSpacing, &ContactSurface::NormalTexture>(ui::PatchEdit{surface, e});
 
+    if (!ui::PropertyMatches("Stiffness patch radius contact filter")) return;
     // Derive contact constants against an identical body under this object's weight.
     const auto &props = material.Properties;
     const auto *cd = r.try_get<const ContactDynamics>(e);
@@ -44,8 +44,8 @@ void DrawContactSurfaceControls(state::Registry &r, state::Entity e, const Conta
     const double inv_modulus = InvEffectiveModulus(props, props);
     const double load = (cd ? cd->Mass : 0.0) * 9.81;
     const double patch_radius = ContactPatchRadius(load, inv_modulus, curvature);
-    Text("Stiffness %.3g N/m^1.5, patch radius %.3g um", ContactStiffness(inv_modulus, curvature), patch_radius * 1e6);
-    Text("Contact filter %.0f Hz at 0.1 m/s", patch_radius > 0 ? 0.1 / (2 * patch_radius) : 0.0);
+    TextWrapped("Stiffness %.3g N/m^1.5, patch radius %.3g um", ContactStiffness(inv_modulus, curvature), patch_radius * 1e6);
+    TextWrapped("Contact filter %.0f Hz at 0.1 m/s", patch_radius > 0 ? 0.1 / (2 * patch_radius) : 0.0);
     ui::Describe("Contact filter", "Contact patch cutoff frequency, the sweep speed over twice the patch radius. Heavier load widens the patch and lowers the cutoff.");
 }
 

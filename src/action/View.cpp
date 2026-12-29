@@ -24,6 +24,7 @@
 #include "viewport/GizmoDrag.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/ViewCameraOps.h"
+#include "viewport/ViewportComponents.h"
 #include "viewport/ViewportEvents.h"
 #include "viewport/ViewportOps.h"
 #include "viewport/ViewportScene.h"
@@ -92,6 +93,13 @@ void Apply(state::Registry &r, const Action &action) {
                 panel.Search = a.Text;
                 panel.SearchHighlight = a.Choice;
             },
+            [&](const SetPropertySearch &a) { r.Resources.get<PanelsState>().Nodes.PropertySearch = a.Text; },
+            [&](const PinObject &a) {
+                if (a.Object == state::Null || r.all_of<ObjectKind>(a.Object)) r.edit<WorkspaceFocus>(state::Document).PinnedObject = a.Object;
+            },
+            [&](const FocusViewport &a) {
+                if (r.all_of<ViewportScene>(a.Viewport)) r.edit<WorkspaceFocus>(state::Document).Viewport = a.Viewport;
+            },
             [&](const SetInteractionMode &a) { ::SetInteractionMode(r, a.Mode); },
             [&](CycleInteractionMode) {
                 const auto interaction_mode = r.get<const Interaction>(state::Document).Mode;
@@ -104,8 +112,8 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const SetEditMode &a) { r.emplace_or_replace<PendingSetEditMode>(state::Document, a.Mode); },
             [&](const EnterLookThroughCamera &a) {
-                const auto e = FindActiveEntity(r);
-                if (e == state::Null || !r.all_of<CameraOptics>(e)) return;
+                const auto e = a.Camera;
+                if (!r.valid(e) || !r.all_of<CameraOptics>(e)) return;
                 const auto wt = ToTransform(*WorldTransformOf(r, e));
                 PatchView<ViewCameraState>(r, a.Viewport, [&](ViewCameraState &s) {
                     SetLookThrough(r, s, e);

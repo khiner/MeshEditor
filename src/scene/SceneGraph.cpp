@@ -104,13 +104,7 @@ ChildrenIterator Children::begin() const {
 std::vector<uint32_t> SceneOrder(const state::Registry &r) {
     std::vector<uint32_t> order(r.DocumentCapacity(), UINT32_MAX);
     uint32_t place = 0;
-    const auto walk = [&](this const auto &self, state::Entity parent) -> void {
-        for (const auto child : Children{&r, parent}) {
-            order[state::Index(child)] = place++;
-            self(child);
-        }
-    };
-    walk(state::Null);
+    VisitDescendants(r, state::Null, [&](auto e) { order[state::Index(e)] = place++; });
     return order;
 }
 
