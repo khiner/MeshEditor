@@ -178,13 +178,17 @@ NodeFault FaultOf(ops::Fault fault) {
     std::unreachable();
 }
 bool IsOp(const CookPlan &plan, uint32_t node) { return node != NoNode && plan.Nodes[node].Kind == KindOf<Op>; }
-const Op &OpOf(const state::Registry &r, const CookPlan &plan, uint32_t node) { return Authored(r, plan.Nodes[node]).get<const Op>(plan.Nodes[node].Entity); }
 } // namespace
 
+const Op &OpOf(const state::Registry &r, const CookPlan &plan, uint32_t node) { return Authored(r, plan.Nodes[node]).get<const Op>(plan.Nodes[node].Entity); }
 std::optional<uint16_t> InputSocket(const OpDefinition &definition, std::string_view name) {
     for (uint16_t s = 0; s < definition.Inputs; ++s)
         if (definition.Sockets[s].Name == name) return s;
     return {};
+}
+static std::optional<uint16_t> InputOfType(const OpDefinition &definition, std::string_view name, DataType type) {
+    const auto socket = InputSocket(definition, name);
+    return socket && definition.Sockets[*socket].Types & TypeBit(type) ? socket : std::nullopt;
 }
 const StoredOp *StoredOpOf(std::string_view node) {
     const auto found = std::ranges::find(StoredOps, node, &StoredOp::Node);
@@ -206,7 +210,7 @@ std::optional<mx::Type> OutputType(const state::Registry &r, const CookPlan &pla
     const auto &[entity, kind, parent, in_builtin_subgraph] = plan.Nodes[node];
     if (kind == KindOf<Op>) {
         const auto &resolved = layout.Nodes[node];
-        const auto output = socket - DefinitionOf(Authored(r, plan.Nodes[node]).get<const Op>(entity).Node)->Inputs;
+        const auto output = socket - DefinitionOf(OpOf(r, plan, node).Node)->Inputs;
         if (!resolved.Declaration || resolved.Ports[output] == NoNode) return {};
         return resolved.Outputs[output];
     }
@@ -278,7 +282,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
     };
     for (const auto n : plan.Order) {
         if (!IsOp(plan, n)) continue;
-        const auto &op = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity);
+        const auto &op = OpOf(r, plan, n);
         const auto *definition = DefinitionOf(op.Node);
         if (!definition) continue;
         given.clear();
@@ -316,7 +320,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
     std::vector<std::string_view> placed;
     for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
         if (!IsOp(plan, n)) continue;
-        const auto &op = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity);
+        const auto &op = OpOf(r, plan, n);
         const auto *definition = DefinitionOf(op.Node);
         const auto literal = plan.Nodes[n].Parent == NoNode ? OpSlotKind::Literal : OpSlotKind::Copy;
         auto &resolved = layout.Nodes[n];
@@ -411,6 +415,12 @@ void LayoutGraphValues(state::Registry &r, state::Entity graph) {
     }
 }
 
+// Where an op's graph stores its literal, if the layout holds one of this type
+static std::optional<Range> LiteralRange(const state::Registry &r, state::Entity node, std::string_view input, mx::Type type) {
+    const auto *block = r.try_get<const OpValueBlock>(GraphOf(r, node));
+    const auto *slot = block ? FindOpSlot(*block, std::span{&node, 1}, input, type, OpSlotKind::Literal) : nullptr;
+    return slot ? std::optional{Range{block->Block.Offset + slot->Offset, mx::Words(type)}} : std::nullopt;
+}
 std::span<const uint32_t> LiteralWords(const state::Registry &r, state::Entity node, std::string_view input, mx::Type type) {
     const auto &literals = r.get<const Op>(node).Literals;
     if (const auto literal = literals.find(input); literal == literals.end() || literal->second != type) return {};
@@ -418,9 +428,8 @@ std::span<const uint32_t> LiteralWords(const state::Registry &r, state::Entity n
         const auto found = literals->Words.find(std::pair{node, std::string{input}});
         return found == literals->Words.end() ? std::span<const uint32_t>{} : std::span<const uint32_t>{found->second};
     }
-    const auto *block = r.try_get<const OpValueBlock>(GraphOf(r, node));
-    const auto *slot = block ? FindOpSlot(*block, std::span{&node, 1}, input, type, OpSlotKind::Literal) : nullptr;
-    return slot ? r.Resources.get<const GpuBuffers>().OpValues.Get({block->Block.Offset + slot->Offset, mx::Words(type)}) : std::span<const uint32_t>{};
+    const auto range = LiteralRange(r, node, input, type);
+    return range ? r.Resources.get<const GpuBuffers>().OpValues.Get(*range) : std::span<const uint32_t>{};
 }
 
 OpLiteralWords LiteralsOf(const state::Registry &r, state::Entity node) {
@@ -436,15 +445,11 @@ void CopyLiterals(state::Registry &r, const state::Registry &from, const NodeCop
         if (r.all_of<Op>(copy)) WriteLiterals(r, copy, LiteralsOf(from, original));
 }
 void WriteLiterals(state::Registry &r, state::Entity node, const OpLiteralWords &words) {
-    const auto &literals = r.get<const Op>(node).Literals;
-    if (literals.empty()) return;
-    const auto &block = r.get<const OpValueBlock>(GraphOf(r, node));
     auto &store = r.Resources.get<GpuBuffers>().OpValues;
-    for (const auto &[name, type] : literals) {
+    for (const auto &[name, type] : r.get<const Op>(node).Literals) {
         const auto written = words.find(name);
         if (written == words.end() || written->second.first != type) continue;
-        const auto *slot = FindOpSlot(block, std::span{&node, 1}, name, type, OpSlotKind::Literal);
-        Range range{block.Block.Offset + slot->Offset, mx::Words(type)};
+        auto range = *LiteralRange(r, node, name, type);
         store.Update(range, std::span<const uint32_t>{written->second.second});
     }
 }
@@ -456,7 +461,11 @@ bool ReadsAsImage(const state::Registry &r, const CookPlan &plan, const OpLayout
     const auto &definition = *DefinitionOf(OpOf(r, plan, node).Node);
     return definition.Filter && NodeSockets(plan, node)[definition.Inputs].Varies && !std::ranges::contains(unheld, node);
 }
-uint32_t FirstTexcoord(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, const std::vector<bool> &read) {
+void MarkRead(const state::Registry &, const CookPlan &, const OpLayout &, std::span<const uint32_t> outputs, std::vector<bool> &read, std::span<const uint32_t> unheld);
+// The first UV node that the input of a sampled filter reads, or NoNode
+uint32_t FirstTexcoord(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, uint32_t filter, std::span<const uint32_t> unheld) {
+    std::vector<bool> read(plan.Nodes.size());
+    MarkRead(r, plan, layout, std::array{plan.Inputs[plan.InputFirst[filter]].FromNode}, read, unheld);
     const auto texcoord = std::ranges::find_if(plan.Order, [&](uint32_t n) {
         if (!read[n] || !IsOp(plan, n)) return false;
         const auto &resolved = layout.Nodes[n];
@@ -472,9 +481,7 @@ void MarkRead(const state::Registry &r, const CookPlan &plan, const OpLayout &la
         if (read[n]) continue;
         read[n] = true;
         if (ReadsAsImage(r, plan, layout, n, unheld)) {
-            std::vector<bool> input(plan.Nodes.size());
-            MarkRead(r, plan, layout, std::array{plan.Inputs[plan.InputFirst[n]].FromNode}, input, unheld);
-            if (const auto texcoord = FirstTexcoord(r, plan, layout, input); texcoord != NoNode) stack.push_back(texcoord);
+            if (const auto texcoord = FirstTexcoord(r, plan, layout, n, unheld); texcoord != NoNode) stack.push_back(texcoord);
             continue;
         }
         const auto sockets = NodeSockets(plan, n);
@@ -490,6 +497,10 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
     MarkRead(r, plan, layout, std::vector<uint32_t>{std::from_range, outputs | std::views::keys}, read, unheld);
     OpGraph graph;
     std::vector<uint32_t> index(plan.Nodes.size(), NoNode);
+    const auto link_to = [&](uint32_t n, uint16_t socket) {
+        const auto &ports = layout.Nodes[n].Ports;
+        return ops::Link{index[n], ports.empty() ? 0u : ports[socket - DefinitionOf(OpOf(r, plan, n).Node)->Inputs]};
+    };
     for (const auto n : plan.Order) {
         if (!read[n]) continue;
         const auto &op = OpOf(r, plan, n);
@@ -505,9 +516,7 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
         if (image) {
             node = ImageLookup(output_type, uint32_t(graph.Images.size()));
             graph.Images.push_back({.From = n, .Socket = definition->Inputs});
-            std::vector<bool> input(plan.Nodes.size());
-            MarkRead(r, plan, layout, std::array{plan.Inputs[plan.InputFirst[n]].FromNode}, input, unheld);
-            if (const auto texcoord = FirstTexcoord(r, plan, layout, input); texcoord != NoNode) node.Inputs.push_back({"texcoord", ops::Link{index[texcoord], 0u}});
+            if (const auto texcoord = FirstTexcoord(r, plan, layout, n, unheld); texcoord != NoNode) node.Inputs.push_back({"texcoord", ops::Link{index[texcoord], 0u}});
         } else if (filter) {
             node.Op = std::string{"dot"};
         }
@@ -543,8 +552,7 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
             }
             if (link.FromNode != NoNode) {
                 if (IsInlineOp(r, plan, link.FromNode)) {
-                    const auto port = layout.Nodes[link.FromNode].Ports.empty() ? 0u : layout.Nodes[link.FromNode].Ports[link.FromSocket - DefinitionOf(OpOf(r, plan, link.FromNode).Node)->Inputs];
-                    node.Inputs.push_back({name, ops::Link{index[link.FromNode], port}});
+                    node.Inputs.push_back({name, link_to(link.FromNode, link.FromSocket)});
                     continue;
                 }
                 const auto type = OutputType(r, plan, layout, link.FromNode, link.FromSocket);
@@ -574,11 +582,7 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
         graph.Graph.Nodes.push_back(std::move(node));
         graph.Nodes.push_back(n);
     }
-    for (const auto [n, socket] : outputs) {
-        const auto &resolved = layout.Nodes[n];
-        const auto output = socket - DefinitionOf(OpOf(r, plan, n).Node)->Inputs;
-        graph.Graph.Outputs.push_back({index[n], resolved.Ports.empty() ? 0u : resolved.Ports[output]});
-    }
+    for (const auto [n, socket] : outputs) graph.Graph.Outputs.push_back(link_to(n, socket));
     graph.Base = Rebase(graph.Graph);
     return graph;
 }
@@ -798,23 +802,18 @@ void WriteOpLiteral(state::Registry &r, state::Entity node, std::string_view inp
         literals->Words.insert_or_assign(std::pair{node, std::string{input}}, std::vector<uint32_t>{std::from_range, words});
         return;
     }
-    const auto graph = GraphOf(r, node);
     const auto &op = r.get<const Op>(node);
     const auto socket = *InputSocket(*DefinitionOf(op.Node), input);
     const auto literal = op.Literals.find(input);
     const bool held = literal != op.Literals.end() && literal->second == type;
-    const auto *block = r.try_get<const OpValueBlock>(graph);
-    const auto *slot = held && block ? FindOpSlot(*block, std::span{&node, 1}, input, type, OpSlotKind::Literal) : nullptr;
-    if (!slot) {
+    auto range = held ? LiteralRange(r, node, input, type) : std::nullopt;
+    if (!range) {
         if (!held && literal != op.Literals.end()) RemoveInputKeys(r, node, socket);
         if (!held) r.patch<Op>(node, [&](Op &op) { op.Literals.insert_or_assign(std::string{input}, type); });
-        LayoutGraphValues(r, graph);
-        block = &r.get<const OpValueBlock>(graph);
-        slot = FindOpSlot(*block, std::span{&node, 1}, input, type, OpSlotKind::Literal);
+        LayoutGraphValues(r, GraphOf(r, node));
+        range = LiteralRange(r, node, input, type);
     }
-    auto &store = r.Resources.get<GpuBuffers>().OpValues;
-    Range range{block->Block.Offset + slot->Offset, uint32_t(words.size())};
-    store.Update(range, words);
+    r.Resources.get<GpuBuffers>().OpValues.Update(*range, words);
     NoteOpInput(r, node, socket);
 }
 
@@ -887,12 +886,11 @@ void Apply(state::Registry &r, const SetOpInput &a) {
     const auto *op = r.try_get<const Op>(a.Node);
     if (!op) return Fail(r, "The node is not an op");
     const auto &definition = *DefinitionOf(op->Node);
-    const auto socket = InputSocket(definition, a.Input);
     std::visit(
         overloaded{
             [&](const OpLiteral &literal) {
                 const auto type = DataTypeOf(literal.Type);
-                if (!socket || !type || !mx::Words(literal.Type) || !(definition.Sockets[*socket].Types & TypeBit(*type)) || literal.Words.size() != mx::Words(literal.Type)) return Fail(r, "Set the input to a literal of a type it takes");
+                if (!type || !mx::Words(literal.Type) || !InputOfType(definition, a.Input, *type) || literal.Words.size() != mx::Words(literal.Type)) return Fail(r, "Set the input to a literal of a type it takes");
                 // Replace assigned textures with literals.
                 if (op->Images.contains(a.Input)) r.patch<Op>(a.Node, [&](Op &edited) { edited.Images.erase(a.Input); });
                 WriteOpLiteral(r, a.Node, a.Input, literal.Type, literal.Words);
@@ -912,7 +910,7 @@ void Apply(state::Registry &r, const SetOpInput &a) {
                 r.patch<Op>(a.Node, [&](Op &edited) { edited.Shared.erase(a.Input); edited.Texts.insert_or_assign(a.Input, text); });
             },
             [&](const ImageRead &read) {
-                if (!socket || !(definition.Sockets[*socket].Types & TypeBit(DataType::Image))) return Fail(r, "The op has no image input of this name");
+                if (!InputOfType(definition, a.Input, DataType::Image)) return Fail(r, "The op has no image input of this name");
                 if (read.ImageEntity != state::Null && (!r.valid(read.ImageEntity) || !IsDocumentImage(r, read.ImageEntity, !definition.Filter))) return Fail(r, "Choose an image of the document");
                 r.patch<Op>(a.Node, [&](Op &edited) {
                     edited.Shared.erase(a.Input);
@@ -943,16 +941,12 @@ void Apply(state::Registry &r, const ChangeOp &a) {
     for (const auto e : NodesOf(r, graph)) DetachChoices(r, e, [&](state::Entity source) { return source == a.Node; });
     auto &changed = *made;
     if (a.Op != "texcoord" && definition->StoresOutput && op->Output && std::ranges::contains(definition->OutputTypes, *op->Output)) changed.Output = op->Output;
-    for (const auto &[name, type] : op->Literals) {
-        const auto socket = InputSocket(*definition, name);
-        if (socket && definition->Sockets[*socket].Types & TypeBit(*DataTypeOf(type))) changed.Literals.emplace(name, type);
-    }
+    for (const auto &[name, type] : op->Literals)
+        if (InputOfType(*definition, name, *DataTypeOf(type))) changed.Literals.emplace(name, type);
     for (const auto &[name, text] : op->Texts)
         if (TextType(*definition, name)) changed.Texts.emplace(name, text);
-    for (const auto &[name, read] : op->Images) {
-        const auto socket = InputSocket(*definition, name);
-        if (socket && (definition->Sockets[*socket].Types & TypeBit(DataType::Image)) && IsDocumentImage(r, read.ImageEntity, !definition->Filter)) changed.Images.emplace(name, read);
-    }
+    for (const auto &[name, read] : op->Images)
+        if (InputOfType(*definition, name, DataType::Image) && IsDocumentImage(r, read.ImageEntity, !definition->Filter)) changed.Images.emplace(name, read);
     const auto prior_links = r.get<const NodeInputs>(a.Node).Links;
     std::vector<SocketLink> links(definition->Inputs);
     for (uint16_t s = 0; s < definition->Inputs; ++s) {
@@ -971,9 +965,8 @@ void Apply(state::Registry &r, const ChangeOp &a) {
     RemapKeys(r, a.Node, [&](const ChannelTarget &target) -> std::optional<uint16_t> {
         const auto name = ChoiceName(*op, target.Offset);
         if (target.Kind == ValueKind::Text) return TextType(*definition, name) == mx::Type::String ? ChoiceSocket(*definition, name) : std::nullopt;
-        const auto socket = InputSocket(*definition, name);
-        const bool kept = target.Kind == ValueKind::Image ? socket && definition->Sockets[*socket].Types & TypeBit(DataType::Image) : changed.Literals.contains(name);
-        return kept ? socket : std::nullopt;
+        if (target.Kind == ValueKind::Image) return InputOfType(*definition, name, DataType::Image);
+        return changed.Literals.contains(name) ? InputSocket(*definition, name) : std::nullopt;
     });
     r.replace<Op>(a.Node, std::move(changed));
     r.replace<NodeInputs>(a.Node, std::move(links));

@@ -80,6 +80,8 @@ template<typename T> mx::array View(std::span<const T> values, mx::Shape shape) 
 }
 // One row of `count` samples, with silence after the given ones, which must outlive it
 inline mx::array Padded(std::span<const float> samples, size_t count) { return mx::pad(View(samples, {1, int(samples.size())}), {1}, {0}, {int(count - samples.size())}); }
+// Normal numbers. The models' Python code draws the same ones for the seed.
+inline mx::array Noise(const mx::Shape &shape, uint64_t seed, mx::Dtype type = mx::float32) { return mx::random::normal(shape, type, mx::random::key(seed)); }
 // The first of `tokens` that fit in `shape`, padded with `pad`, then a mask of their positions
 template<typename T> std::vector<mx::array> TokenRows(std::span<const int32_t> tokens, const mx::Shape &shape, T pad) {
     std::vector<T> ids(size_t(shape.back()), pad), mask(ids.size(), T{0});

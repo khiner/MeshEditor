@@ -1956,6 +1956,13 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         pass->setTileWidth(16);
         pass->setTileHeight(16);
     };
+    // Draw over the scene's color and depth.
+    const auto resume_scene = [&](std::string_view name, MTL::Stages written, bool transparency_tiles = false) {
+        const std::array colors{mtl::LoadColor(*targets.Screen->SceneColorImage)};
+        const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
+        if (transparency_tiles) set_transparency_tiles(pass.get());
+        encoder = encode::BeginScenePass(chain, pass.get(), name, {{written, MTL::StageVertex | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
+    };
     {
         const std::array colors{
             mtl::ClearColor(*targets.Screen->SceneColorImage),
@@ -2020,11 +2027,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             filter->dispatchThreadgroups({(main_extent.Width + 15u) / 16u, (main_extent.Height + 15u) / 16u, 1}, {16, 16, 1});
         }
         if (transparent && !volumes) {
-            const std::array colors{mtl::LoadColor(*targets.Screen->SceneColorImage)};
-            const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
-            set_transparency_tiles(pass.get());
             // Load scene color after the scene pass writes it, which the shadow filter does not wait for when lighting is sampled.
-            encoder = encode::BeginScenePass(chain, pass.get(), "TransparentPass", {{MTL::StageDispatch, MTL::StageVertex | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
+            resume_scene("TransparentPass", MTL::StageDispatch, true);
             if (back_splats) BlendSplats(r, encoder, *splats, *back_splats, 1.f, show_rendered);
             draw_transparent();
         }
@@ -2331,9 +2335,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         if (denoise) rt.Frames += samples;
     }
     if (volumes && (shadow || trace_surface)) {
-        const std::array colors{mtl::LoadColor(*targets.Screen->SceneColorImage)};
-        const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
-        encoder = encode::BeginScenePass(chain, pass.get(), "VolumePass", {{MTL::StageDispatch | MTL::StageBlit, MTL::StageVertex | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
+        resume_scene("VolumePass", MTL::StageDispatch | MTL::StageBlit);
         CompositeVolumes(r, encoder, *volumes);
     }
     if (separate_splats) {

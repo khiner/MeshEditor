@@ -132,12 +132,12 @@ void ApplyPendingRequests(state::Registry &r) {
             }
         }
         if (element_mode) {
-            const auto ranges = GetElementRangesForSelected(r);
+            const auto mesh_entities = SelectableMeshes(r);
             if (!additive) {
-                for (const auto &range : ranges) r.remove<MeshActiveElement>(range.MeshEntity);
+                for (const auto mesh_entity : mesh_entities) r.remove<MeshActiveElement>(mesh_entity);
             }
-            RunBoxSelectElements(r, viewport, ranges, r.get<const EditMode>(state::Document).Value, box_px, additive);
-            for (const auto &range : ranges) action::nodes::CaptureActiveSelection(r, range.MeshEntity);
+            RunBoxSelectElements(r, viewport, mesh_entities, r.get<const EditMode>(state::Document).Value, box_px, additive);
+            for (const auto mesh_entity : mesh_entities) action::nodes::CaptureActiveSelection(r, mesh_entity);
         } else {
             const bool bone_mode = interaction.Mode == InteractionMode::Pose || IsBoneEditMode(r);
             const auto hits = ResolveHits(r, RunBoxSelect(r, viewport, box_px), bone_mode, true);
@@ -556,6 +556,12 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         RequestRender(r, disoccludes);
         shading_changed = true;
     };
+    const auto restart_samples = [&] {
+        for (const auto [_, viewport] : r.view<Viewport>().each()) {
+            if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
+            viewport.Targets.Refinement.Frames = 0;
+        }
+    };
     // Motion, poses, weights and selection preserve the active materials and shading lobes.
     const auto redraw = [&r](bool disoccludes = true) { RequestRender(r, disoccludes); };
 
@@ -742,10 +748,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     auto &libraries = gpu.get<mtl::LibraryCache>();
     if (std::exchange(frame_state.RecompileShaders, false)) DropCompiledShaders(gpu);
     if (std::exchange(frame_state.ShaderEpoch, libraries.Epoch) != libraries.Epoch) {
-        for (const auto [_, viewport] : r.view<Viewport>().each()) {
-            if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
-            viewport.Targets.Refinement.Frames = 0;
-        }
+        restart_samples();
         graph::ResetPrograms(r);
         if (owns_shading) RebuildStudioEnvironments(r);
         request();
@@ -1085,7 +1088,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     if (const auto &tracker = mesh_changes.Geometry; !tracker.empty()) {
         const auto edit_mode = r.get<const EditMode>(state::Document).Value;
-        std::vector<ElementRange> reset_ranges, carried_ranges;
         std::vector<state::Entity> edited, ready;
         for (const auto e : tracker) {
             const auto *dirty = r.try_get<const MeshGeometryDirty>(e);
@@ -1095,29 +1097,18 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             else if (!std::ranges::contains(sync.NewMeshEntities, e)) meshlet_meshes.push_back(e);
         }
         RepointMeshInstances(r, ready);
-        const auto resets = [&](state::Entity mesh_entity) {
-            return r.get<const MeshGeometryDirty>(mesh_entity).Selection != EditSelectionAfter::Keep && r.all_of<MeshElementSelection>(mesh_entity) && edit_mode != Element::None;
-        };
-        std::vector<state::Entity> empty;
+        std::vector<state::Entity> empty, reset, carried;
         for (auto mesh_entity : edited) {
-            if (!resets(mesh_entity)) continue;
-
             const auto selection_after = r.get<const MeshGeometryDirty>(mesh_entity).Selection;
-            const auto mesh = GetMesh(r, mesh_entity);
-            const uint32_t count = mesh.ElementCount(edit_mode);
-            if (count == 0) {
-                empty.push_back(mesh_entity);
-                continue;
-            }
-
-            auto &ranges = selection_after == EditSelectionAfter::Reset ? reset_ranges : carried_ranges;
-            ranges.emplace_back(mesh_entity, count);
+            if (selection_after == EditSelectionAfter::Keep || !r.all_of<MeshElementSelection>(mesh_entity) || edit_mode == Element::None) continue;
+            if (GetMesh(r, mesh_entity).ElementCount(edit_mode) == 0) empty.push_back(mesh_entity);
+            else (selection_after == EditSelectionAfter::Reset ? reset : carried).push_back(mesh_entity);
         }
         // Preserve the selection domain even on meshes with no elements in that domain.
         RefreshElementSelectionSummaries(r, empty, edit_mode);
-        if (!reset_ranges.empty() || !carried_ranges.empty()) select();
-        if (!reset_ranges.empty()) ApplyEditSelectionCommand(r, reset_ranges, edit_mode, EditSelectionOperation::Clear);
-        if (!carried_ranges.empty()) ApplyEditSelectionCommand(r, carried_ranges, edit_mode, EditSelectionOperation::Derive);
+        if (!reset.empty() || !carried.empty()) select();
+        ApplyEditSelectionCommand(r, reset, edit_mode, EditSelectionOperation::Clear);
+        ApplyEditSelectionCommand(r, carried, edit_mode, EditSelectionOperation::Derive);
         request();
     }
     // A restore keeps the stored selections.
@@ -1365,10 +1356,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         request();
     }
     if (scene_state.EditSelectionDirty) {
-        for (auto [_, viewport] : r.view<Viewport>().each()) {
-            if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
-            viewport.Targets.Refinement.Frames = 0;
-        }
+        restart_samples();
         for (auto [_, work] : r.view<MeshEditWork>().each()) work.CandidateReady = false;
         scene_state.EditPositionsPending = is_edit_mode;
         scene_state.EditSelectionDirty = false;

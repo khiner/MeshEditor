@@ -35,8 +35,6 @@ const std::unordered_map<std::string_view, std::string_view> MaterialNameForObje
     {"PiePan", "Steel"}, // *
     {"IronMortar", "Iron"},
     {"PlasticBowl", "Plastic"},
-    {"PlasticBowl", "Plastic"},
-    {"PlasticBowl", "Plastic"},
     {"ShellPlate", "Glass"}, // *
     {"stand", "Steel"}, // *
     {"SkullCup", "Glass"}, // *
@@ -59,10 +57,8 @@ const std::unordered_map<std::string_view, std::string_view> MaterialNameForObje
     {"MetalSpatula", "Steel"}, // *
     {"MetalLadle", "Steel"}, // *
     {"MetalSpoon", "Steel"}, // *
-    {"MetalSpatula", "Steel"}, // *
     {"GreenGoblet", "Glass"}, // *
     {"GlassGoblet", "Glass"},
-    {"Bowl", "Ceramic"}, // *
     {"PlasticScoop", "Plastic"},
     {"Frisbee", "Plastic"},
 };
@@ -126,7 +122,9 @@ std::optional<std::string_view> FindMaterialName(std::string_view object_name) {
 
 namespace {
 template<typename Scalar> std::vector<Scalar> ReadValues(const fs::path &file, size_t count) {
-    auto values = npy::read_npy<Scalar>(file).data;
+    std::ifstream stream{file, std::ifstream::binary};
+    if (!stream) throw std::runtime_error(std::format("IO error: failed to open file: {}", file.string()));
+    auto values = npy::read_npy<Scalar>(stream, npy::read_header<Scalar>(stream));
     if (values.size() < count) throw std::runtime_error(std::format("Too few values in RealImpact file: {}", file.string()));
     return values;
 }
@@ -179,7 +177,7 @@ std::expected<std::array<LoadedSample, NumImpactVertices>, std::string> LoadSamp
         for (uint32_t i = 0; i < NumImpactVertices; ++i) {
             // Recordings group all listeners per vertex with offsets relative to the current stream position.
             const size_t advance_frames = (i == 0 ? listener_point_index : (NumListenerPoints - 1)) * frames_per_impact;
-            auto frames = npy::read_npy<float>(stream, header, advance_frames, frames_per_impact).data;
+            auto frames = npy::read_npy<float>(stream, header, advance_frames, frames_per_impact);
             if (!stream) return std::unexpected(std::format("Failed to read RealImpact audio file: {}", file.string()));
             max_sample = std::max(max_sample, std::abs(*max_element(frames, [](auto a, auto b) { return std::abs(a) < std::abs(b); })));
             auto key = fs::path{std::format("realimpact://{}/li{}_impact{}", source.string(), listener_point_index, i)};

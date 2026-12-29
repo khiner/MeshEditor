@@ -67,7 +67,7 @@ inline const Viewport &Draw(Fixture &f, unsigned frames) {
     return view;
 }
 using NodeUpdate = std::function<void(GraphFixture &, state::Entity)>;
-using AppendedKind = std::variant<uint16_t, std::string_view>;
+using AppendedKind = std::variant<uint16_t, std::string_view, action::nodes::NodeSpec>;
 
 struct GraphFixture : Fixture {
     // Preserve the Nodes page between steps.
@@ -109,7 +109,7 @@ struct GraphFixture : Fixture {
     }
     // Apply updates to an unlinked node without changing the displayed stage.
     state::Entity Append(state::Entity graph, AppendedKind kind, const std::vector<NodeUpdate> &updates = {}) {
-        const auto spec = std::visit(overloaded{[](uint16_t k) -> action::nodes::NodeSpec { return action::nodes::KindNode{k}; }, [](std::string_view op) -> action::nodes::NodeSpec { return action::nodes::OpNode{std::string{op}}; }}, kind);
+        const auto spec = std::visit(overloaded{[](uint16_t k) -> action::nodes::NodeSpec { return action::nodes::KindNode{k}; }, [](std::string_view op) -> action::nodes::NodeSpec { return action::nodes::OpNode{std::string{op}}; }, [](const action::nodes::NodeSpec &named) { return named; }}, kind);
         Do(action::nodes::AddNode{graph, spec});
         const auto node = graph::NodesOf(R, graph).back();
         for (const auto &update : updates) update(*this, node);

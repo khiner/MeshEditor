@@ -38,9 +38,10 @@ struct FieldInfo {
     std::optional<animation::ChannelState> Key{};
 };
 inline FieldInfo Hovered{};
-inline void Describe(const char *label, const char *help) {
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) Hovered = {.Label = label, .Help = help};
+inline void Describe(const FieldInfo &info) {
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) Hovered = info;
 }
+inline void Describe(const char *label, const char *help) { Describe({.Label = label, .Help = help}); }
 
 // Scope the shared field widgets to the object inspector. Other editors keep their native layout.
 struct PropertyGroup;
@@ -455,10 +456,7 @@ struct FieldWidgets {
     template<auto M>
     void Section() {
         ImGui::SeparatorText(field::ChainLabel<Prefix..., M>.c_str());
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            constexpr auto &spec = field::ChainSpecOf<Prefix..., M>;
-            Hovered = {.Label = field::ChainLabel<Prefix..., M>.c_str(), .Path = field::ChainPath<Prefix..., M>.c_str(), .Help = spec.Help};
-        }
+        Describe({.Label = field::ChainLabel<Prefix..., M>.c_str(), .Path = field::ChainPath<Prefix..., M>.c_str(), .Help = field::ChainSpecOf<Prefix..., M>.Help});
     }
 };
 

@@ -577,23 +577,6 @@ struct Op {
     std::map<std::string, SocketLink, std::less<>> Shared;
 };
 
-// A node's kind is its parameter component's index in this list.
-using NodeKinds = TypeList<
-    Source, GeometryCache, Join, Boolean, Minkowski,
-    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet, ImageToMesh, ImagesToScene, ImageToSplats, ImagesToSplats, MeshToQuads,
-    VolumeBox, MeshToVolume, PointsToVolume, VolumeToMesh, VolumeToPoints,
-    ResampleVolume, SmoothVolume, ClipVolume, ActivateVoxels, DeactivateVoxels, AdvectVolume, OffsetLevelSet, CombineVolumes, DifferentiateVolume, SampleVolume,
-    action::mesh::Delete, action::mesh::Merge, Extrude, action::mesh::Duplicate, action::mesh::Split, action::mesh::Dissolve,
-    action::mesh::Subdivide, SubdivisionSurface, SmoothSurface, action::mesh::SplitFaces, action::mesh::TrisToQuads, action::mesh::Poke, action::mesh::FlipNormals, action::mesh::EdgeSplit,
-    action::mesh::Inset, action::mesh::Solidify, action::mesh::Wireframe, action::mesh::Bevel, action::mesh::SmoothVertices, action::mesh::ShrinkFatten,
-    action::mesh::Randomize, action::mesh::SpaceEvenly, action::mesh::RelaxEdgeLoops, action::mesh::CurveBetweenSelected, action::mesh::Circularize,
-    action::mesh::MakePlanarFaces, Flatten, ToSphere, PushPull, Shear, Warp, Bend, VertexSlide, EdgeSlide, action::mesh::SnapSymmetry,
-    Bisect, Project,
-    action::mesh::ConvexHull, action::mesh::Simplify, action::mesh::RecalculateNormals, action::mesh::ConnectVertices, action::mesh::Fill, action::mesh::BridgeEdgeLoops, action::mesh::GridFill,
-    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Skin, Unwrap, MeshToTexture, MeshToParts,
-    StoreNamedAttribute, Capture, StoreSelection, Bake, MeshToImage, SetPosition,
-    SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface, DefineShape,
-    Tone, Noise, Clip, Distort, AudioOutput, TextToSpeech, TextToText, TextToMusic, SpeechToText, TextToSoundEffect, SeparateStems, IsolateVoice, TextToMusicStream, TransferTimbre, ConvertVoice>;
 // Kinds whose fields are parameters
 template<typename K>
 concept Parameterized = field::Walkable<K> && !InTypeList<K, TypeList<GeometryCache, Op, SubgraphNode>>;

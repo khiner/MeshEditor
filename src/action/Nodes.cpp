@@ -166,12 +166,7 @@ std::optional<NodePath> OnDisplayPath(const state::Registry &r, const GeometryGr
             const auto &outer = RegistryAt(r, path);
             if (&outer == &r && use == node && display.FromSocket == socket) return path;
             display = InputOf(outer, use, display.FromSocket);
-        } else if (at.all_of<SubgraphNode>(from) && at.all_of<NodeBypassed>(from)) {
-            const auto input = SubgraphBypassInput(at, from, display.FromSocket);
-            if (!input) return {};
-            if (own && from == node && *input == socket) return path;
-            display = InputOf(at, from, *input);
-        } else if (at.all_of<SubgraphNode>(from)) {
+        } else if (at.all_of<SubgraphNode>(from) && !at.all_of<NodeBypassed>(from)) {
             const auto subgraph = SubgraphOf(at, from);
             const auto *port = PortOf(at, from, display.FromSocket);
             if (!port) return {};
@@ -179,7 +174,7 @@ std::optional<NodePath> OnDisplayPath(const state::Registry &r, const GeometryGr
             if (subgraph.Registry == &r && subgraph.Entity == node && display.FromSocket == socket) return path;
             display = port->Source();
         } else {
-            const auto input = PrimaryInput(at.get<const GraphNode>(from).Kind);
+            const auto input = at.all_of<SubgraphNode>(from) ? SubgraphBypassInput(at, from, display.FromSocket) : PrimaryInput(at.get<const GraphNode>(from).Kind);
             if (!input) return {};
             if (own && from == node && *input == socket) return path;
             display = InputOf(at, from, *input);
@@ -268,6 +263,8 @@ void Apply(state::Registry &r, const Action &action) {
         if (!IsNodeGraph(r, graph)) Fail(r, "The graph is not a geometry graph, a subgraph, a material's graph or the audio graph");
         return IsNodeGraph(r, graph);
     };
+    // A node of the graph, or the subgraph itself for its ports.
+    const auto holds = [&](state::Entity graph, state::Entity node) { return node == graph ? r.all_of<Subgraph>(node) : IsNodeOf(r, graph, node); };
     // A user-edited material graph replaces any display-only color preview.
     const auto author_material = [&](state::Entity graph) {
         if (const auto *m = r.try_get<const Material>(graph); m && GetMaterials(r)[m->Index].DisplayFallback)
@@ -336,8 +333,7 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const Link &a) {
                 if (!graph_of(a.Graph)) return;
-                const auto here = [&](state::Entity node) { return node == a.Graph ? r.all_of<Subgraph>(node) : IsNodeOf(r, a.Graph, node); };
-                if (!here(a.FromNode) || !here(a.ToNode)) return Fail(r, "Connect nodes of one graph through their ports");
+                if (!holds(a.Graph, a.FromNode) || !holds(a.Graph, a.ToNode)) return Fail(r, "Connect nodes of one graph through their ports");
                 if ((r.any_of<SubgraphNode, Subgraph>(a.FromNode) ? !PortOf(r, a.FromNode, a.FromSocket) : a.FromSocket >= SocketsOf(r, a.FromNode).size()) ||
                     (r.any_of<SubgraphNode, Subgraph>(a.ToNode) ? !PortOf(r, a.ToNode, a.ToSocket) : a.ToSocket >= InputCountOf(r, a.ToNode))) return Fail(r, "A link refers to a missing socket");
                 // Reverse port direction inside the subgraph.
@@ -378,7 +374,7 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const Unlink &a) {
                 if (!graph_of(a.Graph)) return;
-                if (!(a.ToNode == a.Graph ? r.all_of<Subgraph>(a.ToNode) : IsNodeOf(r, a.Graph, a.ToNode)) || (r.any_of<SubgraphNode, Subgraph>(a.ToNode) ? !PortOf(r, a.ToNode, a.ToSocket) : a.ToSocket >= InputCountOf(r, a.ToNode))) return Fail(r, "An unlink refers to a missing input");
+                if (!holds(a.Graph, a.ToNode) || (r.any_of<SubgraphNode, Subgraph>(a.ToNode) ? !PortOf(r, a.ToNode, a.ToSocket) : a.ToSocket >= InputCountOf(r, a.ToNode))) return Fail(r, "An unlink refers to a missing input");
                 const auto links = InputLinks(r, a.ToNode, a.ToSocket).size();
                 if (a.Index > 0u && a.Index >= links) return Fail(r, "Link index is out of range for the input");
                 const auto slot = r.any_of<SubgraphNode, Subgraph>(a.ToNode) ? a.ToSocket : SlotOf(kind_of(a.ToNode), a.ToSocket, a.Index);
@@ -428,8 +424,7 @@ void Apply(state::Registry &r, const Action &action) {
                 std::ranges::sort(items);
                 if (std::ranges::adjacent_find(items) != items.end()) return Fail(r, "The selection must list distinct items");
                 if (!IsNodeGraph(r, a.Graph)) return Fail(r, "Select nodes of a geometry graph or a material's graph");
-                const auto valid = [&](state::Entity node) { return IsNodeOf(r, a.Graph, node) || (node == a.Graph && r.all_of<Subgraph>(node)); };
-                if (!std::ranges::all_of(items, valid) || (a.Active != state::Null && !valid(a.Active))) return Fail(r, "Select nodes of the graph");
+                if (!std::ranges::all_of(items, [&](state::Entity node) { return holds(a.Graph, node); }) || (a.Active != state::Null && !holds(a.Graph, a.Active))) return Fail(r, "Select nodes of the graph");
                 r.emplace_or_replace<GraphActive>(a.Graph, a.Active != state::Null ? a.Active : ActiveNodeOf(r, a.Graph), std::move(items));
             },
             [&](const MoveNodes &a) {

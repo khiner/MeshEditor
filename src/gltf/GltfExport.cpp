@@ -1130,48 +1130,38 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         const auto *found_meta = r.try_get<const ImageSourceMeta>(entity);
         const auto &meta = found_meta ? *found_meta : DefaultImageMeta;
         image_extras.push_back(&meta.Extras);
-        const auto name = meta.Unnamed ? std::string{} : image.Name;
         const auto reason = unstorable(image);
         const auto mime = image_types.emplace_back(reason.empty() ? image.MimeType : MimeType::PNG);
-        // Embed external images in a binary file, so that it stands alone.
-        const auto *file = reason.empty() && !binary ? std::get_if<std::string>(&image.Source) : nullptr;
-        std::vector<std::byte> storage;
+        std::string uri;
+        auto uri_type = fastgltf::MimeType::None;
+        std::vector<std::byte> png;
         std::span<const std::byte> bytes;
-        if (!file) {
-            const auto encoded = EncodedImageBytes(r, image, storage);
-            if (!encoded) return std::unexpected{std::format("Image '{}': {}", image.Name, encoded.error())};
-            bytes = *encoded;
-        }
-        if (!reason.empty()) {
-            std::println(stderr, "Warning: image '{}' {}. It exports as PNG.", image.Name, reason);
-            auto png = png_from_source(image, bytes);
-            if (!png) return std::unexpected{std::move(png.error())};
-            storage = std::move(*png);
-            bytes = storage;
-        }
-        if (file) {
+        std::expected<File::Mapping, std::string> encoded;
+        if (const auto *file = std::get_if<std::string>(&image.Source); file && reason.empty() && !binary) {
             const auto source_path = project::ResolveAsset(r, *file);
             std::error_code ec;
             if (!std::filesystem::is_regular_file(source_path, ec)) return std::unexpected{std::format("Image '{}' source '{}' is missing or unavailable.", image.Name, source_path.string())};
-            const auto uri_path = source_path.lexically_relative(std::filesystem::absolute(path).parent_path());
-            asset.images.emplace_back(fastgltf::Image{
-                .data = fastgltf::sources::URI{.fileByteOffset = 0, .uri = fastgltf::box<fastgltf::URI>{fastgltf::encodePercents(uri_path.generic_string())}, .mimeType = meta.DeclaredMimeType ? FromMimeType(image.MimeType) : fastgltf::MimeType::None},
-                .name = name,
-            });
-        } else if (meta.DataUri && !bytes.empty()) {
-            const auto data_uri = "data:" + std::string{FormatOf(mime).Mime} + ";base64," + fastgltf::base64::encode(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
-            asset.images.emplace_back(fastgltf::Image{
-                .data = fastgltf::sources::URI{.fileByteOffset = 0, .uri = fastgltf::box<fastgltf::URI>{data_uri}, .mimeType = fastgltf::MimeType::None},
-                .name = name,
-            });
+            uri = fastgltf::encodePercents(source_path.lexically_relative(std::filesystem::absolute(path).parent_path()).generic_string());
+            if (meta.DeclaredMimeType) uri_type = FromMimeType(mime);
         } else {
-            constexpr std::array empty_image{std::byte{0}};
-            const auto bv = AddBufferView(bytes.empty() ? std::span<const std::byte>{empty_image} : std::span<const std::byte>{bytes});
-            asset.images.emplace_back(fastgltf::Image{
-                .data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = FromMimeType(mime)},
-                .name = name,
-            });
+            // Embed external images in a binary file, so that it stands alone.
+            encoded = EncodedImageBytes(r, image);
+            if (!encoded) return std::unexpected{std::format("Image '{}': {}", image.Name, encoded.error())};
+            bytes = encoded->Bytes;
         }
+        if (!reason.empty()) {
+            std::println(stderr, "Warning: image '{}' {}. It exports as PNG.", image.Name, reason);
+            auto converted = png_from_source(image, bytes);
+            if (!converted) return std::unexpected{std::move(converted.error())};
+            png = std::move(*converted);
+            bytes = png;
+        }
+        if (meta.DataUri && !bytes.empty()) uri = std::format("data:{};base64,{}", FormatOf(mime).Mime, fastgltf::base64::encode(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
+        constexpr std::array empty_image{std::byte{0}};
+        fastgltf::DataSource data;
+        if (uri.empty()) data = fastgltf::sources::BufferView{.bufferViewIndex = AddBufferView(bytes.empty() ? std::span<const std::byte>{empty_image} : bytes), .mimeType = FromMimeType(mime)};
+        else data = fastgltf::sources::URI{.fileByteOffset = 0, .uri = fastgltf::box<fastgltf::URI>{uri}, .mimeType = uri_type};
+        asset.images.emplace_back(fastgltf::Image{.data = std::move(data), .name = meta.Unnamed ? std::string{} : image.Name});
     }
 
     // Use extension sources for KTX2, DDS and WebP and the core source otherwise.
@@ -1186,6 +1176,15 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
     const auto present = [&](state::Entity image) { return image_index_of.contains(image); };
     std::vector<uint32_t> written_texture(sa.Textures.size(), InvalidSlot);
     std::vector<std::optional<uint32_t>> texture_sources;
+    // Add a composed or baked image and a texture that reads it.
+    const auto add_png = [&](std::span<const std::byte> png, const std::string &name, fastgltf::Texture texture = {}) {
+        asset.images.emplace_back(fastgltf::Image{.data = fastgltf::sources::BufferView{.bufferViewIndex = AddBufferView(png), .mimeType = fastgltf::MimeType::PNG}, .name = name});
+        image_extras.push_back(nullptr);
+        texture.imageIndex = asset.images.size() - 1u;
+        texture.name = name;
+        asset.textures.emplace_back(std::move(texture));
+        texture_sources.emplace_back();
+    };
     for (uint32_t t = 0; t < sa.Textures.size(); ++t) {
         const auto &source = sa.Textures[t];
         if (source.Images.empty() || !std::ranges::all_of(source.Images, present)) continue;
@@ -1325,10 +1324,9 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                         images.emplace(channel->Texture.Slot, std::move(*decoded));
                         return true;
                     };
-                    std::vector<std::byte> storage;
                     const auto *image = entity != image_at_slot.end() ? &r.get<const Image>(entity->second) : nullptr;
-                    const auto bytes = image ? EncodedImageBytes(r, *image, storage) : std::unexpected{std::string{}};
-                    if (!bytes || !(floating.contains(channel->Texture.Slot) ? keep(DecodeImageRgba32f(*bytes, label)) : keep(DecodeImageRgba8(*bytes, label, image->Upright)))) {
+                    const auto bytes = image ? EncodedImageBytes(r, *image) : std::unexpected{std::string{}};
+                    if (!bytes || !(floating.contains(channel->Texture.Slot) ? keep(DecodeImageRgba32f(bytes->Bytes, label)) : keep(DecodeImageRgba8(bytes->Bytes, label, image->Upright)))) {
                         return std::unexpected{std::format("Material '{}' reads an image that does not decode, so its glTF {} texture cannot be composed", name, label)};
                     }
                 }
@@ -1356,15 +1354,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 const auto image_name = std::format("{}_{}", name, label);
                 auto png = EncodeImagePngRgba8(std::as_bytes(std::span{rgba}), width, height, image_name);
                 if (!png) return std::unexpected{std::move(png.error())};
-                const uint32_t bv = AddBufferView(*png);
-                asset.images.emplace_back(fastgltf::Image{.data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = fastgltf::MimeType::PNG}, .name = image_name});
-                image_extras.push_back(nullptr);
-                asset.textures.emplace_back(fastgltf::Texture{
-                    .samplerIndex = sampler_of(UnpackSampling(first->Texture.Sampling)),
-                    .imageIndex = asset.images.size() - 1u,
-                    .name = image_name,
-                });
-                texture_sources.emplace_back();
+                add_png(*png, image_name, {.samplerIndex = sampler_of(UnpackSampling(first->Texture.Sampling))});
             }
             written[slot] = texture->second;
             MaterialTextureSlots[slot].Get(pbr) = first->Texture;
@@ -1460,13 +1450,8 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             const auto &[slot, image] = images[i];
             const auto [texture, packed] = baked_textures.try_emplace(image.Inputs, uint32_t(asset.textures.size()));
             if (packed) {
-                const auto image_name = name_of(i);
                 if (!pngs[i]) return std::unexpected{std::move(pngs[i].error())};
-                const uint32_t bv = AddBufferView(*pngs[i]);
-                asset.images.emplace_back(fastgltf::Image{.data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = fastgltf::MimeType::PNG}, .name = image_name});
-                image_extras.push_back(nullptr);
-                asset.textures.emplace_back(fastgltf::Texture{.imageIndex = asset.images.size() - 1u, .name = image_name});
-                texture_sources.emplace_back();
+                add_png(*pngs[i], name_of(i));
             }
             written[slot] = texture->second;
             MaterialTextureSlots[slot].Get(pbr) = {.TexCoord = uint16_t(std::ranges::find(uvs, image.Inputs.front()->Uv) - uvs.begin())};

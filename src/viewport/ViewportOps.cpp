@@ -47,7 +47,7 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
             if (HasMesh(r, geometry.Entity) && !r.all_of<MeshElementSelection>(geometry.Entity)) unselected.push_back(geometry.Entity);
         }
         SortUnique(unselected);
-        ApplyEditSelectionCommand(r, unselected | std::views::transform([](state::Entity mesh) { return ElementRange{mesh, 0u}; }) | std::ranges::to<std::vector>(), Element::Vertex, EditSelectionOperation::Clear);
+        ApplyEditSelectionCommand(r, unselected, Element::Vertex, EditSelectionOperation::Clear);
         RefreshElementSelectionSummaries(r, unselected, Element::None);
         for (const auto [mesh_entity, baseline] : r.view<const ExciteSelectionBaseline>().each()) graph::SetMeshSelection(r, mesh_entity, &baseline.Selection);
         r.clear<ExciteSelectionBaseline>();

@@ -11,7 +11,6 @@
 
 using numeric::vec3;
 
-struct ElementRange;
 struct StartPivot;
 
 // The selected nodes in the frame's scene, in entity index order.
@@ -30,7 +29,8 @@ bool IsBoneEditMode(const state::Registry &);
 bool CanDuplicate(const state::Registry &, bool visibleOnly = true);
 bool CanDuplicateLinked(const state::Registry &);
 bool CanDelete(const state::Registry &);
-std::vector<ElementRange> GetElementRangesForSelected(const state::Registry &, std::optional<Element> = {});
+// The edited meshes of the acting scene with elements of the domain to select, by default the document's element mode.
+std::vector<state::Entity> SelectableMeshes(const state::Registry &, std::optional<Element> = {});
 
 // Returns the containing armature, or null if the entity is unrelated to an armature.
 state::Entity FindArmatureObject(const state::Registry &, state::Entity);

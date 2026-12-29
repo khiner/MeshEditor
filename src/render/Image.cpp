@@ -1,6 +1,5 @@
 #include "render/Image.h"
 #include "File.h"
-#include "Variant.h"
 #include "action/Errors.h"
 #include "mesh/MeshStore.h"
 #include "project/Assets.h"
@@ -153,28 +152,22 @@ std::expected<ImageHeader, std::string> ImageHeaderOf(const state::Registry &r, 
     return ReadImageHeader(std::get<std::vector<std::byte>>(image.Source), image.Name, image.Upright);
 }
 
-std::expected<std::span<const std::byte>, std::string> EncodedImageBytes(const state::Registry &r, const Image &image, std::vector<std::byte> &storage) {
-    return std::visit(
-        overloaded{
-            [&](const std::string &path) -> std::expected<std::span<const std::byte>, std::string> {
-                auto file = File::Read(project::ResolveAsset(r, path));
-                if (!file) return std::unexpected{std::move(file.error())};
-                storage = std::move(*file);
-                return std::span<const std::byte>{storage};
-            },
-            [](const std::vector<std::byte> &bytes) -> std::expected<std::span<const std::byte>, std::string> { return std::span{bytes}; },
-        },
-        image.Source
-    );
+std::expected<File::Mapping, std::string> EncodedImageBytes(const state::Registry &r, const Image &image) {
+    const auto *path = std::get_if<std::string>(&image.Source);
+    if (!path) return File::Mapping{.Bytes = std::get<std::vector<std::byte>>(image.Source)};
+    // Read the file whole: a mapped file that another program shortens ends the process.
+    return File::Read(project::ResolveAsset(r, *path)).transform([](std::vector<std::byte> &&bytes) {
+        const auto held = std::make_shared<const std::vector<std::byte>>(std::move(bytes));
+        return File::Mapping{held, *held};
+    });
 }
 
 std::optional<DecodedImage> DecodeImageRgba8(const state::Registry &r, state::Entity entity) {
     const auto *image = r.valid(entity) ? r.try_get<const Image>(entity) : nullptr;
     if (!image) return {};
-    std::vector<std::byte> storage;
-    const auto bytes = EncodedImageBytes(r, *image, storage);
-    if (!bytes) return {};
-    auto decoded = DecodeImageRgba8(*bytes, image->Name, image->Upright);
+    const auto encoded = EncodedImageBytes(r, *image);
+    if (!encoded) return {};
+    auto decoded = DecodeImageRgba8(encoded->Bytes, image->Name, image->Upright);
     return decoded ? std::optional{std::move(*decoded)} : std::nullopt;
 }
 

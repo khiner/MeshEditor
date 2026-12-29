@@ -1,5 +1,6 @@
 #pragma once
 
+#include "File.h"
 #include "image/ImageDecode.h"
 #include "image/MimeType.h"
 #include "numeric/vec2.h"
@@ -48,8 +49,8 @@ void AppendDocumentImages(const state::Registry &, std::vector<state::Entity> &,
 std::string ImageFile(const state::Registry &, state::Entity);
 state::Entity ImageAt(const state::Registry &, uint32_t slot);
 std::expected<ImageHeader, std::string> ImageHeaderOf(const state::Registry &, const Image &);
-// Use storage for encoded bytes read from an external source.
-std::expected<std::span<const std::byte>, std::string> EncodedImageBytes(const state::Registry &, const Image &, std::vector<std::byte> &storage);
+// The bytes of an embedded image belong to it.
+std::expected<File::Mapping, std::string> EncodedImageBytes(const state::Registry &, const Image &);
 std::optional<DecodedImage> DecodeImageRgba8(const state::Registry &, state::Entity image);
 
 // Map inverse distances, or values linear in them, to a depth map: one for the nearest surface, and above zero for the farthest. A zero is no surface and stays zero.

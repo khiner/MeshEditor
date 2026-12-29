@@ -64,6 +64,7 @@ std::optional<uint16_t> ChoiceSocket(const OpDefinition &, std::string_view name
 std::optional<uint16_t> InputSocket(const OpDefinition &, std::string_view name);
 // Exclude stored-field ops and sample filter images.
 bool IsInlineOp(const state::Registry &, const CookPlan &, uint32_t node);
+const Op &OpOf(const state::Registry &, const CookPlan &, uint32_t node);
 bool IsStoredOp(const state::Registry &, const CookPlan &, uint32_t node);
 // Run image filters between programs.
 bool IsFilterOp(const state::Registry &, const CookPlan &, uint32_t node);

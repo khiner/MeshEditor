@@ -6,7 +6,6 @@
 
 #include "selection/Selection.h"
 
-struct ElementRange;
 struct MeshStore;
 struct GeometrySelection;
 GeometrySelection EditorGeometrySelection(const MeshStore &, uint32_t id);
@@ -29,13 +28,12 @@ std::vector<state::Entity> RunBoxSelect(state::Registry &, state::Entity viewpor
 
 // Capture source mask changes for history before deriving the other selection domains on the GPU.
 // X-ray includes occluded elements.
-void RunBoxSelectElements(state::Registry &, state::Entity viewport, std::span<const ElementRange> ranges, Element, std::pair<uvec2, uvec2> box_px, bool is_additive);
+void RunBoxSelectElements(state::Registry &, state::Entity viewport, std::span<const state::Entity> mesh_entities, Element, std::pair<uvec2, uvec2> box_px, bool is_additive);
 
 bool SelectionThrough(const state::Registry &, state::Entity viewport);
 uvec2 SelectionPixel(vec2 extent, vec2 fraction);
 std::optional<SelectionHit> PickObject(state::Registry &, state::Entity viewport, uvec2 mouse_px, bool cycle = false);
 
-std::optional<float> PickFocus(state::Registry &, state::Entity viewport, uvec2 pixel);
 // Return slot owners in distance, depth and slot order and advance the 8-bit epoch.
 std::vector<state::Entity> RunObjectPick(state::Registry &, state::Entity viewport, uvec2 mouse_px, uint32_t radius_px = 0);
 
@@ -43,10 +41,11 @@ std::optional<uint32_t> RunSoundVerticesVertexPick(state::Registry &, state::Ent
 
 // Return the mesh and canonical element handle without changing selection.
 std::optional<ElementHit> RunEditElementPick(state::Registry &, state::Entity viewport, Element, uvec2 mouse_px);
-std::optional<ElementHit> ApplyEditElementPick(state::Registry &, std::span<const ElementRange>, Element, std::optional<ElementHit>, bool toggle);
+std::optional<ElementHit> ApplyEditElementPick(state::Registry &, std::span<const state::Entity>, Element, std::optional<ElementHit>, bool toggle);
 
 void SelectWholeStrands(state::Registry &, std::span<const state::Entity>);
-void ApplyEditSelectionCommand(state::Registry &, std::span<const ElementRange>, Element, EditSelectionOperation);
+// `query` merges the pending box query, and `lists` holds each mesh's handles to fill.
+void ApplyEditSelectionCommand(state::Registry &, std::span<const state::Entity> mesh_entities, Element, EditSelectionOperation, std::optional<ElementHit> picked = {}, bool query = false, std::span<const std::span<const uint32_t>> lists = {});
 // Replace selections with elements indexed from each domain's first block.
 void ApplyEditSelectionLists(state::Registry &, std::span<const std::pair<state::Entity, std::span<const uint32_t>>>, Element);
 // Publish root counts to summaries and clear the active element for an explicit mode.

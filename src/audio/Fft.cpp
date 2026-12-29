@@ -16,12 +16,7 @@ bool VdspComplexLength(uint32_t n) {
     return rest == 1 || ((rest == 3 || rest == 5 || rest == 15) && twos >= 3);
 }
 // Real transforms require even lengths and a power-of-two factor of at least sixteen.
-bool VdspRealLength(uint32_t n) {
-    if (n == 0 || n % 2 != 0) return false;
-    uint32_t rest = n, twos = 0;
-    for (; rest % 2 == 0; rest /= 2) ++twos;
-    return rest == 1 || ((rest == 3 || rest == 5 || rest == 15) && twos >= 4);
-}
+bool VdspRealLength(uint32_t n) { return n % 2 == 0 && VdspComplexLength(n / 2); }
 
 std::mutex SetupMutex;
 vDSP_DFT_Setup MakeComplexSetup(uint32_t n, vDSP_DFT_Direction direction) {

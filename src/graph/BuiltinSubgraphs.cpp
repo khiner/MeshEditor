@@ -5,232 +5,229 @@
 #include "state/Registry.h"
 
 namespace graph {
-namespace {
-using action::nodes::Action, action::nodes::AddNode, action::nodes::ExposeSocket, action::nodes::Link, action::nodes::OpInputValue, action::nodes::OpLiteral, action::nodes::SetOpInput, action::nodes::SetOpOutputType;
+using action::nodes::OpInputValue, action::nodes::OpLiteral;
 
-state::Entity Inner(state::Registry &r, state::Entity subgraph, uint16_t kind) {
-    action::nodes::Apply(r, Action{AddNode{subgraph, action::nodes::KindNode{kind}}});
-    return r.get<const GraphNodes>(subgraph).Last;
-}
-uint16_t Expose(state::Registry &r, state::Entity subgraph, state::Entity node, uint16_t socket, const char *name) {
-    action::nodes::Apply(r, Action{ExposeSocket{subgraph, node, socket, name}});
-    return r.get<const SubgraphInterface>(subgraph).Ports.back().Id;
-}
+struct SubgraphBuilder {
+    state::Registry &R;
+    state::Entity Subgraph;
+
+    void Apply(const action::nodes::Action &action) const { action::nodes::Apply(R, action); }
+    state::Entity AddNode(action::nodes::NodeSpec node) const {
+        Apply(action::nodes::AddNode{Subgraph, std::move(node)});
+        return R.get<const GraphNodes>(Subgraph).Last;
+    }
+    template<typename K> state::Entity Add(const K &parameters = {}) const {
+        const auto node = AddNode(action::nodes::KindNode{KindOf<K>});
+        R.replace<K>(node, parameters);
+        return node;
+    }
+    state::Entity AddOp(std::string node, std::initializer_list<std::pair<const char *, OpInputValue>> inputs = {}) const {
+        const auto op = AddNode(action::nodes::OpNode{std::move(node)});
+        for (const auto &[input, value] : inputs) Apply(action::nodes::SetOpInput{op, input, std::make_unique<OpInputValue>(value)});
+        return op;
+    }
+    uint16_t Out(state::Entity node, uint16_t output) const { return InputCountOf(R, node) + output; }
+    uint16_t Socket(state::Entity, uint16_t socket) const { return socket; }
+    uint16_t Socket(state::Entity op, std::string_view input) const { return *InputSocket(*DefinitionOf(R.get<const Op>(op).Node), input); }
+    uint16_t Expose(state::Entity node, auto socket, const char *name) const {
+        Apply(action::nodes::ExposeSocket{Subgraph, node, Socket(node, socket), name});
+        return R.get<const SubgraphInterface>(Subgraph).Ports.back().Id;
+    }
+    template<auto Parameter> uint16_t Expose(state::Entity node, const char *name) const { return Expose(node, ParameterSocket<Parameter>, name); }
+    void ExposeOut(state::Entity node, const char *name, uint16_t output = 0u) const { Expose(node, Out(node, output), name); }
+    void Wire(state::Entity from, state::Entity to, auto socket, uint16_t output = 0u) const { Apply(action::nodes::Link{Subgraph, from, Out(from, output), to, Socket(to, socket)}); }
+    void WirePort(uint16_t port, state::Entity to, auto socket) const { Apply(action::nodes::Link{Subgraph, Subgraph, port, to, Socket(to, socket)}); }
+};
+
+namespace {
 OpLiteral Numbers(std::initializer_list<float> values, mx::Type type = mx::Type::Float) {
     return {type, values | std::views::transform([](float value) { return std::bit_cast<uint32_t>(value); }) | std::ranges::to<std::vector>()};
 }
-state::Entity InnerOp(state::Registry &r, state::Entity subgraph, std::string node, std::initializer_list<std::pair<const char *, OpInputValue>> inputs = {}) {
-    action::nodes::Apply(r, Action{AddNode{subgraph, action::nodes::OpNode{std::move(node)}}});
-    const auto op = r.get<const GraphNodes>(subgraph).Last;
-    for (const auto &[input, value] : inputs) action::nodes::Apply(r, Action{SetOpInput{op, input, std::make_unique<OpInputValue>(value)}});
-    return op;
-}
-uint16_t OpInput(const state::Registry &r, state::Entity node, std::string_view name) { return *InputSocket(*DefinitionOf(r.get<const Op>(node).Node), name); }
-uint16_t Out(const state::Registry &r, state::Entity node) { return InputCountOf(r, node); }
-void Wire(state::Registry &r, state::Entity subgraph, state::Entity from, state::Entity to, uint16_t socket) {
-    action::nodes::Apply(r, Action{Link{subgraph, from, Out(r, from), to, socket}});
-}
-void WirePort(state::Registry &r, state::Entity subgraph, uint16_t port, state::Entity to, uint16_t socket) {
-    action::nodes::Apply(r, Action{Link{subgraph, subgraph, port, to, socket}});
-}
 
-void SplitBySolid(state::Registry &r, state::Entity subgraph) {
-    const auto outside = Inner(r, subgraph, KindOf<Boolean>);
-    const auto inside = Inner(r, subgraph, KindOf<Boolean>);
-    r.replace<Boolean>(outside, Boolean{.Operation = BooleanOperation::Difference});
-    r.replace<Boolean>(inside, Boolean{.Operation = BooleanOperation::Intersection});
-    WirePort(r, subgraph, Expose(r, subgraph, outside, 0u, "Solid"), inside, 0u);
-    WirePort(r, subgraph, Expose(r, subgraph, outside, 1u, "Cutter"), inside, 1u);
-    Expose(r, subgraph, outside, Out(r, outside), "Outside");
-    Expose(r, subgraph, inside, Out(r, inside), "Inside");
+void SplitBySolid(const SubgraphBuilder &b) {
+    const auto outside = b.Add(Boolean{.Operation = BooleanOperation::Difference});
+    const auto inside = b.Add(Boolean{.Operation = BooleanOperation::Intersection});
+    b.WirePort(b.Expose(outside, 0u, "Solid"), inside, 0u);
+    b.WirePort(b.Expose(outside, 1u, "Cutter"), inside, 1u);
+    b.ExposeOut(outside, "Outside");
+    b.ExposeOut(inside, "Inside");
 }
-void HullOfObjects(state::Registry &r, state::Entity subgraph) {
-    const auto join = Inner(r, subgraph, KindOf<Join>);
-    const auto hull = Inner(r, subgraph, KindOf<action::mesh::ConvexHull>);
-    Wire(r, subgraph, join, hull, 0u);
-    Expose(r, subgraph, join, 0u, "Mesh 1");
-    Expose(r, subgraph, join, 0u, "Mesh 2");
-    Expose(r, subgraph, hull, Out(r, hull), "Hull");
+void HullOfObjects(const SubgraphBuilder &b) {
+    const auto join = b.Add<Join>();
+    const auto hull = b.Add<action::mesh::ConvexHull>();
+    b.Wire(join, hull, 0u);
+    b.Expose(join, 0u, "Mesh 1");
+    b.Expose(join, 0u, "Mesh 2");
+    b.ExposeOut(hull, "Hull");
 }
 // Cut each selected edge ring Cuts times and select the new loops.
-state::Entity CutRings(state::Registry &r, state::Entity subgraph) {
-    const auto selected = InnerOp(r, subgraph, "selection");
-    const auto ring = InnerOp(r, subgraph, "edgering");
-    const auto cut = Inner(r, subgraph, KindOf<action::mesh::Subdivide>);
-    r.replace<action::mesh::Subdivide>(cut, action::mesh::Subdivide{.NewLoopsOnly = true});
-    Wire(r, subgraph, selected, ring, 0u);
-    Wire(r, subgraph, ring, cut, 1u);
-    Expose(r, subgraph, cut, 0u, "Mesh");
-    Expose(r, subgraph, selected, 0u, "Edges");
-    Expose(r, subgraph, cut, ParameterSocket<&action::mesh::Subdivide::Cuts>, "Cuts");
+state::Entity CutRings(const SubgraphBuilder &b) {
+    const auto selected = b.AddOp("selection");
+    const auto ring = b.AddOp("edgering");
+    const auto cut = b.Add(action::mesh::Subdivide{.NewLoopsOnly = true});
+    b.Wire(selected, ring, 0u);
+    b.Wire(ring, cut, 1u);
+    b.Expose(cut, 0u, "Mesh");
+    b.Expose(selected, 0u, "Edges");
+    b.Expose<&action::mesh::Subdivide::Cuts>(cut, "Cuts");
     return cut;
 }
-void LoopCut(state::Registry &r, state::Entity subgraph) {
-    const auto cut = CutRings(r, subgraph);
-    Expose(r, subgraph, cut, Out(r, cut), "Mesh");
+void LoopCut(const SubgraphBuilder &b) {
+    b.ExposeOut(CutRings(b), "Mesh");
 }
-void LoopCutAndSlide(state::Registry &r, state::Entity subgraph) {
-    const auto cut = CutRings(r, subgraph);
-    const auto slide = Inner(r, subgraph, KindOf<EdgeSlide>);
-    r.emplace<PublishSelection>(cut);
-    r.emplace<InlineSelection>(slide, InlineSelection{.Domain = Element::Edge, .Published = true});
-    r.replace<EdgeSlide>(slide, EdgeSlide{.Factor = 0.f});
-    Wire(r, subgraph, cut, slide, 0u);
-    Expose(r, subgraph, slide, ParameterSocket<&EdgeSlide::Factor>, "Factor");
-    Expose(r, subgraph, slide, ParameterSocket<&EdgeSlide::Direction>, "Direction");
-    Expose(r, subgraph, slide, ParameterSocket<&EdgeSlide::Reference>, "Reference");
-    Expose(r, subgraph, slide, Out(r, slide), "Mesh");
+void LoopCutAndSlide(const SubgraphBuilder &b) {
+    const auto cut = CutRings(b);
+    const auto slide = b.Add(EdgeSlide{.Factor = 0.f});
+    b.R.emplace<PublishSelection>(cut);
+    b.R.emplace<InlineSelection>(slide, InlineSelection{.Domain = Element::Edge, .Published = true});
+    b.Wire(cut, slide, 0u);
+    b.Expose<&EdgeSlide::Factor>(slide, "Factor");
+    b.Expose<&EdgeSlide::Direction>(slide, "Direction");
+    b.Expose<&EdgeSlide::Reference>(slide, "Reference");
+    b.ExposeOut(slide, "Mesh");
 }
-void FillHoles(state::Registry &r, state::Entity subgraph) {
-    const auto boundary = InnerOp(r, subgraph, "boundary");
-    const auto fill = Inner(r, subgraph, KindOf<action::mesh::Fill>);
-    r.replace<action::mesh::Fill>(fill, action::mesh::Fill{.Sides = 4u});
-    Wire(r, subgraph, boundary, fill, 1u);
-    Expose(r, subgraph, fill, 0u, "Mesh");
-    Expose(r, subgraph, fill, ParameterSocket<&action::mesh::Fill::Sides>, "Sides");
-    Expose(r, subgraph, fill, Out(r, fill), "Mesh");
+void FillHoles(const SubgraphBuilder &b) {
+    const auto boundary = b.AddOp("boundary");
+    const auto fill = b.Add(action::mesh::Fill{.Sides = 4u});
+    b.Wire(boundary, fill, 1u);
+    b.Expose(fill, 0u, "Mesh");
+    b.Expose<&action::mesh::Fill::Sides>(fill, "Sides");
+    b.ExposeOut(fill, "Mesh");
 }
 // Cap the cut by filling boundary edges on the bisect plane.
 struct Capped {
     state::Entity Bisect, Fill;
     uint16_t Point, Normal;
 };
-void LinkPlane(state::Registry &r, state::Entity subgraph, const Capped &capped, state::Entity side) {
-    WirePort(r, subgraph, capped.Point, side, OpInput(r, side, "point"));
-    WirePort(r, subgraph, capped.Normal, side, OpInput(r, side, "normal"));
+void LinkPlane(const SubgraphBuilder &b, const Capped &capped, state::Entity side) {
+    b.WirePort(capped.Point, side, "point");
+    b.WirePort(capped.Normal, side, "normal");
 }
-Capped CappedBisect(state::Registry &r, state::Entity subgraph, const Bisect &parameters) {
-    const auto bisect = Inner(r, subgraph, KindOf<Bisect>);
-    const auto on = InnerOp(r, subgraph, "planeside");
+Capped CappedBisect(const SubgraphBuilder &b, const Bisect &parameters) {
+    const auto bisect = b.Add(parameters);
+    const auto on = b.AddOp("planeside");
     // Both endpoints must lie on the plane.
-    const auto edges = InnerOp(r, subgraph, "convertdomain", {{"source", "vertex"}, {"target", "edge"}, {"mode", "all"}});
-    const auto boundary = InnerOp(r, subgraph, "boundary");
-    const auto both = InnerOp(r, subgraph, "and");
-    const auto fill = Inner(r, subgraph, KindOf<action::mesh::Fill>);
-    r.replace<Bisect>(bisect, parameters);
-    Wire(r, subgraph, bisect, fill, 0u);
-    Wire(r, subgraph, on, edges, 0u);
-    Wire(r, subgraph, edges, both, 0u);
-    Wire(r, subgraph, boundary, both, 1u);
-    Wire(r, subgraph, both, fill, 1u);
-    Expose(r, subgraph, bisect, 0u, "Mesh");
-    const Capped capped{bisect, fill, Expose(r, subgraph, bisect, ParameterSocket<&Bisect::Point>, "Point"), Expose(r, subgraph, bisect, ParameterSocket<&Bisect::Normal>, "Normal")};
-    LinkPlane(r, subgraph, capped, on);
+    const auto edges = b.AddOp("convertdomain", {{"source", "vertex"}, {"target", "edge"}, {"mode", "all"}});
+    const auto boundary = b.AddOp("boundary");
+    const auto both = b.AddOp("and");
+    const auto fill = b.Add<action::mesh::Fill>();
+    b.Wire(bisect, fill, 0u);
+    b.Wire(on, edges, 0u);
+    b.Wire(edges, both, 0u);
+    b.Wire(boundary, both, 1u);
+    b.Wire(both, fill, 1u);
+    b.Expose(bisect, 0u, "Mesh");
+    const Capped capped{bisect, fill, b.Expose<&Bisect::Point>(bisect, "Point"), b.Expose<&Bisect::Normal>(bisect, "Normal")};
+    LinkPlane(b, capped, on);
     return capped;
 }
-void BisectFill(state::Registry &r, state::Entity subgraph) {
-    const auto capped = CappedBisect(r, subgraph, Bisect{.ClearInner = true});
-    Expose(r, subgraph, capped.Bisect, ParameterSocket<&Bisect::ClearInner>, "Clear Inner");
-    Expose(r, subgraph, capped.Bisect, ParameterSocket<&Bisect::ClearOuter>, "Clear Outer");
-    Expose(r, subgraph, capped.Fill, Out(r, capped.Fill), "Mesh");
-    Expose(r, subgraph, capped.Fill, Out(r, capped.Fill) + 1u, "Fill");
+void BisectFill(const SubgraphBuilder &b) {
+    const auto capped = CappedBisect(b, Bisect{.ClearInner = true});
+    b.Expose<&Bisect::ClearInner>(capped.Bisect, "Clear Inner");
+    b.Expose<&Bisect::ClearOuter>(capped.Bisect, "Clear Outer");
+    b.ExposeOut(capped.Fill, "Mesh");
+    b.ExposeOut(capped.Fill, "Fill", 1u);
 }
 // Cap the back half before deleting its off-plane vertices.
-void CrossSection(state::Registry &r, state::Entity subgraph) {
-    const auto capped = CappedBisect(r, subgraph, Bisect{.Normal = {0, 0, 1}, .ClearOuter = true});
+void CrossSection(const SubgraphBuilder &b) {
+    const auto capped = CappedBisect(b, Bisect{.Normal = {0, 0, 1}, .ClearOuter = true});
     // Side 1 is behind the plane.
-    const auto behind = InnerOp(r, subgraph, "planeside", {{"side", OpLiteral{mx::Type::Integer, {1u}}}});
-    const auto clear = Inner(r, subgraph, KindOf<action::mesh::Delete>);
-    LinkPlane(r, subgraph, capped, behind);
-    Wire(r, subgraph, capped.Fill, clear, 0u);
-    Wire(r, subgraph, behind, clear, 1u);
-    Expose(r, subgraph, clear, Out(r, clear), "Section");
+    const auto behind = b.AddOp("planeside", {{"side", OpLiteral{mx::Type::Integer, {1u}}}});
+    const auto clear = b.Add<action::mesh::Delete>();
+    LinkPlane(b, capped, behind);
+    b.Wire(capped.Fill, clear, 0u);
+    b.Wire(behind, clear, 1u);
+    b.ExposeOut(clear, "Section");
 }
 // Reflect the front half, reverse the winding and weld the halves on the plane.
-void Symmetrize(state::Registry &r, state::Entity subgraph) {
-    const auto bisect = Inner(r, subgraph, KindOf<Bisect>);
-    const auto mirror = Inner(r, subgraph, KindOf<TransformElements>);
-    const auto flip = Inner(r, subgraph, KindOf<action::mesh::FlipNormals>);
-    const auto join = Inner(r, subgraph, KindOf<Join>);
-    const auto weld = Inner(r, subgraph, KindOf<action::mesh::Merge>);
-    r.replace<Bisect>(bisect, Bisect{.ClearInner = true});
-    r.replace<TransformElements>(mirror, TransformElements{.Mirror = {1, 0, 0}});
+void Symmetrize(const SubgraphBuilder &b) {
+    const auto bisect = b.Add(Bisect{.ClearInner = true});
+    const auto mirror = b.Add(TransformElements{.Mirror = {1, 0, 0}});
+    const auto flip = b.Add<action::mesh::FlipNormals>();
+    const auto join = b.Add<Join>();
     // Snap cut vertices to the plane to align them with their reflections within rounding error.
-    r.replace<action::mesh::Merge>(weld, action::mesh::Merge{.Mode = action::mesh::MergeMode::ByDistance, .Distance = 1e-5f});
-    Wire(r, subgraph, bisect, join, 0u);
-    Wire(r, subgraph, bisect, mirror, 0u);
-    Wire(r, subgraph, mirror, flip, 0u);
-    Wire(r, subgraph, flip, join, 0u);
-    Wire(r, subgraph, join, weld, 0u);
-    Expose(r, subgraph, bisect, 0u, "Mesh");
-    WirePort(r, subgraph, Expose(r, subgraph, bisect, ParameterSocket<&Bisect::Point>, "Point"), mirror, ParameterSocket<&TransformElements::Pivot>);
-    WirePort(r, subgraph, Expose(r, subgraph, bisect, ParameterSocket<&Bisect::Normal>, "Normal"), mirror, ParameterSocket<&TransformElements::Mirror>);
-    Expose(r, subgraph, weld, Out(r, weld), "Mesh");
+    const auto weld = b.Add(action::mesh::Merge{.Mode = action::mesh::MergeMode::ByDistance, .Distance = 1e-5f});
+    b.Wire(bisect, join, 0u);
+    b.Wire(bisect, mirror, 0u);
+    b.Wire(mirror, flip, 0u);
+    b.Wire(flip, join, 0u);
+    b.Wire(join, weld, 0u);
+    b.Expose(bisect, 0u, "Mesh");
+    b.WirePort(b.Expose<&Bisect::Point>(bisect, "Point"), mirror, ParameterSocket<&TransformElements::Pivot>);
+    b.WirePort(b.Expose<&Bisect::Normal>(bisect, "Normal"), mirror, ParameterSocket<&TransformElements::Mirror>);
+    b.ExposeOut(weld, "Mesh");
 }
 // The model's mesh has several times the triangles an object needs and no texture coordinates.
-void ImageToObject(state::Registry &r, state::Entity subgraph) {
-    const auto made = Inner(r, subgraph, KindOf<ImageToMesh>);
-    const auto boundary = InnerOp(r, subgraph, "boundary");
-    const auto fill = Inner(r, subgraph, KindOf<action::mesh::Fill>);
-    r.replace<action::mesh::Fill>(fill, action::mesh::Fill{.Sides = 16u});
-    const auto simplify = Inner(r, subgraph, KindOf<action::mesh::Simplify>);
-    r.replace<action::mesh::Simplify>(simplify, action::mesh::Simplify{.Triangles = 100'000u});
-    r.emplace<InlineSelection>(simplify, InlineSelection{.Domain = Element::Edge, .All = true});
+void ImageToObject(const SubgraphBuilder &b) {
+    const auto made = b.Add<ImageToMesh>();
+    const auto boundary = b.AddOp("boundary");
+    const auto fill = b.Add(action::mesh::Fill{.Sides = 16u});
+    const auto simplify = b.Add(action::mesh::Simplify{.Triangles = 100'000u});
+    b.R.emplace<InlineSelection>(simplify, InlineSelection{.Domain = Element::Edge, .All = true});
     // A part that collapses entirely leaves vertices and edges without a face.
-    const auto loose = Inner(r, subgraph, KindOf<action::mesh::Delete>);
-    r.replace<action::mesh::Delete>(loose, action::mesh::Delete{.Mode = action::mesh::DeleteMode::Loose});
-    r.emplace<InlineSelection>(loose, InlineSelection{.Domain = Element::Vertex, .All = true});
-    const auto unwrap = Inner(r, subgraph, KindOf<Unwrap>);
+    const auto loose = b.Add(action::mesh::Delete{.Mode = action::mesh::DeleteMode::Loose});
+    b.R.emplace<InlineSelection>(loose, InlineSelection{.Domain = Element::Vertex, .All = true});
+    const auto unwrap = b.Add<Unwrap>();
     // The model's per-vertex values are too coarse for textures.
-    const auto paint = Inner(r, subgraph, KindOf<MeshToTexture>);
+    const auto paint = b.Add<MeshToTexture>();
     auto from = made;
-    for (const auto to : {fill, simplify, loose, unwrap, paint}) Wire(r, subgraph, std::exchange(from, to), to, 0u);
-    Wire(r, subgraph, boundary, fill, 1u);
-    const auto image = Expose(r, subgraph, made, 0u, "Image");
-    const auto seed = Expose(r, subgraph, made, ParameterSocket<&ImageToMesh::Seed>, "Seed");
-    WirePort(r, subgraph, image, paint, 1u);
-    WirePort(r, subgraph, seed, paint, ParameterSocket<&MeshToTexture::Seed>);
-    Expose(r, subgraph, simplify, ParameterSocket<&action::mesh::Simplify::Triangles>, "Triangles");
-    Expose(r, subgraph, paint, Out(r, paint), "Mesh");
+    for (const auto to : {fill, simplify, loose, unwrap, paint}) b.Wire(std::exchange(from, to), to, 0u);
+    b.Wire(boundary, fill, 1u);
+    const auto image = b.Expose(made, 0u, "Image");
+    const auto seed = b.Expose<&ImageToMesh::Seed>(made, "Seed");
+    b.WirePort(image, paint, 1u);
+    b.WirePort(seed, paint, ParameterSocket<&MeshToTexture::Seed>);
+    b.Expose<&action::mesh::Simplify::Triangles>(simplify, "Triangles");
+    b.ExposeOut(paint, "Mesh");
 }
 // The image has the shapes of the mesh seen from +Z, the side that the texture model takes it to show.
 // The texture model's authors cut the subject out first.
-void TextToTexture(state::Registry &r, state::Entity subgraph) {
-    const auto view = Inner(r, subgraph, KindOf<MeshToImage>);
-    const auto image = InnerOp(r, subgraph, "text2image");
-    const auto subject = InnerOp(r, subgraph, "cutout");
-    const auto paint = Inner(r, subgraph, KindOf<MeshToTexture>);
-    Wire(r, subgraph, view, image, OpInput(r, image, "depth"));
-    Wire(r, subgraph, image, subject, OpInput(r, subject, "in"));
-    Wire(r, subgraph, subject, paint, 1u);
-    WirePort(r, subgraph, Expose(r, subgraph, paint, 0u, "Mesh"), view, 0u);
-    Expose(r, subgraph, image, OpInput(r, image, "prompt"), "Prompt");
-    WirePort(r, subgraph, Expose(r, subgraph, image, OpInput(r, image, "seed"), "Seed"), paint, ParameterSocket<&MeshToTexture::Seed>);
-    Expose(r, subgraph, paint, Out(r, paint), "Mesh");
+void TextToTexture(const SubgraphBuilder &b) {
+    const auto view = b.Add<MeshToImage>();
+    const auto image = b.AddOp("text2image");
+    const auto subject = b.AddOp("cutout");
+    const auto paint = b.Add<MeshToTexture>();
+    b.Wire(view, image, "depth");
+    b.Wire(image, subject, "in");
+    b.Wire(subject, paint, 1u);
+    b.WirePort(b.Expose(paint, 0u, "Mesh"), view, 0u);
+    b.Expose(image, "prompt", "Prompt");
+    b.WirePort(b.Expose(image, "seed", "Seed"), paint, ParameterSocket<&MeshToTexture::Seed>);
+    b.ExposeOut(paint, "Mesh");
 }
-void ToMaterial(state::Registry &r, state::Entity subgraph, const char *op, const char *input, const char *name) {
-    const auto maps = InnerOp(r, subgraph, op);
-    Expose(r, subgraph, maps, OpInput(r, maps, input), name);
-    Expose(r, subgraph, maps, OpInput(r, maps, "seed"), "Seed");
-    Expose(r, subgraph, maps, OpInput(r, maps, "tileable"), "Tileable");
+void ToMaterial(const SubgraphBuilder &b, const char *op, const char *input, const char *name) {
+    const auto maps = b.AddOp(op);
+    b.Expose(maps, input, name);
+    b.Expose(maps, "seed", "Seed");
+    b.Expose(maps, "tileable", "Tileable");
     std::optional<uint16_t> tiling;
     const auto sampled = [&](uint16_t output, OpLiteral none) {
-        const auto image = InnerOp(r, subgraph, "tiledimage", {{"default", std::move(none)}});
-        action::nodes::Apply(r, Action{Link{subgraph, maps, uint16_t(Out(r, maps) + output), image, OpInput(r, image, "file")}});
-        if (tiling) WirePort(r, subgraph, *tiling, image, OpInput(r, image, "uvtiling"));
-        else tiling = Expose(r, subgraph, image, OpInput(r, image, "uvtiling"), "Tiling");
+        const auto image = b.AddOp("tiledimage", {{"default", std::move(none)}});
+        b.Wire(maps, image, "file", output);
+        if (tiling) b.WirePort(*tiling, image, "uvtiling");
+        else tiling = b.Expose(image, "uvtiling", "Tiling");
         return image;
     };
     const auto color = sampled(0u, Numbers({.5f, .5f, .5f}, mx::Type::Color3)), normal = sampled(1u, Numbers({.5f, .5f, 1.f}, mx::Type::Vector3));
     const auto height = sampled(2u, Numbers({.5f})), roughness = sampled(3u, Numbers({.5f})), metallic = sampled(4u, Numbers({0.f}));
     const auto with = [&](const char *op, state::Entity from, float value) {
-        const auto node = InnerOp(r, subgraph, op, {{"in2", Numbers({value})}});
-        Wire(r, subgraph, from, node, OpInput(r, node, "in1"));
+        const auto node = b.AddOp(op, {{"in2", Numbers({value})}});
+        b.Wire(from, node, "in1");
         return node;
     };
     // The surface takes a signed tangent-space normal.
     const auto signed_normal = with("subtract", with("multiply", normal, 2.f), 1.f);
-    const auto slope = InnerOp(r, subgraph, "combine3", {{"in1", Numbers({1.f})}, {"in2", Numbers({1.f})}, {"in3", Numbers({1.f})}}), scaled = InnerOp(r, subgraph, "multiply");
-    action::nodes::Apply(r, Action{SetOpOutputType{slope, mx::Type::Vector3}});
-    Wire(r, subgraph, signed_normal, scaled, OpInput(r, scaled, "in1"));
-    Wire(r, subgraph, slope, scaled, OpInput(r, scaled, "in2"));
+    const auto slope = b.AddOp("combine3", {{"in1", Numbers({1.f})}, {"in2", Numbers({1.f})}, {"in3", Numbers({1.f})}}), scaled = b.AddOp("multiply");
+    b.Apply(action::nodes::SetOpOutputType{slope, mx::Type::Vector3});
+    b.Wire(signed_normal, scaled, "in1");
+    b.Wire(slope, scaled, "in2");
     const auto displacement = with("multiply", with("subtract", height, .5f), .05f);
-    WirePort(r, subgraph, Expose(r, subgraph, slope, OpInput(r, slope, "in1"), "Normal Scale"), slope, OpInput(r, slope, "in2"));
-    Expose(r, subgraph, displacement, OpInput(r, displacement, "in2"), "Displacement Scale");
-    for (const auto &[node, title] : std::initializer_list<std::pair<state::Entity, const char *>>{{color, "Base Color"}, {metallic, "Metallic"}, {roughness, "Roughness"}, {scaled, "Normal"}, {displacement, "Displacement"}}) Expose(r, subgraph, node, Out(r, node), title);
+    b.WirePort(b.Expose(slope, "in1", "Normal Scale"), slope, "in2");
+    b.Expose(displacement, "in2", "Displacement Scale");
+    for (const auto &[node, title] : std::initializer_list<std::pair<state::Entity, const char *>>{{color, "Base Color"}, {metallic, "Metallic"}, {roughness, "Roughness"}, {scaled, "Normal"}, {displacement, "Displacement"}}) b.ExposeOut(node, title);
 }
-void TextToMaterial(state::Registry &r, state::Entity subgraph) { ToMaterial(r, subgraph, "text2material", "prompt", "Prompt"); }
-void ImageToMaterial(state::Registry &r, state::Entity subgraph) { ToMaterial(r, subgraph, "image2material", "in", "Image"); }
+void TextToMaterial(const SubgraphBuilder &b) { ToMaterial(b, "text2material", "prompt", "Prompt"); }
+void ImageToMaterial(const SubgraphBuilder &b) { ToMaterial(b, "image2material", "in", "Image"); }
 } // namespace
 
 const std::array<BuiltinSubgraphSpec, BuiltinSubgraphCount> BuiltinSubgraphs{{
@@ -265,7 +262,7 @@ const Built &BuiltSubgraphs() {
             r.emplace<GraphNodes>(subgraph);
             r.emplace<SubgraphInterface>(subgraph);
             r.emplace<Name>(subgraph, BuiltinSubgraphs[i].Name);
-            BuiltinSubgraphs[i].Define(r, subgraph);
+            BuiltinSubgraphs[i].Define({r, subgraph});
         }
         r.clear<GraphActive>();
         return b;

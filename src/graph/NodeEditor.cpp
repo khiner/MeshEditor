@@ -1,5 +1,6 @@
 #include "graph/NodeEditor.h"
 #include "FileDialog.h"
+#include "Sets.h"
 #include "audio/AudioUi.h"
 #include "graph/AudioGraphs.h"
 #include "materialx/Surface.h"
@@ -519,6 +520,14 @@ std::vector<state::Entity> ItemsOf(const NodeView &view, std::span<const uint32_
 }
 
 bool IsLinked(const NodeView &view, uint32_t node, uint16_t socket) { return view.Wires[view.InputFirst[node] + socket].FromNode != NoNode; }
+// Visit each link as `f(slot, link, reader)`.
+void ForEachLink(const NodeView &view, auto &&f) {
+    for (uint32_t n = 0u, slot = 0u; n < view.Nodes.size(); ++n) {
+        for (; slot < view.InputFirst[n + 1u]; ++slot) {
+            if (view.Wires[slot].FromNode != NoNode) f(slot, view.Wires[slot], n);
+        }
+    }
+}
 std::vector<Socket> LinkedParameters(const NodeView &view, uint32_t node) {
     const auto [first, end] = ParameterRange(view.Nodes[node].Kind);
     std::vector<Socket> linked;
@@ -680,22 +689,15 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
     const auto &wires = view.Wires;
     const auto &slot_first = view.InputFirst;
     std::vector<std::vector<uint32_t>> inputs(count), readers(count);
-    std::vector<uint32_t> island(count);
-    std::ranges::iota(island, 0u);
-    const auto island_of = [&](uint32_t n) {
-        while (island[n] != n) n = island[n] = island[island[n]];
-        return n;
-    };
-    const auto connect = [&](uint32_t from, uint32_t to) {
-        if (from == NoNode || from == to) return;
+    Sets islands{count};
+    ForEachLink(view, [&](uint32_t, NodeLink link, uint32_t to) {
+        const auto from = link.FromNode;
+        if (from == to) return;
         inputs[to].push_back(from);
         readers[from].push_back(to);
-        const auto [first, second] = std::minmax({island_of(from), island_of(to)});
-        island[second] = first;
-    };
-    for (uint32_t n = 0u; n < count; ++n) {
-        for (auto slot = slot_first[n]; slot < slot_first[n + 1u]; ++slot) connect(wires[slot].FromNode, n);
-    }
+        const auto [first, second] = std::minmax({islands.Of(from), islands.Of(to)});
+        islands.Join(first, second);
+    });
     // Ignore back edges to open nodes when assigning columns.
     constexpr uint32_t Open{NoNode - 1u};
     std::vector<uint32_t> order, finished(count, NoNode);
@@ -723,21 +725,18 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
     std::vector<int32_t> first(count, INT32_MAX), last(count, INT32_MIN);
     for (uint32_t n = 0u; n < count; ++n) {
         if (boundary(n)) continue;
-        first[island_of(n)] = std::min(first[island_of(n)], column[n]);
-        last[island_of(n)] = std::max(last[island_of(n)], column[n]);
+        first[islands.Of(n)] = std::min(first[islands.Of(n)], column[n]);
+        last[islands.Of(n)] = std::max(last[islands.Of(n)], column[n]);
     }
     for (uint32_t n = 0u; n < count; ++n) {
-        if (boundary(n) && first[island_of(n)] <= last[island_of(n)]) column[n] = OutputBoundary(view, n) ? last[island_of(n)] + 1 : first[island_of(n)] - 1;
+        if (boundary(n) && first[islands.Of(n)] <= last[islands.Of(n)]) column[n] = OutputBoundary(view, n) ? last[islands.Of(n)] + 1 : first[islands.Of(n)] - 1;
     }
     // Forward links finish at their reader first.
     LaneLayout lanes;
     lanes.SlotFirst.assign(wires.size() + 1u, 0u);
-    for (uint32_t n = 0u; n < count; ++n) {
-        for (auto slot = slot_first[n]; slot < slot_first[n + 1u]; ++slot) {
-            const auto from = wires[slot].FromNode;
-            lanes.SlotFirst[slot + 1u] = from != NoNode && from != n && finished[from] > finished[n] ? uint32_t(column[n] - column[from] - 1) : 0u;
-        }
-    }
+    ForEachLink(view, [&](uint32_t slot, NodeLink link, uint32_t n) {
+        if (const auto from = link.FromNode; from != n && finished[from] > finished[n]) lanes.SlotFirst[slot + 1u] = uint32_t(column[n] - column[from] - 1);
+    });
     for (uint32_t slot = 0u; slot < wires.size(); ++slot) lanes.SlotFirst[slot + 1u] += lanes.SlotFirst[slot];
     lanes.Crossed.resize(lanes.SlotFirst.back());
     std::vector<std::tuple<uint32_t, int32_t, uint32_t>> lane_places;
@@ -754,7 +753,7 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
             for (auto i = lanes.SlotFirst[slot]; i < lanes.SlotFirst[slot + 1u]; ++i) {
                 const auto lane_column = column[from] + 1 + int32_t(i - lanes.SlotFirst[slot]);
                 const auto [lane, added] = lane_of.try_emplace({from, socket, lane_column}, uint32_t(lane_places.size()));
-                if (added) lane_places.emplace_back(island_of(from), lane_column, at);
+                if (added) lane_places.emplace_back(islands.Of(from), lane_column, at);
                 lanes.Crossed[i] = lane->second;
             }
             self(from);
@@ -765,7 +764,7 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
     // Lane indices follow node indices.
     std::vector<uint32_t> sorted(count + lane_places.size());
     std::ranges::iota(sorted, 0u);
-    const auto place = [&](uint32_t i) { return i < count ? std::tuple{island_of(i), column[i], walked[i]} : lane_places[i - count]; };
+    const auto place = [&](uint32_t i) { return i < count ? std::tuple{islands.Of(i), column[i], walked[i]} : lane_places[i - count]; };
     std::ranges::sort(sorted, {}, place);
     const auto box = [&](uint32_t i) -> Box & { return i < count ? boxes[i] : lanes.Cells[i - count]; };
     std::vector<uint32_t> right(count), below(count);
@@ -791,12 +790,9 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
         top = bottom + 1u;
     }
     lanes.Returns.assign(wires.size(), {});
-    for (uint32_t n = 0u; n < count; ++n) {
-        for (auto slot = slot_first[n]; slot < slot_first[n + 1u]; ++slot) {
-            const auto from = wires[slot].FromNode;
-            if (from != NoNode && from != n && finished[from] <= finished[n]) lanes.Returns[slot] = {right[from], below[island_of(from)]};
-        }
-    }
+    ForEachLink(view, [&](uint32_t slot, NodeLink link, uint32_t n) {
+        if (const auto from = link.FromNode; from != n && finished[from] <= finished[n]) lanes.Returns[slot] = {right[from], below[islands.Of(from)]};
+    });
     return lanes;
 }
 } // namespace
@@ -913,8 +909,7 @@ bool Measure(NodePage &page, const NodeTheme &theme, float cell, bool restyled) 
         sizes.push_back({item, text, boxes.back()});
         content = Mix(content, text);
     }
-    const auto &wires = view.Wires;
-    for (const auto link : wires) content = Mix(content, uint64_t(link.FromNode) << 16u | link.FromSocket);
+    for (const auto link : view.Wires) content = Mix(content, uint64_t(link.FromNode) << 16u | link.FromSocket);
     std::ranges::sort(sizes, {}, &NodePage::Measured::Item);
     page.Sizes = std::move(sizes);
     if (!restyled && content == page.Content && page.Auto.size() == count) return false;
@@ -922,15 +917,11 @@ bool Measure(NodePage &page, const NodeTheme &theme, float cell, bool restyled) 
     page.Lanes = AutoLayout(view, boxes);
     page.Auto = std::move(boxes);
     page.OutFirst.assign(count + 1u, 0u);
-    for (const auto link : wires) {
-        if (link.FromNode != NoNode) ++page.OutFirst[link.FromNode + 1u];
-    }
+    ForEachLink(view, [&](uint32_t, NodeLink link, uint32_t) { ++page.OutFirst[link.FromNode + 1u]; });
     for (uint32_t n = 0u; n < count; ++n) page.OutFirst[n + 1u] += page.OutFirst[n];
     page.Out.resize(page.OutFirst.back());
     auto next = page.OutFirst;
-    for (uint32_t slot = 0u; slot < wires.size(); ++slot) {
-        if (wires[slot].FromNode != NoNode) page.Out[next[wires[slot].FromNode]++] = slot;
-    }
+    ForEachLink(view, [&](uint32_t slot, NodeLink link, uint32_t) { page.Out[next[link.FromNode]++] = slot; });
     return true;
 }
 
@@ -969,7 +960,6 @@ void FileWires(NodePage &page, uint32_t n) {
 void Arrange(const state::Registry &r, NodePage &page, bool relaid) {
     const auto &view = page.View;
     const auto count = uint32_t(view.Nodes.size());
-    const auto &wires = view.Wires;
     auto &boxes = page.Boxes;
     auto changed = std::move(page.Moved);
     if (relaid) {
@@ -1020,11 +1010,7 @@ void Arrange(const state::Registry &r, NodePage &page, bool relaid) {
         std::ranges::sort(page.Moved);
     }
     if (relaid) {
-        for (uint32_t n = 0u, slot = 0u; n < count; ++n) {
-            for (; slot < view.InputFirst[n + 1u]; ++slot) {
-                if (wires[slot].FromNode != NoNode) FileWire(page, slot, n);
-            }
-        }
+        ForEachLink(view, [&](uint32_t slot, NodeLink, uint32_t n) { FileWire(page, slot, n); });
     } else {
         changed.append_range(page.Moved);
         SortUnique(changed);
@@ -1242,12 +1228,17 @@ bool Joins(Socket held, Socket other) {
     if (held.Direction == other.Direction) return false;
     return held.Direction == SocketDirection::Out ? Links(held, other) : Links(other, held);
 }
+// Accept reference and item sockets in either order.
+action::nodes::AssignReference AssignOf(const NodeView &view, uint32_t a_node, uint16_t a_socket, uint32_t b_node, uint16_t b_socket) {
+    const auto &a = BindingOf(view, a_node, a_socket), &b = BindingOf(view, b_node, b_socket);
+    const auto *input = std::get_if<SceneReference>(&a);
+    return input ? action::nodes::AssignReference{*input, std::get<state::Entity>(b)} : action::nodes::AssignReference{std::get<SceneReference>(b), std::get<state::Entity>(a)};
+}
 bool Accepts(const state::Registry &r, const NodeView &view, uint32_t held_node, uint16_t held_socket, uint32_t node, uint16_t socket) {
     if (NodeSockets(view, held_node)[held_socket].Direction == NodeSockets(view, node)[socket].Direction) return false;
     if (view.Authored) return (node != held_node || view.Nodes[node].Kind == KindOf<SubgraphNode>) && Joins(NodeSockets(view, held_node)[held_socket], NodeSockets(view, node)[socket]);
-    const auto &a = BindingOf(view, held_node, held_socket), &b = BindingOf(view, node, socket);
-    const auto *input = std::get_if<SceneReference>(&a);
-    return input ? ReferenceAccepts(r, *input, std::get<state::Entity>(b)) : ReferenceAccepts(r, std::get<SceneReference>(b), std::get<state::Entity>(a));
+    const auto [reference, source] = AssignOf(view, held_node, held_socket, node, socket);
+    return ReferenceAccepts(r, reference, source);
 }
 // Limit compatible targets to tray sockets when `tray` is set.
 std::vector<uint16_t> LinkingSockets(const state::Registry &r, const PageScreen &graph, uint32_t held_node, uint16_t held_socket, uint32_t node, bool tray) {
@@ -1271,12 +1262,6 @@ action::nodes::Unlink UnlinkOf(const NodeView &view, uint32_t node, uint16_t slo
 }
 action::nodes::InsertNode InsertOf(const NodeView &view, uint32_t node, uint32_t to_node, uint16_t to_slot, uint32_t shift = 0u) {
     return {view.Graph, view.Nodes[node].Item, view.Nodes[to_node].Item, SocketId(view, to_node, SlotSocket(view, to_node, to_slot)), shift, SlotIndex(view, to_node, to_slot)};
-}
-// Accept reference and item sockets in either order.
-action::nodes::AssignReference AssignOf(const NodeView &view, uint32_t a_node, uint16_t a_socket, uint32_t b_node, uint16_t b_socket) {
-    const auto &a = BindingOf(view, a_node, a_socket), &b = BindingOf(view, b_node, b_socket);
-    const auto *input = std::get_if<SceneReference>(&a);
-    return input ? action::nodes::AssignReference{*input, std::get<state::Entity>(b)} : action::nodes::AssignReference{std::get<SceneReference>(b), std::get<state::Entity>(a)};
 }
 // Disconnect and reconnect in one undo step.
 // Dropping on the same multi-input socket can reorder links.
@@ -1327,19 +1312,14 @@ void Grab(ui::NodeInput &panel, uint32_t after, uvec2 start) {
 std::vector<uint32_t> SelectedNodes(const state::Registry &r, const NodeView &view) {
     std::vector<uint32_t> selected;
     if (view.Nodes.empty()) return selected;
+    const auto add = [&](state::Entity e) {
+        if (const auto n = NodeOf(view, e); n != NoNode) selected.push_back(n);
+    };
     if (!view.Authored) {
-        const auto add = [&](state::Entity e) {
-            if (const auto n = NodeOf(view, e); n != NoNode) selected.push_back(n);
-        };
         for (const auto e : r.view<const ::Selected>()) add(e);
         for (const auto e : r.view<const BoneSelection>()) add(e);
-        std::ranges::sort(selected);
-        return selected;
-    }
-    if (const auto *selection = view.Authored->try_get<const GraphActive>(view.Graph)) {
-        for (const auto item : selection->Selection) {
-            if (const auto n = NodeOf(view, item); n != NoNode) selected.push_back(n);
-        }
+    } else if (const auto *selection = view.Authored->try_get<const GraphActive>(view.Graph)) {
+        for (const auto item : selection->Selection) add(item);
         if (const auto last = uint32_t(view.Nodes.size() - 1u); OutputBoundary(view, last) && selection->Contains(view.Graph)) selected.push_back(last);
     }
     SortUnique(selected);
@@ -1511,6 +1491,11 @@ void Interact(const state::Registry &r, NodesPanel &nodesPanel, ui::NodeInput &p
         if (view.Authored) action::Emit(action::nodes::SelectItems{view.Graph, active_item, ItemsOf(view, selection)});
         else action::Emit(action::selection::SelectNodes(r, ItemsOf(view, selection), active_item));
     };
+    const auto selected_items = [&] {
+        auto items = ItemsOf(view, selected);
+        if (view.Authored) std::erase(items, view.Graph);
+        return items;
+    };
     const auto open_add = [&](bool linking) {
         const auto cell = (mouse - graph.Origin) / graph.Step;
         panel.AddAt = {std::max(std::floor(cell.x), 0.f), std::max(std::floor(cell.y), 0.f)};
@@ -1619,8 +1604,7 @@ void Interact(const state::Registry &r, NodesPanel &nodesPanel, ui::NodeInput &p
         if (Shortcut(ImGuiMod_Shift | ImGuiKey_A, Key)) {
             open_add(false);
         } else if (Shortcut(ImGuiKey_X, Key) || Shortcut(ImGuiKey_Delete, Key) || Shortcut(ImGuiKey_Backspace, Key)) {
-            auto items = ItemsOf(view, selected);
-            if (view.Authored) std::erase(items, view.Graph);
+            const auto items = selected_items();
             if (items.empty()) {
             } else if (view.Authored) action::Emit(action::nodes::DeleteNodes{view.Graph, items});
             else if (!r.all_of<BoneIndex>(items.front())) {
@@ -1638,8 +1622,7 @@ void Interact(const state::Registry &r, NodesPanel &nodesPanel, ui::NodeInput &p
                 for (auto &link : links) action::AddToGesture(std::move(link));
             }
         } else if (Shortcut(ImGuiMod_Shift | ImGuiKey_D, Key)) {
-            auto copied = ItemsOf(view, selected);
-            std::erase(copied, view.Graph);
+            auto copied = selected_items();
             if (view.Authored && !copied.empty()) {
                 // Use the original cell of the active copy as the drag origin.
                 const auto &held = graph.Page.Boxes[std::ranges::binary_search(selected, active_node) ? active_node : selected.back()];
@@ -1647,11 +1630,7 @@ void Interact(const state::Registry &r, NodesPanel &nodesPanel, ui::NodeInput &p
                 Grab(panel, uint32_t(nodes.size()), {held.X, held.Y});
             }
         } else if (Shortcut(ImGuiMod_Ctrl | ImGuiKey_G, Key)) {
-            if (view.Authored) {
-                auto collapsed = ItemsOf(view, selected);
-                std::erase(collapsed, view.Graph);
-                if (!collapsed.empty()) action::Emit(action::nodes::Collapse{view.Graph, std::move(collapsed)});
-            } else if (!selected.empty()) action::Emit(action::nodes::Collapse{view.Graph, ItemsOf(view, selected)});
+            if (auto collapsed = selected_items(); !collapsed.empty()) action::Emit(action::nodes::Collapse{view.Graph, std::move(collapsed)});
         } else if (Shortcut(ImGuiKey_G, Key)) {
             if (active_node != NoNode && Selected(r, view, active_node)) Grab(panel, uint32_t(nodes.size()) - 1u, {graph.Page.Boxes[active_node].X, graph.Page.Boxes[active_node].Y});
         } else if (Shortcut(ImGuiKey_A, Key)) {
@@ -2381,16 +2360,14 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
         } else {
             Run<M>([&](state::Entity &v) { return ObjectChoice<K>(R, label, v); });
         }
-        if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ui::Hovered = {
-                .Label = label,
-                .Path = field::ChainPath<Prefix..., M>.c_str(),
-                .Type = std::same_as<F, std::filesystem::path> ? "file path" : std::same_as<F, AttributeName> || TextParameter<F> ? "string" :
-                                                                                                                                    field::TypeName<F>.c_str(),
-                .Help = field::ChainSpecOf<Prefix..., M>.Help,
-                .Status = Status,
-            };
-        }
+        ui::Describe({
+            .Label = label,
+            .Path = field::ChainPath<Prefix..., M>.c_str(),
+            .Type = std::same_as<F, std::filesystem::path> ? "file path" : std::same_as<F, AttributeName> || TextParameter<F> ? "string" :
+                                                                                                                                field::TypeName<F>.c_str(),
+            .Help = field::ChainSpecOf<Prefix..., M>.Help,
+            .Status = Status,
+        });
     }
 };
 
@@ -2632,7 +2609,7 @@ void DrawOp(const state::Registry &r, const NodeView &view, uint32_t node, bool 
         // Prefer images to values on mixed inputs with assigned images.
         const bool image = socket.Types == TypeBit(DataType::Image) || ImageInputOf(r, op, name);
         const auto hovered = [&](const char *status) {
-            if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = image ? "Image" : TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str(), .Status = status};
+            ui::Describe({.Label = label, .Path = entry.Title.c_str(), .Type = image ? "Image" : TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str(), .Status = status});
         };
         if (socket.Types == TypeBit(DataType::String) && !IsLinked(view, node, s)) continue;
         ui::ScopedID socketID{s};
@@ -2648,13 +2625,13 @@ void DrawOp(const state::Registry &r, const NodeView &view, uint32_t node, bool 
             ui::KeyTint tint(key);
             ui::ChoiceCombo(label, read.ImageEntity, images, [&](state::Entity e) { return e == state::Null ? std::string{"None"} : ItemName(r, e); }, [&](state::Entity e) {
                 if (interactive) action::Emit(set_input(name, ImageRead{e, read.Srgb,read.Auto})); });
-            if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = "Image", .Help = "Document image the input reads while unlinked. Without one, the node gives its default."};
+            ui::Describe({.Label = label, .Path = entry.Title.c_str(), .Type = "Image", .Help = "Document image the input reads while unlinked. Without one, the node gives its default."});
             ui::KeyDecorator(r, source.FromNode, target, key, interactive, {});
             if (read.ImageEntity != state::Null) {
                 if (op.Node != "UsdUVTexture") {
                     bool srgb = read.Srgb;
                     if (Checkbox("sRGB", &srgb) && interactive) action::Emit(set_input(name, ImageRead{read.ImageEntity, srgb}));
-                    if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "sRGB", .Path = label, .Help = "Decode the image's values from sRGB to linear."};
+                    ui::Describe({.Label = "sRGB", .Path = label, .Help = "Decode the image's values from sRGB to linear."});
                 }
                 DrawUdim(r, read.ImageEntity, interactive);
                 DrawSequence(r, read.ImageEntity, interactive, entity, s);
@@ -2689,7 +2666,7 @@ void DrawOp(const state::Registry &r, const NodeView &view, uint32_t node, bool 
                     }
                     EndCombo();
                 }
-                if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "Type", .Path = label, .Help = allows_images ? "Value type of the input's literal, or Image to read an image of the document. Choosing another value type converts the value." : "Value type of the input's literal. Choosing another type converts the value."};
+                ui::Describe({.Label = "Type", .Path = label, .Help = allows_images ? "Value type of the input's literal, or Image to read an image of the document. Choosing another value type converts the value." : "Value type of the input's literal. Choosing another type converts the value."});
                 SameLine();
                 PushItemWidth(std::max(1.f, CalcItemWidth() - width - GetStyle().ItemSpacing.x));
             }
@@ -2719,7 +2696,7 @@ void DrawOp(const state::Registry &r, const NodeView &view, uint32_t node, bool 
         };
         if (port.EnumNames.empty()) TextField(label, text, set);
         else ui::ChoiceCombo(label, text, port.EnumNames, std::identity{}, set);
-        if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str()};
+        ui::Describe({.Label = label, .Path = entry.Title.c_str(), .Type = TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str()});
         ui::KeyDecorator(r, source.FromNode, target, key, interactive, {});
     }
 }
@@ -2988,9 +2965,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     const auto linked = LinkedParameters(view, node);
     const bool displays = editable && page.Mesh != state::Null && ResultSocket(r, active);
     if (displays) {
-        auto shown = page.Path;
-        shown.push_back(active);
-        ui::ActionField("Display", DisplayedPath(r.get<const GeometryGraph>(page.Mesh)) == shown, [&](bool displayed) { return displayed ? action::nodes::SetDisplay{page.Mesh, active, {}, page.Path} : action::nodes::SetDisplay{page.Mesh}; }, {.Help = "Display this node's result. Turn off to display no result."}, interactive);
+        ui::ActionField("Display", DisplayedPath(r.get<const GeometryGraph>(page.Mesh)) == PathOf(page, active), [&](bool displayed) { return displayed ? action::nodes::SetDisplay{page.Mesh, active, {}, page.Path} : action::nodes::SetDisplay{page.Mesh}; }, {.Help = "Display this node's result. Turn off to display no result."}, interactive);
     }
     if (editable && (BypassInput(kind) || kind == KindOf<SubgraphNode>)) {
         if (displays) SameLine();
@@ -3022,12 +2997,13 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
             if (Button("Stop handle") && interactive) action::Emit(action::nodes::SetOperationHandle{});
         }
     }
+    const auto edit_of = [&]<typename K>(const K &value) { return ParameterEdit<K>{{}, r, active, value, linked, interactive && editable, nullptr}; };
     VisitKind(kind, [&]<typename K> {
         if constexpr (std::same_as<K, GeometryCache>) {
             if (editable) DrawCache(r, active, page.Mesh, interactive);
         } else if constexpr (std::same_as<K, SubdivisionSurface>) {
             const auto &p = a.get<const K>(active);
-            ParameterEdit<K> edit{{}, r, active, p, linked, interactive && editable, nullptr};
+            auto edit = edit_of(p);
             edit.template Draw<&K::Scheme>();
             const auto levels = [&]<auto M>(const char *fallback) {
                 const auto label = field::ChainLabel<M>.c_str();
@@ -3064,7 +3040,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
             if (p.Parent && !p.Remove) Text("Threshold %.6g", p.Weight);
             TextDisabled("Manage shapes in Blend Shapes");
         } else if constexpr (std::same_as<K, TransformElements> || std::same_as<K, SetPosition>) {
-            ParameterEdit<K> edit{{}, r, active, a.get<const K>(active), linked, interactive && editable, nullptr};
+            auto edit = edit_of(a.get<const K>(active));
             if (const auto *record = TryRecordOf(r, page.Mesh); record && (!record->Shapes.empty() || edit.Value.Shape)) {
                 const auto *layer = FindLayer(record->Shapes, edit.Value.Shape);
                 if (BeginCombo("Destination", layer ? layer->Name.c_str() : edit.Value.Shape ? "Missing shape" :
@@ -3092,7 +3068,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
                 }
             }
         } else if constexpr (std::same_as<K, Clip>) {
-            ParameterEdit<K> edit{{}, r, active, a.get<const K>(active), linked, interactive && editable, nullptr};
+            auto edit = edit_of(a.get<const K>(active));
             const float width = GetContentRegionAvail().x;
             const bool compact = width >= GetFontSize() * 26;
             const float labels = CalcTextSize("File").x + CalcTextSize("Level").x + 2 * GetStyle().ItemInnerSpacing.x;
@@ -3106,7 +3082,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
             edit.template Draw<&K::Level>();
             if (editable) DrawClipEditor(r, active);
             else edit.template Draw<&K::Loop>();
-        } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, active, a.get<const K>(active), linked, interactive && editable, nullptr});
+        } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(edit_of(a.get<const K>(active)));
     });
     if (kind == KindOf<Op>) DrawOp(a, view, node, interactive && editable);
     if (editable && (kind == KindOf<TextToText> || kind == KindOf<SpeechToText>)) DrawNodeText(AudioNodeText(r, active), kind == KindOf<TextToText> ? "The answer appears once the node has a prompt or a context, and its model ends." : "The words appear once the node has a file or a clip, and its model ends. A clip without speech has none.");
@@ -3447,9 +3423,7 @@ CanvasGeometry DrawnGeometry(const state::Registry &r, const NodesPanel &panel) 
     auto &page = *panel.Page;
     const auto &view = page.View;
     PageScreen graph{r.get<const NodeTheme>(state::Document), {0.f, 0.f}, 1.f, 1.f, NoNode, page};
-    for (uint32_t slot = 0u; slot < view.Wires.size(); ++slot) {
-        if (view.Wires[slot].FromNode != NoNode) graph.ShownWires.push_back(slot);
-    }
+    ForEachLink(view, [&](uint32_t slot, NodeLink, uint32_t) { graph.ShownWires.push_back(slot); });
     const auto rect = [](const Box &box) { return CanvasGeometry::Rect{{float(box.X), float(box.Y)}, {float(box.X + box.W), float(box.Y + box.H)}}; };
     CanvasGeometry geometry{page.Boxes | std::views::transform(rect) | std::ranges::to<std::vector>(), page.Lanes.Cells | std::views::transform(rect) | std::ranges::to<std::vector>(), {}};
     ForEachWire(graph, [&](Wire wire, NodeLink link, uint32_t node, uint16_t) {

@@ -939,8 +939,7 @@ void RecordedOperators(GraphFixture &f, GraphFixture &other) {
     };
     const auto add_cubes = [](GraphFixture &f) {
         auto &r = f.R;
-        f.Do(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = Placed})});
-        const auto active = FindActiveEntity(r);
+        const auto active = f.Add(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = Placed})});
         const Transform world{.P = {1.f, .5f, -.25f}, .R = numeric::AngleAxis(.6f, Normalize(vec3{0.f, 1.f, 1.f})), .S = {.75f, 1.f, 1.25f}};
         const auto tool = f.Created<ObjectGeometry>(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = world, .Select = MeshObjectCreateInfo::SelectBehavior::Additive})});
         expect(fatal(FindActiveEntity(r) == active));

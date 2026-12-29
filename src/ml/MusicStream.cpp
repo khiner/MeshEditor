@@ -36,14 +36,11 @@ const auto &Loaded() {
     static const auto pieces = [] {
         std::unordered_map<std::string, Piece> read;
         int32_t number{};
-        for (const auto entry : std::views::split(File::ReadAsString(FileOf("text2musicstream", ".vocab")).value_or({}), '\n')) {
-            const std::string_view line{entry};
-            const auto tab = line.find('\t');
-            if (tab == std::string_view::npos) continue;
+        ForEachToken("text2musicstream", [&](std::string_view written, std::string_view text) {
             float score{};
-            std::from_chars(line.data(), line.data() + tab, score);
-            if (number++ >= FirstByte + 256) read.emplace(line.substr(tab + 1u), Piece{number - 1, score});
-        }
+            std::from_chars(written.data(), written.data() + written.size(), score);
+            if (number++ >= FirstByte + 256) read.emplace(text, Piece{number - 1, score});
+        });
         return read;
     }();
     return pieces;

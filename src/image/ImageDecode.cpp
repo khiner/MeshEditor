@@ -1,12 +1,12 @@
 #include "image/ImageDecode.h"
 #include "CFOwned.h"
+#include "File.h"
 #include "image/ImageEncode.h"
 #include "image/MimeType.h"
 
 #include <Accelerate/Accelerate.h>
 #include <AppleEXR.h>
 #include <format>
-#include <fstream>
 #include <ranges>
 
 #define STB_IMAGE_STATIC
@@ -254,10 +254,7 @@ std::expected<ImageHeader, std::string> ReadImageHeader(std::span<const std::byt
 
 std::expected<ImageHeader, std::string> ReadImageFileHeader(const std::filesystem::path &path, std::string_view image_name, bool upright) {
     // Use ImageIO for headers larger than the initial read.
-    std::vector<std::byte> header(64u << 10);
-    std::ifstream file{path, std::ios::binary};
-    file.read(reinterpret_cast<char *>(header.data()), std::streamsize(header.size()));
-    header.resize(size_t(file.gcount()));
+    const auto header = File::ReadHead(path, 64u << 10).value_or(std::vector<std::byte>{});
     if (const auto read = Ktx2Header(header)) return *read;
     if (const auto read = ExrHeader(header)) return *read;
     const auto &text = path.native();

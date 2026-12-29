@@ -64,21 +64,6 @@ std::optional<SelectionHit> PickObject(state::Registry &r, state::Entity viewpor
 }
 
 namespace {
-struct SelectionRequest {
-    state::Entity MeshEntity;
-    EditSelectionOperation Operation;
-    std::span<const uint32_t> List{};
-};
-
-// `query` merges the pending box query.
-void ApplySelection(state::Registry &, std::span<const SelectionRequest>, Element, std::optional<ElementHit> picked = {}, bool query = false);
-std::vector<SelectionRequest> SelectionRequests(std::span<const ElementRange> ranges, EditSelectionOperation operation) {
-    std::vector<SelectionRequest> requests;
-    requests.reserve(ranges.size());
-    for (const auto &range : ranges) requests.push_back({range.MeshEntity, operation});
-    return requests;
-}
-
 mtl::Completion SubmitAndWait(const mtl::Context &ctx, mtl::Command &&command) {
     const profile::CpuScope scope{"SelectionSubmit"};
     const auto serial = ctx.Commit(std::move(command));
@@ -204,10 +189,10 @@ void RunSelectionPass(
 
 void RenderElementSelectionPass(
     state::Registry &r, const Viewport &viewport, mtl::PassChain &chain,
-    std::span<const ElementRange> ranges, Element element, bool write_bitset,
+    std::span<const state::Entity> mesh_entities, Element element, bool write_bitset,
     uvec2 box_min, uvec2 box_max, std::optional<ElementPickTarget> pick
 ) {
-    if (ranges.empty() || element == Element::None) return;
+    if (mesh_entities.empty() || element == Element::None) return;
     const auto &pipelines = GetPipelines(r);
     const auto &sel_slots = r.Resources.get<const SelectionSlots>();
     auto &meshes = r.Resources.get<MeshStore>();
@@ -216,8 +201,8 @@ void RenderElementSelectionPass(
     const bool xray_selection = XRayFlag(viewport.FrameView.Display);
     const auto &selection = pipelines.SelectionFragment;
     const bool degenerate_point_pass = write_bitset && xray_selection && element != Element::Vertex;
-    for (const auto &range : ranges) {
-        [[maybe_unused]] const auto &mesh_buffers = RecordOf(r, range.MeshEntity);
+    for (const auto mesh_entity : mesh_entities) {
+        [[maybe_unused]] const auto &mesh_buffers = RecordOf(r, mesh_entity);
         assert(mesh_buffers.MeshletData.Count > 0u && "selectable mesh geometry must have persistent meshlets");
     }
 
@@ -248,9 +233,9 @@ void RenderElementSelectionPass(
             if (element == Element::Edge) draw_edges();
             else if (element == Element::Face) DrawMeshlets(encoder, buffers, 0u, uint32_t(MeshletInstanceFlag::ElementSelection), 160u);
             else {
-                for (const auto &range : ranges) {
-                    const auto primary = primaries.find(range.MeshEntity);
-                    if (primary != primaries.end()) DrawVertexBlocks(encoder, r, range.MeshEntity, r.get<const RenderInstance>(primary->second).BufferIndex);
+                for (const auto mesh_entity : mesh_entities) {
+                    const auto primary = primaries.find(mesh_entity);
+                    if (primary != primaries.end()) DrawVertexBlocks(encoder, r, mesh_entity, r.get<const RenderInstance>(primary->second).BufferIndex);
                 }
             }
             if (degenerate_point_pass) {
@@ -272,21 +257,21 @@ std::optional<ElementHit> RunEditElementPick(
     state::Registry &r, state::Entity viewport_entity,
     Element element, uvec2 mouse_px
 ) {
-    const auto ranges = GetElementRangesForSelected(r, element);
-    if (ranges.empty() || element == Element::None) return {};
+    const auto mesh_entities = SelectableMeshes(r, element);
+    if (mesh_entities.empty() || element == Element::None) return {};
     const auto &viewport = r.get<const Viewport>(viewport_entity);
 
     const profile::CpuScope scope{"RunElementPick"};
     auto &buffers = r.Resources.get<GpuBuffers>();
     ResetElementPick(buffers);
     SubmitSelectionPasses(r, [&](mtl::PassChain &chain) {
-        RenderElementSelectionPass(r, viewport, chain, ranges, element, false, {}, {}, ElementPickTarget{mouse_px, ElementPickRadiusSq(element)});
+        RenderElementSelectionPass(r, viewport, chain, mesh_entities, element, false, {}, {}, ElementPickTarget{mouse_px, ElementPickRadiusSq(element)});
     });
     const auto picked = ReadNearestPickedElement(buffers, UINT32_MAX);
     if (!picked) return {};
     const auto &meshes = r.Resources.get<const MeshStore>();
-    for (const auto &range : ranges) {
-        if (const auto handle = meshes.LiveHandleAt(*DrawnStoreId(r, range.MeshEntity), element, *picked)) return ElementHit{range.MeshEntity, handle->Value};
+    for (const auto mesh_entity : mesh_entities) {
+        if (const auto handle = meshes.LiveHandleAt(*DrawnStoreId(r, mesh_entity), element, *picked)) return ElementHit{mesh_entity, handle->Value};
     }
     return {};
 }
@@ -383,8 +368,8 @@ void RenderSelectionPickPass(state::Registry &r, const Viewport &viewport, mtl::
 }
 } // namespace
 
-void RunBoxSelectElements(state::Registry &r, state::Entity viewport_entity, std::span<const ElementRange> ranges, Element element, std::pair<uvec2, uvec2> box_px, bool is_additive) {
-    if (ranges.empty()) return;
+void RunBoxSelectElements(state::Registry &r, state::Entity viewport_entity, std::span<const state::Entity> mesh_entities, Element element, std::pair<uvec2, uvec2> box_px, bool is_additive) {
+    if (mesh_entities.empty()) return;
     const auto &viewport = r.get<const Viewport>(viewport_entity);
 
     const auto [box_min, box_max] = box_px;
@@ -405,9 +390,9 @@ void RunBoxSelectElements(state::Registry &r, state::Entity viewport_entity, std
         baseline && !baseline->ElementSelectionCaptured ? EditSelectionOperation::CaptureBaseline :
                                                           EditSelectionOperation::RestoreBaseline;
     SubmitSelectionPasses(r, [&](mtl::PassChain &chain) {
-        RenderElementSelectionPass(r, viewport, chain, ranges, element, true, box_min, box_max, {});
+        RenderElementSelectionPass(r, viewport, chain, mesh_entities, element, true, box_min, box_max, {});
     });
-    ApplySelection(r, SelectionRequests(ranges, operation), element, {}, true);
+    ApplyEditSelectionCommand(r, mesh_entities, element, operation, {}, true);
     if (baseline) baseline->ElementSelectionCaptured = true;
 }
 
@@ -560,9 +545,8 @@ std::vector<state::Entity> RunBoxSelect(state::Registry &r, state::Entity viewpo
     return owners;
 }
 
-namespace {
-void ApplySelection(state::Registry &r, std::span<const SelectionRequest> requests, Element element, std::optional<ElementHit> picked, bool query) {
-    if (requests.empty() || element == Element::None) return;
+void ApplyEditSelectionCommand(state::Registry &r, std::span<const state::Entity> mesh_entities, Element element, EditSelectionOperation operation, std::optional<ElementHit> picked, bool query, std::span<const std::span<const uint32_t>> lists) {
+    if (mesh_entities.empty() || element == Element::None) return;
     const profile::CpuScope scope{"ApplySelection"};
     auto &meshes = r.Resources.get<MeshStore>();
     const auto &arenas = meshes.Arenas();
@@ -580,12 +564,10 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
     }
     std::vector<MeshStore::SelectionUpdate> updates;
     std::vector<uint32_t> ids;
-    for (const auto &request : requests) ids.push_back(*DrawnStoreId(r, request.MeshEntity));
+    for (const auto mesh_entity : mesh_entities) ids.push_back(*DrawnStoreId(r, mesh_entity));
     mtl::ComputeChain chain{meshes.BufferContext()};
-    for (uint32_t i = 0u; i < requests.size(); ++i) {
-        const auto &request = requests[i];
+    for (uint32_t i = 0u; i < mesh_entities.size(); ++i) {
         const auto id = ids[i];
-        const auto operation = request.Operation;
         const auto &record = meshes.Get(id);
         const auto range = DomainRange(record, SelectionDomains[source]);
         const auto [first_block, block_count] = range.Blocks.Values;
@@ -593,7 +575,7 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
         const bool rederive = operation == EditSelectionOperation::Derive || operation == EditSelectionOperation::ClearActive || summary.Mode != element;
         const bool replace = operation == EditSelectionOperation::Clear || operation == EditSelectionOperation::FillList ||
             operation == EditSelectionOperation::PickReplace || operation == EditSelectionOperation::RestoreBaseline;
-        const auto picked_handle = picked && picked->MeshEntity == request.MeshEntity ? picked->Handle : InvalidOffset;
+        const auto picked_handle = picked && picked->MeshEntity == mesh_entities[i] ? picked->Handle : InvalidOffset;
         const auto bits = meshes.GetSelectedElements(id, element).Bits;
         const auto hidden = meshes.GetHiddenElements(id, element).Bits;
         auto &update = updates.emplace_back(MeshStore::SelectionUpdate{.StoreId = id, .Source = element});
@@ -616,7 +598,7 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
         std::vector<std::pair<uint32_t, uint32_t>> additions;
         const auto add = [&](uint32_t handle) { additions.emplace_back(handle / 32u, 1u << (handle % 32u)); };
         WithDomain(meshes.Arenas(), SelectionDomains[source], [&](const auto &arena) {
-            for (const auto handle : request.List) {
+            for (const auto handle : lists.empty() ? std::span<const uint32_t>{} : lists[i]) {
                 if (arena.Contains(range, ElementHandle{handle})) add(handle);
             }
         });
@@ -683,14 +665,13 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
     for (const auto id : ids) meshes.PublishSelectionSummary(id);
     r.Resources.get<GpuSceneState>().EditSelectionDirty = true;
 }
-} // namespace
 
-std::optional<ElementHit> ApplyEditElementPick(state::Registry &r, std::span<const ElementRange> ranges, Element element, std::optional<ElementHit> hit, bool toggle) {
+std::optional<ElementHit> ApplyEditElementPick(state::Registry &r, std::span<const state::Entity> mesh_entities, Element element, std::optional<ElementHit> hit, bool toggle) {
     if (element == Element::None) return {};
     const auto &meshes = r.Resources.get<const MeshStore>();
-    const auto id = hit && std::ranges::contains(ranges, hit->MeshEntity, &ElementRange::MeshEntity) ? DrawnStoreId(r, hit->MeshEntity) : std::nullopt;
+    const auto id = hit && std::ranges::contains(mesh_entities, hit->MeshEntity) ? DrawnStoreId(r, hit->MeshEntity) : std::nullopt;
     if (!id || !meshes.IsLiveElement(*id, element, ElementHandle{hit->Handle})) hit = {};
-    ApplySelection(r, SelectionRequests(ranges, toggle ? EditSelectionOperation::PickToggle : EditSelectionOperation::PickReplace), element, hit);
+    ApplyEditSelectionCommand(r, mesh_entities, element, toggle ? EditSelectionOperation::PickToggle : EditSelectionOperation::PickReplace, hit);
     return hit;
 }
 
@@ -731,23 +712,12 @@ void SelectWholeStrands(state::Registry &r, std::span<const state::Entity> entit
     r.Resources.get<GpuSceneState>().EditSelectionDirty = true;
 }
 
-void ApplyEditSelectionCommand(
-    state::Registry &r, std::span<const ElementRange> ranges,
-    Element element, EditSelectionOperation operation
-) {
-    ApplySelection(r, SelectionRequests(ranges, operation), element);
-}
-
 void ApplyEditSelectionLists(
     state::Registry &r,
     std::span<const std::pair<state::Entity, std::span<const uint32_t>>> lists, Element element
 ) {
-    std::vector<SelectionRequest> requests;
-    requests.reserve(lists.size());
-    for (const auto &[mesh_entity, list] : lists) {
-        if (HasMesh(r, mesh_entity)) requests.push_back({mesh_entity, EditSelectionOperation::FillList, list});
-    }
-    ApplySelection(r, requests, element);
+    auto drawn = lists | std::views::filter([&](const auto &list) { return HasMesh(r, list.first); });
+    ApplyEditSelectionCommand(r, drawn | std::views::keys | std::ranges::to<std::vector>(), element, EditSelectionOperation::FillList, {}, false, drawn | std::views::values | std::ranges::to<std::vector>());
 }
 
 void RefreshElementSelectionSummaries(state::Registry &r, std::span<const state::Entity> entities, std::optional<Element> mode) {
@@ -768,8 +738,7 @@ void HoldElementSelections(state::Registry &r) {
     const auto mode = r.get<const EditMode>(state::Document).Value;
     if (r.get<const Interaction>(state::Document).Mode != InteractionMode::Edit || mode == Element::None) return;
     auto &meshes = r.Resources.get<MeshStore>();
-    std::vector<ElementRange> filled, converted;
-    std::vector<state::Entity> kept;
+    std::vector<state::Entity> filled, converted, kept;
     for (const auto mesh_entity : EditedMeshes(r)) {
         const auto id = *DrawnStoreId(r, mesh_entity);
         const Mesh mesh{meshes, id};
@@ -777,12 +746,11 @@ void HoldElementSelections(state::Registry &r) {
         if (!r.all_of<MeshElementSelection>(mesh_entity)) {
             if (!count || !meshes.Get(id).Grids.empty()) continue;
             r.emplace<MeshElementSelection>(mesh_entity);
-            filled.emplace_back(mesh_entity, count);
+            filled.push_back(mesh_entity);
         } else if (meshes.Get(id).SelectionSummary.Count && meshes.GetSelectionSummary(id).Mode != mode) {
             r.remove<MeshActiveElement>(mesh_entity);
             const bool all = std::ranges::all_of(SelectionElements, [&](Element element) { return meshes.GetSelectedElements(id, element).Count() == mesh.ElementCount(element); });
-            if (count && !all) converted.emplace_back(mesh_entity, count);
-            else kept.push_back(mesh_entity);
+            (count && !all ? converted : kept).push_back(mesh_entity);
         }
     }
     ApplyEditSelectionCommand(r, filled, mode, EditSelectionOperation::Fill);

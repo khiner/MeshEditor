@@ -42,6 +42,11 @@ void Apply(state::Registry &r, const Action &action) {
     };
     // Click selection ends an active box-select drag.
     auto end_box_select_interaction = [&] { r.remove<AdditiveBoxSelectBaseline>(state::Document); };
+    const auto apply_to_elements = [&](EditSelectionOperation operation) {
+        const auto mesh_entities = SelectableMeshes(r);
+        ApplyEditSelectionCommand(r, mesh_entities, r.get<const EditMode>(state::Document).Value, operation);
+        for (const auto mesh_entity : mesh_entities) nodes::CaptureActiveSelection(r, mesh_entity);
+    };
     // Use entity tags for scene objects and document items and read object transforms for pivots and gizmos.
     const auto object = [&](state::Entity e) {
         if (e == state::Null || r.valid(e)) return true;
@@ -100,13 +105,8 @@ void Apply(state::Registry &r, const Action &action) {
                 if (interaction_mode == InteractionMode::Pose || IsBoneEditMode(r)) {
                     r.clear<BoneSelection>();
                 } else if (interaction_mode == InteractionMode::Edit) {
-                    const auto element = r.get<const EditMode>(state::Document).Value;
-                    const auto ranges = GetElementRangesForSelected(r);
-                    for (const auto &range : ranges) {
-                        r.remove<MeshActiveElement>(range.MeshEntity);
-                    }
-                    ApplyEditSelectionCommand(r, ranges, element, EditSelectionOperation::Clear);
-                    for (const auto &range : ranges) nodes::CaptureActiveSelection(r, range.MeshEntity);
+                    for (const auto mesh_entity : SelectableMeshes(r)) r.remove<MeshActiveElement>(mesh_entity);
+                    apply_to_elements(EditSelectionOperation::Clear);
                 } else {
                     r.clear<Selected, PlacementSelection>();
                 }
@@ -137,10 +137,10 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const ApplyEditElementClick &a) {
                 end_box_select_interaction();
                 const auto edit_mode = r.get<const EditMode>(state::Document).Value;
-                const auto ranges = GetElementRangesForSelected(r);
-                const auto hit = ApplyEditElementPick(r, ranges, edit_mode, a.Hit, a.Toggle);
+                const auto mesh_entities = SelectableMeshes(r);
+                const auto hit = ApplyEditElementPick(r, mesh_entities, edit_mode, a.Hit, a.Toggle);
                 if (!a.Toggle) {
-                    for (const auto &range : ranges) r.remove<MeshActiveElement>(range.MeshEntity);
+                    for (const auto mesh_entity : mesh_entities) r.remove<MeshActiveElement>(mesh_entity);
                 }
                 if (hit) {
                     const auto mesh_entity = hit->MeshEntity;
@@ -151,7 +151,7 @@ void Apply(state::Registry &r, const Action &action) {
                         if (edit_mode == Element::Vertex) r.emplace_or_replace<MeshActiveVertex>(mesh_entity, summary.ActiveHandle);
                     }
                 }
-                for (const auto &range : ranges) nodes::CaptureActiveSelection(r, range.MeshEntity);
+                for (const auto mesh_entity : mesh_entities) nodes::CaptureActiveSelection(r, mesh_entity);
             },
             [&](const ApplyTreeSelection &a) {
                 using Clear = ApplyTreeSelection::ClearKind;
@@ -197,10 +197,7 @@ void Apply(state::Registry &r, const Action &action) {
                     for (const auto bone_entity : arm_obj.BoneEntities) r.emplace<BoneSelection>(bone_entity);
                     if (!arm_obj.BoneEntities.empty()) r.emplace<BoneActive>(arm_obj.BoneEntities.back());
                 } else if (interaction_mode == InteractionMode::Edit) {
-                    const auto element = r.get<const EditMode>(state::Document).Value;
-                    const auto ranges = GetElementRangesForSelected(r);
-                    ApplyEditSelectionCommand(r, ranges, element, EditSelectionOperation::Fill);
-                    for (const auto &range : ranges) nodes::CaptureActiveSelection(r, range.MeshEntity);
+                    apply_to_elements(EditSelectionOperation::Fill);
                 } else if (interaction_mode == InteractionMode::Object) {
                     // Select scene objects only, excluding placements and placed entities.
                     r.clear<Selected, PlacementSelection>();

@@ -1,5 +1,5 @@
+#include "GraphFixture.h"
 #include "Paths.h"
-#include "ProjectFixture.h"
 #include "RunSuites.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
@@ -109,12 +109,11 @@ void UnkeyedPoseAuthoring(Fixture &f) {
     expect(WorldTransformOf(r, cube)->P == vec3{1.25f, 0, 0});
 
     f.Do(action::UpdateOf<&Animations::Record>(state::Document, false));
-    f.Do(action::timeline::SetFrame{1});
-    f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::S>(cube, vec3{1.f}));
-    f.Do(action::animation::InsertKey{{cube, animation::Target<&Transform::S>()}});
-    f.Do(action::timeline::SetFrame{25});
-    f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::S>(cube, vec3{3.f}));
-    f.Do(action::animation::InsertKey{{cube, animation::Target<&Transform::S>()}});
+    for (const auto [frame, scale] : {std::pair{1., 1.f}, {25., 3.f}}) {
+        f.Do(action::timeline::SetFrame{frame});
+        f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::S>(cube, vec3{scale}));
+        f.Do(action::animation::InsertKey{{cube, animation::Target<&Transform::S>()}});
+    }
     f.Do(action::timeline::SetFrame{13});
     f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::P>(cube, vec3{1.5f, 0, 0}));
     const auto document = f.P->History.MaterializeLive();
@@ -182,7 +181,7 @@ void ExtrudedClosedRegionVisibility(Fixture &f) {
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     const std::array directions{vec3{1, .2f, .3f}, vec3{-1, .2f, .3f}, vec3{.2f, 1, .3f}, vec3{.2f, -1, .3f}, vec3{.2f, .3f, 1}, vec3{.2f, .3f, -1}};
     const auto image = [&](vec3 direction) {
-        r.patch<ViewCameraState>(viewport, [&](auto &v) { v.Active = ViewCamera{8.f * Normalize(direction), vec3{}, v.Active.Data}; });
+        f.LookFrom(viewport, 8.f * Normalize(direction));
         return f.Image();
     };
     const std::array modes{ViewportShadingMode::Solid, ViewportShadingMode::MaterialPreview, ViewportShadingMode::Rendered};
@@ -217,7 +216,7 @@ void TexturesReopenWithTwoViewports(Fixture &f) {
     f.Do(action::view::AddViewport{});
     const auto viewport = FirstViewport(r);
     // The last action stores the camera.
-    r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{1, 1, 1.5f}, vec3{}, v.Active.Data}; });
+    f.LookFrom(viewport, {1, 1, 1.5f});
     f.ShadeWithoutOverlays(viewport, ViewportShadingMode::MaterialPreview);
 }
 
@@ -228,7 +227,7 @@ void SceneImageLights(Fixture &f, std::string_view fixture, std::array<std::stri
     const auto viewport = FirstViewport(r);
     f.ShadeWithoutOverlays(viewport, ViewportShadingMode::Rendered);
     // Fill the frame with the floor to isolate each scene's lighting.
-    r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{0, 1, .5f}, vec3{}, v.Active.Data}; });
+    f.LookFrom(viewport, {0, 1, .5f});
     std::array<std::vector<std::byte>, 2> images;
     for (const auto scene : SortedEntities(r.view<const Scene>())) {
         const auto index = r.get<const SourceIndex>(scene).Value;
@@ -339,7 +338,7 @@ void ViewportBackfacePolicy(Fixture &f) {
     const auto viewport = FirstViewport(r);
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     f.Do(action::UpdateOf<&ViewportDisplay::XRayWireframe>(viewport, false));
-    r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{0, -5, .1f}, vec3{}, v.Active.Data}; });
+    f.LookFrom(viewport, {0, -5, .1f});
     const auto material = f.Created<Material>(action::object::AddMaterial{0u});
     const auto scene = FrameScene(r);
     f.Do(action::scene::CollectionText{{}, "Plane", action::scene::CollectionText::FromSelection});
@@ -639,16 +638,15 @@ void ArmatureAuthoring(Fixture &f) {
 void ActionReports(Fixture &f) {
     const auto &reports = f.R.Resources.get<const action::Reports>();
     const auto &errors = f.R.Resources.get<const action::Errors>();
-    const auto usd = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
     action::AppendReports(f.R);
     const auto cube = f.AddCube();
     std::vector<action::Action> actions;
     actions.push_back(action::MakeAction(action::io::Load{"/nonexistent/Missing.gltf"}));
-    actions.push_back(action::MakeAction(action::io::Load{usd / "value_clips_a.usda"}));
+    actions.push_back(action::MakeAction(action::io::Load{UsdFixtures / "value_clips_a.usda"}));
     actions.push_back(action::MakeAction(action::scene::Remove{FrameScene(f.R)}));
     actions.push_back(action::MakeAction(action::mesh::Boolean{}));
-    actions.push_back(action::MakeAction(action::io::Load{usd / "primvars.usda"}));
-    actions.push_back(action::MakeAction(action::io::Load{usd / "material_variants.usda"}));
+    actions.push_back(action::MakeAction(action::io::Load{UsdFixtures / "primvars.usda"}));
+    actions.push_back(action::MakeAction(action::io::Load{UsdFixtures / "material_variants.usda"}));
     for (uint32_t i = 0; i < actions.size(); ++i) {
         const auto document = f.P->History.MaterializeLive();
         const auto nodes = f.P->History.Nodes.size();
@@ -694,8 +692,11 @@ uint32_t PlacedMaterial(Fixture &f, state::Entity object, uint32_t slot = 0) {
     return InstancePrimitiveMaterials(f.Store(), gpu, f.Store().Get(record.Mesh).PrimitiveMaterials, record.MaterialOffset)[slot];
 }
 
+// Leave the reports of the save for the caller.
+void SaveReporting(Fixture &f, const std::filesystem::path &file) { (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = file})); }
+
 auto SaveAndOpenUsd(Fixture &f, const std::filesystem::path &file) {
-    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = file}));
+    SaveReporting(f, file);
     f.Audit();
     auto stage = usd::Open(file);
     expect(fatal(stage.has_value())) << file.string();
@@ -775,7 +776,7 @@ def SkelRoot "Rig" (prepend apiSchemas = ["SkelBindingAPI"]) {
     expect(f.R.get<const BoundsRun>(mesh).Entries.Count == 2u);
 }
 
-void ShapeEditing(Fixture &f, const std::filesystem::path &dir) {
+void ShapeEditing(GraphFixture &f, const std::filesystem::path &dir) {
     const auto object = f.AddCube(), mesh = f.R.get<const ObjectGeometry>(object).Entity;
     const auto record = [&]() -> const auto & { return RecordOf(f.R, mesh); };
     const auto add = [&](uint32_t parent, std::string name, float weight) {
@@ -813,9 +814,7 @@ void ShapeEditing(Fixture &f, const std::filesystem::path &dir) {
     f.Undo();
     expect(record().MorphTargetCount == 3u && delta(1) == .5f);
     const auto source = f.R.get<const graph::GeometryGraph>(mesh).DisplayNode;
-    f.Do(action::nodes::AddNode{mesh, action::nodes::KindNode{graph::KindOf<graph::SubdivisionSurface>}});
-    const auto sub = graph::NodesOf(f.R, mesh).back();
-    f.Do(action::nodes::Link{mesh, source, *graph::ResultSocket(f.R, source), sub, 0});
+    const auto sub = f.Append(mesh, graph::KindOf<graph::SubdivisionSurface>, {From(0u, source)});
     f.Do(action::nodes::SetDisplay{mesh, sub});
     expect(record().CageDeform && !record().Morph.Count);
     f.Do(action::animation::EditShape{mesh, round, primary, std::make_unique<std::string>("Round"), .6f});
@@ -948,15 +947,19 @@ void FaceAnimation(Fixture &f, const std::filesystem::path &dir) {
     expect(found);
 }
 
+// Return a cube with a shape, its material, a light and a camera.
+std::array<state::Entity, 4> AddAnimated(Fixture &f) {
+    const auto cube = f.AddCube(), mesh = f.R.get<const ObjectGeometry>(cube).Entity;
+    f.Do(action::animation::EditShape{mesh, 0, 0, std::make_unique<std::string>("Smile"), 1, false});
+    const auto material = f.Created<Material>(action::object::AddMaterial{0u, mesh});
+    const auto light = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
+    return {cube, material, light, f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>()})};
+}
+
 // A value changed under one animation is exported, although another animation keys the field from an older value.
 void ExportedRest(Fixture &f, const std::filesystem::path &dir) {
     auto &r = f.R;
-    const auto cube = f.AddCube();
-    f.Do(action::animation::EditShape{r.get<const ObjectGeometry>(cube).Entity, 0, 0, std::make_unique<std::string>("Smile"), 1, false});
-    f.Do(action::object::AddMaterial{0u, r.get<const ObjectGeometry>(cube).Entity});
-    const auto material = SortedEntities(r.view<const Material>()).back();
-    const auto light = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
-    const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>()});
+    const auto [cube, material, light, camera] = AddAnimated(f);
     struct Field {
         const char *Name;
         state::Entity Owner;
@@ -1001,12 +1004,7 @@ void ExportedRest(Fixture &f, const std::filesystem::path &dir) {
 // A USD attribute has its keys, and its default is its rest, wherever the playhead is.
 void ExportedUsdRest(Fixture &f, const std::filesystem::path &dir) {
     auto &r = f.R;
-    const auto cube = f.AddCube();
-    f.Do(action::animation::EditShape{r.get<const ObjectGeometry>(cube).Entity, 0, 0, std::make_unique<std::string>("Smile"), 1, false});
-    f.Do(action::object::AddMaterial{0u, r.get<const ObjectGeometry>(cube).Entity});
-    const auto material = SortedEntities(r.view<const Material>()).back();
-    const auto light = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
-    const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>()});
+    const auto [cube, material, light, camera] = AddAnimated(f);
     f.Add(action::object::AddMeshPrimitive{primitive::UVSphere{.Slices = usd::ShapeSegments, .Stacks = usd::ShapeSegments / 2u}, std::make_unique<MeshObjectCreateInfo>()});
     const auto sphere = *r.view<const primitive::UVSphere>().begin();
     const auto scene = *r.view<const Scene>().begin();
@@ -1703,16 +1701,13 @@ def RenderProduct "Crop" {
     expect(usd::MetadataToken(usd::Root(saved), "renderSettingsPrimPath") == "/Shot");
 }
 
-void Strands(Fixture &f, const std::filesystem::path &file) {
-    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/strands.usda"});
+void Strands(GraphFixture &f, const std::filesystem::path &file) {
+    f.Do(action::io::Load{UsdFixtures / "strands.usda"});
     f.Do(action::timeline::SetFrame{2});
     for (auto mesh : f.R.view<const graph::GeometryGraph>()) {
         const auto source = f.R.get<const graph::GeometryGraph>(mesh).DisplayNode;
         if (!f.R.all_of<graph::Source>(source)) continue;
-        f.Do(action::nodes::AddNode{mesh, action::nodes::KindNode{graph::KindOf<graph::SubdivideCurve>}});
-        const auto split = graph::NodesOf(f.R, mesh).back();
-        f.Do(action::nodes::Link{mesh, source, 0, split, 0});
-        f.Do(action::nodes::SetDisplay{mesh, split});
+        f.Do(action::nodes::SetDisplay{mesh, f.Append(mesh, graph::KindOf<graph::SubdivideCurve>, {From(0u, source)})});
         f.Undo();
         f.Redo();
         break;
@@ -1728,7 +1723,7 @@ void Strands(Fixture &f, const std::filesystem::path &file) {
 }
 
 // Splats behind a surface leave the drawn list once its depth is known, which changes no pixel.
-void SplatViews(Fixture &f, const std::filesystem::path &file) {
+void SplatViews(GraphFixture &f, const std::filesystem::path &file) {
     constexpr std::array Properties{"x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"};
     constexpr uint32_t Before = 3000, Behind = 200, Count = Before + Behind;
     std::vector<std::array<float, Properties.size()>> splats(Count + 2 * Properties.size());
@@ -1804,21 +1799,8 @@ void SplatViews(Fixture &f, const std::filesystem::path &file) {
     const auto small = r.get<const ObjectGeometry>(f.Add(action::object::ImportMesh{few, std::make_unique<MeshObjectCreateInfo>()})).Entity;
     const auto shown = f.Image(Size);
     const auto start = *f.P->History.Present;
-    const auto add = [&](auto kind) {
-        f.Do(action::nodes::AddNode{small, std::move(kind)});
-        return graph::NodesOf(r, small).back();
-    };
-    const auto input = [&](state::Entity node, std::string name, action::nodes::OpInputValue value) { f.Do(action::nodes::SetOpInput{node, std::move(name), std::make_unique<action::nodes::OpInputValue>(std::move(value))}); };
-    const auto source = graph::NodesOf(r, small).back();
-    const auto read = add(action::nodes::OpNode{"geompropvalue"}), invert = add(action::nodes::OpNode{"invert"});
-    const auto store = add(action::nodes::KindNode{graph::KindOf<graph::StoreNamedAttribute>});
-    input(read, "geomprop", std::string{OpacityName});
-    input(read, "default", action::nodes::OpLiteral{mx::Type::Float, {0u}});
-    f.Do(action::nodes::SetTextParameter{store, 0u, std::string{OpacityName}});
-    f.Do(action::nodes::Link{small, read, graph::InputCountOf(r, read), invert, 0});
-    f.Do(action::nodes::Link{small, invert, graph::InputCountOf(r, invert), store, 1});
-    f.Do(action::nodes::Link{small, source, *graph::ResultSocket(r, source), store, 0});
-    f.Do(action::nodes::SetDisplay{small, store});
+    const auto read = f.Append(small, "geompropvalue", {Text("geomprop", std::string{OpacityName}), Literal("default", 0.f)});
+    f.AppendShown(small, graph::KindOf<graph::StoreNamedAttribute>, {Named(std::string{OpacityName}), From(1u, f.Append(small, "invert", {From("in", read)}))});
     const auto inverted = f.Image(Size);
     expect(inverted != shown);
     const auto end = *f.P->History.Present;
@@ -1962,7 +1944,7 @@ float FlagCornerX(Fixture &f) {
     throw std::runtime_error("Missing flag");
 }
 
-void AnimatedGeometry(Fixture &f, const std::filesystem::path &file, state::Entity source) {
+void AnimatedGeometry(GraphFixture &f, const std::filesystem::path &file, state::Entity source) {
     const auto mesh = f.R.get<const graph::GraphNode>(source).Graph;
     CheckFrames(f, {{1, 2}, {2, 1}, {3, 2}}, [&] {
         size_t count = 0;
@@ -2003,11 +1985,7 @@ void AnimatedGeometry(Fixture &f, const std::filesystem::path &file, state::Enti
     key();
     f.Do(action::timeline::SetFrame{2});
     expect(FlagCornerX(f) == -.5f);
-    f.Do(action::nodes::AddNode{mesh, action::nodes::KindNode{graph::KindOf<graph::TransformElements>}});
-    const auto transform = graph::NodesOf(f.R, mesh).back();
-    f.Do(action::nodes::Link{mesh, source, 0, transform, 0});
-    f.Do(action::nodes::SetDisplay{mesh, transform});
-    f.Do(action::UpdateOf<&graph::TransformElements::Delta, &Transform::P>(transform, vec3{1, 0, 0}));
+    f.Do(action::nodes::SetDisplay{mesh, f.Append(mesh, graph::KindOf<graph::TransformElements>, {From(0u, source), Set<&graph::TransformElements::Delta, &Transform::P>(vec3{1, 0, 0})})});
     expect(FlagCornerX(f) == .5f);
     apply(source, {Change::Operation::MakeStatic});
     expect(f.R.all_of<graph::Source>(source) && FlagCornerX(f) == .5f);
@@ -2015,10 +1993,9 @@ void AnimatedGeometry(Fixture &f, const std::filesystem::path &file, state::Enti
     // Replace one branch with generated points. The other still follows the cache.
     const auto part = f.R.get<const graph::GraphNode>(*f.R.view<const graph::CacheLink>().begin()).Graph;
     const auto place = f.R.get<const graph::GeometryGraph>(part).DisplayNode;
-    f.Do(action::nodes::AddNode{part, action::nodes::KindNode{graph::KindOf<primitive::Plane>}});
-    f.Do(action::nodes::Link{part, graph::NodesOf(f.R, part).back(), 0, place, 0});
+    From(0u, f.Append(part, graph::KindOf<primitive::Plane>))(f, place);
     const auto split = file.parent_path() / "split.usda";
-    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = split}));
+    SaveReporting(f, split);
     auto &messages = f.R.Resources.get<action::Errors>().Messages;
     expect(messages.size() == 1 && messages.front().contains("separate instancers"));
     messages.clear();
@@ -2027,7 +2004,7 @@ void AnimatedGeometry(Fixture &f, const std::filesystem::path &file, state::Enti
         expect(losses.front().contains("separate instancers"));
         return false;
     });
-    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = split}));
+    SaveReporting(f, split);
     f.R.Resources.erase<usd::ExportReview>();
     expect(messages.empty() && std::filesystem::last_write_time(split) == stamp);
     const auto reopened = usd::Open(split);
@@ -2076,7 +2053,7 @@ void AnimatedTopology(Fixture &f, const std::filesystem::path &file) {
     }
     const auto stamp = std::filesystem::last_write_time(file);
     std::filesystem::rename(source, source.string() + ".offline");
-    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = file}));
+    SaveReporting(f, file);
     std::filesystem::rename(source.string() + ".offline", source);
     auto &errors = f.R.Resources.get<action::Errors>().Messages;
     expect(!errors.empty() && errors.front().contains("Missing cache"));
@@ -2114,7 +2091,7 @@ float Apart(const PixelBlocks &a, const PixelBlocks &b) {
 // A cloud grows over its frames, until its cache holds one of them.
 void VolumeSequence(Fixture &f) {
     auto &r = f.R;
-    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/usd-museum/geometry/volumes/volumes/volumes.usda"});
+    f.Do(action::io::Load{SourceDir / "external/usd-museum/geometry/volumes/volumes/volumes.usda"});
     const auto voxels = [&](double frame) {
         f.Do(action::timeline::SetFrame{frame});
         uint64_t sum = 0;
@@ -2221,7 +2198,7 @@ void VolumeMaterials(Fixture &f, const std::filesystem::path &dir) {
     // Clicks and boxes select a volume where it is visible.
     const auto viewport = FirstViewport(r);
     f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
-    r.patch<ViewCameraState>(viewport, [&](auto &v) { v.Active = ViewCamera{{8, 24, 40}, {8, 24, 0}, v.Active.Data}; });
+    f.LookFrom(viewport, {8, 24, 40}, {8, 24, 0});
     f.Image();
     const auto object = EntityNamed(r, "V1");
     expect(RunBoxSelect(r, viewport, {uvec2{2, 30}, uvec2{6, 34}}).empty() && RunBoxSelect(r, viewport, {uvec2{30, 30}, uvec2{34, 34}}) == std::vector{object});
@@ -2280,7 +2257,7 @@ def Cube "Fog" (prepend apiSchemas = ["MaterialBindingAPI"]) {{
             f.Navigate(empty);
             f.Do(action::io::Load{file});
             f.ShadeWithoutOverlays(viewport, ViewportShadingMode::Rendered);
-            f.R.patch<ViewCameraState>(viewport, [&](auto &v) { v.Active = ViewCamera{vec3{8, 4, 30}, vec3{8, 4, 0}, v.Active.Data}; });
+            f.LookFrom(viewport, {8, 4, 30}, {8, 4, 0});
             images[s].push_back(BlocksOf(f.Image()));
             for (const auto method : {MotionBlurMethod::Fast, MotionBlurMethod::FullSampling}) {
                 f.Do(action::UpdateOf<&ViewportDisplay::MotionBlur>(viewport, std::optional{MotionBlur{.Shutter = 2.f, .Steps = 16, .Method = method}}));
@@ -2305,7 +2282,7 @@ void SceneBranches(Fixture &f, const std::filesystem::path &file) {
     f.DefineVariant(chair, "back", "curved", part(2));
     f.SelectVariant(chair, "style", "tall");
 
-    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = file}));
+    SaveReporting(f, file);
     f.Audit();
     const auto copy = f.Created<Instance>(action::io::Load{file}, [](const Instance &instance) { return instance.Sets.size() == 2; });
 
@@ -2929,20 +2906,19 @@ void CheckLoadedLighting(Fixture &f) {
 // Retain the package for replay and cold restore.
 void SavePackage(Fixture &f, const std::filesystem::path &package) {
     // Clear approximation reports before the next audit and require an error-free save.
-    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = package}));
+    SaveReporting(f, package);
     auto &errors = f.R.Resources.get<action::Errors>().Messages;
     expect(std::ranges::none_of(errors, [](const std::string &e) { return e.starts_with("Error"); }));
     errors.clear();
 }
 
 void LoadedDocuments(Fixture &f, const std::filesystem::path &package) {
-    const std::filesystem::path source{MESHEDITOR_SOURCE_DIR};
-    for (const auto &file : UsdDocumentStages(source)) {
+    for (const auto &file : UsdDocumentStages(SourceDir)) {
         f.Do(action::io::Load{file});
         if (file.filename() == "mesheditor_attributes.usda") CheckLoadedLighting(f);
     }
-    f.Do(action::io::Load{source / "external/glTF_Physics/samples/Robot_skinned/Robot_skinned.gltf"});
-    f.Do(action::io::Load{source / "external/glTF-Sample-Assets/Models/RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"});
+    f.Do(action::io::Load{SourceDir / "external/glTF_Physics/samples/Robot_skinned/Robot_skinned.gltf"});
+    f.Do(action::io::Load{SampleModels / "RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"});
     SavePackage(f, package);
     f.Do(action::io::Load{package});
 }
@@ -3054,7 +3030,8 @@ void MaterialVariants(Fixture &f, const std::filesystem::path &package) {
 }
 
 void TestProject() {
-    Fixture f, other;
+    GraphFixture f;
+    Fixture other;
     const TestDir source{"/tmp/mesheditor-scratch/project-external-source"};
     const auto gltf = source.Path / "Triangle.gltf", buffer = source.Path / "Triangle.bin";
     WriteFile(gltf, R"({
@@ -3126,10 +3103,9 @@ void TestProject() {
         }
         // Compare the first stored OpenEXR level with ImageIO and check header dimensions and alpha.
         boost::ut::test("openexr header and stored level") = [] {
-            const auto root = std::filesystem::path{MESHEDITOR_SOURCE_DIR};
             uint32_t files = 0;
             for (const auto *dir : {"tests/fixtures/ImageFormats", "external/usd-museum", "lib/basis_universal/test_files"}) {
-                for (const auto &entry : std::filesystem::recursive_directory_iterator{root / dir}) {
+                for (const auto &entry : std::filesystem::recursive_directory_iterator{SourceDir / dir}) {
                     if (entry.path().extension() != ".exr") continue;
                     ++files;
                     const auto bytes = *File::Read(entry.path());
@@ -3199,25 +3175,38 @@ def Xform "Group" {
     }
     {
         const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
-        Scenario(f, other, "skinning methods", [&](Fixture &f) { SkinningMethods(f, package.Path); });
-        Scenario(f, other, "shape editing", [&](Fixture &f) { ShapeEditing(f, package.Path); });
-        Scenario(f, other, "face animation", [&](Fixture &f) { FaceAnimation(f, package.Path); });
-        Scenario(f, other, "exported rest", [&](Fixture &f) { ExportedRest(f, package.Path); });
-        Scenario(f, other, "exported USD rest", [&](Fixture &f) { ExportedUsdRest(f, package.Path); });
-        Scenario(f, other, "image sequence", [&](Fixture &f) { ImageSequence(f, package.Path); });
-        Scenario(f, other, "sequence orientation", [&](Fixture &f) { SequenceOrientation(f, package.Path); });
-        Scenario(f, other, "animated primitive", [&](Fixture &f) { AnimatedPrimitive(f, package.Path); });
-        Scenario(f, other, "output variants", [&](Fixture &f) { OutputVariants(f, package.Path); });
-        Scenario(f, other, "render outputs", [&](Fixture &f) { OutputJobs(f, package.Path); });
-        Scenario(f, other, "output mattes", [&](Fixture &f) { OutputMattes(f, package.Path); });
-        Scenario(f, other, "output channels", [&](Fixture &f) { OutputChannelsTest(f, package.Path); });
-        Scenario(f, other, "camera shot", [&](Fixture &f) { CameraShot(f, package.Path); });
-        Scenario(f, other, "splat views", [&](Fixture &f) { SplatViews(f, package.Path / "splats.ply"); });
-        Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });
-        Scenario(f, other, "transform operations", [&](Fixture &f) { TransformOperations(f, package.Path / "operations.usdc"); });
-        Scenario(f, other, "animated surface", [&](Fixture &f) { AnimatedSurface(f, package.Path); });
+        const std::tuple<const char *, std::function<void(GraphFixture &, const std::filesystem::path &)>, const char *> files[]{
+            {"skinning methods", SkinningMethods, ""},
+            {"shape editing", ShapeEditing, ""},
+            {"face animation", FaceAnimation, ""},
+            {"exported rest", ExportedRest, ""},
+            {"exported USD rest", ExportedUsdRest, ""},
+            {"image sequence", ImageSequence, ""},
+            {"sequence orientation", SequenceOrientation, ""},
+            {"output variants", OutputVariants, ""},
+            {"render outputs", OutputJobs, ""},
+            {"output mattes", OutputMattes, ""},
+            {"output channels", OutputChannelsTest, ""},
+            {"camera shot", CameraShot, ""},
+            {"splat views", SplatViews, "splats.ply"},
+            {"strands", Strands, "strands.usdc"},
+            {"transform operations", TransformOperations, "operations.usdc"},
+            {"animated surface", AnimatedSurface, ""},
+            {"animated topology", AnimatedTopology, "topology.usda"},
+            {"volume materials", VolumeMaterials, ""},
+            {"volume pairs", VolumePairs, ""},
+            {"independent scene variants", SceneBranches, "branches.usdz"},
+            {"unbound faces", UnboundFaces, ""},
+            {"editable collections", Collections, ""},
+            {"mesh lights", MeshLights, ""},
+            {"loaded documents", LoadedDocuments, "scene.usdz"},
+            {"loaded documents material ownership", MaterialVariants, "finish.usdz"},
+        };
+        for (const auto &[name, script, file] : files) Scenario(f, other, name, [&](GraphFixture &f) { script(f, package.Path / file); });
+        // Resizing a drawn primitive on the GPU rounds differently from a fresh evaluation, which GraphFixture compares exactly.
+        Scenario(static_cast<Fixture &>(f), other, "animated primitive", [&](Fixture &f) { AnimatedPrimitive(f, package.Path); });
         for (const bool clip : {false, true}) {
-            Scenario(f, other, clip ? "animated clip" : "animated geometry", [&](Fixture &f) {
+            Scenario(f, other, clip ? "animated clip" : "animated geometry", [&](GraphFixture &f) {
                 f.Do(action::io::Load{UsdFixtures / (clip ? "animated_clip.usda" : "animated_geometry.usda")});
                 const auto sources = f.R.view<const graph::CacheLink>();
                 const auto flag = std::ranges::find_if(sources, [&](auto e) { return f.R.get<const graph::CacheLink>(e).Prim == "/Flag"; });
@@ -3227,23 +3216,14 @@ def Xform "Group" {
                 else AnimatedGeometry(f, package.Path / "animated.usdc", *flag);
             });
         }
-        Scenario(f, other, "animated topology", [&](Fixture &f) { AnimatedTopology(f, package.Path / "topology.usda"); });
-        Scenario(f, other, "volume sequence", VolumeSequence);
-        Scenario(f, other, "volume materials", [&](Fixture &f) { VolumeMaterials(f, package.Path); });
-        Scenario(f, other, "volume pairs", [&](Fixture &f) { VolumePairs(f, package.Path); });
-        Scenario(f, other, "independent scene variants", [&](Fixture &f) { SceneBranches(f, package.Path / "branches.usdz"); });
-        Scenario(f, other, "unbound faces", [&](Fixture &f) { UnboundFaces(f, package.Path); });
         boost::ut::test("bound collection") = [&] {
             const TestDir project{"/tmp/mesheditor-scratch/bound-collection"};
             f.Begin(project.Path);
             BoundCollection(f, package.Path);
             f.Audit();
         };
-        Scenario(f, other, "editable collections", [&](Fixture &f) { Collections(f, package.Path); });
-        Scenario(f, other, "mesh lights", [&](Fixture &f) { MeshLights(f, package.Path); });
-        Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });
-        Scenario(f, other, "loaded documents material ownership", [&](Fixture &f) { MaterialVariants(f, package.Path / "finish.usdz"); });
     }
+    Scenario(f, other, "volume sequence", VolumeSequence);
     Scenario(f, other, "action reports", ActionReports);
     Scenario(f, other, "duplicate draws as its source", DuplicateDrawsAsItsSource);
     Scenario(f, other, "incremental layout", IncrementalLayout);

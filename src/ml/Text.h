@@ -1,10 +1,13 @@
 #pragma once
 
 #include "CFOwned.h"
+#include "File.h"
+#include "ml/Models.h"
 
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
 
+#include <ranges>
 #include <string_view>
 
 namespace ml {
@@ -42,4 +45,11 @@ inline bool HasWords(std::string_view text) {
 }
 // Whether the byte continues a character of UTF-8
 inline bool Continues(char byte) { return (uint8_t(byte) & 0xC0u) == 0x80u; }
+// Visit the lines of a node's vocabulary, each a number, a tab and a token, as `f(number, token)`.
+void ForEachToken(std::string_view node, auto &&f) {
+    for (const auto entry : std::views::split(File::ReadAsString(FileOf(node, ".vocab")).value_or({}), '\n')) {
+        const std::string_view line{entry};
+        if (const auto tab = line.find('\t'); tab != std::string_view::npos) f(line.substr(0u, tab), line.substr(tab + 1u));
+    }
+}
 } // namespace ml

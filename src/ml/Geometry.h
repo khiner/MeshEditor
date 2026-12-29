@@ -1,13 +1,13 @@
 #pragma once
 
 #include "Parallel.h"
+#include "Sets.h"
 #include "numeric/VectorMath.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <numeric>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -18,22 +18,6 @@ using numeric::vec3;
 
 // Runs, one per thread, of a pass over many elements
 inline constexpr uint32_t Runs{64u};
-
-// Union-find
-struct Sets {
-    explicit Sets(size_t count) : Parent(count), Size(count, 1u) { std::iota(Parent.begin(), Parent.end(), 0u); }
-    uint32_t Of(uint32_t element) {
-        while (Parent[element] != element) element = Parent[element] = Parent[Parent[element]];
-        return element;
-    }
-    // Join b's set into a's.
-    void Join(uint32_t a, uint32_t b) {
-        a = Of(a), b = Of(b);
-        if (a != b) Parent[b] = a, Size[a] += std::exchange(Size[b], 0u);
-    }
-    std::vector<uint32_t> Parent;
-    std::vector<uint32_t> Size; // Zero for an element that is not a root
-};
 
 // Copy a vertex for each further fan of triangles around it. Edges join a fan: those that two triangles cross, one each way.
 // After it, more than two triangles share an edge only where a fan winds around its vertex more than once.

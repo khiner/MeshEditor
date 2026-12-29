@@ -426,7 +426,7 @@ std::vector<GraphEquivalence> GraphEquivalences() {
     // Compare each material with the first on the cube and stage objects in raster and ray-traced views.
     for (const auto &alike : AlikeStages) {
         const auto drawn = [&alike](std::string name) -> Side {
-            return [path = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / alike.Stage, name](GraphFixture &f) {
+            return [path = SourceDir / alike.Stage, name](GraphFixture &f) {
                 MaterialCube(f);
                 f.Do(action::io::Load{path});
                 const auto material = *std::ranges::find_if(f.R.view<const Material>(), [&](state::Entity e) { return f.R.get<const Material>(e).Name == name; });
@@ -1268,12 +1268,9 @@ void TestMaterialGraphs() {
         const auto mesh = f.R.get<const ObjectGeometry>(FindActiveEntity(f.R)).Entity;
         const auto plain = f.Image();
         f.Do(AddMaterialGraph{m});
-        const auto added = [&](state::Entity graph) {
-            f.Do(AddNode{graph, KindNode{KindOf<SubgraphNode>}});
-            return UserSubgraph(f.R.get<const SubgraphNode>(ActiveNodeOf(f.R, graph)).SubgraphId);
-        };
+        const auto added = [&](state::Entity graph) { return UserSubgraph(f.R.get<const SubgraphNode>(f.Append(graph, KindOf<SubgraphNode>)).SubgraphId); };
         const auto shape = added(mesh);
-        f.Do(AddNode{shape, KindNode{KindOf<Join>}});
+        f.Append(shape, KindOf<Join>);
         const auto ops = added(m), inner = added(ops);
         f.CheckEnd();
         for (const auto graph : {m, ops, inner}) {
@@ -1286,8 +1283,7 @@ void TestMaterialGraphs() {
         const auto inner_use = NodesOf(f.R, ops).front();
         f.Do(ExposeSocket{ops, inner_use, InterfaceOf(f.R, inner_use)->Ports.front().Id, {}});
         f.Fails(DeleteItems{{inner_use}});
-        f.Do(AddNode{m, UserSubgraphNode{ops}});
-        const auto use = ActiveNodeOf(f.R, m);
+        const auto use = f.Append(m, UserSubgraphNode{ops});
         f.Do(action::nodes::Link{m, use, InterfaceOf(f.R, use)->Ports.front().Id, SurfaceNodeOf(f.R, m), uint16_t(PbrInput::BaseColor)});
         expect(f.Image() != plain && !f.Fault(use));
         f.CheckEnd();

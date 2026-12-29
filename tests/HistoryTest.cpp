@@ -1485,8 +1485,7 @@ void TestHistory() {
         add_camera();
         f.Do(action::object::Delete{});
         const auto camera = add_camera();
-        f.Do(action::object::DuplicateLinked{});
-        const auto linked = FindActiveEntity(r);
+        const auto linked = f.Add(action::object::DuplicateLinked{});
         expect(state::Generation(camera) > state::Generation(linked) && r.get<const ObjectGeometry>(camera).Entity == r.get<const ObjectGeometry>(linked).Entity);
         for (const auto e : {camera, linked}) f.Do(action::UpdateOf<&Transform::S>(e, vec3{6.f}));
         f.Do(action::UpdateOf<&Transform::P>(linked, vec3{.3f, .15f, .05f}));
@@ -2288,8 +2287,7 @@ void TestHistory() {
         }
         // CheckLayout follows the change from shared to world-space displacement and back to the unposed mesh.
         LinkInput(f, material, f.Append(material, "constant", {Literal("value", .25f)}), PbrInput::Displacement);
-        f.Do(action::object::DuplicateLinked{});
-        f.Do(action::UpdateOf<&Transform::P>(FindActiveEntity(f.R), vec3{3, 0, 0}));
+        f.Do(action::UpdateOf<&Transform::P>(f.Add(action::object::DuplicateLinked{}), vec3{3, 0, 0}));
         LinkInput(f, material, f.Append(material, "position", {Text("space", "world")}), PbrInput::Displacement);
         f.EnterEdit(Element::Face);
         f.Do(action::view::SetInteractionMode{InteractionMode::Object});

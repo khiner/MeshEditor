@@ -1,4 +1,5 @@
 #include "mesh/Minkowski.h"
+#include "Sets.h"
 #include "gpu/ConvexHull.h"
 #include "mesh/ConvexHull.h"
 #include "mesh/GeometryRefresh.h"
@@ -10,7 +11,6 @@
 #include "state/Registry.h"
 
 #include <numbers>
-#include <numeric>
 
 namespace {
 struct Geometry : FaceLoops {
@@ -65,21 +65,16 @@ struct Components {
     std::vector<uint32_t> FaceComponent;
 };
 Components ConnectedComponents(const Geometry &geometry) {
-    std::vector<uint32_t> parent(geometry.Positions.size());
-    std::iota(parent.begin(), parent.end(), 0u);
-    const auto root = [&](uint32_t v) {
-        while (parent[v] != v) v = parent[v] = parent[parent[v]];
-        return v;
-    };
+    Sets joined{geometry.Positions.size()};
     for (uint32_t f = 0u; f < geometry.Faces.size(); ++f) {
         const auto corners = geometry.Corners.Of(f);
-        for (const auto corner : corners) parent[root(corner.Vertex)] = root(corners.front().Vertex);
+        for (const auto corner : corners) joined.Join(corners.front().Vertex, corner.Vertex);
     }
     Components components;
     std::vector<uint32_t> index(geometry.Positions.size(), InvalidOffset);
     for (uint32_t f = 0u; f < geometry.Faces.size(); ++f) {
         const auto corners = geometry.Corners.Of(f);
-        const auto r = root(corners.front().Vertex);
+        const auto r = joined.Of(corners.front().Vertex);
         if (index[r] == InvalidOffset) {
             index[r] = uint32_t(components.Of.size());
             components.Of.push_back({r, geometry.Positions[r], geometry.Positions[r]});

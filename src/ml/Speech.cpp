@@ -27,10 +27,7 @@ const Vocabulary &Loaded() {
         Vocabulary read;
         if (espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS, 0, nullptr, espeakINITIALIZE_DONT_EXIT) < 0) return read;
         // File format: one line per phoneme, as its token, a tab and the phoneme.
-        for (const auto entry : std::views::split(File::ReadAsString(FileOf("text2speech", ".vocab")).value_or({}), '\n')) {
-            const std::string_view line{entry};
-            if (const auto tab = line.find('\t'); tab != std::string_view::npos) read.emplace(line.substr(tab + 1u), std::atoi(line.data()));
-        }
+        ForEachToken("text2speech", [&](std::string_view token, std::string_view phoneme) { read.emplace(phoneme, std::atoi(token.data())); });
         return read;
     }();
     return vocabulary;

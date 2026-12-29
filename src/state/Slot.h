@@ -1,4 +1,6 @@
 #pragma once
+#include "TypeList.h"
+
 #include <array>
 #include <string_view>
 #include <type_traits>
@@ -32,7 +34,7 @@ template<typename T> inline constexpr auto CanonicalChars = [] {
 template<typename T> consteval std::string_view CanonicalName() { return {CanonicalChars<T>.first.data(), CanonicalChars<T>.second}; }
 
 // Each domain owns a dense slot range and lists its types in its <Domain>Schema.h header.
-inline constexpr TypeId ActionCount = 41;
+inline constexpr TypeId ActionCount = 3;
 inline constexpr TypeId AnimationCount = 4;
 inline constexpr TypeId ArmatureCount = 14;
 inline constexpr TypeId AudioCount = 31;
@@ -40,12 +42,12 @@ inline constexpr TypeId AudioSurfaceCount = 2;
 inline constexpr TypeId EditorCount = 2;
 inline constexpr TypeId GltfCount = 6;
 inline constexpr TypeId GpuCount = 3;
-inline constexpr TypeId MeshCount = 23;
+inline constexpr TypeId MeshCount = 12;
 inline constexpr TypeId MetalCount = 6;
 inline constexpr TypeId ObjectCount = 2;
 inline constexpr TypeId OpsCount = 1;
 inline constexpr TypeId PhysicsCount = 24;
-inline constexpr TypeId GraphCount = 139;
+inline constexpr TypeId GraphCount = 185;
 inline constexpr TypeId ProjectCount = 2;
 inline constexpr TypeId RenderCount = 47;
 inline constexpr TypeId SceneCount = 32; // Scene domain and the root camera and path types
@@ -95,6 +97,7 @@ template<TypeId Base, TypeId Count, typename... Ts> struct Schema {
         return Base + i;
     }
 };
+template<TypeId Base, TypeId Count, typename... Ts> Schema<Base, Count, Ts...> SchemaOf(TypeList<Ts...>);
 template<typename T> inline constexpr TypeId Slot = SchemaSize;
 // Mark types that entities inherit from their base in each domain's <Domain>Schema.h.
 template<typename T> inline constexpr bool Shown = false;

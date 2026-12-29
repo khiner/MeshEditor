@@ -189,7 +189,7 @@ std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt,
         if (tokens.empty()) return {};
         const auto text = Recalled(name, TokenRows(tokens, {1, TextTokens}, PadToken));
         // Match the Python pipeline's noise for the seed.
-        auto latents = mx::astype(mx::transpose(mx::random::normal({Channels, height / 16, width / 16}, mx::float32, mx::random::key(uint64_t(seed))), {1, 2, 0}), mx::bfloat16);
+        auto latents = mx::astype(mx::transpose(Noise({Channels, height / 16, width / 16}, uint64_t(seed)), {1, 2, 0}), mx::bfloat16);
         for (int step = 0; step < Steps; ++step) {
             std::vector<mx::array> inputs{latents, text, mx::array(step)};
             inputs.append_range(seen);
@@ -259,7 +259,7 @@ std::vector<ModelImage> MaterialMaps(std::string_view node, std::string_view pro
             const auto resized = Resized(columns, height, int(int64_t(PictureSide) * height / side), PictureSide, 3);
             inputs.push_back(mx::array(resized.begin(), {1, PictureSide, PictureSide, 3}, mx::float32) / mx::array{255.f});
         }
-        inputs.push_back(mx::random::normal({Steps, NoiseSide, NoiseSide, NoiseChannels}, mx::float32, mx::random::key(uint64_t(seed))));
+        inputs.push_back(Noise({Steps, NoiseSide, NoiseSide, NoiseChannels}, uint64_t(seed)));
         const float tile = tileable ? 1.f : 0.f;
         inputs.push_back(mx::array{&tile, {1}});
         const auto maps = Evaluated(FunctionOf(std::string{node} + ".mlx")(inputs));
@@ -282,7 +282,7 @@ std::vector<float> TextMusic(std::string_view description, uint32_t seconds, int
     return Run([&] {
         auto inputs = TokenRows(tokens, {1, MusicTokens}, PadToken);
         // Match the Python pipeline's noise. Its length selects the function's trace.
-        inputs.push_back(mx::random::normal({1, int(seconds) * MusicFrames, MusicChannels}, mx::float32, mx::random::key(uint64_t(seed))));
+        inputs.push_back(Noise({1, int(seconds) * MusicFrames, MusicChannels}, uint64_t(seed)));
         return Values(FunctionOf("text2music.mlx")(inputs)[0]);
     },
                CacheBytes, 0);
@@ -297,11 +297,11 @@ std::vector<float> TextSound(std::string_view description, uint32_t seconds, int
     return Run([&] {
         // Match the model's own program: each later step's noise comes from the key of seed + 1, split once per step.
         const mx::Shape shape{1, SoundChannels, (int(seconds * SoundRate) + SoundFrame - 1) / SoundFrame};
-        std::vector<mx::array> noises{mx::random::normal(shape, mx::float16, 0.f, 1.f, mx::random::key(uint64_t(seed)))};
+        std::vector<mx::array> noises{Noise(shape, uint64_t(seed), mx::float16)};
         auto key = mx::random::key(uint64_t(seed) + 1u);
         for (int step = 1; step < SoundSteps; ++step) {
             auto [next, drawn] = mx::random::split(key);
-            noises.push_back(mx::random::normal(shape, mx::float16, 0.f, 1.f, drawn));
+            noises.push_back(mx::random::normal(shape, mx::float16, drawn));
             key = next;
         }
         auto inputs = TokenRows(tokens, {1, SoundTokens}, int32_t{0});

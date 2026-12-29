@@ -36,7 +36,7 @@ using boost::ut::expect, boost::ut::fatal;
 namespace {
 using namespace graph;
 using action::UpdateOf;
-using action::nodes::AddNode, action::nodes::DeleteNodes, action::nodes::DuplicateNodes, action::nodes::InsertNode, action::nodes::Link, action::nodes::SelectItems, action::nodes::SetTextParameter, action::nodes::SetDisplay, action::nodes::SetInlineSelection;
+using action::nodes::AddNode, action::nodes::BuiltinSubgraphNode, action::nodes::UserSubgraphNode, action::nodes::DeleteNodes, action::nodes::DuplicateNodes, action::nodes::InsertNode, action::nodes::Link, action::nodes::SelectItems, action::nodes::SetTextParameter, action::nodes::SetDisplay, action::nodes::SetInlineSelection;
 using ::test::Op, ::test::Patchwork, ::test::Region, ::test::SelectionWhere, ::test::TopologyCases;
 
 std::vector<Corner> SourcePoints(GraphFixture &f, state::Entity mesh_entity, auto &&transform) {
@@ -406,8 +406,7 @@ void Survives(GraphFixture &f, Fixture &other, std::string_view name, auto &&bui
         if (!graph.Edit) return;
         const auto output = f.Shaped(mesh);
         f.Do(action::selection::Select{f.Object(mesh)});
-        f.Do(action::object::Duplicate{});
-        const auto copy = r.get<const ObjectGeometry>(FindActiveEntity(r)).Entity;
+        const auto copy = r.get<const ObjectGeometry>(f.Add(action::object::Duplicate{})).Entity;
         expect(copy != mesh && f.Output(copy) != f.Output(mesh) && f.Shaped(copy) == output);
         graph.Edit(f, copy);
         expect(f.Shaped(copy) != output && f.Shaped(mesh) == output);
@@ -447,8 +446,7 @@ std::pair<state::Entity, std::vector<uint16_t>> CubeAndBarInto(GraphFixture &f, 
     const auto mesh = f.AddMesh(primitive::Cube{});
     const auto source = f.Node(mesh, 0u);
     const auto box = f.Append(mesh, KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{2.f, .5f, .5f})});
-    f.Do(AddNode{mesh, action::nodes::BuiltinSubgraphNode{builtin}});
-    const auto node = ActiveNodeOf(f.R, mesh);
+    const auto node = f.Append(mesh, BuiltinSubgraphNode{builtin});
     expect(SubgraphNodeName(f.R, node) == BuiltinSubgraphs[size_t(builtin)].Name);
     const auto ports = PortIds(f.R, node);
     f.Do(Link{mesh, source, f.Out(source), node, ports[0]});
@@ -705,8 +703,7 @@ GraphCase HeatSubdivide(GraphFixture &f) {
 GraphCase CrossSectionOfCone(GraphFixture &f) {
     const auto mesh = f.AddMesh(primitive::Cylinder{.TopRadius = 0.f, .Slices = 32});
     const auto source = f.Node(mesh, 0u);
-    f.Do(AddNode{mesh, action::nodes::BuiltinSubgraphNode{graph::BuiltinSubgraphId::CrossSection}});
-    const auto section = graph::ActiveNodeOf(f.R, mesh);
+    const auto section = f.Append(mesh, BuiltinSubgraphNode{BuiltinSubgraphId::CrossSection});
     const auto ports = PortIds(f.R, section);
     expect(fatal(ports.size() == 4u));
     f.Do(Link{mesh, source, f.Out(source), section, ports[0]});
@@ -782,15 +779,19 @@ GraphCase ObjectInfo(GraphFixture &f) {
             }};
 }
 
+// Display an instancer at the vertices of the mesh.
+state::Entity InstanceAtVertices(GraphFixture &f, state::Entity mesh, NodeUpdate instance) {
+    const auto points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>, {std::move(instance)});
+    f.Route(mesh, {f.Node(mesh, 0u), points, instancer});
+    return instancer;
+}
+
 // Instance an edited volume that a later mesh cooks.
 GraphCase InstancesOfVolume(GraphFixture &f) {
     const auto mesh = f.AddGenerated(primitive::Plane{}), volume = f.AddGenerated(primitive::Cube{});
     f.Do(SetDisplay{volume, f.Append(volume, KindOf<VolumeBox>, {Set<&VolumeBox::VoxelSize>(.25f)})});
-    const auto to_points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
-    const auto info = f.Append(mesh, KindOf<graph::ObjectInfo>, {Set<&graph::ObjectInfo::Object>(f.Object(volume))}), activate = f.Append(mesh, KindOf<ActivateVoxels>);
-    f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
-    f.Do(Link{mesh, info, f.Out(info), activate, 0u});
-    f.Do(Link{mesh, activate, f.Out(activate), instancer, 1u});
+    const auto info = f.Append(mesh, KindOf<graph::ObjectInfo>, {Set<&graph::ObjectInfo::Object>(f.Object(volume))});
+    InstanceAtVertices(f, mesh, From(1u, f.Append(mesh, KindOf<ActivateVoxels>, {From(0u, info)})));
     return {mesh, [=](GraphFixture &f) {
                 const auto placed = f.R.get<const GraphPlacements>(mesh).MeshEntity;
                 f.Do(action::nodes::FreezeGraph{mesh});
@@ -854,14 +855,10 @@ GraphCase InstancesOfSubgraph(GraphFixture &f) {
     auto &r = f.R;
     const std::array cubes{f.Object(f.AddGenerated(primitive::Cube{})), f.Object(f.AddGenerated(primitive::Cube{}))};
     f.Do(action::object::SetParent{cubes[1], cubes[0]});
-    f.Do(action::nodes::Collapse{FrameScene(r), {cubes.begin(), cubes.end()}});
-    const auto subgraph = FindActiveNode(r);
+    const auto subgraph = f.Collapse({cubes.begin(), cubes.end()});
     const auto mesh = f.AddGenerated(primitive::Plane{.Subdivisions = {2u, 1u}});
     const auto object = FindActiveEntity(r);
-    const auto to_points = f.Append(mesh, KindOf<MeshToPoints>);
-    const auto instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
-    f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
-    f.Do(UpdateOf<&InstanceOnPoints::Subgraph>(instancer, subgraph));
+    InstanceAtVertices(f, mesh, Set<&InstanceOnPoints::Subgraph>(subgraph));
     f.Do(UpdateOf<&Transform::P>(cubes[1], vec3{0.f, 2.f, 0.f}));
     f.Do(action::selection::Pick{false, PlacementHit{{object}, 5u}});
     f.Do(action::selection::Pick{true, PlacementHit{{object}, 1u}});
@@ -1402,8 +1399,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         f.Do(UpdateOf<&Transform::P>(b, vec3{3, 0, 0}));
         const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>()});
         const auto objects = r.view<const ObjectKind>().size();
-        f.Do(action::nodes::Collapse{FrameScene(r), {a, b, camera}});
-        const auto subgraph = FindActiveNode(r);
+        const auto subgraph = f.Collapse({a, b, camera});
         expect(r.view<const ObjectKind>().size() == objects && r.Blocks.empty());
         const std::array instances{f.Add(action::object::Instantiate{subgraph}), f.Add(action::object::Instantiate{subgraph})};
         for (size_t i = 0; i < 2u; ++i) f.Do(UpdateOf<&Transform::P>(instances[i], vec3{0, 5.f * float(i + 1u), 0}));
@@ -1497,20 +1493,15 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
 // Compare nested instances and point placements with explicit expansion after each edit.
 void InstancedPlacements(GraphFixture &f) {
     auto &r = f.R;
-    const auto cube = f.AddCube();
-    f.Do(action::nodes::Collapse{FrameScene(r), {cube}});
-    const auto cube_subgraph = FindActiveNode(r);
+    const auto cube = f.AddCube(), cube_subgraph = f.Collapse({cube});
     const auto place = [&](state::Entity subgraph, primitive::Plane shape) {
         const auto mesh = f.AddGenerated(shape);
-        const auto points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
-        f.Route(mesh, {f.Node(mesh, 0u), points, instancer});
-        f.Do(UpdateOf<&InstanceOnPoints::Subgraph>(instancer, subgraph));
+        InstanceAtVertices(f, mesh, Set<&InstanceOnPoints::Subgraph>(subgraph));
         return mesh;
     };
     const auto plane = place(cube_subgraph, {.Subdivisions = {2u, 1u}});
     const auto instancer = f.Object(plane);
-    f.Do(action::nodes::Collapse{FrameScene(r), {instancer}});
-    const auto holding = FindActiveNode(r);
+    const auto holding = f.Collapse({instancer});
     const auto instance = f.Add(action::object::Instantiate{holding});
     const auto outer_plane = place(holding, {});
     const auto outer = f.Object(outer_plane);
@@ -1549,15 +1540,12 @@ void InstancedPlacements(GraphFixture &f) {
     }
     const std::array tree{f.AddCube(), f.AddCube(), f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()})};
     for (const auto child : {tree[1], tree[2]}) f.Do(action::object::SetParent{child, tree[0]});
-    f.Do(action::nodes::Collapse{FrameScene(r), {tree.begin(), tree.end()}});
-    f.Add(action::object::Instantiate{FindActiveNode(r)});
+    f.Add(action::object::Instantiate{f.Collapse({tree.begin(), tree.end()})});
     // Hiding a parent leaves its placed children visible, matching source scene visibility.
     toggle(tree[0]);
     // Nested instances must reflect changes in the external subgraph's membership.
-    f.Do(action::nodes::Collapse{FrameScene(r), {f.AddCube()}});
-    const auto outside = FindActiveNode(r);
-    f.Do(action::nodes::Collapse{FrameScene(r), {f.Add(action::object::Instantiate{outside})}});
-    f.Add(action::object::Instantiate{FindActiveNode(r)});
+    const auto outside = f.Collapse({f.AddCube()});
+    f.Add(action::object::Instantiate{f.Collapse({f.Add(action::object::Instantiate{outside})})});
     const auto gained = f.AddCube();
     f.Do(action::nodes::MoveItems{FrameScene(r), outside, {gained}});
     f.Do(action::nodes::DeleteItems{{gained}});
@@ -1573,8 +1561,7 @@ void InstancedPlacements(GraphFixture &f) {
     toggle(f.Instantiate(ImportedRig(f)));
     // Hiding the nested Instance must preserve its sibling at each point.
     const auto nested = f.Add(action::object::Instantiate{outside});
-    f.Do(action::nodes::Collapse{FrameScene(r), {nested, f.AddCube()}});
-    place(FindActiveNode(r), {.Subdivisions = {2u, 1u}});
+    place(f.Collapse({nested, f.AddCube()}), {.Subdivisions = {2u, 1u}});
     toggle(nested);
 }
 
@@ -1589,13 +1576,10 @@ void NestedPlacements(GraphFixture &f) {
     f.Do(action::physics::SetMotionType{action::physics::SetMotionType::Type::Static, cubes[0]});
     f.Do(action::physics::SetColliderShape{physics::Box{}, true, cubes[0]});
     expect(r.get<const ColliderShape>(cubes[0]).LocalOffset == vec3{1, 0, 0});
-    f.Do(action::nodes::Collapse{FrameScene(r), {cubes.begin(), cubes.end()}});
-    const auto subgraph = FindActiveNode(r);
+    const auto subgraph = f.Collapse({cubes.begin(), cubes.end()});
     const auto mesh = f.AddGenerated(primitive::Plane{});
     const auto plane = f.Object(mesh);
-    const auto to_points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
-    f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
-    f.Do(UpdateOf<&InstanceOnPoints::Subgraph>(instancer, subgraph));
+    const auto instancer = InstanceAtVertices(f, mesh, Set<&InstanceOnPoints::Subgraph>(subgraph));
     // Linked duplicates must place independently without reevaluating the shared graph.
     f.Do(action::selection::Select{plane});
     const auto cooks = Cooks(r);
@@ -1632,8 +1616,7 @@ void NestedPlacements(GraphFixture &f) {
 }
 
 state::Entity AddTextToTexture(GraphFixture &f, state::Entity mesh) {
-    f.Do(AddNode{mesh, action::nodes::BuiltinSubgraphNode{BuiltinSubgraphId::TextToTexture}});
-    const auto node = ActiveNodeOf(f.R, mesh), source = f.Node(mesh, 0u);
+    const auto node = f.Append(mesh, BuiltinSubgraphNode{BuiltinSubgraphId::TextToTexture}), source = f.Node(mesh, 0u);
     const auto ports = PortIds(f.R, node);
     f.Do(Link{mesh, source, f.Out(source), node, ports.front()});
     f.Do(SetDisplay{mesh, node, ports.back()});
@@ -2339,8 +2322,7 @@ GraphCase JoinedMaterials(GraphFixture &f) {
 GraphCase BisectFillCap(GraphFixture &f) {
     const auto mesh = f.AddMesh(primitive::Cube{});
     const auto source = f.Node(mesh, 0u);
-    f.Do(AddNode{mesh, action::nodes::BuiltinSubgraphNode{graph::BuiltinSubgraphId::BisectFill}});
-    const auto bisect = graph::ActiveNodeOf(f.R, mesh);
+    const auto bisect = f.Append(mesh, BuiltinSubgraphNode{BuiltinSubgraphId::BisectFill});
     const auto ports = PortIds(f.R, bisect);
     expect(fatal(ports.size() == 7u));
     const auto store = f.Append(mesh, KindOf<StoreNamedAttribute>, {Named("a"), Set<&StoreNamedAttribute::Domain>(AttributeDomain::Face)});
@@ -2403,7 +2385,10 @@ void CalledEqualsStored(GraphFixture &f, const GraphData &row) {
     uint32_t released = 0u;
     f.Store().ForEachNamedAttribute(InvalidOffset, [&](uint32_t, const auto &) { ++released; });
     // Each part of a join releases its flat shading.
-    const auto parts = std::ranges::count_if(row.Description.Links, [&](const auto &link) { return link.To && row.Description.Nodes[link.To - 1u].Kind == decltype(GraphDescription::Node::Kind){uint16_t(KindOf<Join>)}; });
+    const auto parts = std::ranges::count_if(row.Description.Links, [&](const auto &link) {
+        const auto *kind = link.To ? std::get_if<uint16_t>(&row.Description.Nodes[link.To - 1u].Kind) : nullptr;
+        return kind && *kind == KindOf<Join>;
+    });
     expect(fields || released == parts);
     const auto shape = f.Shaped(called.Mesh);
     const auto description = Stored(row.Description, *row.Called);
@@ -2416,8 +2401,7 @@ void CalledEqualsStored(GraphFixture &f, const GraphData &row) {
 state::Entity AddSubgraphNodeOf(GraphFixture &f, state::Entity use, state::Entity other, std::optional<uint16_t> port) {
     auto &r = f.R;
     const auto source = f.Node(GraphOf(r, use), 0u), other_source = f.Node(other, 0u);
-    f.Do(AddNode{other, action::nodes::UserSubgraphNode{UserSubgraph(r.get<const SubgraphNode>(use).SubgraphId)}});
-    const auto node = ActiveNodeOf(r, other);
+    const auto node = f.Append(other, UserSubgraphNode{UserSubgraph(r.get<const SubgraphNode>(use).SubgraphId)});
     for (const auto &own : r.get<const SubgraphNode>(use).Ports) {
         if (own.Source.FromNode == source) f.Do(Link{other, other_source, f.Out(other_source), node, own.PortId});
     }
@@ -2483,8 +2467,7 @@ void SharedSubgraph(GraphFixture &f, const GraphData &row) {
     const auto other = Build(f, {row.Description.Shape, {}, {}, 0u, row.Description.Prepare});
     AddSubgraphNodeOf(f, first, other.Mesh, port);
     expect(SameBits(f.Shaped(other.Mesh), inline_once));
-    f.Do(AddNode{mesh, action::nodes::UserSubgraphNode{subgraph}});
-    const auto second = ActiveNodeOf(r, mesh);
+    const auto second = f.Append(mesh, UserSubgraphNode{subgraph});
     for (const auto &own : r.get<const SubgraphNode>(first).Ports) {
         if (own.Source.FromNode == chain.Nodes[0]) f.Do(Link{mesh, first, port, second, own.PortId});
     }
@@ -3709,8 +3692,7 @@ void ModelNodes(GraphFixture &f) {
     f.Do(action::nodes::AddMaterialGraph{material});
     const auto picture = f.Append(material, "documentimage", {From("in", texture)});
     for (const auto builtin : {BuiltinSubgraphId::TextToMaterial, BuiltinSubgraphId::ImageToMaterial}) {
-        f.Do(AddNode{material, action::nodes::BuiltinSubgraphNode{builtin}});
-        const auto use = ActiveNodeOf(r, material);
+        const auto use = f.Append(material, BuiltinSubgraphNode{builtin});
         const auto ports = PortIds(r, use);
         if (builtin == BuiltinSubgraphId::TextToMaterial) f.Do(action::nodes::SetPortText{use, ports.front(), "Mossy cobblestones"});
         else f.Do(Link{material, picture, f.Out(picture), use, ports.front()});
@@ -3947,8 +3929,7 @@ void ResultsPerUse(GraphFixture &f) {
         // The collapsed node has an output port already if another node read it.
         if (InterfaceOf(r, first)->Ports.empty()) f.Do(action::nodes::ExposeSocket{subgraph, node, output, {}});
         f.Do(action::nodes::ExposeSocket{subgraph, node, input, {}});
-        f.Do(AddNode{graph, action::nodes::UserSubgraphNode{subgraph}});
-        return std::array{first, ActiveNodeOf(r, graph)};
+        return std::array{first, f.Append(graph, UserSubgraphNode{subgraph})};
     };
     const auto op = f.Append(material, "text2material");
     const auto map_uses = use_twice(material, op, f.Out(op), f.OpSocket(op, "prompt"));

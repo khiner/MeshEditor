@@ -167,7 +167,7 @@ struct CompiledMaterial {
         std::vector<ops::Link> Outputs;
     } Optics, Glow;
 };
-// Take the nodes out of a graph, expand compositional definitions and pass each node to `reduce`, which returns the index that later nodes link to.
+// Take the nodes out of a graph, expand compositional definitions and pass each distribution to `reduce`, which returns the index that later nodes link to. Emit the other nodes.
 // The shared numeric compiler instantiates numeric definitions.
 std::vector<uint32_t> ExpandDistributions(OpGraph &graph, auto &&reduce) {
     auto nodes = std::exchange(graph.Graph.Nodes, {});
@@ -181,6 +181,11 @@ std::vector<uint32_t> ExpandDistributions(OpGraph &graph, auto &&reduce) {
                 graphs.emplace(i, mx::Flatten(lib, i));
         return graphs;
     }();
+    const auto place = [&](ops::Node node, uint32_t owner) {
+        const auto *decl = std::get_if<uint32_t>(&node.Op);
+        if (!decl || !mx::Distribution(lib.Declarations[*decl].Outputs.front().Type)) return Emit(graph, std::move(node), owner).Node;
+        return reduce(std::move(node), lib.Declarations[*decl], owner);
+    };
     std::vector<uint32_t> mapped(nodes.size());
     for (uint32_t i = 0; i < nodes.size(); ++i) {
         auto &node = nodes[i];
@@ -189,7 +194,7 @@ std::vector<uint32_t> ExpandDistributions(OpGraph &graph, auto &&reduce) {
         const auto *decl = std::get_if<uint32_t>(&node.Op);
         const auto it = decl ? implementations.find(*decl) : implementations.end();
         if (it == implementations.end()) {
-            mapped[i] = reduce(std::move(node), owners[i]);
+            mapped[i] = place(std::move(node), owners[i]);
             continue;
         }
         const auto literal = [](const mx::Port &p, const mx::Value &v) -> Value {
@@ -205,7 +210,7 @@ std::vector<uint32_t> ExpandDistributions(OpGraph &graph, auto &&reduce) {
             ops::Node n{.Op = op};
             for (size_t j = 0; j < in.size(); ++j)
                 if (in[j]) n.Inputs.push_back({d.Inputs[j].Name, *in[j]});
-            const auto id = reduce(std::move(n), owners[i]);
+            const auto id = place(std::move(n), owners[i]);
             for (uint32_t j = 0; j < d.Outputs.size(); ++j) out.emplace_back(ops::Link{id, j});
         });
         mapped[i] = std::get<ops::Link>(*result.front()).Node;
@@ -241,13 +246,11 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
     const auto &lib = mx::Libraries();
     std::vector<Branch> branches;
     // Links index the numeric graph or distribution branches according to their resolved type.
-    const auto reduce = [&](ops::Node node, uint32_t owner) {
-        const auto *decl = std::get_if<uint32_t>(&node.Op);
-        if (!decl || !mx::Distribution(lib.Declarations[*decl].Outputs.front().Type)) return Emit(graph, std::move(node), owner).Node;
+    const auto mapped = ExpandDistributions(graph, [&](ops::Node node, const mx::Declaration &decl, uint32_t owner) {
         const auto index = uint32_t(branches.size());
-        auto &n = branches.emplace_back(std::move(node), &lib.Declarations[*decl]);
-        const auto &name = n.Decl->Node;
-        const bool bsdf = n.Decl->Outputs.front().Type == Type::Bsdf;
+        auto &n = branches.emplace_back(std::move(node), &decl);
+        const auto &name = decl.Node;
+        const bool bsdf = decl.Outputs.front().Type == Type::Bsdf;
         const auto op = [&](const char *name, std::vector<ops::Input> inputs, Type type = Type::Color3) {
             return Emit(graph, {.Op = std::string{name}, .Output = type, .Inputs = std::move(inputs)}, owner);
         };
@@ -291,8 +294,7 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
             }
         }
         return index;
-    };
-    const auto mapped = ExpandDistributions(graph, reduce);
+    });
 
     const auto outputs = std::exchange(graph.Graph.Outputs, {});
     const auto output = [&](std::vector<Link> &list, Type type, const Source &source) {
@@ -621,10 +623,7 @@ void LowerVolume(OpGraph &graph, uint32_t surface) {
     const auto color_op = [&](const char *name, std::vector<ops::Input> inputs, uint32_t owner) { return Emit(graph, {.Op = std::string{name}, .Output = Type::Color3, .Inputs = std::move(inputs)}, owner); };
     const auto gray = [](float value) { return ops::Literal{Type::Color3, std::vector<uint32_t>(3, std::bit_cast<uint32_t>(value))}; };
     const auto at = [](auto &parts, VolumePart part) -> auto & { return parts[size_t(part)]; };
-    const auto mapped = ExpandDistributions(graph, [&](ops::Node node, uint32_t owner) {
-        const auto *decl = std::get_if<uint32_t>(&node.Op);
-        if (!decl || !mx::Distribution(lib.Declarations[*decl].Outputs.front().Type)) return Emit(graph, std::move(node), owner).Node;
-        const auto &d = lib.Declarations[*decl];
+    const auto mapped = ExpandDistributions(graph, [&](const ops::Node &node, const mx::Declaration &d, uint32_t owner) {
         const auto op = [&](const char *name, std::vector<ops::Input> inputs) { return color_op(name, std::move(inputs), owner); };
         const auto get = [&](std::string_view name) { return InputOf(node, d, name); };
         const auto color = [&](std::string_view name) { return op("convert", {{"in", get(name)}}); };
@@ -1147,7 +1146,7 @@ std::optional<MaterialBake::PrimvarReader> PreviewPrimvar(const state::Registry 
     if (type != mx::Type::Float && type != mx::Type::Vector3 && type != mx::Type::Color3) return {};
     if (mx::Words(type) != mx::Words(SurfaceInputType(links.Sockets[output]))) return {};
     const auto &plan = links.Plan;
-    const auto &op = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity);
+    const auto &op = OpOf(r, plan, n);
     const auto socket = *InputSocket(*DefinitionOf(op.Node), "default");
     const auto &link = plan.Inputs[plan.InputFirst[n] + socket];
     if (link.FromNode != NoNode) return {};
@@ -1198,7 +1197,7 @@ static MaterialImage PassedImage(const state::Registry &r, state::Entity materia
     while (!image.Path.empty()) {
         const auto *held = HeldOutput(r, material, image.Path, image.Output);
         if (!held || held->Views) break;
-        const auto &op = Authored(r, plan.Nodes[image.From]).get<const Op>(plan.Nodes[image.From].Entity);
+        const auto &op = OpOf(r, plan, image.From);
         const auto socket = InputSocket(*DefinitionOf(op.Node), "in");
         if (!socket) break;
         const auto &link = plan.Inputs[plan.InputFirst[image.From] + *socket];
@@ -1212,7 +1211,7 @@ static std::expected<std::string, std::string> WriteOpImage(const state::Registr
     const auto *held = HeldOutput(r, material, image.Path, image.Output);
     if (!held || !held->Views) return {};
     const auto &inputs = HeldOutputs(r, material, image.Path)->Inputs;
-    const auto &op = Authored(r, plan.Nodes[image.From]).get<const Op>(plan.Nodes[image.From].Entity);
+    const auto &op = OpOf(r, plan, image.From);
     const auto name = std::format("{}_{}{}.exr", op.Node, DefinitionOf(op.Node)->Sockets[image.Socket].Name, inputs ? "_" + store::Hex(*inputs) : std::string{});
     if (!images) return name;
     const auto &texture = held->Views->Texture;
@@ -1450,19 +1449,18 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         if (sample_factor) track(product.Node, "in2", sample_factor);
         return product;
     };
+    const auto with = [&](std::string_view op, mx::Source vector, float factor) { return node(op, {{"in1", std::move(vector), mx::Type::Vector3}, {"in2", words(factor), mx::Type::Float}}); };
     // Decode tangent normals to [-1, 1] before scaling the tangent axes.
     const auto normal = [&](const TextureInfo &texture, vec2 scale, const MaterialXAuthoring::Field &factor) -> mx::Source {
         std::optional<mx::NodeOutput> rotation;
         const auto read = sample(texture, mx::Type::Vector3, {}, &rotation);
-        const auto unit = node("subtract", {{"in1", node("multiply", {{"in1", read, mx::Type::Vector3}, {"in2", words(2.f), mx::Type::Float}}), mx::Type::Vector3}, {"in2", words(1.f), mx::Type::Float}});
-        auto scaled = times(unit, mx::Type::Vector3, words(scale.x, scale.y, 1.f), factor);
+        auto scaled = times(with("subtract", with("multiply", read, 2.f), 1.f), mx::Type::Vector3, words(scale.x, scale.y, 1.f), factor);
         if (rotation) scaled = node("rotate3d", {{"in", std::move(scaled), mx::Type::Vector3}, {"amount", *rotation, mx::Type::Float}, {"axis", words(0.f, 0.f, 1.f), mx::Type::Vector3}});
         return scaled;
     };
     // Encode a signed tangent normal for the standard MaterialX normalmap input.
     const auto normalmap = [&](std::string_view name, mx::Source tangent) -> mx::NodeOutput {
-        const auto scaled = node("multiply", {{"in1", std::move(tangent), mx::Type::Vector3}, {"in2", words(0.5f), mx::Type::Float}});
-        const auto encoded = node("add", {{"in1", scaled, mx::Type::Vector3}, {"in2", words(0.5f), mx::Type::Float}});
+        const auto scaled = with("multiply", std::move(tangent), 0.5f), encoded = with("add", scaled, 0.5f);
         const auto declaration = *mx::FindDeclaration(lib, "normalmap", std::array{mx::TypedInput{"in", mx::Type::Vector3}, mx::TypedInput{"scale", mx::Type::Float}}, mx::Type::Vector3);
         nodes[scaled.Node].Name = std::format("{}_scaled", name);
         nodes[encoded.Node].Name = std::format("{}_encoded", name);
@@ -1709,15 +1707,14 @@ std::expected<std::string, std::string> ImageExport::WriteTiles(const state::Reg
     if (png) name.replace_extension(".png");
     if (!name.string().contains(UdimToken)) name = "image.<UDIM>" + (png ? ".png" : ext);
     const auto pattern = TilePattern(name.string());
-    std::vector<std::byte> storage;
     for (const auto &[number, e] : set.Tiles) {
         const auto &image = r.get<const Image>(e);
-        auto bytes = EncodedImageBytes(r, image, storage);
-        if (!bytes) {
+        const auto encoded = EncodedImageBytes(r, image);
+        if (!encoded) {
             if (std::holds_alternative<std::string>(image.Source) && !std::filesystem::exists(ImageFile(r, e))) continue;
-            return std::unexpected{bytes.error()};
+            return std::unexpected{encoded.error()};
         }
-        const auto written = WriteAsset(numbered(pattern, number), *bytes, png && image.MimeType != MimeType::PNG);
+        const auto written = WriteAsset(numbered(pattern, number), encoded->Bytes, png && image.MimeType != MimeType::PNG);
         if (!written) return std::unexpected{written.error()};
     }
     return "./" + pattern;
@@ -1822,7 +1819,8 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
     std::map<state::Entity, std::vector<BakingInput>> bakings;
     const auto compile = [&](state::Entity material, const MaterialProgram *program, bool display, std::vector<BakingInput> &baking) {
         auto links = program ? LinksOf(r, material) : SurfaceLinks{};
-        const auto &record = GetMaterials(r)[r.get<const Material>(material).Index];
+        const auto &owner = r.get<const Material>(material);
+        const auto &record = GetMaterials(r)[owner.Index];
         // Mesh colors multiply both authored graphs and the ordinary material fields.
         const auto products = display ? DisplayInputs(record, links.Inputs) : 0;
         for (auto input : {PbrInput::BaseColor, PbrInput::Alpha})
@@ -1831,6 +1829,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
         const auto base = block ? block->Block.Offset : 0u;
         for (size_t o = 0; o < links.Sockets.size(); ++o) {
             const auto source = links.Sockets[o];
+            const auto name = detail::SurfaceSockets[source].Name;
             // Flat exports can carry the diffuse and emission colors of a distribution graph.
             const auto input = source == detail::BsdfSocket ? PbrInput::BaseColor : source == detail::EdfSocket ? PbrInput::Emissive :
                                                                                                                   PbrInput(source);
@@ -1838,7 +1837,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 // Only scalar fields independent of instance transforms can be baked for a shared preview.
                 if (!preview || !program->Displacement) continue;
                 if (program->Displacement->Words != 1u) {
-                    bake.Unbaked.push_back(std::format("Preview Surface omits vector displacement on '{}'", r.get<const Material>(material).Name));
+                    bake.Unbaked.push_back(std::format("Preview Surface omits vector displacement on '{}'", owner.Name));
                     continue;
                 }
             }
@@ -1848,7 +1847,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
             const bool keyed_weight = preview && input == PbrInput::BaseColor && record.Model == SurfaceModel::OpenPbr && animation::ActiveChannel(r, material, animation::Target<&PBRMaterial::OpenPbr, &OpenPbr::BaseWeight>());
             if (preview && !multiply) {
                 if (SurfaceInputName(input, SurfaceModel::UsdPreview).empty() || (input == PbrInput::SpecularColor && record.Model != SurfaceModel::UsdPreview)) {
-                    bake.Unbaked.push_back(std::format("Preview Surface omits '{}' on '{}'", detail::SurfaceSockets[source].Name, r.get<const Material>(material).Name));
+                    bake.Unbaked.push_back(std::format("Preview Surface omits '{}' on '{}'", name, owner.Name));
                     continue;
                 }
                 // A direct primvar connection has nowhere to apply an additional scale.
@@ -1867,7 +1866,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                     graph.Graph = ops::TextureGraph(mx::Libraries(), texture, uvs[texture.TexCoord], alpha ? mx::Type::Float : mx::Type::Color3, alpha ? std::optional{uint32_t(record.OpacityTexture.Channel)} : std::nullopt, false);
                     graph.Images.push_back({.Read = {ImageAt(r, texture.Slot), bool(texture.Sampling & SamplingSrgb)}});
                     if (std::ranges::any_of(animation::TextureTransformTargets(record, texture), [&](const auto &t) { return animation::ActiveChannel(r, material, t); }))
-                        bake.Unbaked.push_back(std::format("Preview Surface evaluates the texture transform of '{}' on '{}' at frame {}", detail::SurfaceSockets[source].Name, r.get<const Material>(material).Name, frame));
+                        bake.Unbaked.push_back(std::format("Preview Surface evaluates the texture transform of '{}' on '{}' at frame {}", name, owner.Name, frame));
                 } else {
                     const auto c = record.BaseColorFactor;
                     const bool white = alpha ? c.w == 1.f : vec3{c.x, c.y, c.z} * PreviewScale(input, record) == vec3{1};
@@ -1920,16 +1919,15 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
             }
             const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Texel);
             if (!compiled.Program) {
-                const auto name = detail::SurfaceSockets[source].Name;
-                bake.Unbaked.push_back(std::format("Material '{}' computes its {} from a node that does not evaluate on texels, so the {} exports as the material's value", r.get<const Material>(material).Name, name, name));
+                bake.Unbaked.push_back(std::format("Material '{}' computes its {} from a node that does not evaluate on texels, so the {} exports as the material's value", owner.Name, name, name));
                 continue;
             }
             const auto needs = compiled.Program->Needs;
             if (preview && (needs & (OpNeedsView | OpNeedsWorld))) {
-                bake.Unbaked.push_back(std::format("Preview Surface cannot bake view or world coordinates for '{}' on '{}'", detail::SurfaceSockets[source].Name, r.get<const Material>(material).Name));
+                bake.Unbaked.push_back(std::format("Preview Surface cannot bake view or world coordinates for '{}' on '{}'", name, owner.Name));
                 continue;
             }
-            if (preview && (needs & OpNeedsTime)) bake.Unbaked.push_back(std::format("Preview Surface evaluates '{}' on '{}' at frame {}", detail::SurfaceSockets[source].Name, r.get<const Material>(material).Name, frame));
+            if (preview && (needs & OpNeedsTime)) bake.Unbaked.push_back(std::format("Preview Surface evaluates '{}' on '{}' at frame {}", name, owner.Name, frame));
             constexpr uint32_t MeshFields = OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsIndex;
             // Lay the texels out by the only coordinates the program reads and by the first otherwise.
             const auto &attributes = compiled.Program->Attributes;
@@ -1939,7 +1937,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
             const bool uniform = grid && attributes.empty() && !(needs & ~OpNeedsTime);
             const auto storage = preview ? (uniform ? gltf::BakeStorage::Uniform : gltf::BakeStorage::Texture) : gltf::StorageOf(input);
             if (storage == gltf::BakeStorage::None || (storage == gltf::BakeStorage::Uniform && !uniform)) {
-                bake.Unbaked.push_back(std::format("Material '{}' computes its {}, which glTF does not hold{}, so it exports with the stored value", r.get<const Material>(material).Name, detail::SurfaceSockets[uint16_t(input)].Name, storage == gltf::BakeStorage::Uniform ? " as a texture" : ""));
+                bake.Unbaked.push_back(std::format("Material '{}' computes its {}, which glTF does not hold{}, so it exports with the stored value", owner.Name, detail::SurfaceSockets[uint16_t(input)].Name, storage == gltf::BakeStorage::Uniform ? " as a texture" : ""));
                 continue;
             }
             const auto held = ImagesOf(links.Plan, graph.Images) | std::views::transform([&](const MaterialImage &image) { return ImageOf(r, material, image); }) | std::ranges::to<std::vector>();
@@ -2398,7 +2396,7 @@ std::optional<std::tuple<CookPlan, OpLayout, uint32_t, uint16_t, mx::Type>> Prev
     const auto node = IndexOf(plan, path);
     if (node == NoNode || !IsInlineOp(r, plan, node)) return {};
     auto layout = LayoutOf(r, plan);
-    const auto socket = uint16_t(DefinitionOf(Authored(r, plan.Nodes[node]).get<const Op>(plan.Nodes[node].Entity).Node)->Inputs);
+    const auto socket = uint16_t(DefinitionOf(OpOf(r, plan, node).Node)->Inputs);
     const auto type = OutputType(r, plan, layout, node, socket);
     if (!type || mx::Words(*type) == 0u || mx::Words(*type) > 4u) return {};
     return std::tuple{std::move(plan), std::move(layout), node, socket, *type};

@@ -89,9 +89,13 @@ template<typename C> void StoreValue(state::Registry &r, state::Entity e, state:
     r.store<C>(e, std::move(stored));
 }
 
+void ForEachUpdated(state::Registry &r, const UpdateEntry &entry, const Target &target, auto &&fn) {
+    ForEachTarget(target, [&] { return entry.Active(r); }, [&](auto &&visit) { entry.ForEachSelected(r, visit); }, fn);
+}
+
 bool AcceptsObjectReference(state::Registry &r, const UpdateEntry &entry, const Update<state::Entity> &a) {
     std::vector<state::Entity> nodes;
-    ForEachTarget(a.Target, [&] { return entry.Active(r); }, [&](auto &&fn) { entry.ForEachSelected(r, fn); }, [&](state::Entity e) { if (entry.Has(r, e)) nodes.push_back(e); });
+    ForEachUpdated(r, entry, a.Target, [&](state::Entity e) { if (entry.Has(r, e)) nodes.push_back(e); });
     if (graph::ObjectReferencesAcyclic(r, nodes, a.Value)) return true;
     Fail(r, "Object references would create a geometry dependency cycle");
     return false;
@@ -103,7 +107,7 @@ bool AcceptsPlacedSubgraph(state::Registry &r, const UpdateEntry &entry, const U
     }
     bool cycle = false;
     const auto uses = graph::SubgraphUses(r);
-    ForEachTarget(a.Target, [&] { return entry.Active(r); }, [&](auto &&fn) { entry.ForEachSelected(r, fn); }, [&](state::Entity node) {
+    ForEachUpdated(r, entry, a.Target, [&](state::Entity node) {
         const auto *owner = r.try_get<const graph::GraphNode>(node);
         if (!owner) return;
         const auto meshes = graph::MeshesUsing(r, uses, owner->Graph);
@@ -181,14 +185,9 @@ void ApplyUpdate(state::Registry &r, const Update<Field> &a) {
             return;
         }
     }
-    ForEachTarget(
-        a.Target,
-        [&] { return entry->Active(r); },
-        [&](auto &&fn) { entry->ForEachSelected(r, fn); },
-        [&](state::Entity e) {
-            if (entry->Has(r, e)) write(e, a.Value);
-        }
-    );
+    ForEachUpdated(r, *entry, a.Target, [&](state::Entity e) {
+        if (entry->Has(r, e)) write(e, a.Value);
+    });
 }
 } // namespace
 

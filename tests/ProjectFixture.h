@@ -34,6 +34,7 @@
 #include "selection/SelectionGpu.h"
 #include "snapshot/Workspace.h"
 #include "viewport/InteractionComponents.h"
+#include "viewport/ViewCameraOps.h"
 #include "viewport/Viewport.h"
 #include "viewport/ViewportComponents.h"
 #include "volume/MeshVolume.h"
@@ -202,11 +203,15 @@ struct Fixture : Engine {
         Commit("Add mesh");
         return added;
     }
+    // Return the node of the subgraph.
+    state::Entity Collapse(std::vector<state::Entity> items) {
+        Do(action::nodes::Collapse{FrameScene(R), std::move(items)});
+        return FindActiveNode(R);
+    }
     state::Entity CollapseHierarchy(state::Entity root) {
         auto items = graph::GraphItems(R, FrameScene(R));
         std::erase_if(items, [&, closure = ObjectClosure(R, root)](state::Entity e) { return !std::ranges::binary_search(closure, e); });
-        Do(action::nodes::Collapse{FrameScene(R), std::move(items)});
-        return FindActiveNode(R);
+        return Collapse(std::move(items));
     }
     state::Entity Instantiate(state::Entity root) { return Add(action::object::Instantiate{CollapseHierarchy(root)}); }
     state::Entity AddEmpty(std::string name) {
@@ -219,6 +224,9 @@ struct Fixture : Engine {
     void ShadeWithoutOverlays(state::Entity viewport, ViewportShadingMode mode) {
         Do(action::view::SetViewportShading{viewport, mode});
         Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
+    }
+    void LookFrom(state::Entity viewport, vec3 position, vec3 target = {}) {
+        R.patch<ViewCameraState>(viewport, [&](auto &view) { view.Active = ViewCamera{position, target, view.Active.Data}; });
     }
     MeshStore &Store() { return R.Resources.get<MeshStore>(); }
     std::vector<std::byte> Image(uvec2 extent = {64, 64}) {

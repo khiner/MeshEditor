@@ -1,15 +1,64 @@
 #pragma once
 
+#include "TypeList.h"
 #include "state/Slot.h"
 
 struct CookCount;
 struct TimeCooks;
 namespace action::mesh {
+struct Delete;
+struct Merge;
+struct Duplicate;
+struct Split;
+struct Dissolve;
+struct Subdivide;
+struct SplitFaces;
+struct Simplify;
+struct TrisToQuads;
+struct Poke;
+struct FlipNormals;
+struct RecalculateNormals;
+struct EdgeSplit;
+struct Inset;
+struct Solidify;
+struct Wireframe;
+struct ConvexHull;
+struct Bevel;
+struct SmoothVertices;
+struct ShrinkFatten;
+struct Randomize;
+struct SpaceEvenly;
+struct RelaxEdgeLoops;
+struct CurveBetweenSelected;
+struct Circularize;
+struct MakePlanarFaces;
+struct SnapSymmetry;
+struct ConnectVertices;
+struct Fill;
+struct BridgeEdgeLoops;
+struct GridFill;
+struct EdgeRotate;
+struct BeautifyFaces;
+struct Unsubdivide;
+struct CycleCornerAttribute;
 struct SetRadius;
 struct SetCurveTangent;
 struct ReverseCurves;
 struct SubdivideCurve;
 } // namespace action::mesh
+namespace primitive {
+struct Plane;
+struct Circle;
+struct Cube;
+struct IcoSphere;
+struct UVSphere;
+struct QuadSphere;
+struct Torus;
+struct Cylinder;
+struct Capsule;
+struct Points;
+struct Curve;
+} // namespace primitive
 namespace graph {
 struct CookChanges;
 struct NodeTheme;
@@ -139,9 +188,27 @@ struct OccurrenceImages;
 struct CookPlan;
 struct TimeReads;
 struct TexcoordWriters;
+
+// A node's kind is its parameter component's index in this list.
+using NodeKinds = TypeList<
+    Source, GeometryCache, Join, Boolean, Minkowski,
+    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet, ImageToMesh, ImagesToScene, ImageToSplats, ImagesToSplats, MeshToQuads,
+    VolumeBox, MeshToVolume, PointsToVolume, VolumeToMesh, VolumeToPoints,
+    ResampleVolume, SmoothVolume, ClipVolume, ActivateVoxels, DeactivateVoxels, AdvectVolume, OffsetLevelSet, CombineVolumes, DifferentiateVolume, SampleVolume,
+    action::mesh::Delete, action::mesh::Merge, Extrude, action::mesh::Duplicate, action::mesh::Split, action::mesh::Dissolve,
+    action::mesh::Subdivide, SubdivisionSurface, SmoothSurface, action::mesh::SplitFaces, action::mesh::TrisToQuads, action::mesh::Poke, action::mesh::FlipNormals, action::mesh::EdgeSplit,
+    action::mesh::Inset, action::mesh::Solidify, action::mesh::Wireframe, action::mesh::Bevel, action::mesh::SmoothVertices, action::mesh::ShrinkFatten,
+    action::mesh::Randomize, action::mesh::SpaceEvenly, action::mesh::RelaxEdgeLoops, action::mesh::CurveBetweenSelected, action::mesh::Circularize,
+    action::mesh::MakePlanarFaces, Flatten, ToSphere, PushPull, Shear, Warp, Bend, VertexSlide, EdgeSlide, action::mesh::SnapSymmetry,
+    Bisect, Project,
+    action::mesh::ConvexHull, action::mesh::Simplify, action::mesh::RecalculateNormals, action::mesh::ConnectVertices, action::mesh::Fill, action::mesh::BridgeEdgeLoops, action::mesh::GridFill,
+    action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements, Skin, Unwrap, MeshToTexture, MeshToParts,
+    StoreNamedAttribute, Capture, StoreSelection, Bake, MeshToImage, SetPosition,
+    action::mesh::SetRadius, action::mesh::ReverseCurves, action::mesh::SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, action::mesh::SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface, DefineShape,
+    Tone, Noise, Clip, Distort, AudioOutput, TextToSpeech, TextToText, TextToMusic, SpeechToText, TextToSoundEffect, SeparateStems, IsolateVoice, TextToMusicStream, TransferTimbre, ConvertVoice>;
 } // namespace graph
 
-using GraphSchema = state::Schema<state::GraphBase, state::GraphCount, graph::CookChanges, graph::GraphChanges, graph::CookPass, graph::PendingSources, graph::CookTime, graph::OccurrenceImages, CookCount, TimeCooks, graph::NodeTheme, graph::Source, graph::GeometryCache, graph::CacheLink, graph::CacheReaders, graph::Join, graph::Boolean, graph::StoreNamedAttribute, graph::Capture, graph::SetPosition, graph::TransformElements, graph::ToSphere, graph::PushPull, graph::Shear, graph::Warp, graph::Bend, graph::VertexSlide, graph::EdgeSlide, graph::Flatten, graph::MarkSharp, graph::Knife, graph::Shade, graph::StoreSelection, graph::Bake, graph::MeshToImage, action::mesh::SetRadius, action::mesh::ReverseCurves, action::mesh::SubdivideCurve, graph::CurveToPoints, graph::CurveToMesh, graph::PointsToCurves, action::mesh::SetCurveTangent, graph::MeshToPoints, graph::InstanceOnPoints, graph::RealizeInstances, graph::ObjectInfo, graph::GraphNode, graph::NodeInputs, graph::GeometryGraph, graph::GraphNodes, graph::GraphActive, graph::NodeBypassed, graph::GraphLayout, graph::ItemNode, graph::SubgraphItems, graph::SubgraphNode, graph::SubgraphInterface, graph::Subgraph, graph::GraphPlacements, graph::GraphOwnedMesh, graph::InlineSelection, graph::PublishSelection, graph::AppendedNode, graph::StartParameters, graph::NodeError, graph::Inner<graph::NodeError>, graph::SourceState, graph::NodeResult, graph::Inner<graph::NodeResult>, graph::NodeTopology, graph::Inner<graph::NodeTopology>, graph::NodeHandle, graph::Inner<graph::NodeHandle>, graph::OperationHandle, graph::SelectionEditing, graph::BooleanPlacement, graph::Inner<graph::BooleanPlacement>, graph::StagedNode, graph::CookPlan, graph::TimeReads, graph::TexcoordWriters, graph::Extrude, graph::Bisect, graph::Minkowski, graph::Project, graph::SubdivisionSurface, graph::LevelSet, graph::SmoothSurface, graph::Op, graph::OpValueBlock, graph::BuiltinSubgraphLiterals, graph::Surface, graph::MaterialGraph, graph::MaterialGraphChanges, graph::MaterialProgram, graph::MaterialVolume, graph::DefineShape, graph::Unwrap, graph::HeldResult, graph::Inner<graph::HeldResult>, graph::ModelResults, graph::AudioGraph, graph::AudioGraphChanges, graph::Tone, graph::Noise, graph::Clip, graph::Distort, graph::AudioOutput, graph::TextToSpeech, graph::TextToText, graph::SpeechToText, graph::TextToSoundEffect, graph::TextToMusic, graph::TextToMusicStream, graph::TransferTimbre, graph::SeparateStems, graph::ConvertVoice, graph::IsolateVoice, graph::ImageToMesh, graph::MeshToTexture, graph::MeshToQuads, graph::VolumeBox, graph::MeshToVolume, graph::PointsToVolume, graph::VolumeToMesh, graph::VolumeToPoints, graph::ResampleVolume, graph::SmoothVolume, graph::ClipVolume, graph::ActivateVoxels, graph::DeactivateVoxels, graph::AdvectVolume, graph::OffsetLevelSet, graph::CombineVolumes, graph::DifferentiateVolume, graph::SampleVolume, graph::MeshToParts, graph::Skin, graph::ImagesToScene, graph::ImageToSplats, graph::ImagesToSplats>;
+using GraphSchema = decltype(state::SchemaOf<state::GraphBase, state::GraphCount>(Concat(graph::NodeKinds{}, TypeList<graph::CookChanges, graph::GraphChanges, graph::CookPass, graph::PendingSources, graph::CookTime, graph::OccurrenceImages, CookCount, TimeCooks, graph::NodeTheme, graph::CacheLink, graph::CacheReaders, graph::GraphNode, graph::NodeInputs, graph::GeometryGraph, graph::GraphNodes, graph::GraphActive, graph::NodeBypassed, graph::GraphLayout, graph::ItemNode, graph::SubgraphItems, graph::SubgraphInterface, graph::Subgraph, graph::GraphPlacements, graph::GraphOwnedMesh, graph::InlineSelection, graph::PublishSelection, graph::AppendedNode, graph::StartParameters, graph::NodeError, graph::Inner<graph::NodeError>, graph::SourceState, graph::NodeResult, graph::Inner<graph::NodeResult>, graph::NodeTopology, graph::Inner<graph::NodeTopology>, graph::NodeHandle, graph::Inner<graph::NodeHandle>, graph::OperationHandle, graph::SelectionEditing, graph::BooleanPlacement, graph::Inner<graph::BooleanPlacement>, graph::StagedNode, graph::CookPlan, graph::TimeReads, graph::TexcoordWriters, graph::OpValueBlock, graph::BuiltinSubgraphLiterals, graph::MaterialGraph, graph::MaterialGraphChanges, graph::MaterialProgram, graph::MaterialVolume, graph::HeldResult, graph::Inner<graph::HeldResult>, graph::ModelResults, graph::AudioGraph, graph::AudioGraphChanges>{})));
 template<typename T>
     requires GraphSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = GraphSchema::Of<T>();

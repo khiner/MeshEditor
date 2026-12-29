@@ -697,10 +697,7 @@ EnvironmentPrefiltered PrefilterEquirectangular(const mtl::Context &ctx, mtl::Bi
 std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(const state::Registry &r, state::Entity entity, FloatImageSamples samples = FloatImageSamples::Automatic) {
     const auto *image = r.valid(entity) ? r.try_get<const Image>(entity) : nullptr;
     if (!image) return std::unexpected{std::string{"The image does not exist."}};
-    std::vector<std::byte> storage;
-    const auto bytes = EncodedImageBytes(r, *image, storage);
-    if (!bytes) return std::unexpected{bytes.error()};
-    return ::DecodeImageRgba32f(*bytes, image->Name, samples, image->Upright);
+    return EncodedImageBytes(r, *image).and_then([&](const File::Mapping &encoded) { return ::DecodeImageRgba32f(encoded.Bytes, image->Name, samples, image->Upright); });
 }
 
 std::expected<CubemapMipFacesF32, std::string> DecodeCubeFaces(const state::Registry &r, const std::array<state::Entity, 6> &images) {

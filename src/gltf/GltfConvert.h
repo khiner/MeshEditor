@@ -23,30 +23,24 @@ inline std::string SplatHarmonic(uint32_t index) {
     return std::format("KHR_gaussian_splatting:SH_DEGREE_{}_COEF_{}", degree, index - degree * degree);
 }
 
+// The image types that glTF stores
+inline constexpr std::array<std::pair<fastgltf::MimeType, MimeType>, 5> StoredImageTypes{{
+    {fastgltf::MimeType::JPEG, MimeType::JPEG},
+    {fastgltf::MimeType::PNG, MimeType::PNG},
+    {fastgltf::MimeType::KTX2, MimeType::KTX2},
+    {fastgltf::MimeType::DDS, MimeType::DDS},
+    {fastgltf::MimeType::WEBP, MimeType::WEBP},
+}};
+// Return an empty result for other types.
 inline MimeType ToMimeType(fastgltf::MimeType m) {
-    switch (m) {
-        case fastgltf::MimeType::JPEG: return MimeType::JPEG;
-        case fastgltf::MimeType::PNG: return MimeType::PNG;
-        case fastgltf::MimeType::KTX2: return MimeType::KTX2;
-        case fastgltf::MimeType::DDS: return MimeType::DDS;
-        case fastgltf::MimeType::WEBP: return MimeType::WEBP;
-        default: return MimeType::None;
-    }
+    for (const auto &[stored, type] : StoredImageTypes)
+        if (stored == m) return type;
+    return MimeType::None;
 }
-// Return an empty result for unsupported glTF types.
 inline fastgltf::MimeType FromMimeType(MimeType m) {
-    switch (m) {
-        case MimeType::JPEG: return fastgltf::MimeType::JPEG;
-        case MimeType::PNG: return fastgltf::MimeType::PNG;
-        case MimeType::KTX2: return fastgltf::MimeType::KTX2;
-        case MimeType::DDS: return fastgltf::MimeType::DDS;
-        case MimeType::WEBP: return fastgltf::MimeType::WEBP;
-        case MimeType::None:
-        case MimeType::EXR:
-        case MimeType::AVIF:
-        case MimeType::HDR:
-        case MimeType::HEIF: return fastgltf::MimeType::None;
-    }
+    for (const auto &[stored, type] : StoredImageTypes)
+        if (type == m) return stored;
+    return fastgltf::MimeType::None;
 }
 
 // AlphaMode and CombineMode share fastgltf's ordinals.

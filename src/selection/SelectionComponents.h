@@ -17,11 +17,6 @@ struct PlacementSelection {
     uint32_t Active{InvalidOffset};
 };
 
-struct ElementRange {
-    state::Entity MeshEntity;
-    uint32_t Count;
-};
-
 // Capture the initial additive box selection on the first update and discard it at gesture end.
 struct AdditiveBoxSelectBaseline {
     std::vector<state::Entity> SelectedEntities;

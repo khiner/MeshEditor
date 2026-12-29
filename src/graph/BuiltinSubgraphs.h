@@ -4,18 +4,15 @@
 
 #include <variant>
 
-namespace state {
-struct Registry;
-}
-
 namespace graph {
 enum class KindGroup : uint8_t;
+struct SubgraphBuilder;
 // Define receives an empty subgraph in the built-in registry.
 struct BuiltinSubgraphSpec {
     const char *Name;
     KindGroup Group;
     const char *Help;
-    void (*Define)(state::Registry &, state::Entity subgraph);
+    void (*Define)(const SubgraphBuilder &);
     bool Model{false};
 };
 enum class BuiltinSubgraphId : uint16_t { SplitBySolid,

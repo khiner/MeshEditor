@@ -189,7 +189,7 @@ auto ObjectSurface(std::span<const float> image, std::span<const float> position
             })[0];
         }
         const auto shape = Evaluated(ObjectFunction{"shape-encoder.4"}.Call({x, Rows(levels[0].Table, 27)}))[0];
-        const auto noise = mx::random::normal({int(levels[0].Coords.size() / 3u), LatentChannels}, mx::float32, mx::random::key(seed));
+        const auto noise = Noise({int(levels[0].Coords.size() / 3u), LatentChannels}, seed);
         const auto texture = Sampled(Texture, noise, Rows(levels[0].Coords, 3), cond, &shape);
         surface.second = Decoded("texture-decoder", texture, levels), surface.first = std::move(levels.back().Coords);
         return surface;

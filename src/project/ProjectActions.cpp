@@ -313,11 +313,14 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
     return recorded;
 }
 bool Record(Project &session, action::Action a, EventPass pass, bool staged = false) { return Record(session, std::span{&a, 1}, pass, staged); }
+void FinishSelectionBefore(Project &session, std::span<const action::Action> actions) {
+    if (session.R.all_of<graph::SelectionEditing>(state::Document) && !std::ranges::all_of(actions, ContinuesSelection)) session.FinishGesture();
+}
 // Finish the open gesture and commit these actions together, optionally keying changed properties.
 // Return the current node if nothing was recorded or a selection edit remains open.
 std::optional<uint32_t> Step(Project &session, std::span<action::Action> actions, EventPass pass, std::string label, bool keys) {
     auto &r = session.R;
-    if (r.all_of<graph::SelectionEditing>(state::Document) && std::ranges::any_of(actions, [](const auto &a) { return !ContinuesSelection(a); })) session.FinishGesture();
+    FinishSelectionBefore(session, actions);
     session.FinishGesture(true);
     if (label.empty()) label = Label(actions.back());
     const bool recorded = Record(session, actions, pass, Is<action::nodes::EditSelection>(actions.front()));
@@ -672,9 +675,7 @@ std::optional<Command> Project::Frame() {
         } else if (phase == action::Phase::Record) {
             Step(*this, actions, pass, {}, true);
         } else {
-            if (R.all_of<graph::SelectionEditing>(state::Document) && std::ranges::any_of(actions, [](const auto &a) { return !ContinuesSelection(a); })) {
-                FinishGesture();
-            }
+            FinishSelectionBefore(*this, actions);
             Record(*this, actions, pass, true);
         }
         pass = EventPass::Settle;

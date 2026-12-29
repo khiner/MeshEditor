@@ -109,17 +109,10 @@ bool CanDuplicate(const state::Registry &r, bool visibleOnly) {
 bool CanDuplicateLinked(const state::Registry &r) { return CanDuplicate(r) && !IsBoneEditMode(r); }
 bool CanDelete(const state::Registry &r) { return CanDuplicate(r); }
 
-std::vector<ElementRange> GetElementRangesForSelected(const state::Registry &r, std::optional<Element> domain) {
+std::vector<state::Entity> SelectableMeshes(const state::Registry &r, std::optional<Element> domain) {
     const auto element = domain.value_or(r.get<const EditMode>(state::Document).Value);
-    std::vector<ElementRange> ranges;
-    for (const auto mesh_entity : r.get<const SelectionFlags>(state::Document).Meshes) {
-        if (!r.all_of<MeshElementSelection>(mesh_entity)) continue;
-        const auto mesh = GetMesh(r, mesh_entity);
-        if (const auto count = mesh.ElementCount(element); count > 0) {
-            ranges.emplace_back(mesh_entity, count);
-        }
-    }
-    return ranges;
+    const auto selectable = [&](state::Entity mesh_entity) { return r.all_of<MeshElementSelection>(mesh_entity) && GetMesh(r, mesh_entity).ElementCount(element) > 0; };
+    return r.get<const SelectionFlags>(state::Document).Meshes | std::views::filter(selectable) | std::ranges::to<std::vector>();
 }
 
 void Select(state::Registry &r, state::Entity e) {
