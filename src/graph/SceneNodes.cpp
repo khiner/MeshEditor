@@ -495,7 +495,7 @@ void DrawPropertiesPanel(state::Registry &r, NodesPanel &nodes, Panel &panel, bo
 NodeView ProjectItemGraph(const state::Registry &r, state::Entity graph) {
     NodeView view{.Graph = graph, .InputFirst = {0}, .SocketFirst = {0}};
     const auto items = GraphItems(r, graph);
-    const auto drawers = DrawersOf(r);
+    const auto &drawers = DrawersOf(r);
     const auto count = uint32_t(items.size());
     const auto is_subgraph = [&](state::Entity item) { return item != state::Document && r.all_of<SubgraphItems>(item); };
     std::vector<std::pair<state::Entity, uint32_t>> leaves;
@@ -683,7 +683,8 @@ void DrawReferenceMenu(const state::Registry &r, NodesPanel &panel, SceneReferen
         });
         EndMenu();
     }
-    if (MenuItem("Clear", nullptr, false, value != state::Null)) action::Emit(action::nodes::AssignReference{reference, state::Null});
+    const bool geometry = reference.Kind == ReferenceKind::Geometry;
+    if (MenuItem(geometry ? "Make unique" : "Clear", nullptr, false, geometry ? GeometryUsers(r, reference.Owner).size() > 1 : value != state::Null)) action::Emit(action::nodes::AssignReference{reference, state::Null});
     if (value != state::Null && MenuItem(("Go to " + ItemName(r, value)).c_str())) Reveal(r, panel, value);
 }
 } // namespace graph

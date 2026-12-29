@@ -212,21 +212,27 @@ std::string TextureLabel(uint32_t offset) {
 }
 } // namespace
 
-GeometryDrawers DrawersOf(const state::Registry &r) {
-    GeometryDrawers drawers;
-    for (const auto [object, geometry] : r.view<const ObjectGeometry>().each()) {
+const GeometryDrawers &DrawersOf(const state::Registry &r) {
+    auto &cache = r.Resources.get<GraphChanges>().Drawers;
+    if (cache) return *cache;
+    auto &drawers = cache.emplace();
+    for (const auto [object, geometry] : r.view<const ObjectGeometry>(state::Documents, state::Exclude<SubElementOf>).each())
         if (r.all_of<ObjectKind>(object) && r.all_of<GeometryGraph>(geometry.Entity)) drawers.emplace_back(geometry.Entity, object);
-    }
     std::ranges::sort(drawers);
-    const auto [first, last] = std::ranges::unique(drawers, {}, &GeometryDrawers::value_type::first);
-    drawers.erase(first, last);
     return drawers;
+}
+
+std::span<const GeometryDrawers::value_type> GeometryUsers(const state::Registry &r, state::Entity object) {
+    const auto geometry = DrawnGeometry(r, object);
+    if (geometry == state::Null) return {};
+    return std::ranges::equal_range(DrawersOf(r), geometry, {}, &GeometryDrawers::value_type::first);
 }
 
 state::Entity ReferenceValue(const state::Registry &r, SceneReference reference) {
     if (!HasReference(r, reference)) return state::Null;
     const bool draws = reference.Kind == ReferenceKind::Geometry || reference.Kind == ReferenceKind::ColliderMesh;
-    return Resolved(r, reference, StoredValue(r, reference), draws ? DrawersOf(r) : GeometryDrawers{});
+    static const GeometryDrawers none;
+    return Resolved(r, reference, StoredValue(r, reference), draws ? DrawersOf(r) : none);
 }
 
 std::string ItemName(const state::Registry &r, state::Entity entity) {
@@ -321,7 +327,7 @@ std::vector<state::Entity> ReferenceCandidates(const state::Registry &r, SceneRe
 std::vector<SceneReference> ReferencesTo(const state::Registry &r, state::Entity item) {
     std::vector<SceneReference> users;
     std::vector<ItemReference> shown;
-    const auto drawers = DrawersOf(r);
+    const auto &drawers = DrawersOf(r);
     const auto visit = [&](state::Entity owner) {
         ShownReferences(r, owner, drawers, shown);
         for (const auto &reference : shown) {
@@ -370,9 +376,7 @@ void Apply(state::Registry &r, const AssignReference &a) {
             // Placed entities show their source's geometry, so only another document object shares it.
             const auto drawn = r.get<const ObjectGeometry>(e).Entity;
             if (source == state::Null) {
-                bool shared = false;
-                for (const auto [object, geometry] : r.view<const ObjectGeometry>(state::Documents).each()) shared |= object != e && geometry.Entity == drawn;
-                if (shared) r.replace<ObjectGeometry>(e, object::CopyGeometry(r, drawn));
+                if (GeometryUsers(r, e).size() > 1) r.replace<ObjectGeometry>(e, object::CopyGeometry(r, drawn));
                 break;
             }
             const auto geometry = DrawnGeometry(r, source);
@@ -471,7 +475,10 @@ void SettleItemGraphs(state::Registry &r, bool restoring) {
     for (const auto e : changes.Pages.Documents()) {
         if (!r.valid(e)) dead.push_back(e);
     }
-    if (changed || !dead.empty()) ++changes.Revision;
+    if (changed || !dead.empty() || restoring) {
+        changes.Drawers.reset();
+        ++changes.Revision;
+    }
     if (!changes.Cells.empty()) ++changes.CellsRevision;
     const bool field_removed = state::AnyDocumentChanged(changes.Fields);
     for (auto *set : {&changes.Nodes, &changes.Pages, &changes.Cells, &changes.Fields}) set->clear();

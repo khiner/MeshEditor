@@ -1590,6 +1590,12 @@ void NestedPlacements(GraphFixture &f) {
     const auto cooks = Cooks(r);
     const auto linked = f.Add(action::object::DuplicateLinked{});
     expect(Cooks(r) == cooks && linked != plane);
+    expect(GeometryUsers(r, plane).size() == 2u && GeometryUsers(r, linked).size() == 2u);
+    f.Do(action::nodes::RenameItem{GetMeshEntity(r, linked), "Shared plane"});
+    expect(GetName(r, GetMeshEntity(r, plane)) == "Shared plane");
+    f.Do(action::nodes::AssignReference{{plane, ReferenceKind::Geometry, 0u}, state::Null});
+    expect(GeometryUsers(r, plane).size() == 1u && GeometryUsers(r, linked).size() == 1u);
+    f.Undo();
     // Changing geometry drops the duplicate's placements until the original geometry returns.
     const auto cube = f.AddCube();
     for (const auto drawn : {cube, plane}) f.Do(action::nodes::AssignReference{{linked, ReferenceKind::Geometry, 0u}, drawn});

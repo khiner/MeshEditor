@@ -771,6 +771,25 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity, Nodes
     const bool volume_object = is_mesh_object && !RecordOf(r, active_geometry->Entity).Grids.empty();
     if (is_mesh_object && ui::PropertySection(volume_object ? "Volume" : "Mesh", true)) {
         const auto active_mesh_entity = active_geometry->Entity;
+        const auto drawers = graph::GeometryUsers(r, active_entity);
+        const auto users = drawers.size();
+        if (ui::PropertyMatches("Geometry name") || (users > 1 && ui::PropertyMatches("Users make unique"))) {
+            const auto *data = r.try_get<const Name>(active_mesh_entity);
+            const graph::SceneReference reference{active_entity, graph::ReferenceKind::Geometry, 0};
+            const auto first = drawers.empty() ? active_entity : drawers.front().second;
+            auto name = data && !data->Value.empty() ? data->Value : GetName(r, first) + (volume_object ? " volume" : " mesh");
+            const auto count = std::to_string(users);
+            const float width = std::max(GetFrameHeight(), CalcTextSize(count.c_str()).x + GetStyle().FramePadding.x * 2);
+            SetNextItemWidth(users > 1 ? -width - GetStyle().ItemSpacing.x : -FLT_MIN);
+            ui::ScopedID meshID{active_mesh_entity};
+            ui::Gesture(InputText("##geometry", &name, ImGuiInputTextFlags_AutoSelectAll), [&] { return action::nodes::RenameItem{active_mesh_entity, name}; });
+            ui::Describe("Geometry name", "Rename this geometry for every object that shares it.");
+            if (users > 1) {
+                SameLine();
+                if (Button(count.c_str(), {width, 0})) action::Emit(action::nodes::AssignReference{reference, state::Null});
+                ui::Describe("Make unique", "Number of objects sharing this geometry. Click to give this object a separate copy of the mesh and its node graph.");
+            }
+        }
         const auto active_mesh = GetMesh(r, active_mesh_entity);
         if (const auto &grids = RecordOf(r, active_mesh_entity).Grids; !grids.empty()) {
             if (ui::PropertyMatches("Voxel grids")) DrawGrids(r.Resources.get<const VolumeStore>(), grids);

@@ -341,7 +341,7 @@ void Apply(state::Registry &r, const RenameItem &a) {
         if (UserSubgraph(subgraph->SubgraphId) == state::Null) return Fail(r, "A built-in subgraph's name does not change");
         e = UserSubgraph(subgraph->SubgraphId);
     }
-    if (!r.any_of<ObjectKind, Scene, Subgraph>(e) || r.any_of<SubElementOf, BoneIndex>(e)) return Fail(r, "The item has no name to change");
+    if (!r.any_of<ObjectKind, Scene, Subgraph, graph::GeometryGraph>(e) || r.any_of<SubElementOf, BoneIndex>(e)) return Fail(r, "The item has no name to change");
     r.remove<Name>(e);
     EmplaceUniqueName(r, e, a.Name);
 }

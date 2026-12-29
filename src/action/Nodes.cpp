@@ -871,6 +871,7 @@ state::Entity CopyGraph(state::Registry &r, state::Entity from, uint32_t drawn) 
     const auto graph = r.get<const GeometryGraph>(from);
     const auto originals = NodesOf(r, from);
     const auto to = r.create();
+    if (const auto *name = r.try_get<const Name>(from)) EmplaceUniqueName(r, to, name->Value);
     if (const auto *subsets = r.try_get<const MaterialSubsets>(from)) r.emplace<MaterialSubsets>(to, *subsets);
     r.emplace<GeometryGraph>(to);
     r.emplace<GraphNodes>(to);

@@ -4,6 +4,8 @@
 #include "numeric/uvec2.h"
 #include "state/DirtySet.h"
 #include <algorithm>
+#include <optional>
+#include <span>
 
 namespace state {
 struct Registry;
@@ -72,9 +74,10 @@ struct SceneReference {
     auto operator<=>(const SceneReference &) const = default;
 };
 using PortBinding = std::variant<SocketLink, PromotedField, SceneReference, state::Entity>;
-// The first object, in entity order, that draws each geometry, sorted by geometry.
+// All drawing objects, sorted by geometry then object.
 using GeometryDrawers = std::vector<std::pair<state::Entity, state::Entity>>;
-GeometryDrawers DrawersOf(const state::Registry &);
+const GeometryDrawers &DrawersOf(const state::Registry &);
+std::span<const GeometryDrawers::value_type> GeometryUsers(const state::Registry &, state::Entity object);
 // Geometry references resolve to the first other object drawing the same geometry.
 // List references include an extra slot for appending.
 state::Entity ReferenceValue(const state::Registry &, SceneReference);
@@ -109,6 +112,7 @@ bool NodesSettled(const state::Registry &);
 struct GraphChanges {
     state::DirtySet Nodes, Pages, Cells, Fields;
     uint64_t Revision{}, CellsRevision{}, GraphRevision{};
+    std::optional<GeometryDrawers> Drawers;
 };
 // Update derived nodes and remove obsolete cells, subgraph items and value ports.
 void SettleItemGraphs(state::Registry &, bool restoring);
