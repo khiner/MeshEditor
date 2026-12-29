@@ -2407,7 +2407,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         }();
 
         fastgltf::optional<fastgltf::AudioRigidBody> audio_rigid_body;
-        const auto *modes = r.try_get<const ModalModes>(entity);
+        const auto modes = DisplayedModes(r, entity);
         const bool has_modal_model = modes && !modes->Freqs.empty();
         const auto *contact_surface = r.try_get<const ContactSurface>(entity);
         const bool has_acoustic_surface = contact_surface != nullptr;

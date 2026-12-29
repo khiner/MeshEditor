@@ -14,6 +14,7 @@
 #include "animation/Keying.h"
 #include "animation/MorphWeights.h"
 #include "armature/ArmatureComponents.h"
+#include "audio/AudioQueries.h"
 #include "audio/SoundVertices.h"
 #include "gpu/AreaShadowBounds.h"
 #include "gpu/BoundsReducePushConstants.h"
@@ -628,7 +629,7 @@ struct DisplayContext {
     DisplayContext(const state::Registry &r)
         : R(r), Buffers(r.Resources.get<const GpuBuffers>()), Meshes(r.Resources.get<const MeshStore>()),
           Displays(r.Resources.get<const GpuSceneState>().Displays), Mode(r.get<const Interaction>(state::Document).Mode),
-          Primaries(r.get<const EditPrimaries>(state::Document).All), SelectedMeshes(r.get<const SelectionFlags>(state::Document).Meshes) {
+          Primaries(r.get<const EditPrimaries>(state::Document).Drawn), SelectedMeshes(r.get<const SelectionFlags>(state::Document).ShownMeshes) {
         if (Mode == InteractionMode::Edit) {
             for (const auto &[mesh, object] : Primaries) {
                 const auto *placement = r.try_get<const graph::GraphPlacements>(mesh);
@@ -700,8 +701,7 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
         d.Selection = meshes.GetEditSelectionStorage(mb.StoreId);
     } else if (sound && mesh_record) {
         d.Selection = meshes.GetEditSelectionStorage(mb.StoreId);
-        const auto *active = r.try_get<const MeshActiveElement>(mesh_entity);
-        d.ActiveVertex = active ? active->Handle : InvalidOffset;
+        d.ActiveVertex = ActiveMeshVertex(r, mesh_entity);
     }
 
     const bool armature = r.all_of<ArmatureObject>(mesh_entity), joint = r.all_of<BoneJoint>(mesh_entity);
@@ -2508,7 +2508,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
 
         if (normal_meshlets > 0u) draw_meshlet_overlay(main.FaceNormalMesh, MeshletRoute::Overlay, MeshletInstanceFlag::FaceNormal, 64u);
         if (vertex_overlays) {
-            const auto &primaries = r.get<const EditPrimaries>(state::Document).All;
+            const auto &primaries = r.get<const EditPrimaries>(state::Document).Drawn;
             const auto shows = [&](VertexOverlay kind, state::Entity mesh_entity) {
                 switch (kind) {
                     case VertexOverlay::Normals: return show_overlays && settings.Selection.VertexNormals;

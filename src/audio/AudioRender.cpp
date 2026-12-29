@@ -43,17 +43,18 @@ ModalSolveSettings DefaultModalSettings(const state::Registry &r, state::Entity 
 }
 
 uint32_t ActiveMeshVertex(const state::Registry &r, state::Entity mesh) {
+    if (r.get<const Interaction>(state::Document).Mode != InteractionMode::Edit) {
+        const auto *active = r.try_get<const MeshActiveVertex>(mesh);
+        return active ? active->Handle : InvalidOffset;
+    }
+    if (r.get<const EditMode>(state::Document).Value != Element::Vertex || !r.all_of<MeshElementSelection>(mesh)) return InvalidOffset;
     const auto *active = r.try_get<const MeshActiveElement>(mesh);
     auto vertex = active ? active->Handle : InvalidOffset;
-    const auto &store = r.Resources.get<const MeshStore>();
-    if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit) {
-        if (r.get<const EditMode>(state::Document).Value != Element::Vertex || !r.all_of<MeshElementSelection>(mesh)) return InvalidOffset;
-        const auto selected = store.GetSelectedElements(GetMesh(r, mesh).GetStoreId(), Element::Vertex);
-        // MeshActiveElement can outlive its selection.
-        if (!selected.Contains(vertex)) {
-            if (selected.Count() != 1) return InvalidOffset;
-            selected.ForEach([&](uint32_t v) { vertex = v; });
-        }
+    const auto selected = r.Resources.get<const MeshStore>().GetSelectedElements(GetMesh(r, mesh).GetStoreId(), Element::Vertex);
+    // MeshActiveElement can outlive its selection.
+    if (!selected.Contains(vertex)) {
+        if (selected.Count() != 1) return InvalidOffset;
+        selected.ForEach([&](uint32_t v) { vertex = v; });
     }
     return vertex;
 }
@@ -61,7 +62,7 @@ uint32_t ActiveMeshVertex(const state::Registry &r, state::Entity mesh) {
 std::vector<uint32_t> SelectedSoundVertices(const state::Registry &r, state::Entity mesh) {
     const auto mode = r.get<const Interaction>(state::Document).Mode;
     if (mode == InteractionMode::Excite) {
-        if (const auto *active = r.try_get<const MeshActiveElement>(mesh)) return {active->Handle};
+        if (const auto *active = r.try_get<const MeshActiveVertex>(mesh)) return {active->Handle};
     }
     std::vector<uint32_t> vertices;
     if (mode == InteractionMode::Edit && r.all_of<MeshElementSelection>(mesh)) {
@@ -70,6 +71,32 @@ std::vector<uint32_t> SelectedSoundVertices(const state::Registry &r, state::Ent
         selected.ForEach([&](uint32_t vertex) { vertices.push_back(vertex); });
     }
     return vertices;
+}
+
+void KeepSamplePoints(ModalModes &modes, std::span<const uint32_t> points) {
+    KeepSamplePoints(modes.Vertices, points);
+    KeepSamplePoints(modes.Positions, points);
+    KeepSamplePoints(modes.Shapes, points);
+    std::vector<uint32_t> indices;
+    for (size_t t = 0; t + 3 <= modes.Indices.size(); t += 3) {
+        const auto triangle = std::span{modes.Indices}.subspan(t, 3);
+        if (!std::ranges::all_of(triangle, [&](uint32_t i) { return std::ranges::binary_search(points, i); })) continue;
+        for (const auto i : triangle) indices.push_back(uint32_t(std::ranges::lower_bound(points, i) - points.begin()));
+    }
+    modes.Indices = std::move(indices);
+}
+
+std::optional<ModalModes> DisplayedModes(const state::Registry &r, state::Entity e) {
+    const auto *modes = r.try_get<const ModalModes>(e);
+    if (!modes) return {};
+    const auto *geometry = r.try_get<const ObjectGeometry>(e);
+    const auto mesh = geometry ? TryGetMesh(r, geometry->Entity) : std::nullopt;
+    if (!mesh || modes->Vertices.empty()) return *modes;
+    const auto points = std::views::iota(0u, uint32_t(modes->Vertices.size())) | std::views::filter([&](uint32_t i) { return mesh->vertices().contains({modes->Vertices[i]}); }) | std::ranges::to<std::vector>();
+    if (points.empty()) return {};
+    auto displayed = *modes;
+    if (points.size() < modes->Vertices.size()) KeepSamplePoints(displayed, points);
+    return displayed;
 }
 
 StrikePoint StrikePointAt(const state::Registry &r, state::Entity e, uint32_t vertex) {

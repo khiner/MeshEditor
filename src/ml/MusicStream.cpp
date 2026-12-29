@@ -130,12 +130,12 @@ std::vector<int32_t> PromptTokens(std::string_view prompt) {
 }
 
 // A frame reuses about 90 MB of arrays. A larger cache stays in the footprint for as long as a stream plays.
-auto RunLive(auto &&task, bool often = false) { return Run(std::forward<decltype(task)>(task), CacheBytes / 2u, often, ModelThread::Live); }
+auto RunLive(auto &&task, int batch = 0) { return Run(std::forward<decltype(task)>(task), CacheBytes / 2u, batch, ModelThread::Live); }
 // A style takes a bounded time, so it always stops the job. A stream stops it for frames only while it keeps up.
-// A style's batches end often, which frees the 32-bit copies of its weights sooner: 0.1 to 0.2 GB less peak memory, in no more time.
+// A style's batches are small, which frees the 32-bit copies of its weights sooner: 0.1 to 0.2 GB less peak memory, in no more time.
 auto RunStyle(auto &&task) {
     const JobPause pause;
-    return RunLive(std::forward<decltype(task)>(task), true);
+    return RunLive(std::forward<decltype(task)>(task), 1);
 }
 std::vector<mx::array> Call(std::string_view part, const std::vector<mx::array> &inputs) { return Evaluated(FunctionOf(std::format("text2musicstream.{}.mlx", part))(inputs)); }
 // Styles have length one, and are empty if the model failed.

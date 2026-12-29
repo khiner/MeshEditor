@@ -70,7 +70,7 @@ struct ModelResults {
     std::vector<std::filesystem::path> Failed; // Not recomputed until the node retries or the command is chosen again
     std::vector<Request> Requests;
     bool Committed{};
-    // Requests were dropped or not made since the last InvalidateMissingResults, and Lost names their known nodes, which may hold earlier results.
+    // Requests or posted results were dropped, or requests not made, since the last InvalidateMissingResults, and Lost names their known nodes, which may hold earlier results.
     bool Missed{};
     std::set<std::vector<state::Entity>> Lost;
 };

@@ -66,8 +66,8 @@ struct RecordPoints {
 };
 // Call `then` after submission with the closest live vertex strictly within radius or InvalidOffset, breaking ties by lowest handle.
 void RecordNearestVertices(const MeshStore &, const MeshPipelines &, mtl::ComputeChain &, uint32_t id, std::span<const vec3> points, float radius, std::function<void(std::vector<uint32_t>)> then);
-// Return nearest vertex ordinals in one submission, breaking ties by lowest handle.
-std::vector<std::vector<uint32_t>> NearestVertexOrdinals(const MeshStore &, const MeshPipelines &, std::span<const RecordPoints>);
+// Return nearest vertex handles in one submission, breaking ties by lowest handle.
+std::vector<std::vector<uint32_t>> NearestVertices(const MeshStore &, const MeshPipelines &, std::span<const RecordPoints>);
 // Return triangle corners as vertex handles in one submission per scratch budget.
 std::vector<std::vector<uint32_t>> TriangleVertices(const MeshStore &, const MeshPipelines &, std::span<const uint32_t> ids);
 // Return triangle corners as vertex ordinals in one submission per scratch budget.

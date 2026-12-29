@@ -48,7 +48,8 @@ llama_model_ptr ModelOf(const std::filesystem::path &file, bool vocabulary) {
     llama_log_set(Silent, nullptr);
     mtmd_log_set(Silent, nullptr);
     mtmd_helper_log_set(Silent, nullptr);
-    llama_backend_init();
+    // The libraries' devices, including the GPU and its kernels, which a vocabulary does not use.
+    if (!vocabulary) llama_backend_init();
     auto params = llama_model_default_params();
     params.vocab_only = vocabulary;
     // Token embeddings are read from the file's mapping row by row, not whole at load: 0.05 s less for the same answers.

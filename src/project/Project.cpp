@@ -101,7 +101,7 @@ void Project::TrackStores() {
                 CancelModalSolves(R);
                 DropRequests(R.Resources.get<graph::ModelResults>());
                 // Restaging or cancelling a preview can coincide with a workspace click.
-                DiscardPostedSteps(HasStaged());
+                DiscardPostedSteps(R, HasStaged());
                 if (!GestureBase) ClearInteraction();
             }
             ReleasePlaybackBase(*this);
@@ -176,7 +176,7 @@ bool Project::Open(const std::filesystem::path &dir, const std::filesystem::path
     SavedPath = saved_path;
     RestoredWorkspace = saved ? std::move(saved->Workspace) : std::vector<std::byte>{};
     ResizeRecorded(0);
-    DiscardPostedSteps();
+    DiscardPostedSteps(R);
     RequestMissingResults(true);
     ++Revision;
     return true;
@@ -306,7 +306,7 @@ void Project::ClearDocument() {
     // Wait for submitted event work before reset frees its resources.
     R.Resources.get<const mtl::Context>().WaitIdle();
     R.Resources.get<GpuBuffers>().Ctx.ReclaimRetiredBuffers(true);
-    DiscardPostedSteps();
+    DiscardPostedSteps(R);
     ClearInteraction();
     R.clear<Viewport>();
     R.Reset();

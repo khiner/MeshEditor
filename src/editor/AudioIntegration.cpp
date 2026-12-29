@@ -5,6 +5,7 @@
 #include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
 #include "project/Assets.h"
+#include "project/Project.h"
 #include "timeline/Timeline.h"
 #include "viewport/ViewCameraOps.h"
 
@@ -21,12 +22,14 @@
 #include "editor/AudioExcitation.h"
 #include "editor/AudioJobs.h"
 #include "editor/PosedVertex.h"
+#include "graph/Graph.h"
 #include "mesh/MeshChanges.h"
 #include "physics/PhysicsContact.h"
 #include "physics/PhysicsSystem.h"
 #include "physics/PhysicsTypes.h"
 #include "scene/Instance.h"
 #include "scene/SceneChanges.h"
+#include "viewport/FrameState.h"
 #include "viewport/Viewport.h"
 
 #include <print>
@@ -37,7 +40,7 @@ using state::On;
 namespace fs = std::filesystem;
 
 using std::ranges::iota_view, std::ranges::to;
-using std::views::transform;
+using std::views::filter, std::views::transform;
 
 namespace {
 void EditSamples(state::Registry &r, state::Entity e, auto edit) {
@@ -66,6 +69,7 @@ bool LoadImpacts(state::Registry &r, const fs::path &path, long listener, state:
         const auto &vertices = r.get<const RealImpactVertices>(e).Vertices;
         EditSamples(r, e, [&](VertexSamples &value) {
             for (const auto &[vertex, sample] : std::views::zip(vertices, *samples)) {
+                if (vertex == InvalidOffset) continue;
                 auto &clip = value.Clips[vertex];
                 clip = {sample.first, clip.Range, clip.Level};
             }
@@ -334,6 +338,7 @@ struct AudioChanges {
     state::DirtySet ModalGain, ModalTuning, ModalSoundControls;
     state::DirtySet SoundVerticesDerivation, ContactReportingDerivation, ContactDynamicsDerivation, ModelRescaleEdit;
     state::DirtySet Mix;
+    state::DirtySet Edits; // Nodes appended by edits since the last gesture closed
     // Retain destroyed identities until ApplyCompletedModalSolves processes them.
     state::DirtySet Modes, Samples;
 };
@@ -347,6 +352,7 @@ void CancelModalSolves(state::Registry &r, state::Entity e) {
     for (const auto &job : r.Resources.get<ModalSolveJobs>().Jobs) {
         if (job->Entity == e) job->Work.RequestCancel();
     }
+    project::DiscardPostedModel(e);
 }
 
 namespace {
@@ -594,7 +600,7 @@ void LaunchModalSolve(state::Registry &r, state::Entity e, const ModalSolveSetti
         monitor.Stage.store(fastfem::SolveStage::Complete, std::memory_order_relaxed);
         return {ModalModelData{std::move(result->Modes), result->Mass, std::move(result->Tetrahedra), std::move(result->Summary)}, {inputs.OperatorHash, std::move(result->Basis)}};
     };
-    r.Resources.get<ModalSolveJobs>().Jobs.push_back(std::make_shared<ModalSolveJob>(e, Job<ModalGenerationResult, fastfem::SolveMonitor>{GetName(r, e), std::move(work)}));
+    r.Resources.get<ModalSolveJobs>().Jobs.push_back(std::make_shared<ModalSolveJob>(e, Job<ModalGenerationResult, fastfem::SolveMonitor>{GetName(r, e), std::move(work)}, graph::AppendedNodes(r, inst->Entity)));
 }
 
 bool HasPendingModalSolves(const state::Registry &r) { return !r.Resources.get<const ModalSolveJobs>().Jobs.empty(); }
@@ -621,6 +627,7 @@ void RegisterAudioComponentHandlers(state::Registry &r) {
         audio.Monitored.erase(e);
         audio.NextStrikeOrder.reset();
     }>();
+    changes.Edits.bind(r, state::Clearing::Explicit).on<graph::AppendedNode>(On::Create);
     changes.SoundVerticesDerivation.bind(r)
         .on<VertexSamples>(On::Create | On::Update | On::Destroy)
         .on<::ModalModes>(On::Create | On::Update | On::Destroy);
@@ -642,6 +649,95 @@ void ReconcileOutputDevice(state::Registry &r, AudioDeviceResource &res) {
     r.Resources.get<ModalAudio>().RenderPool.SetWorkgroup(res.RenderWorkgroup);
 }
 
+namespace {
+void DropModalModel(state::Registry &r, state::Entity e) {
+    r.remove<ModalModes, ModalGain, ModalTuning, MassProperties, ModalEigenSummary>(e);
+    if (const auto *settings = r.try_get<const ModalSolveSettings>(e); settings && settings->Points == ImpactPoints::ExistingModelPoints)
+        r.patch<ModalSolveSettings>(e, [&](auto &s) { s.Points = DefaultModalSettings(r, e).Points; });
+    const auto mesh = GetMeshEntity(r, e);
+    if (const auto *tets = r.try_get<const TetBuffers>(mesh)) {
+        for (const auto &[other, geometry] : r.view<const ObjectGeometry>().each())
+            if (geometry.Entity == mesh && r.all_of<ModalModes>(other)) return;
+        r.Resources.get<MeshStore>().ReleaseTets(*tets);
+        r.remove<TetBuffers>(mesh);
+    }
+}
+
+bool StrikesMesh(const state::Registry &r, const AudioStrike &hit, state::Entity mesh_entity) {
+    const auto *geometry = r.try_get<const ObjectGeometry>(StrikeTarget(r, hit));
+    return geometry && geometry->Entity == mesh_entity;
+}
+
+// Return the vertices that the mesh's active vertex, its recorded strikes and the sounds of its objects name, in ascending order.
+std::vector<uint32_t> NamedSoundVertices(const state::Registry &r, state::Entity mesh_entity) {
+    std::vector<uint32_t> named;
+    if (const auto *active = r.try_get<const MeshActiveVertex>(mesh_entity)) named.push_back(active->Handle);
+    for (const auto e : ObjectsDrawing(r, std::array{mesh_entity})) {
+        if (const auto *impacts = r.try_get<const RealImpactVertices>(e)) named.append_range(impacts->Vertices);
+        if (const auto *samples = r.try_get<const VertexSamples>(e)) named.append_range(std::views::keys(samples->Clips));
+        if (const auto *modes = r.try_get<const ModalModes>(e)) named.append_range(modes->Vertices);
+    }
+    for (const auto &[_, hit] : r.view<const AudioStrike>().each())
+        if (StrikesMesh(r, hit, mesh_entity)) named.push_back(hit.Vertex);
+    std::erase(named, InvalidOffset);
+    SortUnique(named);
+    return named;
+}
+
+// Return the named sound vertices that the listed nodes remove.
+// A vertex missing from the displayed mesh for another reason, such as a graph change or the timeline, can return.
+std::vector<uint32_t> DeletedSoundVertices(state::Registry &r, state::Entity mesh_entity, std::span<const state::Entity> nodes) {
+    const auto mesh = TryGetMesh(r, mesh_entity);
+    if (!mesh || nodes.empty()) return {};
+    auto missing = NamedSoundVertices(r, mesh_entity);
+    std::erase_if(missing, [&](uint32_t v) { return mesh->vertices().contains({v}); });
+    if (missing.empty()) return {};
+    return graph::RemovedVertices(r, mesh_entity, nodes, missing);
+}
+
+// Drop the listed vertices, in ascending order, from the stored components that name them.
+void DropSoundVertices(state::Registry &r, state::Entity e, std::span<const uint32_t> vertices) {
+    const auto deleted = [&](uint32_t vertex) { return std::ranges::binary_search(vertices, vertex); };
+    if (const auto *impacts = r.try_get<const RealImpactVertices>(e); impacts && std::ranges::any_of(impacts->Vertices, deleted)) {
+        r.patch<RealImpactVertices>(e, [&](auto &i) { std::ranges::replace_if(i.Vertices, deleted, InvalidOffset); });
+    }
+    RemoveVertexSamples(r, e, vertices);
+    const auto *modes = r.try_get<const ModalModes>(e);
+    if (!modes || std::ranges::none_of(modes->Vertices, deleted)) return;
+
+    const auto kept = iota_view{0u, uint32_t(modes->Vertices.size())} | filter([&](uint32_t i) { return !deleted(modes->Vertices[i]); }) | to<std::vector>();
+    if (kept.empty()) return DropModalModel(r, e);
+    r.patch<ModalModes>(e, [&](auto &m) { KeepSamplePoints(m, kept); });
+    if (r.all_of<ModalEigenSummary>(e)) r.patch<ModalEigenSummary>(e, [&](auto &summary) { KeepSamplePoints(summary.Shapes, kept); });
+}
+
+// Drop the listed vertices, in ascending order, from the mesh's active vertex, its recorded strikes and the sounds of its objects.
+void DropMeshSoundVertices(state::Registry &r, state::Entity mesh_entity, std::span<const uint32_t> vertices) {
+    if (vertices.empty()) return;
+    for (const auto e : ObjectsDrawing(r, std::array{mesh_entity})) DropSoundVertices(r, e, vertices);
+    if (const auto *active = r.try_get<const MeshActiveVertex>(mesh_entity); active && std::ranges::binary_search(vertices, active->Handle)) r.remove<MeshActiveVertex>(mesh_entity);
+    std::vector<state::Entity> strikes;
+    for (const auto &[id, hit] : r.view<const AudioStrike>().each()) {
+        if (!std::ranges::binary_search(vertices, hit.Vertex) || !StrikesMesh(r, hit, mesh_entity)) continue;
+        strikes.push_back(id);
+        if (hit.Modal) r.Resources.get<AudioSamples>().Reposition = true;
+    }
+    r.destroy(strikes);
+}
+
+// Drop the sounds and the active vertex of meshes whose generator an edit gave another topology, and on the meshes that read them. The new vertices take the handles of the old ones.
+void DropRegeneratedSounds(state::Registry &r) {
+    for (const auto node : r.view<const graph::StartParameters>()) {
+        const auto meshes = graph::WithReaders(r, graph::MeshesUsing(r, graph::GraphOf(r, node)));
+        const auto objects = ObjectsDrawing(r, meshes);
+        const bool sounds = std::ranges::any_of(objects, [&](state::Entity e) { return r.all_of<ModalSolveSettings>(e); }) || std::ranges::any_of(meshes, [&](state::Entity mesh_entity) { return !NamedSoundVertices(r, mesh_entity).empty(); });
+        if (!sounds || !graph::TopologyEdited(r, node)) continue;
+        for (const auto e : objects) CancelModalSolves(r, e);
+        for (const auto mesh_entity : meshes) DropMeshSoundVertices(r, mesh_entity, NamedSoundVertices(r, mesh_entity));
+    }
+}
+} // namespace
+
 void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
     if (!r.Resources.find<ModalSolveJobs>()) return;
     auto &changes = r.Resources.get<AudioChanges>();
@@ -659,7 +755,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             if (!result->Model) std::println(stderr, "Modal model computation failed.");
             else if (r.valid(job.Entity) && r.all_of<ModalSolveSettings>(job.Entity)) {
                 auto path = SaveModalModelFile(r.Resources.get<project::Assets>(), *result->Model);
-                if (path) action::Post(action::audio::ApplyModalModel{job.Entity, std::move(*path)});
+                if (path) action::Post(action::audio::ApplyModalModel{job.Entity, std::move(*path), std::make_unique<std::vector<state::Entity>>(std::move(job.Appended))});
                 else action::Fail(r, path.error());
             }
         }
@@ -671,6 +767,18 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             if (!r.valid(e) || !r.stores<::ModalModes>(e) || !r.all_of<ModalEigenSummary>(e)) continue;
             RescaleModalObject(r, e);
         }
+    }
+    // Later previews of an open gesture can bring a removed vertex back.
+    if (!r.Resources.get<const FrameState>().GestureOpen) {
+        if (pass != EventPass::Restore) {
+            DropRegeneratedSounds(r);
+            for (const auto node : changes.Edits) {
+                if (!r.valid(node) || !r.all_of<graph::AppendedNode>(node)) continue;
+                for (const auto mesh_entity : graph::MeshesUsing(r, graph::GraphOf(r, node))) DropMeshSoundVertices(r, mesh_entity, DeletedSoundVertices(r, mesh_entity, std::array{node}));
+            }
+        }
+        changes.Edits.clear();
+        r.clear<graph::StartParameters>();
     }
     auto &audio = r.Resources.get<AudioSamples>();
     if (!changes.Samples.empty() || !changes.Modes.empty()) audio.Dirty = true;
@@ -1114,19 +1222,10 @@ void DeinitAudioSystem(state::Registry &r) {
 
 void RemoveModalModel(state::Registry &r, state::Entity e) {
     CancelModalSolves(r, e);
-    r.remove<ModalModes, ModalGain, ModalTuning, MassProperties, ModalEigenSummary>(e);
-    if (const auto *settings = r.try_get<const ModalSolveSettings>(e); settings && settings->Points == ImpactPoints::ExistingModelPoints)
-        r.patch<ModalSolveSettings>(e, [&](auto &s) { s.Points = DefaultModalSettings(r, e).Points; });
-    const auto mesh = GetMeshEntity(r, e);
-    if (const auto *tets = r.try_get<const TetBuffers>(mesh)) {
-        for (const auto &[other, geometry] : r.view<const ObjectGeometry>().each())
-            if (geometry.Entity == mesh && r.all_of<ModalModes>(other)) return;
-        r.Resources.get<MeshStore>().ReleaseTets(*tets);
-        r.remove<TetBuffers>(mesh);
-    }
+    DropModalModel(r, e);
 }
 
-void ApplyModalModel(state::Registry &r, state::Entity e, const fs::path &path) {
+void ApplyModalModel(state::Registry &r, state::Entity e, const fs::path &path, std::span<const state::Entity> appended) {
     if (!r.valid(e) || !r.all_of<ObjectGeometry>(e)) {
         std::println(stderr, "Modal model target entity is gone, skipping {}.", path.string());
         return;
@@ -1149,4 +1248,8 @@ void ApplyModalModel(state::Registry &r, state::Entity e, const fs::path &path) 
     auto &meshes = r.Resources.get<MeshStore>();
     if (const auto *existing = r.try_get<const TetBuffers>(mesh_entity)) meshes.ReleaseTets(*existing);
     r.emplace_or_replace<TetBuffers>(mesh_entity, meshes.AllocateTets(data->Tets.Positions, data->Tets.EdgeIndices));
+    // Edits can delete solved vertices during the solve.
+    auto nodes = graph::AppendedNodes(r, mesh_entity);
+    std::erase_if(nodes, [&](state::Entity node) { return std::ranges::contains(appended, node); });
+    DropSoundVertices(r, e, DeletedSoundVertices(r, mesh_entity, nodes));
 }

@@ -444,9 +444,9 @@ void RecordFillTask(state::Registry &r, mtl::ComputeChain &chain, const Mesh &me
         if (selected_faces == 1u) return then({});
         return then(MeshTopologyTask{.SourceId = id, .Op = MeshTopologyOp::DissolveFaces, .SelectionElement = Element::Face, .Selection = selection});
     }
-    RecordBoundaryLoops(meshes, pipelines, chain, id, selection.Edges, sides, [&meshes, &pipelines, &chain, id, selection, then = std::move(then)](std::vector<CornerLoop> boundaries) mutable {
+    RecordBoundaryLoops(meshes, pipelines, chain, id, selection.Edges, sides, [&meshes, &pipelines, &chain, id, sides, selection, then = std::move(then)](std::vector<CornerLoop> boundaries) mutable {
         if (!boundaries.empty()) return then(PrimitiveListTask(meshes, Mesh{meshes, id}, boundaries));
-        RecordSelectedEdgeChains(meshes, pipelines, chain, id, selection.Edges, false, [&meshes, &pipelines, id, selection, then = std::move(then)](SelectedChains chains) {
+        RecordSelectedEdgeChains(meshes, pipelines, chain, id, selection.Edges, false, [&meshes, &pipelines, id, sides, selection, then = std::move(then)](SelectedChains chains) {
             const auto &vertices = selection.Vertices;
             std::vector<CornerLoop> loops;
             if (!chains.Junction) {
@@ -475,6 +475,8 @@ void RecordFillTask(state::Registry &r, mtl::ComputeChain &chain, const Mesh &me
                 for (const auto &[angle, v] : order) loop.push_back(v);
                 loops = WithSources(std::array{loop}, SourcesOf(chains));
             }
+            // The limit also holds for a loop that the boundary search left out for its length.
+            if (sides) std::erase_if(loops, [&](const CornerLoop &loop) { return loop.size() > sides; });
             const auto summaries = SummarizeLoops(meshes, pipelines, id, loops);
             // Skip loops spanning existing faces and reverse loops that follow adjacent face winding.
             std::vector<CornerLoop> filled;

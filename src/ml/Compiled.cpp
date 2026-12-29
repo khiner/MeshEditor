@@ -6,13 +6,16 @@
 
 #include <simdjson.h>
 
+#include <cxxabi.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <format>
 #include <future>
 #include <map>
 #include <mutex>
@@ -34,14 +37,15 @@ mx::Kwargs MappedWeights(const fs::path &file) {
     // Shared: for a private mapping the kernel copies every page the GPU reads, into memory that no process's footprint counts.
     void *mapped = mmap(nullptr, length, PROT_READ, MAP_SHARED, descriptor, 0);
     close(descriptor);
-    if (mapped == MAP_FAILED) throw std::runtime_error{"unmapped weights"};
+    if (mapped == MAP_FAILED) throw std::runtime_error{std::format("{} cannot be mapped", file.string())};
     // MLX wraps page-aligned memory without copying it.
     const mx::array whole{mapped, {int(length / page), int(page)}, mx::uint8, [length](void *at) { munmap(at, length); }};
 
     // File layout: the header's length as 8 little-endian bytes, the header as JSON, then the tensors' bytes.
     uint64_t header{};
     std::memcpy(&header, mapped, sizeof header);
-    if (size < sizeof header || header > size - sizeof header) throw std::runtime_error{"invalid weights"};
+    const auto invalid = [&] { return std::runtime_error{std::format("{} is invalid", file.string())}; };
+    if (size < sizeof header || header > size - sizeof header) throw invalid();
     const size_t data = sizeof header + header;
     static const std::map<std::string_view, mx::Dtype> Types{{"F16", mx::float16}, {"BF16", mx::bfloat16}, {"F32", mx::float32}, {"I32", mx::int32}, {"U32", mx::uint32}};
     simdjson::dom::parser parser;
@@ -52,7 +56,7 @@ mx::Kwargs MappedWeights(const fs::path &file) {
         for (const auto side : simdjson::dom::array(entry["shape"])) shape.push_back(mx::ShapeElem(int64_t(side)));
         mx::array tensor{std::move(shape), Types.at(std::string_view(entry["dtype"])), nullptr, {}};
         const size_t first = data + uint64_t(entry["data_offsets"].at(0)), last = data + uint64_t(entry["data_offsets"].at(1));
-        if (last > size || last - first != tensor.nbytes() || first % tensor.itemsize() != 0u) throw std::runtime_error{"invalid weights"};
+        if (last > size || last - first != tensor.nbytes() || first % tensor.itemsize() != 0u) throw invalid();
         const bool column = tensor.size() <= 1u || std::ranges::contains(tensor.shape(), mx::ShapeElem(tensor.size()));
         tensor.copy_shared_buffer(whole, tensor.strides(), {true, true, column}, tensor.size(), int64_t(first / tensor.itemsize()));
         tensor.set_status(mx::array::Status::available);
@@ -100,7 +104,7 @@ Function FolderFunction(const fs::path &folder) {
             }
             return trace->second(inputs);
         }
-        throw std::runtime_error{"untraced shapes"};
+        throw std::runtime_error{std::format("{} has no trace for the shapes {}", folder.filename().string(), Signature(inputs, false))};
     };
 }
 
@@ -114,6 +118,15 @@ struct Imported {
 // Each model thread's own, and never destroyed.
 // Keyed by canonical path, so names that resolve to one file or folder share its function and weights.
 thread_local auto &Functions = *new std::map<fs::path, Imported>;
+Imported &ImportedOf(std::string_view name) {
+    std::error_code failed;
+    const auto path = fs::canonical(ModelsFolder() / name, failed);
+    if (failed) throw std::runtime_error{std::format("{} is not installed", name)};
+    auto found = Functions.find(path);
+    if (found == Functions.end()) found = Functions.emplace(path, Imported{FolderFunction(path), {}, {}}).first;
+    found->second.Used = Clock::now();
+    return found->second;
+}
 
 // The model threads share MLX's cache, whose limit is the larger of the running tasks'.
 struct CacheLimit {
@@ -134,7 +147,8 @@ struct CacheLimit {
 };
 
 thread_local ModelThread Thread{ModelThread::Jobs};
-thread_local bool OftenBatches{false}, Exact{false};
+thread_local int BatchMegabytes{0};
+thread_local bool Exact{false};
 std::atomic<int> Pauses{0};
 std::atomic<Clock::time_point> Paused{}, JobEnds{};
 
@@ -147,7 +161,7 @@ int MlxSetting(const char *name, int given) {
     if (setting == "MLX_MAX_OPS_PER_BUFFER" && Thread == ModelThread::Jobs) {
         for (int pauses = Pauses.load(); pauses > 0; pauses = Pauses.load()) Pauses.wait(pauses);
     }
-    return setting == "MLX_MAX_MB_PER_BUFFER" && OftenBatches ? 1 : given;
+    return setting == "MLX_MAX_MB_PER_BUFFER" && BatchMegabytes ? BatchMegabytes : given;
 }
 
 struct JobRun {
@@ -161,12 +175,33 @@ struct JobRun {
     ~JobRun() { JobEnds.store(Clock::now() + std::chrono::seconds{1}); }
 };
 
+// The text of the exception that a `catch (...)` handles, or its type if that is not a standard one.
+// A library's exception does not match `std::exception` in a handler: the linker gives the handler the type information of the files built without RTTI, which is their own.
+std::string CaughtText() {
+    const auto *type = abi::__cxa_current_exception_type();
+    const std::string_view name{type ? type->name() : "an exception of another language"};
+    if (!name.starts_with("St") && !name.starts_with("NSt")) return std::string{name};
+    void *caught = abi::__cxa_current_primary_exception();
+    std::string text{static_cast<const std::exception *>(caught)->what()};
+    abi::__cxa_decrement_exception_refcount(caught);
+    return text;
+}
+
 struct Worker {
     std::mutex Mutex;
     std::condition_variable Added;
     std::queue<std::packaged_task<void()>> Tasks;
 
-    Worker() { std::thread{&Worker::Loop, this}.detach(); }
+    Worker() {
+        // As large as the main thread's: MLX frees a function by recursion, which is deeper than a std::thread's stack of 512 KB for a network unrolled over a text's tokens.
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attributes, 8ull << 20u);
+        pthread_t thread;
+        pthread_create(&thread, &attributes, [](void *worker) -> void * { static_cast<Worker *>(worker)->Loop(); return nullptr; }, this);
+        pthread_attr_destroy(&attributes);
+    }
     void Loop() {
         std::unique_lock lock{Mutex};
         while (true) {
@@ -193,18 +228,6 @@ ExactProducts::ExactProducts() { Exact = true; }
 ExactProducts::~ExactProducts() { Exact = false; }
 bool JobRuns() { return Clock::now() < JobEnds.load(); }
 
-namespace {
-Imported &ImportedOf(std::string_view name) {
-    std::error_code failed;
-    const auto path = fs::canonical(ModelsFolder() / name, failed);
-    if (failed) throw std::runtime_error{"not installed"};
-    auto found = Functions.find(path);
-    if (found == Functions.end()) found = Functions.emplace(path, Imported{FolderFunction(path), {}, {}}).first;
-    found->second.Used = Clock::now();
-    return found->second;
-}
-} // namespace
-
 const Function &FunctionOf(std::string_view name) { return ImportedOf(name).Function; }
 mx::array Recalled(std::string_view name, const std::vector<mx::array> &inputs) {
     // The prompt and the four pictures that an image reads at most
@@ -227,7 +250,7 @@ ScopedFunction::~ScopedFunction() {
     mx::clear_cache();
 }
 
-void OnModelThread(const std::function<void()> &task, size_t cache, bool often, ModelThread thread) {
+void OnModelThread(const std::function<void()> &task, size_t cache, int batch, ModelThread thread) {
     static auto &workers = [] -> auto & {
         mx::config::register_config_handler(MlxSetting);
         return *new std::array<Worker, 2>;
@@ -236,18 +259,24 @@ void OnModelThread(const std::function<void()> &task, size_t cache, bool often, 
     std::packaged_task<void()> run{[&] {
         const CacheLimit limit{thread, cache};
         Thread = thread;
-        OftenBatches = often;
+        BatchMegabytes = batch;
         std::optional<JobRun> job;
         if (thread == ModelThread::Jobs) job.emplace();
         task();
     }};
-    const auto done = run.get_future();
+    auto done = run.get_future();
     {
         const std::scoped_lock lock{worker.Mutex};
         worker.Tasks.push(std::move(run));
     }
     worker.Added.notify_one();
-    done.wait();
+    try {
+        done.get();
+    } catch (const std::exception &error) {
+        Failed("A model's run failed", error.what());
+    } catch (...) {
+        Failed("A model's run failed", CaughtText().c_str());
+    }
 }
 
 mx::array Floats(const mx::array &array, size_t count) {

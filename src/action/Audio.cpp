@@ -14,6 +14,7 @@
 #include "render/ObjectGeometry.h"
 #include "scene/Entity.h"
 #include "state/Registry.h"
+#include "viewport/InteractionComponents.h"
 
 namespace action::audio {
 namespace {
@@ -34,13 +35,19 @@ template<typename T> void Patch(state::Registry &r, state::Entity e, auto edit) 
 
 void Apply(state::Registry &r, const Action &action) {
     const auto target = [&](state::Entity entity) { return entity == state::Null ? FindActiveEntity(r) : entity; };
+    const auto choose = [&](state::Entity e, uint32_t vertex) {
+        const auto mesh = GetMeshEntity(r, e);
+        r.emplace_or_replace<MeshActiveVertex>(mesh, vertex);
+        // Edit mode strikes the active vertex of its selection.
+        if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit && r.get<const EditMode>(state::Document).Value == Element::Vertex) r.emplace_or_replace<MeshActiveElement>(mesh, vertex);
+    };
     const auto strike = [&](state::Entity e, AudioStrike hit, std::optional<double> seconds) {
         const auto point = StrikePointAt(r, e, hit.Vertex);
         auto *audio = r.Resources.find<AudioSamples>();
         if (!point || !audio) return;
         hit.Modal = point.Modal;
         if (!hit.Modal) hit.Clip = *point.Sample;
-        r.emplace_or_replace<MeshActiveElement>(GetMeshEntity(r, e), hit.Vertex);
+        choose(e, hit.Vertex);
         r.emplace_or_replace<VertexForce>(e, hit.Vertex, 1.f);
         if (r.get<const Animations>(state::Document).Record) {
             hit.Animation = ::animation::EnsureActiveAnimation(r);
@@ -90,7 +97,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const SetExciteVertex &a) {
                 const auto e = target(a.Entity);
                 r.remove<VertexForce>(e);
-                r.emplace_or_replace<MeshActiveElement>(GetMeshEntity(r, e), a.MeshVertex);
+                choose(e, a.MeshVertex);
             },
             [&](const StartExcite &a) {
                 const auto e = target(a.Entity);
@@ -120,7 +127,7 @@ void Apply(state::Registry &r, const Action &action) {
                 assert(size_t(a.Offset) + sizeof(F) <= sizeof(C));
                 Patch<C>(r, target(a.Entity), [&](C &c) { *reinterpret_cast<F *>(reinterpret_cast<std::byte *>(&c) + a.Offset) = a.Value; });
             },
-            [&](const ApplyModalModel &a) { ::ApplyModalModel(r, target(a.SoundEntity), a.Path); },
+            [&](const ApplyModalModel &a) { ::ApplyModalModel(r, target(a.SoundEntity), a.Path, *a.Appended); },
             [&](const EditClipRange &a) {
                 if (r.all_of<graph::Clip>(a.Entity)) r.patch<graph::Clip>(a.Entity, [&](auto &clip) { clip.Range = a.Range; });
             },

@@ -149,6 +149,17 @@ std::span<const Socket> SocketsOf(const state::Registry &r, state::Entity node) 
     }
     return KindSockets(r.get<const GraphNode>(node).Kind);
 }
+std::optional<uint16_t> GeometryInput(const state::Registry &r, state::Entity node) {
+    const auto matches = [](const auto &socket) { return socket.Direction == SocketDirection::In && socket.Types == TypeBit(DataType::Geometry); };
+    if (r.all_of<SubgraphNode>(node)) {
+        const auto *interface = InterfaceOf(r, node);
+        if (!interface) return {};
+        const auto port = std::ranges::find_if(interface->Ports, matches);
+        return port == interface->Ports.end() ? std::nullopt : std::optional{port->Id};
+    }
+    const auto sockets = SocketsOf(r, node);
+    return !sockets.empty() && matches(sockets.front()) ? std::optional<uint16_t>{0u} : std::nullopt;
+}
 uint16_t InputCountOf(const state::Registry &r, state::Entity node) {
     if (const auto *op = r.try_get<const Op>(node)) {
         const auto *definition = DefinitionOf(op->Node);
@@ -499,7 +510,7 @@ NodeCopies CopyNodes(state::Registry &r, const state::Registry &from, std::span<
             r.emplace<T>(copy, std::move(copied));
         };
         VisitKind(from.get<const GraphNode>(node).Kind, copy_component);
-        [&]<typename... T>(TypeList<T...>) { (copy_component.template operator()<T>(), ...); }(TypeList<SourceState, CacheLink, AnimationClips, InlineSelection, NodeBypassed, PublishSelection, HeldResult, Inner<HeldResult>>{});
+        [&]<typename... T>(TypeList<T...>) { (copy_component.template operator()<T>(), ...); }(TypeList<SourceState, CacheLink, AnimationClips, InlineSelection, NodeBypassed, PublishSelection, StartParameters, HeldResult, Inner<HeldResult>>{});
         if (const auto *op = from.try_get<const Op>(node); op && !op->Shared.empty())
             DetachChoices(r, copy, [&](state::Entity owner) { return std::ranges::any_of(op->Shared, [&](auto &item) { return item.second.FromNode == owner; }); });
     }

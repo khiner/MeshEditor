@@ -1549,7 +1549,7 @@ bool MediaReady(state::Registry &r) {
     return !r.Resources.get<const AudioSamples>().Waiting && !graph::ComputingModelResults(r);
 }
 
-bool ReadyToValidate(state::Registry &r) {
+[[maybe_unused]] bool ReadyToValidate(state::Registry &r) {
     return !Session(r).HasStaged() && !HasPendingModalSolves(r) && MediaReady(r) && !AwaitingPipelines(r) && !ViewportsRefining(r);
 }
 

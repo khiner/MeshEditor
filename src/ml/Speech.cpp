@@ -162,7 +162,8 @@ std::vector<float> SpeechSamples(std::span<const int32_t> tokens, std::span<cons
         samples.resize(std::min(samples.size(), size_t(count) * FrameSamples));
         return samples;
     },
-               SmallCacheBytes);
+               // Batches of 1 MB are slower here and save little memory.
+               SmallCacheBytes, 8);
 }
 } // namespace
 

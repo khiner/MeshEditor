@@ -38,12 +38,12 @@ struct ExactProducts {
 // A task runs on the Jobs thread, or ended within the last second. MLX stops the Live thread while a job's operation builds a GPU kernel.
 bool JobRuns();
 // One task at a time per model thread. The functions below are for the model threads only, and an array for the thread that made it.
-// `often` ends a GPU batch at 1 MB of arrays, which frees step inputs sooner: 0.5 to 2.7 GB less peak memory for up to 5% more time.
-void OnModelThread(const std::function<void()> &task, size_t cache, bool often, ModelThread thread);
+// A GPU batch ends at `batch` megabytes of arrays, or for 0 at MLX's own limit. At 1 MB step inputs are freed sooner than at that limit: 0.5 to 2.7 GB less peak memory for up to 5% more time.
+void OnModelThread(const std::function<void()> &task, size_t cache, int batch, ModelThread thread);
 // Return the task's result, or an empty one if it throws.
-auto Run(auto &&task, size_t cache = CacheBytes, bool often = true, ModelThread thread = ModelThread::Jobs) {
+auto Run(auto &&task, size_t cache = CacheBytes, int batch = 1, ModelThread thread = ModelThread::Jobs) {
     decltype(task()) result{};
-    OnModelThread([&] { result = task(); }, cache, often, thread);
+    OnModelThread([&] { result = task(); }, cache, batch, thread);
     return result;
 }
 

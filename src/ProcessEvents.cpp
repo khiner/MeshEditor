@@ -69,21 +69,21 @@ using std::views::iota;
 namespace {
 using namespace he;
 
-vec3 ComputeElementWorldPosition(const state::Registry &r, state::Entity object_entity, Element element, uint32_t handle, bool canonical) {
+// Return the center of a live element.
+std::optional<vec3> ComputeElementWorldPosition(const state::Registry &r, state::Entity object_entity, Element element, uint32_t handle) {
     const auto mesh = GetMesh(r, r.get<ObjectGeometry>(object_entity).Entity);
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &pipelines = GetMeshPipelines(r);
     const auto id = mesh.GetStoreId();
+    if (!meshes.IsLiveElement(id, element, {handle})) return {};
     std::vector<uint32_t> vertices;
     if (element == Element::Vertex) {
-        vertices.push_back(canonical ? handle : *mesh.VertexAt(handle));
+        vertices.push_back(handle);
     } else if (element == Element::Edge) {
-        const std::array edge{canonical ? handle : *mesh.EdgeAt(handle)};
-        const auto ends = SelectedEdgeFacts(meshes, pipelines, id, edge, {}).front();
+        const auto ends = SelectedEdgeFacts(meshes, pipelines, id, std::array{handle}, {}).front();
         vertices = {ends.From, ends.To};
     } else {
-        const std::array face{canonical ? handle : *mesh.FaceAt(handle)};
-        for (const auto &corner : FaceCorners(meshes, pipelines, id, face).Items) vertices.push_back(corner.Vertex);
+        for (const auto &corner : FaceCorners(meshes, pipelines, id, std::array{handle}).Items) vertices.push_back(corner.Vertex);
     }
     vec3 center{};
     for (const auto &position : VertexPositions(meshes, id, vertices)) center += position;
@@ -94,15 +94,9 @@ void SetEditMode(state::Registry &r, Element mode) {
     const auto current_mode = r.get<const EditMode>(state::Document).Value;
     if (current_mode == mode) return;
 
-    std::vector<state::Entity> editing;
-    if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit) {
-        for (const auto mesh_entity : r.get<const SelectionFlags>(state::Document).Meshes) {
-            if (r.all_of<MeshElementSelection>(mesh_entity)) editing.emplace_back(mesh_entity);
-        }
-    }
     r.patch<EditMode>(state::Document, [mode](auto &edit_mode) { edit_mode.Value = mode; });
-    ConvertElementSelections(r, editing, mode);
-    for (const auto mesh_entity : editing) action::nodes::CaptureActiveSelection(r, mesh_entity);
+    HoldElementSelections(r);
+    for (const auto mesh_entity : EditedMeshes(r)) action::nodes::CaptureActiveSelection(r, mesh_entity);
 }
 
 // Mode switches and box selection record the resulting selection in the node under edit.
@@ -769,7 +763,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (sync.SlotsChanged) {
         request();
         // Until edit primaries update, they can still reference meshes removed by a restore.
-        for (const auto &[mesh_entity, _] : r.get<const EditPrimaries>(state::Document).All) {
+        for (const auto &[mesh_entity, _] : r.get<const EditPrimaries>(state::Document).Drawn) {
             if (r.valid(mesh_entity)) r.emplace_or_replace<MeshDisplayDirty>(mesh_entity);
         }
     }
@@ -956,19 +950,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const auto &active_tracker = selection_changes.ActiveObject;
         const auto mode = r.get<const Interaction>(state::Document).Mode;
         if ((!selected_tracker.empty() || !active_tracker.empty()) && mode == InteractionMode::Edit) scene_state.EditPositionsPending = true;
-        // A restore keeps the stored domain, which a selection in another scene can hold from an earlier element mode.
-        if (const auto element = r.get<const EditMode>(state::Document).Value; pass != EventPass::Restore && mode == InteractionMode::Edit && element != Element::None && !selected_tracker.empty()) {
-            std::vector<state::Entity> converting;
-            for (const auto e : selected_tracker) {
-                const auto *geometry = r.valid(e) && r.all_of<Selected>(e) ? r.try_get<const ObjectGeometry>(e) : nullptr;
-                if (!geometry || !r.all_of<MeshElementSelection>(geometry->Entity)) continue;
-                const auto id = *DrawnStoreId(r, geometry->Entity);
-                if (meshes.Get(id).SelectionSummary.Count && meshes.GetSelectionSummary(id).Mode != element) converting.push_back(geometry->Entity);
-            }
-            SortUnique(converting);
-            if (!converting.empty()) select();
-            ConvertElementSelections(r, converting, element);
-        }
         if (!selected_tracker.empty() || (!active_tracker.empty() && mode != InteractionMode::Object)) redraw(mode == InteractionMode::Edit);
 
         const bool rescoped = refilter_all || scenes_changed || AnyChanged(scene_changes.Hierarchy, scene_changes.Membership);
@@ -1007,35 +988,32 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const auto interaction_mode = r.get<const Interaction>(state::Document).Mode;
     const bool is_edit_mode = interaction_mode == InteractionMode::Edit;
 
-    const auto orbit_to_active = [&](state::Entity object_entity, Element element, uint32_t handle, bool canonical) {
-        const auto world_pos = ComputeElementWorldPosition(r, object_entity, element, handle, canonical);
+    const auto orbit_to_active = [&](state::Entity object_entity, Element element, uint32_t handle) {
+        const auto world_pos = ComputeElementWorldPosition(r, object_entity, element, handle);
+        if (!world_pos) return;
         for (const auto [viewport, orbit, camera] : r.view<const OrbitToActive, const ViewCameraState>().each()) {
             if (!orbit.Value) continue;
-            if (const auto dir = world_pos - camera.Active.Target; Dot(dir, dir) >= 1e-6f) {
+            if (const auto dir = *world_pos - camera.Active.Target; Dot(dir, dir) >= 1e-6f) {
                 r.patch<ViewCameraState>(viewport, [&](ViewCameraState &state) { state.Active.SetTargetDirection(Normalize(dir)); });
             }
         }
     };
 
-    if (const auto &tracker = selection_changes.MeshActiveElement; !tracker.empty()) {
-        const auto edit_mode = r.get<const EditMode>(state::Document).Value;
-        const auto active_entity = FindActiveEntity(r);
-        const auto *active_geometry = r.try_get<ObjectGeometry>(active_entity);
-        for (const auto mesh_entity : tracker) {
-            if (const auto *active_element = r.try_get<MeshActiveElement>(mesh_entity);
-                active_element && edit_mode != Element::None && active_geometry && active_geometry->Entity == mesh_entity) {
-                orbit_to_active(active_entity, edit_mode, active_element->Handle, is_edit_mode);
-            }
-            if (interaction_mode == InteractionMode::Excite) dirty_sound_selection_meshes.insert(mesh_entity);
-        }
-    }
+    const auto orbit_to_active_mesh = [&](state::Entity mesh_entity, Element element, const auto *active) {
+        if (active && element != Element::None && GetActiveMeshEntity(r) == mesh_entity) orbit_to_active(FindActiveEntity(r), element, active->Handle);
+    };
+    for (const auto mesh_entity : selection_changes.MeshActiveElement) orbit_to_active_mesh(mesh_entity, r.get<const EditMode>(state::Document).Value, r.try_get<const MeshActiveElement>(mesh_entity));
     for (const auto object_entity : sound_vertex_changes.VertexForce) {
         if (interaction_mode == InteractionMode::Excite) {
             if (const auto *inst = r.try_get<ObjectGeometry>(object_entity)) dirty_sound_selection_meshes.insert(inst->Entity);
         }
-        if (const auto *ev = r.try_get<VertexForce>(object_entity)) orbit_to_active(object_entity, Element::Vertex, ev->Vertex, false);
+        if (const auto *ev = r.try_get<VertexForce>(object_entity)) orbit_to_active(object_entity, Element::Vertex, ev->Vertex);
     }
     if (interaction_mode == InteractionMode::Excite) {
+        for (const auto mesh_entity : selection_changes.MeshActiveVertex) {
+            orbit_to_active_mesh(mesh_entity, Element::Vertex, r.try_get<const MeshActiveVertex>(mesh_entity));
+            dirty_sound_selection_meshes.insert(mesh_entity);
+        }
         for (const auto e : sound_vertex_changes.Vertices) {
             if (const auto *geometry = r.try_get<const ObjectGeometry>(e)) dirty_sound_selection_meshes.insert(geometry->Entity);
         }
@@ -1141,6 +1119,11 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         if (!reset_ranges.empty()) ApplyEditSelectionCommand(r, reset_ranges, edit_mode, EditSelectionOperation::Clear);
         if (!carried_ranges.empty()) ApplyEditSelectionCommand(r, carried_ranges, edit_mode, EditSelectionOperation::Derive);
         request();
+    }
+    // A restore keeps the stored selections.
+    if (is_edit_mode && pass != EventPass::Restore && AnyChanged(selection_changes.Selected, selection_changes.Editing, mesh_changes.Geometry, render_changes.InstanceVisibility)) {
+        select();
+        HoldElementSelections(r);
     }
     BuildMeshlets(r, chain, meshlet_meshes, bone_mesh_entities);
     const auto &theme = r.get<const ViewportTheme>(state::Document);
@@ -1338,12 +1321,12 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     select();
     const bool normals = displays.VertexNormals || displays.FaceNormals;
-    const auto selected_before = normals ? r.get<const SelectionFlags>(state::Document).Meshes : std::vector<state::Entity>{};
+    const auto selected_before = normals ? r.get<const SelectionFlags>(state::Document).ShownMeshes : std::vector<state::Entity>{};
     const auto changed_primaries = UpdateSelectionState(r, refilter_all || scenes_changed, slot_owners);
     for (const auto mesh_entity : changed_primaries) r.emplace_or_replace<MeshDisplayDirty>(mesh_entity);
     if (normals) {
         std::vector<state::Entity> changed;
-        std::ranges::set_symmetric_difference(selected_before, r.get<const SelectionFlags>(state::Document).Meshes, std::back_inserter(changed));
+        std::ranges::set_symmetric_difference(selected_before, r.get<const SelectionFlags>(state::Document).ShownMeshes, std::back_inserter(changed));
         for (const auto mesh_entity : changed) {
             if (r.valid(mesh_entity)) r.emplace_or_replace<MeshDisplayDirty>(mesh_entity);
         }
@@ -1506,6 +1489,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     selection.ActiveObject.bind(r).on<Active>(On::Create | On::Destroy);
     selection.BoneSelection.bind(r).on<BoneSelection>(On::Create | On::Update | On::Destroy).on<BoneActive>(On::Create | On::Destroy);
     selection.MeshActiveElement.bind(r).on<MeshActiveElement>(On::Create | On::Update);
+    selection.MeshActiveVertex.bind(r).on<MeshActiveVertex>(On::Create | On::Update);
     selection.Editing.bind(r).on<graph::SelectionEditing>(On::Create | On::Destroy);
     auto &mesh = r.Resources.emplace<MeshChanges>();
     mesh.Geometry.bind(r).on<MeshGeometryDirty>(On::Create).on<MeshPositionsChanged>(On::Create);

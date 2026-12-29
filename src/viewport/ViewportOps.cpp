@@ -2,10 +2,13 @@
 #include "state/Registry.h"
 
 #include "action/Bone.h"
+#include "action/Nodes.h"
 #include "action/Object.h"
 #include "audio/SoundVertices.h"
 #include "gpu/ViewportTheme.h"
+#include "graph/Graph.h"
 #include "mesh/MeshStore.h"
+#include "render/ObjectGeometry.h"
 #include "scene/Entity.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionGpu.h"
@@ -38,69 +41,27 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
 
     if (current_mode == InteractionMode::Edit) r.replace<ShapeTarget>(state::Document);
     r.clear<VertexForce>();
-    auto &meshes = r.Resources.get<MeshStore>();
-    std::vector<ElementRange> initialize_selection;
-    const auto edit_ranges = [&](Element element) {
-        std::vector<ElementRange> ranges;
-        if (element == Element::None) return ranges;
-        for (const auto mesh_entity : r.view<const MeshElementSelection, const EvaluatedMesh>()) {
-            const auto mesh = GetMesh(r, mesh_entity);
-            const auto count = mesh.ElementCount(element);
-            if (count > 0) ranges.emplace_back(mesh_entity, count);
-        }
-        return ranges;
-    };
-
     if (current_mode == InteractionMode::Excite) {
-        if (const auto *baseline = r.try_get<const ExciteSelectionBaseline>(state::Document)) {
-            const auto ranges = edit_ranges(baseline->Mode);
-            ApplyEditSelectionCommand(r, ranges, baseline->Mode, EditSelectionOperation::RestoreBaseline);
-            for (const auto &range : ranges) {
-                const auto &summary = meshes.GetSelectionSummary(*DrawnStoreId(r, range.MeshEntity));
-                if (summary.ActiveHandle < range.Count) r.emplace_or_replace<MeshActiveElement>(range.MeshEntity, summary.ActiveHandle);
-                else r.remove<MeshActiveElement>(range.MeshEntity);
-            }
+        std::vector<state::Entity> unselected;
+        for (const auto [_, geometry, __] : r.view<const ObjectGeometry, const SoundVertices>().each()) {
+            if (HasMesh(r, geometry.Entity) && !r.all_of<MeshElementSelection>(geometry.Entity)) unselected.push_back(geometry.Entity);
         }
-        r.remove<ExciteSelectionBaseline>(state::Document);
+        SortUnique(unselected);
+        ApplyEditSelectionCommand(r, unselected | std::views::transform([](state::Entity mesh) { return ElementRange{mesh, 0u}; }) | std::ranges::to<std::vector>(), Element::Vertex, EditSelectionOperation::Clear);
+        RefreshElementSelectionSummaries(r, unselected, Element::None);
+        for (const auto [mesh_entity, baseline] : r.view<const ExciteSelectionBaseline>().each()) graph::SetMeshSelection(r, mesh_entity, &baseline.Selection);
+        r.clear<ExciteSelectionBaseline>();
     } else if (mode == InteractionMode::Excite) {
-        const auto edit_element = r.get<const EditMode>(state::Document).Value;
-        const auto ranges = edit_ranges(edit_element);
-        ApplyEditSelectionCommand(r, ranges, edit_element, EditSelectionOperation::CaptureBaseline);
-        r.emplace_or_replace<ExciteSelectionBaseline>(state::Document, edit_element);
+        for (const auto mesh_entity : r.view<const MeshElementSelection, const EvaluatedMesh>()) r.emplace<ExciteSelectionBaseline>(mesh_entity, action::nodes::MeshSelection(r, mesh_entity));
     }
 
-    std::vector<state::Entity> converting;
     if (mode == InteractionMode::Edit && FindArmatureObject(r, FindActiveEntity(r)) == state::Null) {
         const auto active = ViewportMesh(r);
-        if (const auto id = DrawnStoreId(r, active); id && meshes.Get(*id).PointData.Count && r.get<const EditMode>(state::Document).Value != Element::Vertex)
+        if (const auto id = DrawnStoreId(r, active); id && r.Resources.get<const MeshStore>().Get(*id).PointData.Count && r.get<const EditMode>(state::Document).Value != Element::Vertex)
             r.patch<EditMode>(state::Document, [](auto &edit) { edit.Value = Element::Vertex; });
-        // Initialize only selected meshes without saved selection.
-        // Preserve existing selections across element mode conversion.
-        if (const auto edit_element = r.get<const EditMode>(state::Document).Value; edit_element != Element::None) {
-            std::vector<state::Entity> taking;
-            for (const auto mesh_entity : r.get<const SelectionFlags>(state::Document).Meshes) {
-                if (r.all_of<MeshElementSelection>(mesh_entity)) {
-                    const auto id = *DrawnStoreId(r, mesh_entity);
-                    if (meshes.Get(id).SelectionSummary.Count && meshes.GetSelectionSummary(id).Mode != edit_element) converting.push_back(mesh_entity);
-                    continue;
-                }
-                if (GetMesh(r, mesh_entity).ElementCount(edit_element) == 0) continue;
-                taking.push_back(mesh_entity);
-            }
-            for (const auto mesh_entity : taking) {
-                const auto mesh = GetMesh(r, mesh_entity);
-                r.emplace<MeshElementSelection>(mesh_entity);
-                initialize_selection.emplace_back(
-                    mesh_entity, mesh.ElementCount(edit_element)
-                );
-            }
-        }
     }
     r.patch<Interaction>(state::Document, [mode](auto &s) { s.Mode = mode; });
-    ConvertElementSelections(r, converting, r.get<const EditMode>(state::Document).Value);
-    if (!initialize_selection.empty()) {
-        ApplyEditSelectionCommand(r, initialize_selection, r.get<const EditMode>(state::Document).Value, EditSelectionOperation::Fill);
-    }
+    HoldElementSelections(r);
     r.patch<ViewportTheme>(state::Document, [](auto &) {});
     return true;
 }

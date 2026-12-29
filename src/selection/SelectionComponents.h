@@ -1,5 +1,6 @@
 #pragma once
 
+#include "graph/InlineSelection.h"
 #include "selection/Selection.h"
 
 #include <map>
@@ -29,9 +30,9 @@ struct AdditiveBoxSelectBaseline {
     bool ElementSelectionCaptured{};
 };
 
-// Excite uses edit-selection storage temporarily and restores this authoritative edit domain on return to Edit mode.
+// The mesh's element selection to restore when Excite mode, which uses its storage, ends.
 struct ExciteSelectionBaseline {
-    Element Mode{Element::None};
+    graph::InlineSelection Selection;
 };
 
 // Object/bone box-select awaiting GPU resolution against current scene state.

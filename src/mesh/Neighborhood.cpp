@@ -280,13 +280,8 @@ void RecordNearestVertices(const MeshStore &meshes, const MeshPipelines &pipelin
     });
 }
 
-std::vector<std::vector<uint32_t>> NearestVertexOrdinals(const MeshStore &meshes, const MeshPipelines &pipelines, std::span<const RecordPoints> queries) {
-    auto ordinals = mtl::Drained<std::vector<std::vector<uint32_t>>>(meshes.BufferContext(), [&](mtl::ComputeChain &chain, auto then) { RecordNearest(meshes, pipelines, chain, queries, std::vector<float>(queries.size(), std::numeric_limits<float>::infinity()), std::move(then)); });
-    for (uint32_t q = 0u; q < queries.size(); ++q) {
-        const Mesh mesh{meshes, queries[q].Id};
-        for (auto &ordinal : ordinals[q]) ordinal = mesh.VertexOrdinal(Mesh::VH{ordinal});
-    }
-    return ordinals;
+std::vector<std::vector<uint32_t>> NearestVertices(const MeshStore &meshes, const MeshPipelines &pipelines, std::span<const RecordPoints> queries) {
+    return mtl::Drained<std::vector<std::vector<uint32_t>>>(meshes.BufferContext(), [&](mtl::ComputeChain &chain, auto then) { RecordNearest(meshes, pipelines, chain, queries, std::vector<float>(queries.size(), std::numeric_limits<float>::infinity()), std::move(then)); });
 }
 
 std::vector<std::vector<uint32_t>> TriangleVertices(const MeshStore &meshes, const MeshPipelines &pipelines, std::span<const uint32_t> ids) {

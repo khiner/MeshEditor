@@ -250,7 +250,6 @@ struct MeshStore {
         // Save source masks and the active handle at the start of additive gestures.
         std::vector<std::pair<uint32_t, SelectionBlock>> SelectionBaseline{};
         uint32_t SelectionBaselineActive{InvalidOffset};
-        Element SelectionBaselineElement{Element::None};
         uint64_t NormalRevision{};
         uint64_t CreatedStep{};
     };
@@ -292,12 +291,15 @@ struct MeshStore {
     store::Hash128 StateHash();
     struct Version {
         std::vector<store::Version> Tracks;
+        uint64_t Step{}; // The step that the pin ended
     };
     // Pin the current version after applying changes and release it when done.
     Version Pin();
     // Finish CPU and GPU accesses first and reconcile TakeChanges after restoring every track.
     void Restore(const Version &);
     void Release(Version &);
+    // Restore a version pinned for a temporary evaluation and release it, so that no version remains and the step continues.
+    void Discard(Version &);
     // Cache the latest version and return its hash.
     // First leave room in the records of `growing`, which later nodes add elements to, so that each restore of the state can grow them in place.
     // Retain new states until RecordKeptStates and evict recorded states by least recent use beyond MaxKeptStates.
@@ -468,9 +470,9 @@ struct MeshStore {
 
     enum class AttributeError { InvalidName,
                                 Duplicate };
-    // Use `fallback` for existing elements and future elements without a source.
+    // Use `fallback` for existing elements without a `given` value, whose words are in handle order, and future elements without a source.
     // Require a unique name fitting AttributeName including its terminator.
-    std::expected<uint32_t, AttributeError> AddAttribute(uint32_t id, AttributeDomain, AttributeType, std::string_view name, AttributeValue fallback = {}, SurfaceInterpolation interpolation = {});
+    std::expected<uint32_t, AttributeError> AddAttribute(uint32_t id, AttributeDomain, AttributeType, std::string_view name, AttributeValue fallback = {}, SurfaceInterpolation interpolation = {}, std::span<const uint32_t> given = {});
     // Return the named attribute, or add it to a mesh without one.
     uint32_t EnsureAttribute(uint32_t id, AttributeDomain, AttributeType, std::string_view name, AttributeValue fallback = {});
     // Return InvalidOffset unless the name holds corner values of the type.
@@ -578,7 +580,7 @@ struct MeshStore {
     void SelectMasks(state::Registry &, mtl::ComputeChain &, uint32_t id, const GeometryMasks &);
     void PublishSelectionSummary(uint32_t id);
     EditSelectionSummary &WriteSelectionSummary(uint32_t id);
-    void SetSelectionBaseline(uint32_t id, Element, std::vector<std::pair<uint32_t, SelectionBlock>>, uint32_t active);
+    void SetSelectionBaseline(uint32_t id, std::vector<std::pair<uint32_t, SelectionBlock>>, uint32_t active);
     // Wait for clone block copies before rebuilding the index.
     void RebuildSelectionIndex(std::span<const uint32_t> ids);
     // Gathers selected handles in ascending order into a new output range and returns it.

@@ -28,6 +28,18 @@ template<> struct UpdateTraits<SceneLight> : ComponentUpdateTraits<SceneLight> {
         ComponentUpdateTraits<SceneLight>::Write(r, e, offset, src, size);
     }
 };
+// Keep the values that an open edit overwrites.
+template<graph::Generator C>
+struct UpdateTraits<C> : ComponentUpdateTraits<C> {
+    static void Write(state::Registry &r, state::Entity e, uint16_t offset, const void *src, size_t size) {
+        auto &fields = r.get_or_emplace<graph::StartParameters>(e).Fields;
+        if (std::ranges::none_of(fields, [&](const auto &field) { return field.Offset == offset && field.Bytes.size() == size; })) {
+            auto &field = fields.emplace_back(offset, std::vector<std::byte>(size));
+            ComponentUpdateTraits<C>::Read(r, e, offset, field.Bytes.data(), size);
+        }
+        ComponentUpdateTraits<C>::Write(r, e, offset, src, size);
+    }
+};
 namespace {
 struct UpdateEntry {
     state::TypeKey Key;

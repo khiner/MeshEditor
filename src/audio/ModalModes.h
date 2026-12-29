@@ -5,13 +5,24 @@
 #include "Field.h"
 #include "audio/AudioSchema.h"
 
+#include <ranges>
+
 struct ModalModes : fastfem::ModalModes {
-    std::vector<uint32_t> Vertices; // Mesh vertex indices for excitation positions in Shapes.
+    std::vector<uint32_t> Vertices; // Mesh vertex handles for excitation positions in Shapes.
     // Optional triangle indices over the sample points for shape interpolation.
     std::vector<uint32_t> Indices;
 
     bool operator==(const ModalModes &) const = default;
 };
+
+// Keep the values at the listed sample points, in ascending order.
+template<typename T> void KeepSamplePoints(std::vector<T> &values, std::span<const uint32_t> points) {
+    values = points | std::views::filter([&](uint32_t i) { return i < values.size(); }) | std::views::transform([&](uint32_t i) { return std::move(values[i]); }) | std::ranges::to<std::vector>();
+}
+// Keep the listed sample points, in ascending order, and the triangles between them.
+void KeepSamplePoints(ModalModes &, std::span<const uint32_t> points);
+// Return the modes at the sample points whose vertex the object's displayed mesh has, or none without such a point.
+std::optional<ModalModes> DisplayedModes(const state::Registry &, state::Entity sound_entity);
 
 namespace zpp::bits {
 template<std::size_t>

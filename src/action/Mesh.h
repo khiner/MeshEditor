@@ -302,7 +302,9 @@ constexpr bool Places(const auto &a) {
 void Apply(state::Registry &, const Action &);
 // Allow later steps to reuse appended nodes only when this action sets all parameters.
 bool Patches(const Action &);
-std::vector<state::Entity> SelectedEditMeshes(const state::Registry &);
+// Return the edited meshes with a selection, and those displaying a node of the staged kind that an earlier step appended.
+// Such a node can leave nothing selected.
+std::vector<state::Entity> SelectedEditMeshes(const state::Registry &, std::optional<uint16_t> staged_kind = {});
 } // namespace action::mesh
 namespace action {
 void Append(Destination, mesh::Action);

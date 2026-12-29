@@ -146,7 +146,10 @@ void Apply(state::Registry &r, const Action &action) {
                     const auto mesh_entity = hit->MeshEntity;
                     const auto &summary = r.Resources.get<const MeshStore>().GetSelectionSummary(*DrawnStoreId(r, mesh_entity));
                     if (summary.ActiveHandle == InvalidOffset) r.remove<MeshActiveElement>(mesh_entity);
-                    else r.emplace_or_replace<MeshActiveElement>(mesh_entity, summary.ActiveHandle);
+                    else {
+                        r.emplace_or_replace<MeshActiveElement>(mesh_entity, summary.ActiveHandle);
+                        if (edit_mode == Element::Vertex) r.emplace_or_replace<MeshActiveVertex>(mesh_entity, summary.ActiveHandle);
+                    }
                 }
                 for (const auto &range : ranges) nodes::CaptureActiveSelection(r, range.MeshEntity);
             },

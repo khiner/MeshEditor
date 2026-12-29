@@ -2922,7 +2922,8 @@ using Cover = std::function<const BakeJob &()>;
 // `cover` records what the image reads ahead of the image's lane, in the submit that holds it.
 ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &holder, uint32_t width, uint32_t height, uint32_t components, std::vector<OccurrenceImage> &transient, auto &&record, bool gray = false, uint32_t output = 0u, bool halves = false, const Cover &cover = {}) {
     if (holder.Keeps) ++r.Resources.get<CookCount>().Images;
-    const auto words = uint64_t(width) * height * ops::TexelStride(components);
+    const auto row = width * ops::TexelStride(components) * uint32_t(halves ? sizeof(_Float16) : sizeof(float));
+    const auto words = (uint64_t(row) * height + sizeof(float) - 1u) / sizeof(float);
     const auto scratch = round.Pending ? round.Pending->Scratch.Buffer.UsedSize / sizeof(float) + round.Pending->GatheredWords() : 0u;
     if (round.Texels && round.Texels + scratch + words > ScratchWordBudget) SubmitRound(r, round);
     if (cover) cover();
@@ -2950,7 +2951,6 @@ ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &h
     views.Sampled = view(format.Sampled);
     views.Shown = view(gray ? BakeFormatOf(1u).Shown : format.Shown);
     views.Levels = mtl::CreateMipChain(views.Texture);
-    const auto row = width * ops::TexelStride(components) * uint32_t(halves ? sizeof(_Float16) : sizeof(float));
     // Each image has an independent lane because texels, textures and scratch ranges are disjoint.
     auto &chain = ChainOf(round);
     chain.Lane([&] {
@@ -4694,7 +4694,8 @@ std::expected<FilterValues, NodeFault> ModelOpNode(state::Registry &r, GraphCook
         if (!masks && !op.Node.ends_with("2material")) {
             const auto decoded = ::File::Read(*file).and_then([&](const auto &encoded) { return DecodeImageRgba8(encoded, op.Node); });
             if (!decoded) return std::unexpected{NodeFault::Model};
-            return store({decoded->Width, decoded->Height}, 4u, LinearFloats(decoded->Pixels));
+            // A byte's linear value is exact to a small part of its step in 16 bits.
+            return store({decoded->Width, decoded->Height}, 4u, LinearFloats(decoded->Pixels), false, 0u, true);
         }
         auto images = ml::ReadImages(*file);
         if (images.size() != ImageSockets(*cook.Plan, node).size() || (masks && images[0].Components != 1u)) return std::unexpected{NodeFault::Model};
@@ -5957,6 +5958,53 @@ uint32_t SelectionInput(state::Registry &r, state::Entity mesh_entity, std::span
     return input.Source.FromNode == state::Null ? InvalidOffset : EvaluateTarget(r, mesh_entity, input.Path, input.Source.FromNode, input.Source.FromSocket, RunMode::Transient);
 }
 
+std::vector<state::Entity> AppendedNodes(const state::Registry &r, state::Entity mesh_entity) {
+    const auto *plan = r.try_get<const CookPlan>(mesh_entity);
+    if (!plan) return {};
+    std::vector<state::Entity> nodes;
+    for (const auto &node : plan->Nodes)
+        if (!node.InBuiltinSubgraph && r.all_of<AppendedNode>(node.Entity)) nodes.push_back(node.Entity);
+    SortUnique(nodes);
+    return nodes;
+}
+
+std::vector<uint32_t> RemovedVertices(state::Registry &r, state::Entity mesh_entity, std::span<const state::Entity> nodes, std::span<const uint32_t> vertices) {
+    const auto &plan = r.get<const CookPlan>(mesh_entity);
+    auto occurrences = std::views::iota(0u, uint32_t(plan.Nodes.size())) | std::views::filter([&](uint32_t n) { return !plan.Nodes[n].InBuiltinSubgraph && std::ranges::contains(nodes, plan.Nodes[n].Entity); }) | std::views::transform([&](uint32_t n) { return KeyOf(plan, n); }) | std::ranges::to<std::vector>();
+    auto &meshes = r.Resources.get<MeshStore>();
+    std::vector<uint32_t> removed;
+    for (auto &path : occurrences) {
+        const auto node = path.back();
+        path.pop_back();
+        const auto slot = GeometryInput(r, node);
+        const auto input = slot ? SelectionInput(r, mesh_entity, path, node, *slot) : InvalidOffset;
+        if (input == InvalidOffset) continue;
+        const auto output = EvaluateTarget(r, mesh_entity, path, node, std::nullopt, RunMode::Transient);
+        const auto live = [&](uint32_t record, uint32_t vertex) { return record != InvalidOffset && meshes.IsLiveElement(record, Element::Vertex, {vertex}); };
+        removed.append_range(vertices | std::views::filter([&](uint32_t v) { return live(input, v) && !live(output, v); }));
+        for (const auto record : {input, output})
+            if (record != InvalidOffset) meshes.Release(record);
+    }
+    SortUnique(removed);
+    return removed;
+}
+
+bool TopologyEdited(const state::Registry &r, state::Entity generator) {
+    bool edited = false;
+    VisitKind(r.get<const GraphNode>(generator).Kind, [&]<typename K> {
+        if constexpr (Generator<K>) {
+            const auto &end = r.get<const K>(generator);
+            auto bytes = std::bit_cast<std::array<std::byte, sizeof(K)>>(end);
+            // A field and one of its components can both be stored.
+            for (const auto &field : r.get<const StartParameters>(generator).Fields | std::views::reverse) std::ranges::copy(field.Bytes, bytes.begin() + field.Offset);
+            if (std::memcmp(bytes.data(), &end, sizeof(K)) == 0) return;
+            const auto before = primitive::CreateMesh(std::bit_cast<K>(bytes)).Data, after = primitive::CreateMesh(end).Data;
+            edited = before.Positions.size() != after.Positions.size() || before.FaceOffsets != after.FaceOffsets || before.FaceCorners != after.FaceCorners;
+        }
+    });
+    return edited;
+}
+
 state::Entity CreateNode(state::Registry &r, uint16_t kind) {
     const auto entity = r.create();
     VisitKind(kind, [&]<typename K> { r.emplace<K>(entity); });
@@ -6150,8 +6198,7 @@ struct TransientMeshes {
         WaitForRender(R);
         auto saved = Saved.begin();
         for (auto words : Sampled) saved = std::ranges::copy_n(saved, words.size(), words.begin()).in;
-        Store.Restore(Pin);
-        Store.Release(Pin);
+        Store.Discard(Pin);
         ReconcileRestoredStore(R, state::Null);
         for (uint32_t page = 0; page < Inputs.Masks.size(); ++page) Inputs.Unmark(page, page < Changed.size() ? ~Changed[page] : ~0u);
     }
@@ -6868,6 +6915,20 @@ void SettleGeometryGraphs(state::Registry &r, EventPass pass) {
     if (pass == EventPass::Frame && r.get<const TimelinePlayback>(state::Document).Playing) graph::ReadVolumesAhead(r);
 }
 
+namespace graph {
+std::vector<state::Entity> WithReaders(const state::Registry &r, std::vector<state::Entity> meshes) {
+    const auto &readers = r.Resources.get<const CookChanges>().Readers;
+    for (size_t i = 0; i < meshes.size(); ++i) {
+        const auto [first, last] = std::ranges::equal_range(readers, meshes[i], {}, &std::pair<state::Entity, state::Entity>::first);
+        for (const auto &[_, reader] : std::ranges::subrange(first, last)) {
+            if (!std::ranges::contains(meshes, reader)) meshes.push_back(reader);
+        }
+    }
+    std::ranges::sort(meshes);
+    return meshes;
+}
+} // namespace graph
+
 std::vector<state::Entity> TimeDependentMeshes(const state::Registry &r) {
     using namespace graph;
     std::vector<state::Entity> meshes;
@@ -6889,15 +6950,7 @@ std::vector<state::Entity> TimeDependentMeshes(const state::Registry &r) {
             if (std::ranges::any_of(plan.Subgraphs, [&](state::Entity d) { return std::ranges::binary_search(definitions, d); })) meshes.push_back(mesh);
     }
     if (!textures.Animated.empty() || !r.Resources.get<const AnimationChanges>().GraphInputs.empty()) SortUnique(meshes);
-    const auto &readers = r.Resources.get<const CookChanges>().Readers;
-    for (size_t i = 0; i < meshes.size(); ++i) {
-        const auto [first, last] = std::ranges::equal_range(readers, meshes[i], {}, &std::pair<state::Entity, state::Entity>::first);
-        for (const auto &[_, reader] : std::ranges::subrange(first, last)) {
-            if (!std::ranges::contains(meshes, reader)) meshes.push_back(reader);
-        }
-    }
-    std::ranges::sort(meshes);
-    return meshes;
+    return WithReaders(r, std::move(meshes));
 }
 
 PlacementTransforms::PlacementTransforms(const Mesh &mesh)

@@ -1,3 +1,6 @@
+// While other programs used the GPU, EditVoxels' call of EditAt left some voxels unwritten, or the command did not end (macOS 27.2, M5 Ultra).
+// Inline every function of this library.
+#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
 #include "OpCall.metal"
 #include "TRSUtils.metal"
 #include "VoxelGrid.h"
@@ -157,3 +160,4 @@ kernel void SampleElements(JOB_TABLE_ARGS(SampleElementsJob)) {
     const float3 p = as_type<float3>(ReadNamedAttribute(b, job.Positions, AttributeType::Vec3, e.Handle).xyz);
     WriteNamedAttribute(b, job.Output, job.Type, e.Handle, uint4(SampleWords(VoxelGrid::Make(b, job.Store, job.Read.Grid), job.Read, p), 0u));
 }
+#pragma clang attribute pop

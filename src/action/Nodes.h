@@ -333,6 +333,8 @@ using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDispla
 
 void Apply(state::Registry &, const Action &);
 
+// The mesh's selected elements, as graph::SetMeshSelection restores them. The default domain is the one that the mesh was last selected in.
+graph::InlineSelection MeshSelection(const state::Registry &, state::Entity mesh_entity, std::optional<Element> domain = {});
 void CaptureActiveSelection(state::Registry &, state::Entity mesh_entity);
 // Copy `from` with fresh node entities and the cloned record `drawn`.
 state::Entity CopyGraph(state::Registry &, state::Entity from, uint32_t drawn);

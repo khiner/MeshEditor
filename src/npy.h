@@ -4,6 +4,7 @@
 // https://github.com/llohse/libnpy/blob/master/include/npy.hpp
 
 #include <algorithm>
+#include <charconv>
 #include <complex>
 #include <format>
 #include <fstream>
@@ -89,7 +90,7 @@ inline std::unordered_map<std::string_view, std::string_view> parse_dict(std::st
     if (keys.empty()) return {};
 
     in = trim(in);
-    if (in.front() != '{' || in.back() != '}') throw std::runtime_error("Not a Python dictionary.");
+    if (in.size() < 2 || in.front() != '{' || in.back() != '}') throw std::runtime_error("Not a Python dictionary.");
 
     in = in.substr(1, in.length() - 2);
 
@@ -124,19 +125,29 @@ constexpr bool parse_bool(std::string_view in) {
 }
 
 constexpr std::string_view parse_str(std::string_view in) {
-    if (in.front() != '\'' || in.back() != '\'') throw std::runtime_error("Invalid python string.");
+    if (in.size() < 2 || in.front() != '\'' || in.back() != '\'') throw std::runtime_error("Invalid python string.");
 
     return in.substr(1, in.length() - 2);
 }
 
 inline std::vector<std::string> parse_tuple(std::string_view in) {
     in = trim(in);
-    if (in.front() != '(' || in.back() != ')') throw std::runtime_error("Invalid Python tuple.");
+    if (in.size() < 2 || in.front() != '(' || in.back() != ')') throw std::runtime_error("Invalid Python tuple.");
 
     std::istringstream iss(std::string{in.substr(1, in.length() - 2)});
     std::vector<std::string> v;
     for (std::string token; std::getline(iss, token, ',');) v.emplace_back(token);
+    // A tuple can end with a comma.
+    if (!v.empty() && trim(v.back()).empty()) v.pop_back();
     return v;
+}
+
+// std::stoul throws inside the standard library, which a handler for std::exception in code built without RTTI does not catch.
+constexpr uint64_t parse_size(std::string_view in) {
+    in = trim(in);
+    uint64_t value{};
+    if (std::from_chars(in.data(), in.data() + in.size(), value).ec != std::errc{}) throw std::runtime_error("Invalid number.");
+    return value;
 }
 
 constexpr char little_endian_char = '<', big_endian_char = '>', no_endian_char = '|';
@@ -160,7 +171,7 @@ constexpr dtype_t parse_descr(std::string_view typestring) {
     if (!std::ranges::contains(numtype_chars, kind_c)) throw std::runtime_error("Invalid typestring (kind)");
     if (!std::ranges::all_of(itemsize_s, ::isdigit)) throw std::runtime_error("Invalid typestring (itemsize)");
 
-    return {byteorder_c, kind_c, uint32_t(std::stoul(std::string{itemsize_s}))};
+    return {byteorder_c, kind_c, uint32_t(parse_size(itemsize_s))};
 }
 
 struct header_t {
@@ -171,11 +182,11 @@ struct header_t {
 
 constexpr header_t parse_header(std::string_view header) {
     static const std::vector<std::string_view> keys{"descr", "fortran_order", "shape"};
-    auto dict_map = parse_dict(header.back() == '\n' ? header.substr(0, header.length() - 1) : header, keys);
+    auto dict_map = parse_dict(header.ends_with('\n') ? header.substr(0, header.length() - 1) : header, keys);
     if (dict_map.empty()) throw std::runtime_error("Invalid dictionary in header");
 
     shape_t shape;
-    for (const auto &item : parse_tuple(dict_map["shape"])) shape.emplace_back(ndarray_len_t(std::stoul(item)));
+    for (const auto &item : parse_tuple(dict_map["shape"])) shape.emplace_back(parse_size(item));
 
     return {parse_descr(parse_str(dict_map["descr"])), shape, parse_bool(dict_map["fortran_order"])};
 }
@@ -206,8 +217,17 @@ template<typename Scalar> inline header_t read_header(std::istream &in) {
 // Advance from the current stream position and leave the stream after the data.
 template<typename Scalar> inline npy_data<Scalar> read_npy(std::istream &in, const header_t &header, size_t advance = 0, size_t size = 0) {
     const auto &shape = header.shape;
-    const size_t total_size = std::ranges::fold_left(shape, size_t(1), std::multiplies{});
+    size_t total_size = 1;
+    for (const auto extent : shape) {
+        if (__builtin_mul_overflow(total_size, extent, &total_size)) throw std::runtime_error("The file is shorter than its header's shape.");
+    }
     const size_t read_size = size == 0 || size > total_size - advance ? total_size - advance : size;
+    // Compare the read with the stream's length before allocating, since a header can name any shape.
+    const auto begin = in.tellg();
+    const auto stored = size_t(in.seekg(0, std::ios_base::end).tellg() - begin) / sizeof(Scalar);
+    in.seekg(begin);
+    if (!in || advance > total_size || advance > stored || read_size > stored - advance) throw std::runtime_error("The file is shorter than its header's shape.");
+
     npy_data<Scalar> data{shape, header.fortran_order, std::vector<Scalar>(read_size)};
     in.seekg(std::streamoff(sizeof(Scalar)) * std::streamoff(advance), std::ios_base::cur);
     in.read(reinterpret_cast<char *>(data.data.data()), sizeof(Scalar) * read_size);

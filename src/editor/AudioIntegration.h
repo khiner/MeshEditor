@@ -31,7 +31,8 @@ bool HasPendingModalSolves(const state::Registry &);
 void CancelModalSolves(state::Registry &);
 void RemoveModalModel(state::Registry &, state::Entity);
 
-void ApplyModalModel(state::Registry &, state::Entity sound_entity, const std::filesystem::path &);
+// Leave out the solved vertices removed by nodes that edits appended after the listed ones.
+void ApplyModalModel(state::Registry &, state::Entity sound_entity, const std::filesystem::path &, std::span<const state::Entity> appended);
 
 void SetImpactMicrophone(state::Registry &, state::Entity sound, state::Entity microphone);
 

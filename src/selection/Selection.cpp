@@ -1,4 +1,5 @@
 #include "selection/Selection.h"
+#include "SortUnique.h"
 #include "TransformMath.h"
 #include "render/SceneUpdates.h"
 
@@ -43,6 +44,16 @@ state::Entity ViewportMesh(const state::Registry &r) {
         if (std::ranges::binary_search(flags.Meshes, mesh)) return mesh;
     }
     return flags.Meshes.front();
+}
+
+std::vector<state::Entity> EditedMeshes(const state::Registry &r) {
+    if (const auto *task = r.try_get<const graph::SelectionEditing>(state::Document)) return {task->Mesh};
+    std::vector<state::Entity> meshes;
+    for (const auto e : r.view<const Selected>()) {
+        if (const auto mesh = GetMeshEntity(r, e); mesh != state::Null) meshes.push_back(mesh);
+    }
+    SortUnique(meshes);
+    return meshes;
 }
 
 state::Entity FindArmatureObject(const state::Registry &r, state::Entity e) {

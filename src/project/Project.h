@@ -20,7 +20,10 @@ std::unique_ptr<OpenStep, void (*)(OpenStep *)> NewOpenStep();
 std::expected<void, std::string> RunEncoded(Project &, store::History &source, std::span<const std::byte> actions, std::span<const uint32_t> workspaces);
 // Return whether any action has editable parameters or report the decoding error.
 std::expected<bool, std::string> EditableEncoded(std::span<const std::byte> actions);
-void DiscardPostedSteps(bool keep_live = false);
+// A node whose posted result is discarded requests it again at the next commit.
+void DiscardPostedSteps(state::Registry &, bool keep_live = false);
+// Discard the solved modal model that waits for the open gesture or the next frame.
+void DiscardPostedModel(state::Entity object);
 
 // Project archives include the working directory and actions archives include actions, workspace pages and assets.
 // Both include a final workspace snapshot.

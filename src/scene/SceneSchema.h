@@ -18,6 +18,7 @@ struct SceneMembership;
 struct Selected;
 struct Active;
 struct MeshActiveElement;
+struct MeshActiveVertex;
 struct SubElementOf;
 struct ScaleLocked;
 struct ObjectKind;
@@ -34,7 +35,7 @@ struct SceneCollection;
 struct CollectionView;
 struct ViewportFilters;
 
-using SceneSchema = state::Schema<state::SceneBase, state::SceneCount, CameraOptics, CameraPlanes, RenderOutputs, OutputDefinition, PassCollections, Path, EntityNameCounts, Name, Scene, SceneMembership, Selected, Active, MeshActiveElement, SubElementOf, ScaleLocked, ObjectKind, SceneChanges, SceneParent, SceneChildren, WorldTransform, PosedLocal, Instance, InstanceChanges, PlacedEntities, UnkeyedPose, TransformStack, StackPose, ResetTransform, SceneCollection, CollectionView, ViewportFilters>;
+using SceneSchema = state::Schema<state::SceneBase, state::SceneCount, CameraOptics, CameraPlanes, RenderOutputs, OutputDefinition, PassCollections, Path, EntityNameCounts, Name, Scene, SceneMembership, Selected, Active, MeshActiveElement, MeshActiveVertex, SubElementOf, ScaleLocked, ObjectKind, SceneChanges, SceneParent, SceneChildren, WorldTransform, PosedLocal, Instance, InstanceChanges, PlacedEntities, UnkeyedPose, TransformStack, StackPose, ResetTransform, SceneCollection, CollectionView, ViewportFilters>;
 template<typename T>
     requires SceneSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = SceneSchema::Of<T>();

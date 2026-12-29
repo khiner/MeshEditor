@@ -161,12 +161,16 @@ bool CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
             meshes.ReleaseAttribute(attribute);
             attribute = InvalidOffset;
         }
-        const bool fresh = attribute == InvalidOffset;
-        if (fresh) attribute = meshes.AddAttribute(id, domain, custom.Type, name, MissingValue(name), custom.Interpolation).value();
+        const bool fresh = attribute == InvalidOffset, edge = domain == AttributeDomain::Edge;
+        const bool dense = fresh && !edge && domain == custom.Domain && custom.Type != AttributeType::Bool && words.size() / n >= count;
+        if (fresh) attribute = meshes.AddAttribute(id, domain, custom.Type, name, MissingValue(name), custom.Interpolation, dense ? std::span{words}.first(size_t(count) * n) : std::span<const uint32_t>{}).value();
+        if (dense) {
+            changed |= domain == AttributeDomain::Corner;
+            continue;
+        }
         WithAttributeScalar(custom.Type, [&]<AttributeScalar T>() {
             const auto values = std::make_unique<T[]>(count);
             // Incoming corners address edges, followed by one value per loose edge.
-            const bool edge = domain == AttributeDomain::Edge;
             const auto end = edge ? face_corners + (corners.Count - face_corners) / 2 : count;
             for (uint32_t i = 0; i < end; ++i) {
                 const auto src = domain == custom.Domain ? i : first[i];

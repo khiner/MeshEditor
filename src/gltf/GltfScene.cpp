@@ -1794,7 +1794,7 @@ void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const Importe
             keys.emplace_back(*model_index, mesh_entity);
             queries.push_back({GetMesh(r, mesh_entity).GetStoreId(), models[*model_index].Positions});
         }
-        auto vertices = NearestVertexOrdinals(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), queries);
+        auto vertices = NearestVertices(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), queries);
         for (uint32_t q = 0u; q < keys.size(); ++q) vertices_by_model_mesh.at(keys[q]) = std::move(vertices[q]);
     }
     for (uint32_t node_index = 0; node_index < asset.nodes.size(); ++node_index) {

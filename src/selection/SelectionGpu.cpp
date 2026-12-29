@@ -609,7 +609,7 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
                 auto &entry = baseline.emplace_back(block, SelectionBlock{});
                 std::ranges::copy(bits.subspan(block * MeshElementBlockWords, MeshElementBlockWords), entry.second.begin());
             }
-            meshes.SetSelectionBaseline(id, element, std::move(baseline), summary.ActiveHandle);
+            meshes.SetSelectionBaseline(id, std::move(baseline), summary.ActiveHandle);
         }
         if (replace || rederive) update.Blocks = selected;
         // Add these bits after replacement clears old source blocks.
@@ -764,25 +764,30 @@ void RefreshElementSelectionSummaries(state::Registry &r, std::span<const state:
     }
 }
 
-void ConvertElementSelections(state::Registry &r, std::span<const state::Entity> mesh_entities, Element mode) {
-    if (mesh_entities.empty()) return;
+void HoldElementSelections(state::Registry &r) {
+    const auto mode = r.get<const EditMode>(state::Document).Value;
+    if (r.get<const Interaction>(state::Document).Mode != InteractionMode::Edit || mode == Element::None) return;
     auto &meshes = r.Resources.get<MeshStore>();
-    std::vector<uint32_t> ids;
-    ids.reserve(mesh_entities.size());
-    for (const auto mesh_entity : mesh_entities) ids.push_back(*DrawnStoreId(r, mesh_entity));
-    std::vector<ElementRange> ranges;
-    std::vector<state::Entity> all_selected;
-    for (uint32_t i = 0u; i < mesh_entities.size(); ++i) {
-        const auto mesh_entity = mesh_entities[i];
-        const auto id = ids[i];
-        r.remove<MeshActiveElement>(mesh_entity);
-        if (mode == Element::None) continue;
+    std::vector<ElementRange> filled, converted;
+    std::vector<state::Entity> kept;
+    for (const auto mesh_entity : EditedMeshes(r)) {
+        const auto id = *DrawnStoreId(r, mesh_entity);
         const Mesh mesh{meshes, id};
-        if (std::ranges::all_of(SelectionElements, [&](Element element) { return meshes.GetSelectedElements(id, element).Count() == mesh.ElementCount(element); })) all_selected.push_back(mesh_entity);
-        else if (const auto count = mesh.ElementCount(mode); count > 0) ranges.emplace_back(mesh_entity, count);
+        const auto count = mesh.ElementCount(mode);
+        if (!r.all_of<MeshElementSelection>(mesh_entity)) {
+            if (!count || !meshes.Get(id).Grids.empty()) continue;
+            r.emplace<MeshElementSelection>(mesh_entity);
+            filled.emplace_back(mesh_entity, count);
+        } else if (meshes.Get(id).SelectionSummary.Count && meshes.GetSelectionSummary(id).Mode != mode) {
+            r.remove<MeshActiveElement>(mesh_entity);
+            const bool all = std::ranges::all_of(SelectionElements, [&](Element element) { return meshes.GetSelectedElements(id, element).Count() == mesh.ElementCount(element); });
+            if (count && !all) converted.emplace_back(mesh_entity, count);
+            else kept.push_back(mesh_entity);
+        }
     }
-    if (!ranges.empty()) ApplyEditSelectionCommand(r, ranges, mode, EditSelectionOperation::ClearActive);
-    if (!all_selected.empty()) RefreshElementSelectionSummaries(r, all_selected, mode);
+    ApplyEditSelectionCommand(r, filled, mode, EditSelectionOperation::Fill);
+    ApplyEditSelectionCommand(r, converted, mode, EditSelectionOperation::ClearActive);
+    RefreshElementSelectionSummaries(r, kept, mode);
 }
 
 GeometrySelection EditorGeometrySelection(const MeshStore &meshes, uint32_t id) {

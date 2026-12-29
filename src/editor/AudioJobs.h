@@ -14,6 +14,7 @@ struct ModalGenerationResult {
 struct ModalSolveJob {
     state::Entity Entity;
     Job<ModalGenerationResult, fastfem::SolveMonitor> Work;
+    std::vector<state::Entity> Appended; // Nodes that edits had appended to the mesh at the start
 };
 struct ModalSolveJobs {
     std::vector<std::shared_ptr<ModalSolveJob>> Jobs;

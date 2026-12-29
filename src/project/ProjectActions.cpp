@@ -80,14 +80,13 @@ bool Continues(const action::Action &a, const action::Action &previous) {
     },
                       a);
 }
-template<typename A> bool Is(const action::Action &a) {
+template<typename A> const A *LeafOf(const action::Action &a) {
     const auto *domain = std::get_if<action::DomainIndex<A>>(&a);
-    return domain && std::holds_alternative<A>(*domain);
+    return domain ? std::get_if<A>(domain) : nullptr;
 }
+template<typename A> bool Is(const action::Action &a) { return LeafOf<A>(a) != nullptr; }
 bool ContinuesSelection(const action::Action &a) {
-    if (const auto *view = std::get_if<action::view::Action>(&a)) {
-        if (const auto *tool = std::get_if<action::view::SetActiveTool>(view)) return tool->Value == action::view::SetActiveTool::Tool::SelectBox || tool->Value == action::view::SetActiveTool::Tool::SelectClick;
-    }
+    if (const auto *tool = LeafOf<action::view::SetActiveTool>(a)) return tool->Value == action::view::SetActiveTool::Tool::SelectBox || tool->Value == action::view::SetActiveTool::Tool::SelectClick;
     return !action::IsRecordable(a) || Is<action::nodes::FinishSelection>(a) || Is<action::selection::ApplyEditElementClick>(a) ||
         Is<action::selection::ApplyBoxSelect>(a) || Is<action::selection::SelectAll>(a) || Is<action::selection::DeselectAll>(a) || Is<action::view::SetEditMode>(a);
 }
@@ -171,7 +170,10 @@ void EnterScene(Project &session, state::Entity scene) {
     if (std::exchange(session.R.Resources.get<FrameState>().Scene, scene) != scene) session.Settle(EventPass::Settle);
 }
 void Tick(Project &session, const action::Action &a, EventPass pass = EventPass::Frame) {
+    const auto acting = ActingScene(session.R);
     Dispatch(session.R, a);
+    // Replay keeps the recorded scene unless the action changes it, because the displayed viewports are not recorded.
+    if (const auto scene = ActingScene(session.R); scene != acting) session.R.Resources.get<FrameState>().Scene = scene;
     session.Settle(pass);
 }
 std::expected<void, std::string> RunRecorded(Project &session, store::History &source, std::span<const action::Action> actions, std::span<const uint32_t> workspaces) {
@@ -208,7 +210,10 @@ std::expected<void, std::string> RunRecorded(Project &session, store::History &s
     if (!session.Entities.Workspace.Restore(live)) action::Fail(session.R, "Live workspace restore mismatch");
     session.Entities.Workspace.Trie.Release(live);
     ReconcileWorkspace(session.R);
+    const auto scene = frame.Scene;
     frame = saved;
+    frame.Scene = scene;
+    EnterScene(session, ActingScene(session.R));
     const auto &messages = session.R.Resources.get<action::Errors>().Messages;
     if (messages.size() != errors) return std::unexpected{messages[errors]};
     return {};
@@ -463,9 +468,22 @@ std::expected<void, std::string> RunEncoded(Project &session, store::History &so
 std::expected<bool, std::string> EditableEncoded(std::span<const std::byte> actions) {
     return Decode(actions).transform([](const auto &decoded) { return Editable(decoded); });
 }
-void DiscardPostedSteps(bool keep_live) {
-    if (keep_live) std::erase_if(Steps, std::not_fn(LiveDuringGesture));
-    else Steps.clear();
+void DiscardPostedSteps(state::Registry &r, bool keep_live) {
+    for (auto &a : std::exchange(Steps, {})) {
+        if (keep_live && LiveDuringGesture(a)) {
+            Steps.push_back(std::move(a));
+            continue;
+        }
+        action::VisitLeaf(a, [&]<typename A>(const A &leaf) {
+            if constexpr (std::same_as<A, action::nodes::ApplyModelResult> || std::same_as<A, action::nodes::FailModelResult>) r.Resources.get<graph::ModelResults>().Lost.insert(*leaf.Node);
+        });
+    }
+}
+void DiscardPostedModel(state::Entity object) {
+    std::erase_if(Steps, [&](const action::Action &a) {
+        const auto *model = LeafOf<action::audio::ApplyModalModel>(a);
+        return model && model->SoundEntity == object;
+    });
 }
 
 std::optional<uint32_t> Do(Project &session, action::Action a, std::string label) {

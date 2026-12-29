@@ -31,6 +31,7 @@
 #include "viewport/ViewportComponents.h"
 #include "volume/VolumeStore.h"
 
+#include <numeric>
 #include <random>
 
 using boost::ut::expect, boost::ut::fatal;
@@ -3156,6 +3157,23 @@ void TestProject() {
                 const auto bytes = *File::Read(ImageFixtures / file);
                 expect(DecodeImageRgba8(bytes, file).has_value() && !DecodeImageRgba8(std::span{bytes}.first(bytes.size() - 40u), file)) << file;
             }
+        };
+        boost::ut::test("webp and ktx2 floats") = [] {
+            const auto floats = [](const std::expected<std::vector<std::byte>, std::string> &encoded, std::string_view name) {
+                const auto decoded = encoded.and_then([&](const auto &bytes) { return DecodeImageRgba32f(bytes, name); });
+                expect(decoded.has_value()) << name;
+                return decoded ? decoded->Pixels : std::vector<float>{};
+            };
+            std::vector<std::byte> ramp(256u * 4u, std::byte{255});
+            for (uint32_t i = 0; i < 256u * 3u; ++i) ramp[i / 3u * 4u + i % 3u] = std::byte(i / 3u);
+            const auto png = floats(EncodeImagePngRgba8(ramp, 256u, 1u, "ramp"), "ramp.png"), webp = floats(EncodeImageWebpRgba8(ramp, 256u, 1u, "ramp"), "ramp.webp");
+            expect(std::ranges::equal(webp, png, [](float a, float b) { return std::abs(a - b) < .01f; }));
+            // The KTX2 file is a lossy copy of the PNG file.
+            const auto watch = SampleModels / "ChronographWatch";
+            const auto stored = floats(File::Read(watch / "glTF/dgg_basecolor.png"), "dgg_basecolor.png"), ktx2 = floats(File::Read(watch / "glTF-KTX-BasisU/dgg_basecolor.ktx2"), "dgg_basecolor.ktx2");
+            expect(fatal(!stored.empty() && ktx2.size() == stored.size()));
+            const auto difference = std::transform_reduce(stored.begin(), stored.end(), ktx2.begin(), 0.f, std::plus{}, [](float a, float b) { return std::abs(a - b); }) / float(stored.size());
+            expect(difference < .02f) << difference;
         };
         TestRayTracing();
     }

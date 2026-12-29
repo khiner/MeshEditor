@@ -23,13 +23,12 @@
 #include "viewport/ViewportEvents.h"
 
 namespace action::nodes {
-namespace {
 using namespace graph;
 
-InlineSelection MeshSelection(const state::Registry &r, state::Entity mesh_entity) {
+InlineSelection MeshSelection(const state::Registry &r, state::Entity mesh_entity, std::optional<Element> domain) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto id = *DrawnStoreId(r, mesh_entity);
-    InlineSelection selection{.Domain = r.get<const EditMode>(state::Document).Value};
+    InlineSelection selection{.Domain = domain ? *domain : meshes.GetSelectionSummary(id).Mode};
     const auto *plan = r.try_get<const CookPlan>(mesh_entity);
     const auto *reads = r.try_get<const TimeReads>(mesh_entity);
     if (plan && reads && !CacheNodes(*reads, *plan).empty()) {
@@ -54,8 +53,10 @@ InlineSelection MeshSelection(const state::Registry &r, state::Entity mesh_entit
     }
     return selection;
 }
+
+namespace {
 void CaptureSelection(state::Registry &r, state::Entity node, state::Entity mesh_entity) {
-    r.emplace_or_replace<InlineSelection>(node, MeshSelection(r, mesh_entity));
+    r.emplace_or_replace<InlineSelection>(node, MeshSelection(r, mesh_entity, r.get<const EditMode>(state::Document).Value));
     const auto *active = r.try_get<const MeshActiveElement>(mesh_entity);
     const auto reference = active && r.get<const EditMode>(state::Document).Value == Element::Vertex ? active->Handle : InvalidOffset;
     VisitKind(r.get<const GraphNode>(node).Kind, [&]<typename K> {
@@ -67,7 +68,7 @@ void CaptureUseSelection(state::Registry &r, state::Entity use, uint16_t port, s
     r.patch<SubgraphNode>(use, [&](SubgraphNode &s) {
         auto found = std::ranges::lower_bound(s.Ports, port, {}, &SubgraphNodePort::PortId);
         if (found == s.Ports.end() || found->PortId != port) found = s.Ports.insert(found, {.PortId = port});
-        found->Selection = MeshSelection(r, mesh_entity);
+        found->Selection = MeshSelection(r, mesh_entity, r.get<const EditMode>(state::Document).Value);
     });
 }
 
@@ -377,7 +378,7 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const Unlink &a) {
                 if (!graph_of(a.Graph)) return;
-                if (!(a.ToNode == a.Graph || IsNodeOf(r, a.Graph, a.ToNode)) || (r.any_of<SubgraphNode, Subgraph>(a.ToNode) ? !PortOf(r, a.ToNode, a.ToSocket) : a.ToSocket >= InputCountOf(r, a.ToNode))) return Fail(r, "An unlink refers to a missing input");
+                if (!(a.ToNode == a.Graph ? r.all_of<Subgraph>(a.ToNode) : IsNodeOf(r, a.Graph, a.ToNode)) || (r.any_of<SubgraphNode, Subgraph>(a.ToNode) ? !PortOf(r, a.ToNode, a.ToSocket) : a.ToSocket >= InputCountOf(r, a.ToNode))) return Fail(r, "An unlink refers to a missing input");
                 const auto links = InputLinks(r, a.ToNode, a.ToSocket).size();
                 if (a.Index > 0u && a.Index >= links) return Fail(r, "Link index is out of range for the input");
                 const auto slot = r.any_of<SubgraphNode, Subgraph>(a.ToNode) ? a.ToSocket : SlotOf(kind_of(a.ToNode), a.ToSocket, a.Index);
@@ -459,25 +460,18 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto *object = r.try_get<const ObjectGeometry>(a.Object);
                 if (!node || !object || r.all_of<SelectionEditing>(state::Document)) return Fail(r, "Selection editing needs a node and its scene placement");
                 if (!r.all_of<GeometryGraph>(object->Entity) || node->Graph != GraphAlong(r, object->Entity, a.Path)) return Fail(r, "Selection editing needs the node's occurrence in the object's graph");
-                std::optional<uint16_t> geometry;
                 std::optional<InlineSelection> current;
                 if (a.Port) {
                     const auto *port = r.all_of<SubgraphNode>(a.Node) ? PortOf(r, a.Node, *a.Port) : nullptr;
                     if (!port || !port->Selection || port->Direction != SocketDirection::In || InputOf(r, a.Node, *a.Port).FromNode != state::Null) return Fail(r, "Selection editing needs an unconnected selection port");
-                    for (const auto &p : InterfaceOf(r, a.Node)->Ports) {
-                        if (p.Direction == SocketDirection::In && p.Types == TypeBit(DataType::Geometry)) {
-                            geometry = p.Id;
-                            break;
-                        }
-                    }
                     if (const auto *own = NodePortOf(r, a.Node, *a.Port)) current = own->Selection;
                 } else {
                     const auto sockets = SocketsOf(r, a.Node);
                     const auto selection = std::ranges::find(sockets, true, &Socket::Selection);
                     if (selection == sockets.end() || InputOf(r, a.Node, uint16_t(selection - sockets.begin())).FromNode != state::Null) return Fail(r, "Selection editing needs an unconnected Selection input");
-                    if (sockets.front().Types == TypeBit(DataType::Geometry)) geometry = 0u;
                     if (const auto *inline_selection = r.try_get<const InlineSelection>(a.Node)) current = *inline_selection;
                 }
+                const auto geometry = GeometryInput(r, a.Node);
                 if (!geometry) return Fail(r, "Selection editing needs a geometry input");
                 const auto *world = WorldTransformOf(r, a.Object);
                 const auto *membership = RootMembership(r, a.Object);
@@ -492,10 +486,7 @@ void Apply(state::Registry &r, const Action &action) {
                 r.emplace<Transform>(placement, ToTransform(*world));
                 r.emplace<ObjectGeometry>(placement, mesh);
                 std::optional<InlineSelection> prior;
-                if (r.all_of<MeshElementSelection>(object->Entity)) {
-                    prior = MeshSelection(r, object->Entity);
-                    prior->Domain = r.Resources.get<const MeshStore>().GetSelectionSummary(*DrawnStoreId(r, object->Entity)).Mode;
-                }
+                if (r.all_of<MeshElementSelection>(object->Entity)) prior = MeshSelection(r, object->Entity);
                 r.emplace<SelectionEditing>(state::Document, a.Node, object->Entity, mesh, placement, r.get<const Interaction>(state::Document).Mode, r.get<const EditMode>(state::Document).Value, std::move(prior), a.Port);
                 r.patch<Interaction>(state::Document, [](auto &s) { s.Mode = InteractionMode::Edit; });
                 r.patch<EditMode>(state::Document, [&](auto &s) { if (current) s.Value = current->Domain; });
@@ -881,13 +872,17 @@ state::Entity CopyGraph(state::Registry &r, state::Entity from, uint32_t drawn) 
         if (!path.empty()) path.front() = copies(path.front());
         return path;
     };
+    const auto copied_result = [&](NodeResult result) {
+        result.Input = copied(std::move(result.Input));
+        return result;
+    };
     for (const auto node : originals) {
         const auto copy = copies(node);
-        if (const auto *result = r.try_get<const NodeResult>(node)) r.emplace<NodeResult>(copy, NodeResult{copied(result->Input), result->State, result->StoreId, result->Outputs, result->Room});
+        if (const auto *result = r.try_get<const NodeResult>(node)) r.emplace<NodeResult>(copy, copied_result(*result));
         if (const auto *placement = r.try_get<const BooleanPlacement>(node)) r.emplace<BooleanPlacement>(copy, BooleanPlacement{*placement});
         if (const auto *results = r.try_get<const Inner<NodeResult>>(node)) {
             Inner<NodeResult> kept;
-            for (const auto &[path, result] : results->Values) kept.Values.emplace(path, NodeResult{copied(result.Input), result.State, result.StoreId, result.Outputs, result.Room});
+            for (const auto &[path, result] : results->Values) kept.Values.emplace(path, copied_result(result));
             r.emplace<Inner<NodeResult>>(copy, std::move(kept));
         }
         if (const auto *placements = r.try_get<const Inner<BooleanPlacement>>(node)) r.emplace<Inner<BooleanPlacement>>(copy, Inner<BooleanPlacement>{*placements});
@@ -952,7 +947,7 @@ state::Entity DisplayedNode(const state::Registry &r, state::Entity mesh_entity)
 } // namespace
 
 void Apply(state::Registry &r, const AppendSubgraphNode &a) {
-    for (const auto mesh_entity : mesh::SelectedEditMeshes(r)) {
+    for (const auto mesh_entity : mesh::SelectedEditMeshes(r, KindOf<SubgraphNode>)) {
         const auto set_values = [&](state::Entity use) {
             uint32_t next = 0u;
             for (const auto &port : InterfaceOf(r, use)->Ports) {
@@ -974,12 +969,10 @@ void Apply(state::Registry &r, const AppendSubgraphNode &a) {
         const auto use = ActiveNodeOf(r, displayed.Graph);
         if (use == state::Null || !r.all_of<SubgraphNode>(use)) return;
         const auto ports = InterfaceOf(r, use)->Ports;
-        const auto first_port = [&](auto &&matches) { return std::ranges::find_if(ports, matches); };
-        if (const auto p = first_port([](const auto &port) { return port.Direction == SocketDirection::In && port.Types == TypeBit(DataType::Geometry); }); p != ports.end()) {
-            Apply(r, Action{Link{displayed.Graph, displayed.Link.FromNode, displayed.Link.FromSocket, use, p->Id}});
-        }
-        if (const auto p = first_port([](const auto &port) { return port.Direction == SocketDirection::In && port.Selection; }); p != ports.end()) CaptureUseSelection(r, use, p->Id, mesh_entity);
+        if (const auto input = GeometryInput(r, use)) Apply(r, Action{Link{displayed.Graph, displayed.Link.FromNode, displayed.Link.FromSocket, use, *input}});
+        if (const auto p = std::ranges::find_if(ports, [](const auto &port) { return port.Direction == SocketDirection::In && port.Selection; }); p != ports.end()) CaptureUseSelection(r, use, p->Id, mesh_entity);
         r.emplace_or_replace<PublishSelection>(use);
+        r.emplace<AppendedNode>(use);
         set_values(use);
         displayed.Connect(r, mesh_entity, use);
         r.emplace_or_replace<StagedNode>(use);
@@ -1000,6 +993,7 @@ state::Entity AppendNode(state::Registry &r, state::Entity mesh_entity, uint16_t
     Apply(r, Link{displayed.Graph, displayed.Link.FromNode, displayed.Link.FromSocket, entity, 0u});
     displayed.Connect(r, mesh_entity, entity);
     r.emplace<PublishSelection>(entity);
+    r.emplace<AppendedNode>(entity);
     return entity;
 }
 

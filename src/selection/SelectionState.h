@@ -17,7 +17,8 @@ ModeScope ScopeOf(const state::Registry &);
 
 // Each edited mesh's primary object, in Edit mode only.
 struct EditPrimaries {
-    selection::PrimaryEditObjectMap All, Transformable;
+    selection::PrimaryEditObjectMap Drawn; // Over the shown scenes, preferring the acting scene's object.
+    selection::PrimaryEditObjectMap All, Transformable; // In the acting scene.
     vec3 SelectedShapeOffset{};
 };
 
@@ -36,7 +37,8 @@ struct TransformRoots {
 };
 
 struct SelectionFlags {
-    std::vector<state::Entity> Meshes; // The meshes that selected objects draw, sorted.
+    std::vector<state::Entity> Meshes; // The meshes that selected objects of the acting scene draw, sorted.
+    std::vector<state::Entity> ShownMeshes; // As Meshes, for every shown scene.
     bool AllMeshes{true}; // Every selected object is a mesh object.
     bool Transformable{true}; // A scale-locked user of an edited mesh prevents transforms in Edit mode.
     bool Scalable{true}; // A selected scale-locked entity prevents scaling.
@@ -76,5 +78,5 @@ std::vector<OutlinerRows::Row> UngroupedObjectRows(const state::Registry &, cons
 // Members are in entity order. Reuse scene order across branches.
 std::vector<OutlinerRows::Row> CollectionObjectRows(const state::Registry &, const OutlinerRows &, std::span<const state::Entity> members, std::vector<uint32_t> &sceneOrder);
 
-// After updating world transforms, refresh changed aggregates and return meshes whose primary edit object changed.
+// After updating world transforms, refresh changed aggregates and return meshes whose drawn primary object changed.
 std::vector<state::Entity> UpdateSelectionState(state::Registry &, bool rescope, const state::IndexSet &changed);

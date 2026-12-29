@@ -123,9 +123,10 @@ std::optional<Affine> PrimaryFrame(const state::Registry &r, state::Entity mesh_
 }
 
 // Resolve node parameters from the editor state or return none for unaffected meshes.
+// An action that holds its node's parameters sets them on every mesh.
 template<typename A>
     requires(graph::KindOf<A> < graph::KindCount)
-std::optional<A> NodeOf(const state::Registry &, state::Entity, const A &a) { return a; }
+A NodeOf(const state::Registry &, state::Entity, const A &a) { return a; }
 // Average distances across selected vertices of all edited meshes in their respective local spaces.
 // A single mesh computes its own mean.
 std::optional<graph::ToSphere> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::ToSphere &a) {
@@ -218,14 +219,14 @@ namespace action::mesh {
 bool Patches(const Action &action) {
     return std::visit(
         []<typename A>(const A &) {
-            if constexpr (requires(const state::Registry &r, const A &a) { NodeOf(r, state::Null, a); }) return std::same_as<typename decltype(NodeOf(std::declval<const state::Registry &>(), state::Null, std::declval<const A &>()))::value_type, A>;
+            if constexpr (requires(const state::Registry &r, const A &a) { NodeOf(r, state::Null, a); }) return std::same_as<decltype(NodeOf(std::declval<const state::Registry &>(), state::Null, std::declval<const A &>())), A>;
             else return false;
         },
         action
     );
 }
 
-std::vector<state::Entity> SelectedEditMeshes(const state::Registry &r) {
+std::vector<state::Entity> SelectedEditMeshes(const state::Registry &r, std::optional<uint16_t> staged_kind) {
     std::vector<state::Entity> result;
     const auto element = r.get<const EditMode>(state::Document).Value;
     const auto &meshes = r.Resources.get<const MeshStore>();
@@ -233,7 +234,8 @@ std::vector<state::Entity> SelectedEditMeshes(const state::Registry &r) {
     for (const auto e : r.get<const SelectionFlags>(state::Document).Meshes) {
         if (!r.all_of<MeshElementSelection>(e) || !HasMesh(r, e)) continue;
         const auto &summary = meshes.GetSelectionSummary(*DrawnStoreId(r, e));
-        if (summary.Mode == element && summary.SelectedCount > 0) result.push_back(e);
+        const bool selected = summary.Mode == element && summary.SelectedCount > 0;
+        if (selected || (staged_kind && r.all_of<graph::GeometryGraph>(e) && nodes::StagedResultNode(r, e, *staged_kind) != state::Null)) result.push_back(e);
     }
     return result;
 }
@@ -257,10 +259,10 @@ void Apply(state::Registry &r, const Action &action) {
     std::visit(
         [&]<typename A>(const A &a) {
             if constexpr (requires { NodeOf(r, state::Null, a); }) {
-                for (const auto e : SelectedEditMeshes(r)) {
-                    auto parameters = NodeOf(r, e, a);
+                using N = decltype(std::optional{NodeOf(r, state::Null, a)})::value_type;
+                for (const auto e : SelectedEditMeshes(r, graph::KindOf<N>)) {
+                    auto parameters = std::optional{NodeOf(r, e, a)};
                     if (!parameters) continue;
-                    using N = decltype(parameters)::value_type;
                     // Update the initial node's parameters unless restoring the stage base removed it.
                     const auto staged = nodes::StagedResultNode(r, e, graph::KindOf<N>);
                     const auto node = staged != state::Null ? staged : nodes::AppendNode(r, e, graph::KindOf<N>);

@@ -1,5 +1,6 @@
 #include "graph/GeometryCache.h"
 #include "File.h"
+#include "Parallel.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
 #include "animation/Clips.h"
@@ -13,9 +14,12 @@
 #include "usd/ValueClips.h"
 #include "volume/VolumeEdit.h"
 
+#include <atomic>
+#include <fcntl.h>
 #include <numeric>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace graph {
 namespace {
@@ -25,6 +29,32 @@ constexpr size_t VolumeIdentityBytes = 1u << 16;
 
 bool IsVolumeFile(std::string_view file) { return file.ends_with(".vdb"); }
 std::unexpected<std::string> Changed(std::string_view asset) { return std::unexpected{std::format("{} has changed. Reload to use this revision.", asset)}; }
+
+// Hash all of a file's bytes in chunks, whose size is fixed so that the hash does not depend on the machine.
+// Reading is faster than hashing a mapping, whose pages load one at a time.
+std::optional<store::Hash128> HashFile(const std::filesystem::path &path, size_t size) {
+    constexpr uint32_t ChunkBytes = 1u << 20;
+    const int file = ::open(path.c_str(), O_RDONLY);
+    if (file < 0) return {};
+    std::vector<store::Hash128> hashes((size + ChunkBytes - 1u) / ChunkBytes);
+    std::atomic<bool> failed{false};
+    ParallelRuns(size, ChunkBytes, [&](uint32_t chunk, size_t first, size_t last) {
+        const auto bytes = std::make_unique_for_overwrite<std::byte[]>(last - first);
+        for (size_t at = first; at < last;) {
+            const auto read = ::pread(file, &bytes[at - first], last - at, off_t(at));
+            if (read <= 0) {
+                failed = true;
+                return;
+            }
+            at += size_t(read);
+        }
+        hashes[chunk] = store::HashBytes({bytes.get(), last - first});
+    });
+    ::close(file);
+    if (failed) return {};
+    hashes.push_back(HashOf(size));
+    return store::HashBytes(std::as_bytes(std::span{hashes}));
+}
 } // namespace
 
 // Volume files are identified by their size and both ends, which hold the writer's identifier and the last grid's values.
@@ -36,14 +66,15 @@ std::optional<store::Hash128> FileIdentity(state::Registry &r, const std::filesy
     auto &f = r.Resources.get<CacheReaders>().Files[path.string()];
     const auto size = size_t(s.st_size);
     if (s.st_ino != f.Inode || size != f.Size || stamp(s.st_mtimespec) != f.Modified || stamp(s.st_ctimespec) != f.Changed) {
-        const auto mapped = File::Map(path);
-        if (!mapped) return {};
-        const auto bytes = mapped->Bytes;
-        const auto identity = [&] {
-            if (!IsVolumeFile(path.native()) || size <= 2 * VolumeIdentityBytes) return store::HashBytes(bytes);
+        const auto identity = [&] -> std::optional<store::Hash128> {
+            if (!IsVolumeFile(path.native()) || size <= 2 * VolumeIdentityBytes) return HashFile(path, size);
+            const auto mapped = File::Map(path);
+            if (!mapped) return {};
+            const auto bytes = mapped->Bytes;
             return HashOf(std::array{HashOf(size), store::HashBytes(bytes.first(VolumeIdentityBytes)), store::HashBytes(bytes.last(VolumeIdentityBytes))});
-        };
-        f = {s.st_ino, size, stamp(s.st_mtimespec), stamp(s.st_ctimespec), identity()};
+        }();
+        if (!identity) return {};
+        f = {s.st_ino, size, stamp(s.st_mtimespec), stamp(s.st_ctimespec), *identity};
     }
     return f.Hash;
 }

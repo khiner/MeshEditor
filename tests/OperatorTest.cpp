@@ -568,6 +568,8 @@ bool ClosedOutward(const Mesh &mesh, std::span<const std::vector<uint32_t>>) {
     const auto volumes = test::ClosedComponentVolumes(mesh);
     return test::EnclosedVolume(mesh).has_value() && volumes.size() == 1u && volumes[0] > 0.0;
 }
+// A box without its top face.
+MeshSource OpenBox() { return Sourced({{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}}, {{0, 3, 2, 1}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}}); }
 MeshSource TwoQuads() { return Sourced({{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {0, 1, 0}, {1, 1, 0}, {2, 1, 0}, {3, 1, 0}}, {{0, 1, 4, 3}, {1, 2, 5, 4}}); }
 MeshSource With(MeshSource source, std::vector<vec3> positions, std::vector<std::vector<uint32_t>> faces = {}, std::vector<std::array<uint32_t, 2>> edges = {}) {
     source.Data.Positions.append_range(positions);
@@ -923,6 +925,9 @@ void RecordedOperators(GraphFixture &f, GraphFixture &other) {
         {.Name = "RotateEdgeOutside", .Shape = +[] { return Sourced({{0, 0, 0}, {3, -2, 0}, {1, 0, 0}, {3, 2, 0}}, {{0, 1, 2}, {0, 2, 3}}); }, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {0, 2}, .Expected = {.Unchanged = true}},
         {.Name = "RotateEdgeAcrossEdges", .Shape = +[] { return Sourced({{0, -1, 0}, {0, 1, 0}, {-1, 2, 0}, {-2, 0, 0}, {1, -2, 0}, {2, -2, 0}, {.2f, -.9f, 0}, {2, 0, 0}}, {{0, 1, 2, 3}, {1, 0, 4, 5, 6, 7}}); }, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {0, 1}, .Expected = {.Unchanged = true}},
         {.Name = "RotateEdgeThroughVertex", .Shape = +[] { return Sourced({{0, -1, 0}, {0, 1, 0}, {-1, 2, 0}, {-2, 0, 0}, {1, -2, 0}, {2, -2, 0}, {.25f, -.5f, 0}, {2, 0, 0}}, {{0, 1, 2, 3}, {1, 0, 4, 5, 6, 7}}); }, .Domain = Element::Edge, .Kind = KindOf<EdgeRotate>, .Gesture = RotatesEdges, .Select = {0, 1}, .Expected = {.Unchanged = true}},
+        // Sides limits every loop that Fill closes, here the rim of four edges.
+        {.Name = "FillPastSides", .Shape = OpenBox, .Domain = Element::Edge, .Kind = KindOf<Fill>, .Gesture = [](GraphFixture &f, const Transform &) { f.Do(Fill{.Sides = 3u}); }, .Select = {4, 5, 5, 6, 6, 7, 4, 7}, .Expected = {.Faulted = true}},
+        {.Name = "FillWithinSides", .Shape = OpenBox, .Domain = Element::Edge, .Kind = KindOf<Fill>, .Gesture = [](GraphFixture &f, const Transform &) { f.Do(Fill{.Sides = 4u}); }, .Select = {4, 5, 5, 6, 6, 7, 4, 7}, .Expected = {.Holds = FaceSizes<4, 4, 4, 4, 4, 4>}},
         {.Name = "SeparateLooseCube", .Shape = primitive::Cube{}, .Domain = Element::Face, .Kind = NoKind, .Gesture = [](GraphFixture &f, const Transform &) { f.Do(Separate{SeparateMode::LooseParts}); }},
         {.Name = "SeparateMaterialCube", .Shape = primitive::Cube{}, .Domain = Element::Face, .Kind = NoKind, .Gesture = [](GraphFixture &f, const Transform &) { f.Do(Separate{SeparateMode::Material}); }},
         {.Name = "AbsentFaceLayers", .Shape = primitive::Cube{}, .Domain = Element::Face, .Kind = NoKind, .Gesture = [](GraphFixture &f, const Transform &) {

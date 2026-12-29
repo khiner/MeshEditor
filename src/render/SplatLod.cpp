@@ -18,7 +18,8 @@ struct LodSplat {
 
 float SurfaceArea(vec3 s) {
     constexpr float P{1.6f};
-    return std::pow((std::pow(s.x * s.y, P) + std::pow(s.y * s.z, P) + std::pow(s.z * s.x, P)) / 3.f, 1.f / P);
+    const vec3 powers{std::pow(s.x, P), std::pow(s.y, P), std::pow(s.z, P)};
+    return std::pow((powers.x * powers.y + powers.y * powers.z + powers.z * powers.x) / 3.f, 1.f / P);
 }
 
 struct LodCluster {

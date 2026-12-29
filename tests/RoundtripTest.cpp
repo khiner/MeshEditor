@@ -6,7 +6,9 @@
 #include "TestPaths.h"
 #include "action/Errors.h"
 #include "audio/ModalModelFile.h"
+#include "audio/RealImpact.h"
 #include "editor/Engine.h"
+#include "npy.h"
 #include "project/Assets.h"
 #include "project/ProjectActions.h"
 #include <barrier>
@@ -1708,6 +1710,36 @@ int main(int argc, const char **argv) {
             const auto after = CountScene(fx);
             expect(after == before) << name << " changed the scene or a store: entities " << before.Entities << " -> " << after.Entities << ", materials " << before.Materials << " -> " << after.Materials;
         }
+    };
+
+    "RealImpact files that do not parse are errors"_test = [] {
+        const TestDir dir{"MeshEditor-realimpact-files"};
+        const std::vector<float> frames(RealImpact::NumListenerPoints * RealImpact::NumImpactVertices, 1.f);
+        const auto header = npy::encode_header(std::array{uint32_t(frames.size()), 1u});
+        const auto loads = [&](const std::string &text) {
+            WriteFile(dir.Path / "recordings.npy", text, std::as_bytes(std::span{frames}));
+            return RealImpact::LoadSamples(state::Registry{}, dir.Path / "recordings.npy", 0).has_value();
+        };
+        // Each text is as long as the header's shape, or replaces padding too.
+        const std::string shape{", 1, ), }"};
+        const auto reshaped = [&](std::string_view text) { return std::string{header}.replace(header.find(shape), text.size(), text); };
+        expect(loads(header)) << "a shape that ends with a comma";
+        expect(loads(reshaped(", 1), }  ")));
+        expect(!loads(reshaped(", x), }  ")));
+        expect(!loads(reshaped(", 2), }  "))) << "more frames than the file holds";
+        expect(!loads(reshaped(", 2305843009213693952), }  "))) << "more values than a size counts";
+        expect(!loads(std::string{"\x93NUMPY\1\0\0\0", 10})) << "an empty header";
+
+        const auto listeners = [&](uint32_t count, uint32_t stored) {
+            auto longs = npy::encode_header(std::array{count});
+            longs.replace(longs.find("<f4"), 3u, "<i8");
+            const std::vector<long> values(stored);
+            for (const auto *name : {"micID.npy", "angle.npy", "distance.npy"}) WriteFile(dir.Path / name, longs, std::as_bytes(std::span{values}));
+            return [&] { (void)RealImpact::LoadListenerPoints(dir.Path); };
+        };
+        expect(nothrow(listeners(RealImpact::NumListenerPoints, RealImpact::NumListenerPoints)));
+        expect(throws(listeners(RealImpact::NumListenerPoints, 10u))) << "fewer values than the shape";
+        expect(throws(listeners(10u, 10u))) << "fewer values than listener points";
     };
 
     const auto edit_root = tmp_root / "edits";

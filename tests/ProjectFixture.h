@@ -29,6 +29,7 @@
 #include "render/Textures.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
+#include "selection/Selection.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionGpu.h"
 #include "snapshot/Workspace.h"
@@ -234,7 +235,9 @@ struct Fixture : Engine {
 };
 
 inline void SelectOrdinals(Fixture &f, state::Entity mesh, std::span<const uint32_t> ordinals, Element domain) {
-    ApplyEditSelectionLists(f.R, std::array{std::pair{mesh, ordinals}}, domain);
+    const auto drawn = AllHandles(Mesh{f.Store(), *DrawnStoreId(f.R, mesh)});
+    const auto handles = ordinals | std::views::transform([&](uint32_t i) { return drawn.Get(domain).at(i); }) | std::ranges::to<std::vector>();
+    ApplyEditSelectionLists(f.R, std::array{std::pair{mesh, std::span<const uint32_t>{handles}}}, domain);
     f.Commit("Select elements");
 }
 
@@ -603,7 +606,7 @@ inline void CheckInstances(Fixture &f) {
 // Compare document and mesh records at every node.
 // Compare workspace and viewport only at the current node because navigation preserves the view.
 struct Live {
-    std::vector<std::byte> Image, Document, Workspace;
+    std::vector<std::byte> Image, Document, Workspace, Actions;
     std::map<state::Entity, Shape> Outputs;
     // Process frame updates even under --no-render.
     static std::vector<std::byte> Frame(Fixture &f) {
@@ -612,7 +615,8 @@ struct Live {
         return {};
     }
     explicit Live(Fixture &f)
-        : Image(Frame(f)), Document(f.P->History.MaterializeLive()), Workspace(snapshot::SerializeWorkspace(f.R)), Outputs(DrawnShapes(f)) {
+        : Image(Frame(f)), Document(f.P->History.MaterializeLive()), Workspace(snapshot::SerializeWorkspace(f.R)),
+          Actions(std::from_range, f.P->History.ActionsOf(f.P->History.Nodes[*f.P->History.Present])), Outputs(DrawnShapes(f)) {
         CheckRecords(f, Render);
     }
     static std::map<state::Entity, uint32_t> DrawnRecords(const Fixture &f) {
@@ -671,8 +675,16 @@ struct Live {
             }
         }
         if (!edit) return;
+        const auto mode = f.R.get<const EditMode>(state::Document).Value;
+        const auto *task = f.R.try_get<const graph::SelectionEditing>(state::Document);
         for (const auto [e, geometry] : f.R.view<const Selected, const ObjectGeometry>().each()) {
-            if (const auto id = DrawnStoreId(f.R, geometry.Entity)) test::ExpectSelectionIndex(meshes, *id);
+            const auto id = DrawnStoreId(f.R, geometry.Entity);
+            if (!id) continue;
+            test::ExpectSelectionIndex(meshes, *id);
+            // A node's selection edit leaves the other meshes in their element mode.
+            if (mode == Element::None || (task && task->Mesh != geometry.Entity)) continue;
+            const bool selectable = Mesh{meshes, *id}.ElementCount(mode) > 0u && meshes.Get(*id).Grids.empty();
+            boost::ut::expect(!selectable || GetElementSelectionSummary(f.R, geometry.Entity, mode)) << "a selected mesh lacks a selection in the element mode";
         }
     }
     void Check(Fixture &f, bool present) const {
@@ -687,6 +699,12 @@ struct Live {
         f.Audit();
     }
 };
+
+// Apply a stored workspace as the app does, which enters the acting scene in the next frame.
+inline void ApplyLiveWorkspace(Fixture &f, std::span<const std::byte> workspace) {
+    snapshot::ApplyWorkspace(f.R, workspace);
+    f.P->Frame();
+}
 
 // Require cached and cold restores to reuse graph results.
 // Check replay and reopening of action archives and saved projects with the workspace applied.
@@ -720,7 +738,7 @@ inline void CheckHistory(Fixture &f, Fixture &other, const std::map<uint32_t, Li
         expect(Decompress(archive, opened.Path));
         expect(other.P->Open(opened));
         expect(other.P->History.Present == present);
-        snapshot::ApplyWorkspace(other.R, live.Workspace);
+        ApplyLiveWorkspace(other, live.Workspace);
         for (const auto &[node, node_live] : nodes) {
             other.P->Navigate(node);
             node_live.Check(other, node == present);
@@ -746,7 +764,7 @@ inline void CheckHistory(Fixture &f, Fixture &other, const std::map<uint32_t, Li
     expect(other.P->Open(saved / "working", saved / "Saved.project"));
     expect(other.P->History.Present == present);
     expect(other.P->RestoredWorkspace == bytes);
-    snapshot::ApplyWorkspace(other.R, live.Workspace);
+    ApplyLiveWorkspace(other, live.Workspace);
     live.Check(other, true);
     if (!replays) return;
     for (const bool clear : {false, true}) {
@@ -799,12 +817,14 @@ template<typename F> void Scenario(F &f, Fixture &other, std::string name, auto 
             boost::ut::expect(shown == pages || revised != revision) << name << "changed a page at one revision";
             pages = std::move(shown);
             revision = revised;
-            last = f.P->History.Present.value();
-            // Compare repeat visits before replacing the snapshot. Navigation preserves the live workspace.
+            const auto previous = std::exchange(last, f.P->History.Present.value());
+            // A node holds one document until its actions are recorded again in place, which happens only while it is present.
+            // Navigation preserves the live workspace.
             Live now{f};
-            if (const auto old = nodes.find(last); old != nodes.end() && old->second.Document == now.Document && old->second.Workspace == now.Workspace) {
+            if (const auto old = nodes.find(last); old != nodes.end() && (last != previous || old->second.Actions == now.Actions)) {
+                boost::ut::expect(old->second.Document == now.Document) << name << "changed the document of" << last;
                 boost::ut::expect(old->second.Outputs == now.Outputs) << name << "changed geometry on return to" << last;
-                if (Render && !RayTracingActive(f.R.template get<const Viewport>(FirstViewport(f.R))))
+                if (old->second.Workspace == now.Workspace && Render && !RayTracingActive(f.R.template get<const Viewport>(FirstViewport(f.R))))
                     boost::ut::expect(old->second.Image == now.Image) << name << "changed raster on return to" << last;
             }
             nodes.insert_or_assign(last, std::move(now));

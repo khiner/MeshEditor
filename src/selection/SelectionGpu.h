@@ -51,7 +51,7 @@ void ApplyEditSelectionCommand(state::Registry &, std::span<const ElementRange>,
 void ApplyEditSelectionLists(state::Registry &, std::span<const std::pair<state::Entity, std::span<const uint32_t>>>, Element);
 // Publish root counts to summaries and clear the active element for an explicit mode.
 void RefreshElementSelectionSummaries(state::Registry &, std::span<const state::Entity>, std::optional<Element> mode = {});
-// Convert saved selections to mode and clear active elements.
-void ConvertElementSelections(state::Registry &, std::span<const state::Entity> mesh_entities, Element mode);
+// In Edit mode, convert the edited meshes' selections to the element mode and select every element of meshes without one.
+void HoldElementSelections(state::Registry &);
 // Read only the current domain's summary after GPU selection completes.
 const EditSelectionSummary *GetElementSelectionSummary(const state::Registry &, state::Entity mesh_entity, Element);

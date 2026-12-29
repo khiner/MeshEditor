@@ -1,3 +1,4 @@
+#include "Parallel.h"
 #include "RangeAllocator.h"
 #include "scene/Entity.h"
 #include "state/Registry.h"
@@ -11,6 +12,19 @@ using namespace boost::ut;
 
 const boost::ut::suite State = [] {
     static_assert(std::same_as<decltype(std::declval<state::Registry &>().get<Name>(state::Null)), const Name &>);
+    "a parallel sort places every value of long and short spans"_test = [] {
+        std::mt19937 random{11u};
+        for (const uint32_t count : {0u, 1u, 63u, 65u, 1000u, 100003u}) {
+            for (const uint32_t values : {1u, 50u, UINT32_MAX}) {
+                std::vector<uint32_t> sorted(count);
+                for (auto &value : sorted) value = random() % values;
+                auto expected = sorted;
+                std::ranges::sort(expected);
+                ParallelSort(std::span{sorted});
+                expect(sorted == expected) << count << values;
+            }
+        }
+    };
     "owned tables and the values entities show agree with an independent model"_test = [] {
         static_assert(state::Shown<Name> && !state::Shown<Selected>);
         state::Registry r;

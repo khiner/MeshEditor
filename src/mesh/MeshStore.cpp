@@ -7,6 +7,7 @@
 #include "mesh/ScratchPasses.h"
 #include <format>
 
+#include "Parallel.h"
 #include "Profile.h"
 #include "project/store/History.h"
 #include "project/store/Pages.h"
@@ -559,6 +560,13 @@ void MeshStore::Release(Version &version) {
     version.Tracks.clear();
 }
 
+void MeshStore::Discard(Version &version) {
+    Restore(version);
+    Release(version);
+    // Only the pin and its restore ended a step, so no state kept in between reads the meshes of the pinned step.
+    if (Step == version.Step + 2) Step = version.Step;
+}
+
 store::Hash128 MeshStore::StateHash() {
     std::vector<store::Stamp> stamps;
     stamps.reserve(Owners.size());
@@ -572,8 +580,7 @@ store::Hash128 MeshStore::StateHash() {
 }
 
 MeshStore::Version MeshStore::Pin() {
-    ++Step;
-    Version version;
+    Version version{.Step = Step++};
     version.Tracks.reserve(Owners.size());
     for (auto &owner : Owners) {
         WithOwner(owner, [&](auto &track) {
@@ -1646,7 +1653,7 @@ uint32_t MeshStore::AcquireAttribute(NamedAttribute &&entry) {
     return attribute;
 }
 
-std::expected<uint32_t, MeshStore::AttributeError> MeshStore::AddAttribute(uint32_t id, AttributeDomain domain, AttributeType type, std::string_view name, AttributeValue fallback, SurfaceInterpolation interpolation) {
+std::expected<uint32_t, MeshStore::AttributeError> MeshStore::AddAttribute(uint32_t id, AttributeDomain domain, AttributeType type, std::string_view name, AttributeValue fallback, SurfaceInterpolation interpolation, std::span<const uint32_t> given) {
     if (!Records.at(id).Alive) throw std::invalid_argument("Retired mesh.");
     if (name.empty() || name.size() >= AttributeName{}.size()) return std::unexpected{AttributeError::InvalidName};
     if (FindAttribute(id, name) != InvalidOffset) return std::unexpected{AttributeError::Duplicate};
@@ -1654,8 +1661,16 @@ std::expected<uint32_t, MeshStore::AttributeError> MeshStore::AddAttribute(uint3
     const auto elements = ElementDomainOf(domain);
     const auto blocks = DomainRange(Records[id], elements).Blocks.Values.Count;
     WithAttributeValues(Buffers.Named, type, [&](auto &values) {
+        using Block = ArenaValue<std::remove_cvref_t<decltype(values)>>;
+        const auto filled = FilledBlock<Block>(fallback);
         values.Grow(entry.Values, 0u, blocks);
-        FillRange(values, entry.Values, {0u, blocks}, FilledBlock<ArenaValue<std::remove_cvref_t<decltype(values)>>>(fallback));
+        if (given.empty()) return FillRange(values, entry.Values, {0u, blocks}, filled);
+        const auto written = values.GetMutable({entry.Values.Offset, blocks});
+        ParallelRuns(blocks, (1u << 20u) / sizeof(Block), [&](uint32_t, size_t first, size_t last) {
+            const auto begin = std::min(first * sizeof(Block), given.size_bytes()), end = std::min(last * sizeof(Block), given.size_bytes());
+            std::fill(written.begin() + std::max(first, end / sizeof(Block)), written.begin() + last, filled);
+            std::memcpy(written.data() + first, std::as_bytes(given).data() + begin, end - begin);
+        });
     });
     return AcquireAttribute(std::move(entry));
 }
@@ -1803,11 +1818,10 @@ void MeshStore::PublishSelectionSummary(uint32_t id) {
     summary.SelectedVertexCount = vertices.Selected;
 }
 
-void MeshStore::SetSelectionBaseline(uint32_t id, Element element, std::vector<std::pair<uint32_t, SelectionBlock>> blocks, uint32_t active) {
+void MeshStore::SetSelectionBaseline(uint32_t id, std::vector<std::pair<uint32_t, SelectionBlock>> blocks, uint32_t active) {
     auto &derived = DerivedRecords.at(id);
     derived.SelectionBaseline = std::move(blocks);
     derived.SelectionBaselineActive = active;
-    derived.SelectionBaselineElement = element;
 }
 
 bool MeshStore::IsLiveElement(uint32_t id, Element element, ElementHandle handle) const {

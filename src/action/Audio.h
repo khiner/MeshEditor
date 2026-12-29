@@ -32,6 +32,7 @@ struct RemoveModalModel {
 struct ApplyModalModel {
     state::Entity SoundEntity;
     std::filesystem::path Path;
+    std::unique_ptr<std::vector<state::Entity>> Appended; // Nodes that edits had appended to the mesh when the solve started
 };
 struct SetPreview {
     state::Entity Entity{state::Null}; // Null stops playback.

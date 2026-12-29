@@ -22,6 +22,7 @@
 #include "selection/SelectionGpu.h"
 #include "timeline/Timeline.h"
 #include "viewport/InteractionComponents.h"
+#include "viewport/Viewport.h"
 #include "viewport/ViewportChanges.h"
 #include "viewport/ViewportInteractionState.h"
 
@@ -33,6 +34,10 @@ ModeScope ScopeOf(const state::Registry &r) {
 }
 
 namespace {
+bool ShownIn(const state::Registry &r, state::Entity e, std::span<const state::Entity> scenes) {
+    return std::ranges::any_of(scenes, [&](state::Entity scene) { return !HiddenIn(r, e, scene); });
+}
+
 // Objects carry a visible selection mask. Pose bones use their own selection.
 bool IsTransformRoot(const state::Registry &r, state::Entity e, const state::IndexSet *visible) {
     for (auto parent = TransformParent(r, e); parent != state::Null; parent = TransformParent(r, parent))
@@ -132,6 +137,16 @@ bool UpdateFlags(const state::Registry &r, const ModeScope &scope, SelectionFlag
     } else if (meshes) {
         out.Meshes.assign_range(out.Users | std::views::keys);
         std::ranges::sort(out.Meshes);
+    }
+    // Other shown scenes draw the selection of their own objects.
+    if (const auto shown = ShownScenes(r); std::ranges::all_of(shown, [&](state::Entity other) { return other == scene; })) out.ShownMeshes = out.Meshes;
+    else if (task) out.ShownMeshes.assign(ShownIn(r, task->Placement, shown) ? 1u : 0u, task->Mesh);
+    else {
+        out.ShownMeshes.clear();
+        for (const auto [e, geometry] : r.view<const ObjectGeometry, const Selected>().each()) {
+            if (HasMesh(r, geometry.Entity) && ShownIn(r, e, shown)) out.ShownMeshes.push_back(geometry.Entity);
+        }
+        SortUnique(out.ShownMeshes);
     }
     out.AllMeshes = task || !out.NonMesh;
     out.Transformable = !task && (scope.Mode != InteractionMode::Edit || std::ranges::none_of(r.view<const ObjectGeometry, const ScaleLocked>().each(), [&](const auto &entry) { return std::ranges::binary_search(out.Meshes, std::get<1>(entry).Entity); }));
@@ -243,20 +258,25 @@ int CompareNames(std::string_view a, std::string_view b) {
 EditPrimaries ComputeEditPrimaries(const state::Registry &r) {
     if (const auto *task = r.try_get<const graph::SelectionEditing>(state::Document)) {
         if (HiddenIn(r, task->Placement, FrameScene(r))) return {};
-        return {{{task->Mesh, task->Placement}}, {}};
+        const selection::PrimaryEditObjectMap edited{{task->Mesh, task->Placement}};
+        return {.Drawn = edited, .All = edited};
     }
     const auto active = FindActiveEntity(r);
     const auto scene = FrameScene(r);
+    const auto shown = ShownScenes(r);
     const auto choose = [active](selection::PrimaryEditObjectMap &primaries, state::Entity mesh, state::Entity object) {
         auto &primary = primaries.try_emplace(mesh, object).first->second;
         if (object == active || (primary != active && object < primary)) primary = object;
     };
     EditPrimaries primaries;
     for (const auto [e, geometry, kind, _] : r.view<const ObjectGeometry, const Selected, const ObjectKind, const RenderInstance>().each()) {
-        if (kind.Value != ObjectType::Mesh || HiddenIn(r, e, scene)) continue;
-        choose(primaries.All, geometry.Entity, e);
-        if (!r.all_of<ScaleLocked>(e)) choose(primaries.Transformable, geometry.Entity, e);
+        if (kind.Value != ObjectType::Mesh) continue;
+        if (!HiddenIn(r, e, scene)) {
+            choose(primaries.All, geometry.Entity, e);
+            if (!r.all_of<ScaleLocked>(e)) choose(primaries.Transformable, geometry.Entity, e);
+        } else if (ShownIn(r, e, shown)) choose(primaries.Drawn, geometry.Entity, e);
     }
+    for (const auto &[mesh, object] : primaries.All) primaries.Drawn.insert_or_assign(mesh, object);
     return primaries;
 }
 
@@ -374,11 +394,11 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r, bool rescope
     if (primaries_changed) {
         auto &primaries = r.edit<EditPrimaries>(state::Document);
         auto next = scope.Mode == InteractionMode::Edit ? ComputeEditPrimaries(r) : EditPrimaries{};
-        for (const auto &[mesh_entity, object_entity] : primaries.All) {
-            if (const auto found = next.All.find(mesh_entity); r.valid(mesh_entity) && (found == next.All.end() || found->second != object_entity)) changed_primaries.push_back(mesh_entity);
+        for (const auto &[mesh_entity, object_entity] : primaries.Drawn) {
+            if (const auto found = next.Drawn.find(mesh_entity); r.valid(mesh_entity) && (found == next.Drawn.end() || found->second != object_entity)) changed_primaries.push_back(mesh_entity);
         }
-        for (const auto &[mesh_entity, _] : next.All) {
-            if (!primaries.All.contains(mesh_entity)) changed_primaries.push_back(mesh_entity);
+        for (const auto &[mesh_entity, _] : next.Drawn) {
+            if (!primaries.Drawn.contains(mesh_entity)) changed_primaries.push_back(mesh_entity);
         }
         primaries = std::move(next);
     }

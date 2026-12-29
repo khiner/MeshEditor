@@ -78,8 +78,9 @@ std::optional<float> MeasuredPoints(std::span<const float> texels, Extent2D grid
     return Run([&] -> std::optional<float> {
         const double half_height = grid.Height / std::hypot(double(grid.Width), double(grid.Height));
         const auto known = fov > 0.f ? std::optional{half_height / std::tan(.5 * double(fov))} : std::nullopt;
-        // Output 1 is the points with their mask, and output 2 the scale to metres.
-        const auto arrays = Evaluated(FunctionOf("image2normal.mlx")({ShownImage(texels, grid)}));
+        // Output 1 is the points with their mask, and output 2 the scale to metres. The normals, output 0, stay unevaluated.
+        const auto arrays = FunctionOf("image2normal.mlx")({ShownImage(texels, grid)});
+        mx::eval(arrays.at(1), arrays.at(2));
         const auto located = Floats(arrays.at(1), points.size());
         const std::span model{located.data<float>(), located.size()};
         const auto camera = FitCamera(model, grid, known);
@@ -96,7 +97,8 @@ std::optional<float> MeasuredPoints(std::span<const float> texels, Extent2D grid
             points[at + 3u] = depth > 0.0 ? model[at + 3u] : 0.f;
         }
         return known ? fov : float(2.0 * std::atan(half_height / camera.Focal));
-    });
+    },
+               SmallCacheBytes);
 }
 // The depth model's confidence is at least 1.
 mx::array Sureness(const mx::array &confidence) { return mx::array{1.f} - mx::reciprocal(confidence); }
@@ -123,14 +125,14 @@ bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2
         std::ranges::copy_n(scene.begin(), ptrdiff_t(estimate.size()), estimate.begin());
         return made;
     }
-    if (node == "image2normal") return Run([&] { return Copied(FunctionOf("image2normal.mlx")({ShownImage(texels, grid)})[0], estimate); });
+    if (node == "image2normal") return Run([&] { return Copied(FunctionOf("image2normal.mlx")({ShownImage(texels, grid)})[0], estimate); }, SmallCacheBytes);
     return Run([&] {
         const auto arrays = FunctionOf("image2depth.mlx")({ShownImage(texels, grid)});
         // Copied evaluates `farthest`, so item() does not compute it again.
         const auto farthest = mx::max(arrays[0]);
         return Copied(mx::stack({arrays[0] / farthest, Sureness(arrays.at(1))}, -1), estimate) && farthest.item<float>() > 0.f;
     },
-               CacheBytes, false);
+               CacheBytes, 0);
 }
 
 bool SceneDepth(std::span<const float> pictures, Extent2D grid, uint32_t views, std::span<const ImageCamera> given, bool metres, std::span<float> estimate) {
@@ -150,7 +152,7 @@ bool SceneDepth(std::span<const float> pictures, Extent2D grid, uint32_t views, 
         std::memcpy(&estimate[2u * count], &camera, sizeof camera);
         return true;
     }
-    return Run([&] { return CopiedScene(FunctionOf("image2depth.mlx")(ViewsOf(pictures, grid, given)), views, estimate); }, CacheBytes, false);
+    return Run([&] { return CopiedScene(FunctionOf("image2depth.mlx")(ViewsOf(pictures, grid, given)), views, estimate); }, CacheBytes, 0);
 }
 
 std::optional<SplatEstimate> SplatDepth(std::span<const float> pictures, Extent2D grid, uint32_t views, std::span<const ImageCamera> given) {
@@ -283,7 +285,7 @@ std::vector<float> TextMusic(std::string_view description, uint32_t seconds, int
         inputs.push_back(mx::random::normal({1, int(seconds) * MusicFrames, MusicChannels}, mx::float32, mx::random::key(uint64_t(seed))));
         return Values(FunctionOf("text2music.mlx")(inputs)[0]);
     },
-               CacheBytes, false);
+               CacheBytes, 0);
 }
 
 std::vector<float> TextSound(std::string_view description, uint32_t seconds, int32_t seed) {
@@ -306,7 +308,7 @@ std::vector<float> TextSound(std::string_view description, uint32_t seconds, int
         inputs.push_back(mx::concatenate(noises, 0));
         return Values(FunctionOf("text2sfx.mlx")(inputs)[0]);
     },
-               CacheBytes, false);
+               CacheBytes, 0);
 }
 
 std::vector<float> SeparateAudio(std::span<const float> stereo) {

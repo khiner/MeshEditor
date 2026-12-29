@@ -901,6 +901,7 @@ GraphCase NodeEditing(GraphFixture &f) {
     expect(f.Shaped(mesh) == source);
     f.Route(mesh, {f.Node(mesh, 0u), triangulate});
     f.Fails(InsertNode{mesh, position, triangulate, 0u, 0u});
+    f.Fails(action::nodes::Unlink{mesh, mesh, 0u});
     // A node with geometry sockets never goes into a link into an op input.
     const auto sum = f.Append(mesh, "add", {From("in1", position)});
     f.Fails(InsertNode{mesh, subdivide, sum, f.OpSocket(sum, "in1"), 0u});
@@ -1081,6 +1082,35 @@ void BeginKeepsStates(GraphFixture &f, const std::filesystem::path &next) {
     f.Do(UpdateOf<&primitive::Cube::HalfExtents>(joined.Nodes[1], vec3{2.f, 1.f, 1.f}));
     f.Do(UpdateOf<&primitive::Cube::HalfExtents>(joined.Nodes[1], vec3{1.f, 1.f, 1.f}));
     expect(!f.Fault(joined.Nodes[0]) && f.Shaped(joined.Mesh) == output);
+}
+
+// Undo in a reopened project can restore a copied graph after the volume store lost a grid that its next edit reads.
+void CopiedGraphLacksVoxels(GraphFixture &f, GraphFixture &other, const std::filesystem::path &next) {
+    const auto clipped = [](GraphFixture &f, float max) {
+        return Build(f, {primitive::Cube{}, {{KindOf<VolumeBox>, {Set<&VolumeBox::VoxelSize>(.2f)}}, {KindOf<ClipVolume>, {Set<&ClipVolume::Max>(vec3{max})}}}, {{1, 2, 0}}, 2});
+    };
+    const auto graph = clipped(f, .4f);
+    f.Do(UpdateOf<&ClipVolume::Max>(graph.Nodes[2], vec3{.5f}));
+    const auto box = f.R.get<const NodeResult>(graph.Nodes[1]).Voxels;
+    // The second copy takes the record that its results name, which the deleted original had.
+    auto object = f.Object(graph.Mesh);
+    for (int i = 0; i < 2; ++i) {
+        f.Do(action::selection::Select{object});
+        const auto copy = f.Add(action::object::Duplicate{});
+        f.Do(action::nodes::DeleteItems{{std::exchange(object, copy)}});
+    }
+    const auto copied = f.P->History.Present.value();
+    const auto mesh = f.R.get<const ObjectGeometry>(object).Entity;
+    const auto nodes = NodesOf(f.R, mesh);
+    // The clipped grid stays the same, so the undo does not cook the box again.
+    f.Do(UpdateOf<&VolumeBox::Max>(nodes[1], vec3{1.6f}));
+    const auto dir = f.P->History.Dir;
+    expect(fatal(f.P->New(next) && other.P->Open(dir)));
+    other.Navigate(copied);
+    expect(box.size() == 1u && !FindGrid(other.R.Resources.get<const VolumeStore>(), box.front()));
+    other.Do(UpdateOf<&ClipVolume::Max>(nodes[2], vec3{.7f}));
+    const auto grid = [&](state::Entity mesh) { return other.Store().Get(other.Output(mesh)).Grids.at(0u).Content; };
+    expect(grid(mesh) == grid(clipped(other, .7f).Mesh));
 }
 
 // Defer coarse cluster repairs until gesture commit.
@@ -3773,9 +3803,10 @@ void RestoredRequests(GraphFixture &f) {
         const auto prompt = std::to_string(seed);
         const auto text = AnswerRequest("text2text", prompt, 0).Result;
         const auto restore = [&](state::Entity node, const std::filesystem::path &result, auto &&set) {
-            // The result is there when the step requests it, so no model starts, and undo discards the posted step that sets it.
+            // The result is there when the step requests it, so no model starts. Undo discards the posted step that sets it, or in later seeds the request.
             WriteText(result);
             set();
+            if (seed < 2u && !results.Requests.empty()) f.P->Frame();
             f.Undo();
             std::filesystem::remove(result);
             f.Redo();
@@ -4160,6 +4191,11 @@ void TestGraphs() {
         const TestDir dir{"/tmp/mesheditor-scratch/BeginKeepsStates"}, next{"/tmp/mesheditor-scratch/BeginKeepsStates-next"};
         f.Begin(dir.Path);
         BeginKeepsStates(f, next.Path);
+    };
+    boost::ut::test("CopiedGraphLacksVoxels") = [&f, &other] {
+        const TestDir dir{"/tmp/mesheditor-scratch/CopiedGraphLacksVoxels"}, next{"/tmp/mesheditor-scratch/CopiedGraphLacksVoxels-next"};
+        f.Begin(dir.Path);
+        CopiedGraphLacksVoxels(f, other, next.Path);
     };
     Scenario(f, other, "GestureLodRepair", GestureLodRepair);
     Scenario(f, other, "GestureOnNewRecord", GestureOnNewRecord);

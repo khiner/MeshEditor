@@ -14,6 +14,6 @@ struct RealImpactMicrophone {
 };
 // Use impact order to map samples to mesh vertices on microphone changes.
 struct RealImpactVertices {
-    std::vector<uint32_t> Vertices;
+    std::vector<uint32_t> Vertices; // InvalidOffset where the impact's vertex was deleted
     std::filesystem::path Samples; // Immutable sample file for every microphone.
 };

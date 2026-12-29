@@ -1,11 +1,13 @@
 #include "image/ImageDecode.h"
 #include "CFOwned.h"
+#include "image/ImageEncode.h"
 #include "image/MimeType.h"
 
 #include <Accelerate/Accelerate.h>
 #include <AppleEXR.h>
 #include <format>
 #include <fstream>
+#include <ranges>
 
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
@@ -318,6 +320,13 @@ std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const s
     const auto mime = SniffMimeType(encoded);
     if (mime == MimeType::EXR) return DecodeImageIO<DecodedImageF32, float>(encoded, image_name);
     if (mime == MimeType::AVIF || mime == MimeType::HEIF) return DecodeImageIO<DecodedImageF32, float>(encoded, image_name, samples == FloatImageSamples::Automatic ? PhotoRange::Linear : PhotoRange::Stored);
+    // stb reads neither format.
+    if (mime == MimeType::WEBP || mime == MimeType::KTX2) {
+        return DecodeImageRgba8(encoded, image_name).transform([&](const DecodedImage &decoded) {
+            const auto stored = decoded.Pixels | std::views::transform([](std::byte sample) { return float(std::to_integer<uint8_t>(sample)) / 255.f; });
+            return DecodedImageF32{samples == FloatImageSamples::Automatic ? LinearFloats(decoded.Pixels) : std::vector<float>{std::from_range, stored}, decoded.Width, decoded.Height};
+        });
+    }
     const auto *data = reinterpret_cast<const stbi_uc *>(encoded.data());
     if (samples == FloatImageSamples::Automatic || mime == MimeType::HDR) {
         return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_loadf_from_memory);
@@ -326,12 +335,5 @@ std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const s
     if (mime == MimeType::PNG && stbi_is_16_bit_from_memory(data, encoded.size())) {
         return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_load_16_from_memory, [](stbi_us sample) { return float(sample) / 65535.f; });
     }
-    if (mime != MimeType::WEBP && mime != MimeType::KTX2) {
-        return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_load_from_memory, [](stbi_uc sample) { return float(sample) / 255.f; });
-    }
-    const auto decoded = mime == MimeType::WEBP ? DecodeWebpRgba8(encoded, image_name) : DecodeKtx2Rgba8(encoded, image_name);
-    if (!decoded) return std::unexpected{decoded.error()};
-    DecodedImageF32 result{.Pixels = std::vector<float>(decoded->Pixels.size()), .Width = decoded->Width, .Height = decoded->Height};
-    std::ranges::transform(decoded->Pixels, result.Pixels.begin(), [](std::byte sample) { return float(std::to_integer<uint8_t>(sample)) / 255.f; });
-    return result;
+    return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_load_from_memory, [](stbi_uc sample) { return float(sample) / 255.f; });
 }

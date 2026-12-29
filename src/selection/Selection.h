@@ -22,6 +22,9 @@ bool HasSelectedPlacements(const state::Registry &);
 bool VisibleInViewport(const state::Registry &, state::Entity);
 // Use a visible selected mesh when the active object is hidden.
 state::Entity ViewportMesh(const state::Registry &);
+// The meshes that the selected objects of every scene draw, in entity index order, or only the mesh whose selection is under edit.
+// The scenes share the document's modes.
+std::vector<state::Entity> EditedMeshes(const state::Registry &);
 
 bool IsBoneEditMode(const state::Registry &);
 bool CanDuplicate(const state::Registry &, bool visibleOnly = true);

@@ -45,6 +45,10 @@ struct Active {};
 struct MeshActiveElement {
     uint32_t Handle;
 };
+// The vertex that audio strikes, last picked as an element, by a strike or in the audio panel.
+struct MeshActiveVertex {
+    uint32_t Handle;
+};
 
 // In Object mode select and draw the origin on Parent for sub-elements such as bones.
 struct SubElementOf {

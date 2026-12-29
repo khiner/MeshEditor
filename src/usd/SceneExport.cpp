@@ -3457,7 +3457,7 @@ struct Writer {
             }
             const auto *material = R.try_get<const AcousticMaterial>(e);
             const auto *surface = R.try_get<const ContactSurface>(e);
-            const auto *modes = R.try_get<const ModalModes>(e);
+            const auto modes = DisplayedModes(R, e);
             const auto *mass = R.try_get<const fastfem::MassProperties>(e);
             const auto *gain = R.try_get<const ModalGain>(e);
             const auto *tuning = R.try_get<const ModalTuning>(e);

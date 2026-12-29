@@ -239,7 +239,7 @@ void RetallyMesh(state::Registry &r, state::Entity mesh_entity) {
         const auto takes = [&](uint32_t i) { return std::ranges::any_of(scene_states, [i](std::span<const uint8_t> states) { return (states[i] & (ElementStateSelected | InstanceStateHidden)) == ElementStateSelected; }); };
         const auto selected = uint32_t(std::ranges::count_if(std::views::iota(0u, range.Count), takes));
         if (!selected || !IsSilhouetteEligible(r, mesh_entity)) return 0u;
-        const auto &primaries = r.get<const EditPrimaries>(state::Document).All;
+        const auto &primaries = r.get<const EditPrimaries>(state::Document).Drawn;
         const auto primary = primaries.find(mesh_entity);
         // A restore reconciles meshes before the restored primary instance takes its render instance.
         const auto *primary_instance = primary == primaries.end() ? nullptr : r.try_get<const RenderInstance>(primary->second);
@@ -642,7 +642,7 @@ bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
         else demanded.push_back(entity);
     }
     if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit && !demanded.empty()) {
-        const auto &primaries = r.get<const EditPrimaries>(state::Document).All;
+        const auto &primaries = r.get<const EditPrimaries>(state::Document).Drawn;
         std::erase_if(demanded, [&](state::Entity e) { return primaries.contains(e); });
     }
     if (demanded.empty()) return false;

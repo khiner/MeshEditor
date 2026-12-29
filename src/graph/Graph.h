@@ -1076,6 +1076,12 @@ void VisitKind(uint16_t kind, auto &&f) {
 bool PrepareOperationHandle(state::Registry &, state::Entity mesh_entity, std::span<const state::Entity> path, state::Entity node);
 // Return a new record containing the input geometry for this occurrence.
 uint32_t SelectionInput(state::Registry &, state::Entity mesh_entity, std::span<const state::Entity> path, state::Entity node, uint16_t slot);
+// Return the nodes of the mesh's plan that edits appended.
+std::vector<state::Entity> AppendedNodes(const state::Registry &, state::Entity mesh_entity);
+// Return the listed vertices that a node's input geometry has and its output lacks at the current frame.
+std::vector<uint32_t> RemovedVertices(state::Registry &, state::Entity mesh_entity, std::span<const state::Entity> nodes, std::span<const uint32_t> vertices);
+// Return whether the faces or vertex count of a generator differ from those of its start parameters.
+bool TopologyEdited(const state::Registry &, state::Entity generator);
 void SetMeshSelection(state::Registry &, state::Entity mesh, const InlineSelection *);
 Element NaturalDomainOf(const state::Registry &, state::Entity node);
 
@@ -1162,6 +1168,8 @@ std::vector<std::pair<state::Entity, state::Entity>> SubgraphUses(const state::R
 // Return the mesh itself or all meshes that use the subgraph.
 std::vector<state::Entity> MeshesUsing(const state::Registry &, std::span<const std::pair<state::Entity, state::Entity>> uses, state::Entity graph);
 std::vector<state::Entity> MeshesUsing(const state::Registry &, state::Entity graph);
+// Return the listed meshes and those that read them through Object Info nodes, also through other readers, in ascending order.
+std::vector<state::Entity> WithReaders(const state::Registry &, std::vector<state::Entity> meshes);
 const SubgraphNodePort *NodePortOf(const state::Registry &, state::Entity node, uint16_t port);
 std::string SubgraphNodeName(const state::Registry &, state::Entity node);
 void AddToGraph(state::Registry &, state::Entity graph, NodeRecord, std::vector<SocketLink> links);
@@ -1218,6 +1226,7 @@ Socket PortSocket(const state::Registry &, state::Entity use, const SubgraphPort
 Socket SocketOf(const state::Registry &, state::Entity node, uint16_t socket);
 // Use fixed sockets for ordinary nodes and uniform subgraph outputs for op nodes.
 std::span<const Socket> SocketsOf(const state::Registry &, state::Entity node);
+std::optional<uint16_t> GeometryInput(const state::Registry &, state::Entity node);
 uint16_t InputCountOf(const state::Registry &, state::Entity node);
 // Map extra slots to the multi-input socket and subgraph slots to port IDs.
 uint16_t SlotSocketOf(const state::Registry &, state::Entity node, uint16_t slot);
@@ -1425,6 +1434,15 @@ struct GraphOwnedMesh {
 };
 
 struct PublishSelection {}; // Select the operator's output for viewport edits
+struct AppendedNode {}; // Added after the displayed node by an edit. Copies of the node lack it.
+// The values that an open edit first overwrote in a generator's parameters, in write order.
+struct StartParameters {
+    struct Field {
+        uint16_t Offset;
+        std::vector<std::byte> Bytes;
+    };
+    std::vector<Field> Fields;
+};
 
 state::Entity CreateNode(state::Registry &, uint16_t kind);
 // Replace the graph with one displayed, active and selected root.

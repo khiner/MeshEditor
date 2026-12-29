@@ -17,13 +17,13 @@ void RegisterMesh(Tables &tables) {
         tables,
         Concat(
             TypeList<
-                MeshActiveElement, MeshHandle, EvaluatedMesh, VertexStoreId, MeshElementSelection, MeshMaterialAssignment,
+                MeshActiveElement, MeshActiveVertex, MeshHandle, EvaluatedMesh, VertexStoreId, MeshElementSelection, ExciteSelectionBaseline, MeshMaterialAssignment,
                 MeshMaterialSlotSelection, TetBuffers,
-                graph::GraphNode, graph::NodeInputs, graph::GeometryGraph, graph::GraphNodes, graph::GraphActive, graph::NodeBypassed, graph::GraphLayout, graph::SubgraphItems, graph::SubgraphInterface, graph::Subgraph, graph::NodeError, graph::Inner<graph::NodeError>, graph::CacheLink, graph::SourceState, graph::NodeResult, graph::Inner<graph::NodeResult>, graph::NodeTopology, graph::Inner<graph::NodeTopology>, graph::NodeHandle, graph::Inner<graph::NodeHandle>, graph::OperationHandle, graph::SelectionEditing, graph::BooleanPlacement, graph::Inner<graph::BooleanPlacement>, graph::GraphPlacements, graph::GraphOwnedMesh, graph::NodeTheme, graph::InlineSelection, graph::PublishSelection, graph::OpValueBlock, graph::MaterialGraph, graph::HeldResult, graph::Inner<graph::HeldResult>, graph::AudioGraph>{},
+                graph::GraphNode, graph::NodeInputs, graph::GeometryGraph, graph::GraphNodes, graph::GraphActive, graph::NodeBypassed, graph::GraphLayout, graph::SubgraphItems, graph::SubgraphInterface, graph::Subgraph, graph::NodeError, graph::Inner<graph::NodeError>, graph::CacheLink, graph::SourceState, graph::NodeResult, graph::Inner<graph::NodeResult>, graph::NodeTopology, graph::Inner<graph::NodeTopology>, graph::NodeHandle, graph::Inner<graph::NodeHandle>, graph::OperationHandle, graph::SelectionEditing, graph::BooleanPlacement, graph::Inner<graph::BooleanPlacement>, graph::GraphPlacements, graph::GraphOwnedMesh, graph::NodeTheme, graph::InlineSelection, graph::PublishSelection, graph::AppendedNode, graph::OpValueBlock, graph::MaterialGraph, graph::HeldResult, graph::Inner<graph::HeldResult>, graph::AudioGraph>{},
             graph::NodeKinds{}
         ),
         TypeList<>{},
-        TypeList<MeshGeometryDirty, MeshPositionsChanged, AuthoredCornerNormals, graph::CookPlan, graph::TimeReads, graph::TexcoordWriters, graph::StagedNode, graph::ItemNode, graph::MaterialProgram, graph::MaterialVolume>{}
+        TypeList<MeshGeometryDirty, MeshPositionsChanged, AuthoredCornerNormals, graph::CookPlan, graph::TimeReads, graph::TexcoordWriters, graph::StagedNode, graph::StartParameters, graph::ItemNode, graph::MaterialProgram, graph::MaterialVolume>{}
     );
 }
 } // namespace snapshot::detail

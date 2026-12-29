@@ -124,19 +124,27 @@ std::optional<std::string_view> FindMaterialName(std::string_view object_name) {
     return {};
 }
 
+namespace {
+template<typename Scalar> std::vector<Scalar> ReadValues(const fs::path &file, size_t count) {
+    auto values = npy::read_npy<Scalar>(file).data;
+    if (values.size() < count) throw std::runtime_error(std::format("Too few values in RealImpact file: {}", file.string()));
+    return values;
+}
+} // namespace
+
 std::vector<ListenerPoint> LoadListenerPoints(const fs::path &directory) {
-    const auto mic_ids = npy::read_npy<long>(directory / "micID.npy");
-    const auto angles = npy::read_npy<long>(directory / "angle.npy");
-    const auto distances = npy::read_npy<long>(directory / "distance.npy");
+    const auto mic_ids = ReadValues<long>(directory / "micID.npy", NumListenerPoints);
+    const auto angles = ReadValues<long>(directory / "angle.npy", NumListenerPoints);
+    const auto distances = ReadValues<long>(directory / "distance.npy", NumListenerPoints);
     return iota_view{0u, NumListenerPoints} | transform([&](uint32_t i) {
-               return ListenerPoint{.Index = i, .MicId = mic_ids.data[i], .DistanceMm = distances.data[i], .AngleDeg = angles.data[i]};
+               return ListenerPoint{.Index = i, .MicId = mic_ids[i], .DistanceMm = distances[i], .AngleDeg = angles[i]};
            }) |
         to<std::vector>();
 }
 
 std::array<vec3, NumImpactVertices> LoadPositions(const fs::path &directory) {
     std::array<vec3, NumImpactVertices> impact_positions;
-    const auto vertex_xyzs = npy::read_npy<double>(directory / "vertexXYZ.npy").data;
+    const auto vertex_xyzs = ReadValues<double>(directory / "vertexXYZ.npy", 3u * NumListenerPoints * NumImpactVertices);
     for (uint32_t i = 0; i < NumImpactVertices; ++i) {
         const size_t vi = i * 3 * NumListenerPoints;
         impact_positions[i] = {vertex_xyzs[vi], vertex_xyzs[vi + 1], vertex_xyzs[vi + 2]};
