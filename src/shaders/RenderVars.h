@@ -39,7 +39,9 @@ inline uint4 OutputAttribute(const thread Scene &scene, constant RenderVarPushCo
                 const auto basis = ControlHull(span.Basis, s, float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0), float4(0, 0, 0, 1));
                 const float4 w = EvaluateHull(basis, t);
                 const float best = max(max(w.x, w.y), max(w.z, w.w));
-                return read(w.x == best ? s.A : w.y == best ? s.B : w.z == best ? s.C : s.D);
+                return read(w.x == best ? s.A : w.y == best ? s.B :
+                                w.z == best                 ? s.C :
+                                                              s.D);
             }
             const auto hull = FieldHull(PointDomain::Vertex, span.Basis, s, span.Owner, [&](uint i) { return as_type<float4>(read(i)); });
             return as_type<uint4>(EvaluateHull(hull, t));
@@ -53,7 +55,8 @@ inline uint4 OutputAttribute(const thread Scene &scene, constant RenderVarPushCo
     if (a.Element == OpElement::Face) return read(scene.CornerFace(draw, corners[0]));
     const auto corner = [&](uint i) { return read(a.Element == OpElement::Corners ? corners[i] : scene.CornerVertex(draw, corners[i])); };
     const float3 w = hit.Uvs.Weights.Value;
-    if (discrete) return corner(w.x >= max(w.y, w.z) ? 0u : w.y >= w.z ? 1u : 2u);
+    if (discrete) return corner(w.x >= max(w.y, w.z) ? 0u : w.y >= w.z ? 1u :
+                                                                         2u);
     return as_type<uint4>(w.x * as_type<float4>(corner(0u)) + w.y * as_type<float4>(corner(1u)) + w.z * as_type<float4>(corner(2u)));
 }
 
@@ -132,7 +135,8 @@ kernel void ExtractRenderVars(
             v.xy = VisibilityMotion(scene, next, scene, pc.Decode, id, depth.read(xy), (float2(xy) + .5f) / size).xy * size;
         }
 #ifdef MATERIAL_OUTPUT
-        else if (field.Source == OutputChannel::Indirect) v.xyz = rgba.rgb - diffuse - glossy - emission;
+        else if (field.Source == OutputChannel::Indirect)
+            v.xyz = rgba.rgb - diffuse - glossy - emission;
         else if (field.Source == OutputChannel::DirectDiffuse) v.xyz = diffuse;
         else if (field.Source == OutputChannel::DirectGlossy) v.xyz = glossy;
 #endif

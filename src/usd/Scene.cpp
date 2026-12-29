@@ -1043,7 +1043,8 @@ struct Reader {
             (angle && IsAuthored(*angle) ? Get<float>(*angle) != 180.f || HasTimeSamplesOrSpline(*angle) || !Connections(*angle).empty() :
                                            std::ranges::contains(ApiSchemas(prim), "ShapingAPI"));
         light.VersionedDome = type == "DomeLight_1";
-        light.Type = type == "Mesh" ? LightType::Mesh : light.VersionedDome ? LightType::Dome : LightType(std::ranges::find(LightTypes, type) - LightTypes);
+        light.Type = type == "Mesh" ? LightType::Mesh : light.VersionedDome ? LightType::Dome :
+                                                                              LightType(std::ranges::find(LightTypes, type) - LightTypes);
         if (light.Type == LightType::Mesh) {
             const auto mode = Get<Token>(prim, "light:materialSyncMode");
             const auto it = mode ? std::ranges::find(SyncModes, mode->Text) : std::end(SyncModes);

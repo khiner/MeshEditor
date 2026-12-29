@@ -357,5 +357,4 @@ void physics_ui::RenderEntityProperties(ui::Edit<> fields, state::Entity entity)
             action::Emit(action::physics::AddTrigger{active_target});
         }
     }
-
 }

@@ -157,7 +157,8 @@ struct OutputDefinition {
                 const auto &info = RenderVarPresets[i];
                 const auto source = OutputChannel(i);
                 if (source == OutputChannel::Primvar || *SourceName != info.Source || type != info.Type) continue;
-                return {source, info.Storage, source == OutputChannel::Uv ? "st" : source == OutputChannel::Uv1 ? "st1" : ""};
+                return {source, info.Storage, source == OutputChannel::Uv ? "st" : source == OutputChannel::Uv1 ? "st1" :
+                                                                                                                  ""};
             }
         }
         return {};

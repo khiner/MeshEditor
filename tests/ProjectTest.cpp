@@ -1456,7 +1456,8 @@ def Scope "Render" {
         uniform token dataType = "{}"
         uniform token sourceType = "{}"
     }}
-)", leaf, source, type, primvar ? "primvar" : "raw");
+)",
+                            leaf, source, type, primvar ? "primvar" : "raw");
     };
     channel("weight", "primvars:weight", "float", true);
     channel("group", "group", "int", true);
@@ -1467,7 +1468,8 @@ def Scope "Render" {
         token productName = "image.{0}"
         rel orderedVars = [</Render/color>{1}]
     }}
-)", ext, ext == "jpg" ? "" : ", </Render/alpha>");
+)",
+                             ext, ext == "jpg" ? "" : ", </Render/alpha>");
     WriteFile(dir / "channels.usda", scene + vars + "}\n");
     auto &r = f.R;
     f.Do(action::io::Load{dir / "channels.usda"});
@@ -2841,7 +2843,8 @@ over "World" {{
         }}
     }}
 }}
-)", (UsdFixtures / "mesh_light.usda").string()));
+)",
+                                (UsdFixtures / "mesh_light.usda").string()));
     f.Do(action::io::Load{file});
     const auto panel = EntityNamed(f.R, "Panel"), card = EntityNamed(f.R, "Card");
     const auto stage = SaveAndOpenUsd(f, dir / "panels.usdc");

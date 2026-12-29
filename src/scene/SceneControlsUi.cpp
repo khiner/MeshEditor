@@ -1385,8 +1385,7 @@ void RenderOutputControls(state::Registry &r, state::Entity viewport) {
             if (changed || clear) edit(def, [&](auto &entry) {
                 entry.Fields.*member = clear ? std::nullopt : std::optional{value};
                 if constexpr (shutter) entry.Instantaneous.reset();
-                if (!clear) std::erase_if(entry.Blocks, [&](const auto &b) { return b.Name == key || (shutter && b.Name == "instantaneousShutter"); });
-            }, phase);
+                if (!clear) std::erase_if(entry.Blocks, [&](const auto &b) { return b.Name == key || (shutter && b.Name == "instantaneousShutter"); }); }, phase);
             if (commit) action::Commit();
         };
         const auto options = [](const char *label, const char *items) {

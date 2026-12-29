@@ -248,7 +248,8 @@ inline float RayLayerAlpha(const thread Scene &scene, const thread RayTriangle &
     if (word) tiled = TiledAlphaOf(scene, index, word);
     const auto uvs = draw.PointData.Slot == InvalidSlot && (word || textured) ? scene.MeshAttribute(draw, word ? tiled.Column : FirstUvColumn + tex.TexCoord) : NoAttribute;
     const float3 sample = draw.PointData.Slot != InvalidSlot ?
-        float3(0, 0, MeshFactor(m, PointColor(scene, draw, ReadPoint(scene, draw, hit.Triangle), bary.x)).a) : hit.UvOpacity(scene, bary, uvs, opacities);
+        float3(0, 0, MeshFactor(m, PointColor(scene, draw, ReadPoint(scene, draw, hit.Triangle), bary.x)).a) :
+        hit.UvOpacity(scene, bary, uvs, opacities);
     if (!word) return RayOpacity(scene, m, sample.z, sample.xy);
     return sample.z * TiledAlpha(tiled, sample.xy, [&](texture2d<float> image, float2 uv, uint slot) { return image.sample(scene.B.Samplers[slot], uv, level(0.f)); });
 }

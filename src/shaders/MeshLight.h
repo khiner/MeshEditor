@@ -58,8 +58,7 @@ inline float MeshScore(device const MeshLightNode &node, float3 delta, float sca
 // The levels are contiguous, from leaves to root. Stride counts original descendants,
 // including a short final subtree whose last leaf may have several unary parents.
 template<bool Placements>
-inline uint DescendMeshLights(const thread Scene &scene, device const float4 *raw, uint level, uint total, uint receiver,
-                              float3 position, float3x3 linear, float u, thread MeshChoice &choice) {
+inline uint DescendMeshLights(const thread Scene &scene, device const float4 *raw, uint level, uint total, uint receiver, float3 position, float3x3 linear, float u, thread MeshChoice &choice) {
     constexpr uint width = Placements ? 1 : 4;
     const float scale2 = Placements ? 1.f : LightScaleSquared(linear);
     uint base = 0, count = total;

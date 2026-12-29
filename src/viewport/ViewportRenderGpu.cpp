@@ -1136,7 +1136,8 @@ void OrderMeshLights(std::span<uint32_t> order, std::span<const LightBinding> li
         hi = Max(hi, position(i));
     }
     const auto d = hi - lo;
-    const int axis = d.x >= d.y && d.x >= d.z ? 0 : d.y >= d.z ? 1 : 2;
+    const int axis = d.x >= d.y && d.x >= d.z ? 0 : d.y >= d.z ? 1 :
+                                                                 2;
     if (!(d[axis] > 0)) return;
     const auto split = std::bit_floor(order.size() - 1);
     std::ranges::nth_element(order, order.begin() + split, {}, [&](uint32_t i) { return position(i)[axis]; });
@@ -1263,7 +1264,9 @@ void PrepareMeshLights(state::Registry &r, Viewport &viewport, mtl::PassChain &c
     encode::BindScene(build, slots, buffers, viewport, ubo_offset);
     for (size_t i = 0; i < levels.size(); ++i) {
         if (i) mtl::ComputeBarrier(build);
-        (i == place ? main.MeshLightPlace : i == 0 ? leaves : main.MeshLightReduce).Bind(build);
+        (i == place ? main.MeshLightPlace : i == 0 ? leaves :
+                                                     main.MeshLightReduce)
+            .Bind(build);
         for (const auto &job : levels[i]) {
             encode::SetPushConstants(build, job);
             if (i == place) build->dispatchThreadgroups({count, 1, 1}, {32, 1, 1});
@@ -1311,11 +1314,22 @@ void EncodeRenderVars(state::Registry &r, state::Entity e, mtl::PassChain &chain
     }
     encode::BindCompute(compute, *pipeline, slots, buffers, viewport, ubo_offset);
     encode::SetPushConstants(compute, RenderVarPushConstants{
-        {encode::VisibilityDecodePc(buffers), motion ? Inverse(view.ViewProj) : mat4{}, motion && OutputMotionView(viewport).ViewProj != view.ViewProj},
-        pixels->Slot, layout.Words, uint32_t(fields.size()), first, layout.Color, bool(mask & SurfacePlanes), preview, attributes,
-        patterns.HasBindings ? patterns.Records->Slot : InvalidSlot, patterns.BindingStart,
-        layout.Display ? width * rows * layout.Words : InvalidOffset, bool(mask & LightingPlanes), choice.Near, choice.Far,
-    });
+                                          {encode::VisibilityDecodePc(buffers), motion ? Inverse(view.ViewProj) : mat4{}, motion && OutputMotionView(viewport).ViewProj != view.ViewProj},
+                                          pixels->Slot,
+                                          layout.Words,
+                                          uint32_t(fields.size()),
+                                          first,
+                                          layout.Color,
+                                          bool(mask & SurfacePlanes),
+                                          preview,
+                                          attributes,
+                                          patterns.HasBindings ? patterns.Records->Slot : InvalidSlot,
+                                          patterns.BindingStart,
+                                          layout.Display ? width * rows * layout.Words : InvalidOffset,
+                                          bool(mask & LightingPlanes),
+                                          choice.Near,
+                                          choice.Far,
+                                      });
     chain.Cmd.SetBytes(BytesOf(fields), 7);
     if (motion) chain.Cmd.SetBytes(OutputMotionView(viewport), 9);
     else chain.Cmd.SetBuffer(*viewport.SceneViewUBO, ubo_offset, 9);
@@ -2602,7 +2616,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             encoder.Cmd->SetTexture(*splats->Shown(), 0);
         } else main.ViewportComposite.Bind(encoder);
         const uint32_t view_transform = (preview && preview.Source != OutputChannel::Color) || settings.DebugChannel != DebugChannel::None ? 2u : show_rendered ? 1u :
-                                                                                                                                                        0u;
+                                                                                                                                                                  0u;
         const uint32_t scene_sampler = phase == RenderPhase::BlurFast ? samplers.MotionBlurOutput : samplers.SceneColor;
         const ViewportCompositePushConstants composite_pc{
             .SceneColorSamplerSlot = scene_sampler,

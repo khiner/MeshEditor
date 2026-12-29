@@ -587,7 +587,6 @@ struct OpenPanel {
     uvec2 Extent;
 };
 
-
 #ifdef DEBUG_BUILD
 
 // Include vertices, indices and draw commands when comparing UI frames.

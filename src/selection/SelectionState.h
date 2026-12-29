@@ -55,7 +55,6 @@ struct SelectedKeyframes {
     std::vector<double> Frames;
 };
 
-
 // List open subtrees depth first in scene or name order at each level.
 struct OutlinerRows {
     struct Row {

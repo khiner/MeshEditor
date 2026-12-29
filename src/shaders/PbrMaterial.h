@@ -1,7 +1,7 @@
 #pragma once
 // Adapted from KhronosGroup/glTF-Sample-Renderer.
-#include "PbrLobes.h"
 #include "MeshLight.h"
+#include "PbrLobes.h"
 #include "TextureCoordinates.h"
 
 struct NormalInfo {

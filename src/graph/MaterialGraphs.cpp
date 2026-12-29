@@ -317,7 +317,9 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
     // Uniform signals address the existing value block. Share defaults and per-hit results across lobes.
     auto &program = material->Program;
     auto &data = program.Surface;
-    enum class Target { Surface, Optics, Glow };
+    enum class Target { Surface,
+                        Optics,
+                        Glow };
     struct Signal {
         Source Input;
         Type Target;
@@ -497,7 +499,8 @@ void LowerDistributions(OpGraph &graph, std::span<const uint16_t> sockets, uint3
     // Lower the same distribution at a surface, a transmitting boundary or a sampled emitter.
     const auto compile = [&](ops::SurfaceCode &op, Target target) {
         const bool boundary = target == Target::Optics, glow = target == Target::Glow;
-        auto &list = glow ? material->Glow.Outputs : boundary ? material->Optics.Outputs : graph.Graph.Outputs;
+        auto &list = glow ? material->Glow.Outputs : boundary ? material->Optics.Outputs :
+                                                                graph.Graph.Outputs;
         op.FirstLocal = uint32_t(list.size());
         // A signal used both by a lobe and by composition is evaluated once.
         const auto input = [&](const Source &value, const mx::Port &port) {
