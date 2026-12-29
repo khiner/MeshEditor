@@ -1446,7 +1446,6 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
     ImportedObjects objects;
     objects.Entities.reserve(emitted_count);
     ReserveEntityNames(r, emitted_count);
-    std::vector<bool> instanced(asset.nodes.size(), false);
     const auto first_part = [&](std::optional<uint32_t> mesh) { return mesh && !mesh_entities[*mesh].empty() ? mesh_entities[*mesh].front() : state::Null; };
     for (uint32_t node_index = 0; node_index < asset.nodes.size(); ++node_index) {
         if (!plan.IsObjectEmitted[node_index]) continue;
@@ -1456,13 +1455,13 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
         const auto light_index = ToIndex(source_node.lightIndex, asset.lights.size());
         const auto primary_mesh = first_part(mesh_index);
         const auto instance_transforms = mesh_index ? ReadInstanceTransforms(asset, source_node) : std::vector<Transform>{};
-        instanced[node_index] = !instance_transforms.empty();
+        const bool instanced = !instance_transforms.empty();
         const auto base_name = MakeNodeName(asset, node_index, mesh_index);
         const std::string_view raw_name{source_node.name};
-        const uint32_t count = instanced[node_index] ? uint32_t(instance_transforms.size()) : 1u;
+        const uint32_t count = instanced ? uint32_t(instance_transforms.size()) : 1u;
         for (uint32_t i = 0; i < count; ++i) {
-            auto name = instanced[node_index] ? std::format("{}.{}", base_name, i) : base_name;
-            const auto transform = instanced[node_index] ? ToTransform(plan.WorldTransforms[node_index] * ToMatrix(instance_transforms[i])) : plan.LocalTransforms[node_index];
+            auto name = instanced ? std::format("{}.{}", base_name, i) : base_name;
+            const auto transform = instanced ? ToTransform(ToMatrix(plan.LocalTransforms[node_index]) * ToMatrix(instance_transforms[i])) : plan.LocalTransforms[node_index];
             auto node = SourceGltfNode(plan, node_index);
             state::Entity e = state::Null;
             if (primary_mesh != state::Null) {
@@ -1499,7 +1498,7 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
         if (linked[node_index]) return;
         linked[node_index] = true;
         if (plan.IsObjectEmitted[node_index]) {
-            const auto parent = instanced[node_index] ? std::nullopt : plan.NearestObjectAncestor[node_index];
+            const auto parent = plan.NearestObjectAncestor[node_index];
             const auto parent_entity = parent ? objects.Of(*parent) : state::Null;
             for (const auto &[_, e] : objects.OfNode(node_index)) SetParent(r, e, parent_entity);
         }
@@ -2055,7 +2054,13 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
                     }
                     break;
                 }
-                if (const auto object = objects.Of(index); object != state::Null) targets.emplace_back(object, row->Target);
+                if (row->Target.Component == state::Key<Visibility>()) {
+                    for (const auto &[_, e] : objects.OfNode(index)) targets.emplace_back(e, row->Target);
+                    if (const auto it = bones_by_joint_node.find(index); it != bones_by_joint_node.end())
+                        for (const auto &bone : it->second) targets.emplace_back(bone.Entity, row->Target);
+                    if (const auto stub = std::ranges::lower_bound(objects.Stubs, index, {}, &NodeEntity::first); stub != objects.Stubs.end() && stub->first == index)
+                        targets.emplace_back(stub->second, row->Target);
+                } else if (const auto object = objects.Of(index); object != state::Null) targets.emplace_back(object, row->Target);
                 break;
             }
             case gltf::PointerSpace::Material: {

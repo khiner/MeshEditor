@@ -610,7 +610,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 const auto parent = ParentOrNull(r, e);
                 const auto *shown = parent != state::Null ? r.try_get<const ObjectGeometry>(parent) : nullptr;
                 const Children children{&r, e};
-                return shown && shown->Entity == first && !r.any_of<GltfNode, AnimationClips>(e) && children.begin() == children.end() && authored(e) == Transform{};
+                return shown && shown->Entity == first && !r.any_of<GltfNode, AnimationClips, Visibility>(e) && children.begin() == children.end() && authored(e) == Transform{};
             };
             if (objects[part].size() == objects[first].size() && std::ranges::all_of(objects[part], in_place)) replaced.insert_range(objects[part]);
             else mesh_entity_to_index[part] = mesh_count++;
@@ -674,8 +674,14 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         std::optional<uint32_t> OffsetChild;
         state::Entity OffsetOwner{state::Null};
         const PlacedNode *Placed{};
-        bool Hidden{};
+        bool AnimatedVisibility{};
         size_t Root{}; // Outermost glTF node after expanding the local transform
+    };
+    const auto visible = [&](state::Entity e) {
+        const auto *v = r.try_get<const Visibility>(e);
+        const auto source = PlacedSource(r, e);
+        if (!v && !r.all_of<AnimationClips>(source)) return true;
+        return RestOf(r, source, v ? *v : Visibility{}).Visible != 0;
     };
     std::vector<ExportNode> nodes;
     std::unordered_map<state::Entity, uint32_t> node_index_of;
@@ -686,16 +692,28 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             if (node.Index) entities_by_source[*node.Index].emplace_back(e);
         }
         std::unordered_map<uint32_t, uint32_t> source_to_dense;
+        // A single EXT_mesh_gpu_instancing node shares its mesh, parent and visibility channels.
+        const auto split_instances = [&](std::span<const state::Entity> entities) {
+            if (entities.size() < 2 || !r.all_of<ObjectKind, ObjectGeometry>(entities.front())) return false;
+            const auto group = [&](auto e) { return std::tuple{GetMeshEntity(r, e), ParentOrNull(r, e), visible(e)}; };
+            const auto first = group(entities.front());
+            for (auto e : entities) {
+                if (const auto *clips = r.try_get<const AnimationClips>(e))
+                    for (const auto &clip : clips->Clips)
+                        if (clip.Find(animation::Target<&Visibility::Visible>())) return true;
+                if (e != entities.front() && group(e) != first) return true;
+            }
+            return false;
+        };
         for (auto &[source, entities] : entities_by_source) {
             std::ranges::sort(entities);
-            const auto ni = uint32_t(nodes.size());
-            source_to_dense[source] = ni;
-            auto &node = nodes.emplace_back();
-            node.Entity = entities.front();
+            const bool split = split_instances(entities);
+            source_to_dense[source] = uint32_t(nodes.size());
             for (const auto e : entities) {
-                node_index_of[e] = ni;
+                if (split || e == entities.front()) nodes.emplace_back().Entity = e;
+                node_index_of[e] = uint32_t(nodes.size() - 1);
                 const auto *kind = r.try_get<const ObjectKind>(e);
-                if (kind && kind->Value != ObjectType::Armature && r.all_of<Transform>(e)) node.Instances.emplace_back(e);
+                if (split || (kind && kind->Value != ObjectType::Armature && r.all_of<Transform>(e))) nodes.back().Instances.push_back(e);
             }
         }
         for (const auto [e, kind] : r.view<const ObjectKind>(state::Documents).each()) {
@@ -706,9 +724,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 if (std::ranges::any_of(arm.BoneEntities, [&](state::Entity bone) { return r.all_of<GltfNode>(bone); })) continue;
             }
             node_index_of[e] = uint32_t(nodes.size());
-            auto &node = nodes.emplace_back();
-            node.Entity = e;
-            node.Instances = {e};
+            nodes.push_back({.Entity = e, .Instances = {e}});
         }
         for (const auto bone : SortedEntities(r.view<const BoneIndex>(state::Documents))) {
             if (node_index_of.contains(bone)) continue;
@@ -755,19 +771,21 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             return Child{ParentOrNull(r, e), scene_order[state::Index(e)], sibling.value_or(UINT32_MAX), ni};
         };
         for (uint32_t ni = 0; ni < entity_nodes; ++ni) {
-            if (r.all_of<ResetTransform>(nodes[ni].Entity)) continue;
-            const auto *node = r.try_get<const GltfNode>(nodes[ni].Entity);
+            const auto e = nodes[ni].Entity;
+            if (r.all_of<ResetTransform>(e)) continue;
+            const auto *node = r.try_get<const GltfNode>(e);
+            auto &parent = nodes[ni].Parent;
             if (node && node->Parent) {
-                const auto pit = source_to_dense.find(*node->Parent);
-                if (pit == source_to_dense.end()) continue;
-                nodes[ni].Parent = pit->second;
-                children[pit->second].push_back(child_of(ni, node->Sibling));
-            } else if (!node) {
-                if (const auto parent = node_index_of.find(ParentOrNull(r, nodes[ni].Entity)); parent != node_index_of.end()) {
-                    nodes[ni].Parent = parent->second;
-                    children[parent->second].push_back(child_of(ni, {}));
-                }
+                const auto it = source_to_dense.find(*node->Parent);
+                if (it != source_to_dense.end()) parent = it->second;
             }
+            // Use the edited hierarchy for scene objects. Only stubs and skeleton links need source parents.
+            if (!node || (r.all_of<ObjectKind>(e) && !r.any_of<BoneIndex, ArmatureModifier>(e) && (!parent || !r.all_of<BoneIndex>(nodes[*parent].Entity)))) {
+                const auto it = node_index_of.find(ParentOrNull(r, e));
+                if (it == node_index_of.end()) parent.reset();
+                else parent = it->second;
+            }
+            if (parent) children[*parent].push_back(child_of(ni, node ? node->Sibling : std::nullopt));
         }
         for (uint32_t ni = 0; ni < placed_nodes; ++ni) {
             const auto *cs = r.try_get<const ColliderShape>(nodes[ni].Entity);
@@ -813,15 +831,6 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
     }
 
     asset.defaultScene = 0;
-    const auto mark_hidden = [&](this const auto &self, uint32_t ni) -> bool {
-        auto &node = nodes[ni];
-        bool hidden = node.Placed ? node.Placed->MeshEntity == state::Null || PlacedHidden(r, node.Entity) : node.Entity != state::Null && (!r.all_of<ObjectGeometry>(node.Entity) || PlacedHidden(r, node.Entity));
-        for (const auto child : node.Children) {
-            if (!self(child)) hidden = false;
-        }
-        node.Hidden = hidden;
-        return hidden;
-    };
     const auto scenes_ordered = OrderedScenes(r);
     const auto acting_scene = FrameScene(r);
     // Share image lights only when rest state and animation match.
@@ -833,7 +842,6 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             const auto entity = nodes[ni].Entity;
             if (entity == state::Null || nodes[ni].Parent || !InScene(r, entity, scene)) continue;
             out.nodeIndices.emplace_back(ni);
-            mark_hidden(ni);
         }
         std::ranges::sort(out.nodeIndices, {}, [&](size_t ni) { return scene_order[state::Index(nodes[ni].Entity)]; });
 
@@ -1475,7 +1483,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 v_acc = values(flags, fastgltf::ComponentType::UnsignedByte);
             } else v_acc = values(channel.Values(), fastgltf::ComponentType::Float);
             auto &anim = asset.animations[animation];
-            anim.samplers.emplace_back(fastgltf::AnimationSampler{.inputAccessor = t_acc, .outputAccessor = v_acc, .interpolation = FromInterp(channel.Interp)});
+            anim.samplers.emplace_back(fastgltf::AnimationSampler{.inputAccessor = t_acc, .outputAccessor = v_acc, .interpolation = channel.Target.Held() ? fastgltf::AnimationInterpolation::Step : FromInterp(channel.Interp)});
             target.samplerIndex = anim.samplers.size() - 1;
             anim.channels.emplace_back(std::move(target));
         };
@@ -1610,8 +1618,10 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                                 }
                                 continue;
                             }
-                            if (source.Target.Component == state::Key<Visibility>()) target = pointer_channel(*row, node);
-                            else target = fastgltf::AnimationChannel{.samplerIndex = 0, .nodeIndex = node, .path = gltf::NodePath(*row)};
+                            if (source.Target.Component == state::Key<Visibility>()) {
+                                nodes[node].AnimatedVisibility = true;
+                                target = pointer_channel(*row, node);
+                            } else target = fastgltf::AnimationChannel{.samplerIndex = 0, .nodeIndex = node, .path = gltf::NodePath(*row)};
                             break;
                         }
                         case gltf::PointerSpace::Material:
@@ -2209,11 +2219,6 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         const auto *name = r.try_get<const Name>(source);
         return name ? name->Value : std::string{};
     };
-    // Prefer rest Visibility and use parent-relative hiding otherwise.
-    const auto visible_of = [&](const ExportNode &export_node, state::Entity object) {
-        if (object != state::Null && r.all_of<Visibility>(object)) return RestOf<Visibility>(r, object).Visible != 0;
-        return !export_node.Hidden || (export_node.Parent && nodes[*export_node.Parent].Hidden);
-    };
     for (const auto &export_node : nodes) {
         const auto entity = export_node.Entity;
 
@@ -2228,7 +2233,8 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 .meshIndex = mesh != mesh_entity_to_index.end() ? fastgltf::optional<size_t>{mesh->second} : fastgltf::optional<size_t>{},
                 .children = std::move(children),
                 .transform = Trs(local),
-                .visible = visible_of(export_node, state::Null),
+                .visible = visible(entity),
+                .writeVisibility = export_node.AnimatedVisibility,
                 .name = node_name(placed->Source),
             });
             continue;
@@ -2470,7 +2476,8 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             .lightIndex = light_index,
             .children = std::move(children),
             .transform = fg_transform,
-            .visible = visible_of(export_node, export_node.Instances.empty() ? state::Null : export_node.Instances.front()),
+            .visible = visible(entity),
+            .writeVisibility = export_node.AnimatedVisibility,
             .instancingAttributes = std::move(instancing),
             .physicsRigidBody = std::move(physics_rigid_body),
             .audioRigidBody = audio_rigid_body,
@@ -2521,7 +2528,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
     asset.extensionsRequired.reserve(sa.ExtensionsRequired.size());
     for (const auto &e : sa.ExtensionsRequired) asset.extensionsRequired.emplace_back(e);
 
-    if (std::ranges::any_of(asset.nodes, [](const auto &n) { return !n.visible; })) asset.extensionsUsed.emplace_back("KHR_node_visibility");
+    if (std::ranges::any_of(asset.nodes, [](const auto &n) { return !n.visible || n.writeVisibility; })) asset.extensionsUsed.emplace_back("KHR_node_visibility");
     if (!asset.lights.empty()) asset.extensionsUsed.emplace_back("KHR_lights_punctual");
     if (uses_animation_pointer) asset.extensionsUsed.emplace_back("KHR_animation_pointer");
     if (uses_gaussian_splatting) asset.extensionsUsed.emplace_back("KHR_gaussian_splatting");

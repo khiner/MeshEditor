@@ -169,7 +169,7 @@ constexpr Exception ExactExceptions[]{
     {"nodes[*].extensions.KHR_physics_rigid_bodies.motion.centerOfMass", "default [0,0,0] omitted"},
     {"nodes[*].extensions.KHR_physics_rigid_bodies.motion.inertiaOrientation", "default [0,0,0,1] written"},
     {"images[*].mimeType", "omitted for an image written as a file, whose extension gives its type"},
-    {"nodes[*].extensions.KHR_node_visibility", "extension block only emitted for visible:false (default true is omitted)"},
+    {"nodes[*].extensions.KHR_node_visibility", "default true omitted unless targeted by animation"},
     {"meshes[*].primitives[*].mode", "default 4 (triangles) omitted"},
     {"meshes[*].primitives[*].extensions.KHR_gaussian_splatting.projection", "default 'perspective' omitted"},
     {"meshes[*].primitives[*].extensions.KHR_gaussian_splatting.sortingMethod", "default 'cameraDistance' omitted"},
