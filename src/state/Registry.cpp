@@ -3,7 +3,6 @@
 
 namespace state {
 namespace {
-constexpr uint32_t Alive = 1u << 31;
 constexpr uint8_t DerivedAlive = 0x80u;
 std::byte *Bytes(Table::Page &page) { return reinterpret_cast<std::byte *>(&page); }
 

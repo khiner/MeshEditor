@@ -3,6 +3,7 @@
 #include "audio/AudioUi.h"
 #include "graph/AudioGraphs.h"
 #include "materialx/Surface.h"
+#include "render/SceneUpdates.h"
 #include "render/SurfaceFields.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
@@ -2404,7 +2405,7 @@ state::Entity ViewportObject(const state::Registry &r, state::Entity mesh) {
     const auto object = r.Resources.get<const PanelsState>().Nodes.Canvas.Object;
     if (const auto *geometry = r.try_get<const ObjectGeometry>(object); geometry && geometry->Entity == mesh) return object;
     for (const auto [e, geometry] : r.view<const ObjectGeometry>(state::Documents).each()) {
-        if (geometry.Entity == mesh && InScene(r, e, FrameScene(r)) && !r.all_of<Hidden>(e)) return e;
+        if (geometry.Entity == mesh && !HiddenIn(r, e, FrameScene(r))) return e;
     }
     return state::Null;
 }

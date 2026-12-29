@@ -394,34 +394,56 @@ LightSource LightParameters(state::Registry &r, state::Entity e) {
     return result;
 }
 
+// Compute only authored hierarchy visibility. A separately dirty descendant still runs
+// when its parent's effective state didn't change.
+void UpdateVisibility(state::Registry &r, const state::DirtySet &dirty) {
+    std::vector<std::pair<state::Entity, bool>> pending;
+    const auto visit = [&](state::Entity e, bool inherited) {
+        const bool hidden = inherited || !LocallyVisible(r, e);
+        if (hidden == r.all_of<Hidden>(e)) return;
+        if (hidden) r.emplace<Hidden>(e);
+        else r.remove<Hidden>(e);
+        if (!std::ranges::empty(Children{&r, e})) pending.emplace_back(e, hidden);
+    };
+    for (const auto root : dirty.Documents()) {
+        const auto parent = ParentOrNull(r, root);
+        visit(root, parent != state::Null && r.all_of<Hidden>(parent));
+        while (!pending.empty()) {
+            const auto [e, hidden] = pending.back();
+            pending.pop_back();
+            for (const auto child : Children{&r, e}) visit(child, hidden);
+        }
+    }
+}
+
 // Mark changed owners and return whether the whole scene needs a visibility update.
 bool UpdateCollectionFilters(state::Registry &r, const SceneChanges &changes, state::IndexSet &owners) {
     bool all = false;
-    for (auto [scene, shown, view] : r.view<const SceneBuffers, const CollectionView>().each()) {
-        if (shown.FilterMatches.empty() && (changes.IgnoreFilters || (view.Solo == state::Null && view.Muted.empty()))) continue;
+    for (auto [scene, shown, view] : r.view<const SceneBuffers, const ViewportFilters>().each()) {
         if (shown.FilterRevision == changes.Revision && !changes.Filters.contains(scene)) continue;
+        if (!shown.Isolated && shown.FilterMatches.empty() && shown.HiddenObjects.empty() &&
+            (changes.IgnoreFilters || (view.Solo == state::Null && view.Muted.empty() && view.HiddenObjects.empty()))) continue;
         auto &out = r.edit<SceneBuffers>(scene);
         out.FilterRevision = changes.Revision;
-        state::IndexSet matches;
-        const auto append = [&](state::Entity id) {
-            const auto *rules = DefinitionOf(r, {id});
-            if (!rules || (rules->Expand == Expansion::Exact && CheckCollectionList(r, id, {.Scene = scene, .Members = &matches}).empty())) return;
-            const auto query = ResolveCollection(r, {id});
-            if (query.Error.empty())
-                for (auto e : query.Members(r, scene)) matches.emplace(e);
-        };
-        if (!changes.IgnoreFilters) append(view.Solo);
-        const bool isolate = !matches.empty();
-        if (!isolate && !changes.IgnoreFilters)
-            for (auto id : view.Muted) append(id);
-        // Entering or leaving isolation inverts the whole scene. Otherwise touch only changed objects and placement blocks.
+        state::IndexSet matches, hidden;
+        const bool isolate = !changes.IgnoreFilters && view.Solo != state::Null && AppendCollectionMask(r, scene, view.Solo, matches);
+        if (!changes.IgnoreFilters) {
+            if (!isolate)
+                for (auto id : view.Muted) AppendCollectionMask(r, scene, id, matches);
+            for (auto e : view.HiddenObjects)
+                if (r.valid(e) && r.all_of<ObjectKind>(e) && InScene(r, e, scene)) hidden.emplace(e);
+        }
+        // Isolation inverts the membership test. Object hides apply in both modes.
         all |= isolate != out.Isolated;
-        const auto &old = out.FilterMatches;
-        if (!all)
-            for (uint32_t page = 0; page < std::max(matches.Masks.size(), old.Masks.size()); ++page)
-                owners.Mark(page, old.mask(page) ^ matches.mask(page));
         out.Isolated = isolate;
-        out.FilterMatches = std::move(matches);
+        const auto update = [&](state::IndexSet &old, state::IndexSet &next) {
+            if (!all)
+                for (uint32_t page = 0; page < std::max(next.Masks.size(), old.Masks.size()); ++page)
+                    owners.Mark(page, old.mask(page) ^ next.mask(page));
+            old = std::move(next);
+        };
+        update(out.FilterMatches, matches);
+        update(out.HiddenObjects, hidden);
     }
     if (all || owners.empty()) return all;
     // Read only placement pages while marking their owners on disjoint document pages.
@@ -725,6 +747,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     // Evaluate changed poses, including new placements, before synchronizing render state.
     animation::EvaluateOwners(r, eval_seconds, false, false);
 
+    UpdateVisibility(r, scene_changes.LocalVisibility);
     DeriveRenderInstances(r);
     if (AnyChanged(render_changes.InstanceCreated, render_changes.InstanceDestroyed)) r.Resources.get<SceneChanges>().ClearCollectionSites();
     auto sync = SyncModelsBuffers(r);
@@ -844,7 +867,17 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (filters_changed || AnyChanged(selection_changes.Selected, render_changes.InstanceVisibility))
         ++r.Resources.get<SceneChanges>().DisplayRevision;
     if (!selection_changes.Selected.empty()) ++r.Resources.get<SceneChanges>().SelectionRevision;
-    bool layout = filters_changed || scenes_changed || sync.SlotsChanged || AnyChanged(render_changes.LightLayout, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership);
+    bool layout = refilter_all || scenes_changed || sync.SlotsChanged || AnyChanged(render_changes.LightLayout, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership);
+    if (!layout && (filters_changed || !render_changes.InstanceVisibility.empty())) {
+        const auto lights = r.view<const SceneLight>(state::Documents);
+        const auto placers = r.view<const PlacedEntities>(state::Documents);
+        const auto check = [&](uint32_t page, uint32_t mask) {
+            layout |= (mask & (lights.mask(page) | placers.mask(page))) != 0;
+        };
+        slot_owners.ForEachPage(state::DocumentPages, check);
+        render_changes.InstanceVisibility.ForEachPage(state::DocumentPages, check);
+    }
+    scene_state.OverlayJobsDirty |= filters_changed || !render_changes.InstanceVisibility.empty();
     if (!layout) {
         for (auto e : render_changes.SceneLight) {
             const auto it = buffers.LightIndices.find(e);
@@ -929,16 +962,14 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                 slot_owners.emplace(e);
                 if (const auto arm = FindArmatureObject(r, e); arm != state::Null) bone_state_dirty.insert(arm);
             }
-        const auto rehidden = render_changes.InstanceVisibility.Documents();
         if (!rescoped) {
             for (auto e : sync.NewlyInserted) slot_owners.emplace(e);
             for (auto e : sync.Made) slot_owners.emplace(e);
             // Source visibility also affects every block that places the source.
-            for (auto e : rehidden) {
-                slot_owners.emplace(e);
-                if (const auto *held = r.Places.at<const std::vector<state::Place>>(e))
-                    for (const auto &place : *held) slot_owners.emplace(r.BlockAt(place.First).Owner);
-            }
+            render_changes.InstanceVisibility.ForEachPage(state::DocumentPages, [&](uint32_t page, uint32_t mask) { slot_owners.Mark(page, mask); });
+            state::ForEachMarked(r.Places, render_changes.InstanceVisibility, [&](auto e) {
+                for (const auto &place : *r.Places.at<const std::vector<state::Place>>(e)) slot_owners.emplace(r.BlockAt(place.First).Owner);
+            });
         }
         const auto changed = WriteSlotStates(r, slot_owners, rescoped, bone_state_dirty);
         // Recount all meshes when a change in visible scenes affects where slots draw.
@@ -946,7 +977,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             for (const auto mesh_entity : r.view<const ModelsBuffer>()) RetallyMesh(r, mesh_entity);
         }
         if (changed & InstanceStateHidden) request();
-        else if (changed || AnyChanged(selected_tracker, active_tracker) || rehidden.begin() != rehidden.end()) redraw();
+        else if (changed || AnyChanged(selected_tracker, active_tracker) || state::AnyDocumentChanged(render_changes.InstanceVisibility)) redraw();
     }
     {
         const auto &bone_sel_tracker = selection_changes.BoneSelection;
@@ -1292,7 +1323,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     select();
     const bool normals = displays.VertexNormals || displays.FaceNormals;
     const auto selected_before = normals ? r.get<const SelectionFlags>(state::Document).Meshes : std::vector<state::Entity>{};
-    const auto changed_primaries = UpdateSelectionState(r);
+    const auto changed_primaries = UpdateSelectionState(r, refilter_all || scenes_changed, slot_owners);
     for (const auto mesh_entity : changed_primaries) r.emplace_or_replace<MeshDisplayDirty>(mesh_entity);
     if (normals) {
         std::vector<state::Entity> changed;
@@ -1409,9 +1440,9 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         auto retallied = changed_primaries;
         // Count placed geometry changes once at the source.
         for (const auto *changed : {&selection_changes.Selected, &selection_changes.ActiveObject, &render_changes.InstanceVisibility}) {
-            for (const auto e : changed->Documents()) {
-                if (const auto *geometry = r.valid(e) ? r.try_get<const ObjectGeometry>(e) : nullptr) retallied.push_back(geometry->Entity);
-            }
+            state::ForEachMarked(r.view<const ObjectGeometry>(state::Documents), *changed, [&](auto e) {
+                retallied.push_back(r.get<const ObjectGeometry>(e).Entity);
+            });
         }
         SortUnique(retallied);
         for (const auto mesh_entity : retallied) {
@@ -1469,7 +1500,8 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     sound_vertices.Vertices.bind(r).on<SoundVertices>(On::Create | On::Update | On::Destroy);
     sound_vertices.VertexForce.bind(r).on<VertexForce>(On::Create | On::Destroy);
     auto &render = r.Resources.emplace<RenderChanges>();
-    render.InstanceVisibility.bind(r).on<ObjectGeometry>(On::Create | On::Update | On::Destroy).on<Hidden>(On::Create | On::Destroy);
+    render.Geometry.bind(r).on<ObjectGeometry>(On::Create | On::Update | On::Destroy);
+    render.InstanceVisibility.bind(r).on<RenderInstance>(On::Create | On::Destroy).on<Hidden>(On::Create | On::Destroy);
     render.InstanceCreated.bind(r).on<RenderInstance>(On::Create);
     render.InstanceDestroyed.bind(r).on<RenderInstance>(On::Destroy);
     render.Materials.bind(r).on<Material>(On::Create);
@@ -1478,7 +1510,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
     render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Udim>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);
     render.SceneLight.bind(r).on<SceneLight>(On::Update).on<LightAssets>(On::Create | On::Update | On::Destroy);
-    render.LightLayout.bind(r).on<SceneLight>(On::Create | On::Destroy).on<LightLinks>(On::Create | On::Update | On::Destroy).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);
+    render.LightLayout.bind(r).on<SceneLight>(On::Create | On::Destroy).on<LightLinks>(On::Create | On::Update | On::Destroy).on<RenderInstance>(On::Create);
     render.MorphWeights.bind(r);
     render.SceneLighting.bind(r).on<ImageLight>(On::Create | On::Update | On::Destroy).on<LightAssets>(On::Create | On::Update | On::Destroy);
     render.CameraLens.bind(r).on<CameraOptics>(On::Create | On::Update).on<CameraPlanes>(On::Create | On::Update | On::Destroy).on<RenderOutputs>(On::Create | On::Update | On::Destroy);
@@ -1492,13 +1524,14 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     [&]<typename... Cs>(TypeList<Cs...>) { (view.View.on<Cs>(On::Create | On::Update), ...); }(ViewValues{});
     auto &scene = r.Resources.emplace<SceneChanges>();
     scene.WorldTransform.bind(r).on<BoneDisplayScale>(On::Update);
+    scene.LocalVisibility.bind(r).on<Visibility>(On::Create | On::Update | On::Destroy).on<SceneParent>(On::Create | On::Update | On::Destroy);
     scene.Parent.bind(r).on<ResetTransform>(On::Create | On::Destroy).on<SceneParent>(On::Create | On::Update | On::Destroy);
     scene.Hierarchy.bind(r).on<SceneParent>(On::Create | On::Update | On::Destroy).on<SceneChildren>(On::Create | On::Update | On::Destroy);
     scene.Membership.bind(r).on<SceneMembership>(On::Create | On::Update | On::Destroy);
     scene.Collections.bind(r).on<SceneCollection>(On::Create | On::Update | On::Destroy).on<LightLinks>(On::Create | On::Update | On::Destroy).on<CollisionFilter>(On::Create | On::Update | On::Destroy);
     scene.Names.bind(r).on<Name>(On::Create | On::Update | On::Destroy);
     // Deleted identities must still invalidate cached paths and API names.
-    scene.Filters.bind(r).on<CollectionView>(On::Create | On::Update);
+    scene.Filters.bind(r).on<ViewportFilters>(On::Create | On::Update);
     scene.CollectionSites.bind(r, state::Clearing::Explicit).on<usd::KeptPrims>(On::Create | On::Update | On::Destroy).on<SceneCollection>(On::Destroy).on<ObjectKind>(On::Create | On::Update | On::Destroy).on<usd::PrimPath>(On::Create | On::Update | On::Destroy).on<Instance>(On::Update).on<ObjectMaterialVariants>(On::Create | On::Update | On::Destroy).on<MaterialSubsets>(On::Create | On::Update | On::Destroy).on<SceneLight>(On::Create | On::Destroy).on<ColliderShape>(On::Create | On::Destroy);
     scene.CollectionFacts.bind(r).on<usd::KeptPrims>(On::Create | On::Update | On::Destroy).on<ArmatureModifier>(On::Create | On::Destroy).on<PhysicsMotion>(On::Create | On::Update | On::Destroy).on<CollisionExclusions>(On::Create | On::Destroy).on<ColliderShape>(On::Update).on<SceneLight>(On::Update);
     scene.Destroyed.bind(r, state::Clearing::Explicit).on<ObjectKind>(On::Destroy).on<BoneIndex>(On::Destroy);

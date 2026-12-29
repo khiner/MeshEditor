@@ -62,7 +62,7 @@ struct SceneBuffers {
     // Store one state byte per instance slot with the hidden bit set outside the scene.
     // Use zero for unused slots.
     mtl::Buffer States;
-    state::IndexSet FilterMatches;
+    state::IndexSet FilterMatches, HiddenObjects;
     uint64_t FilterRevision{};
     bool Isolated{};
     bool Filtered(const state::Registry &, state::Entity) const;

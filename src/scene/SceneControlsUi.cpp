@@ -54,7 +54,7 @@
 using numeric::Degrees;
 
 using namespace ImGui;
-
+using EyeAction = action::scene::SetViewportVisibility;
 
 namespace {
 
@@ -728,7 +728,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             CollectionSummary(r, active_entity, false);
             TreePop();
         }
-        ui::ActionField("Visible", !r.all_of<Hidden>(active_entity), [&](bool visible) { return action::object::SetVisible{visible, target_for(active_entity)}; }, {.Help = "Show this object in the viewport."});
+        ui::ActionField("Visible", LocallyVisible(r, active_entity), [&](bool visible) { return action::object::SetVisible{visible, target_for(active_entity)}; }, {.Help = "Set local visibility for playback and export."});
         const auto parents = [&] {
             std::vector<state::Entity> candidates{state::Null};
             for (const auto candidate : SortedEntities(r.view<const ObjectKind>(state::Documents))) {
@@ -1198,9 +1198,10 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
 void DrawObjectMenu(state::Registry &r) {
     const auto item = [](const char *label, bool enabled) { return MenuItem(label, nullptr, false, enabled); };
     const bool selected = HasSelectedIn(r), meshes = !r.get<const SelectionFlags>(state::Document).Meshes.empty();
-    if (MenuItem("Collections...", "M", false, selected || HasSelectedPlacements(r))) RequestCollectionPicker(r);
+    const bool hasObjects = selected || HasSelectedPlacements(r);
+    if (MenuItem("Collections...", "M", false, hasObjects)) RequestCollectionPicker(r);
     if (item("Duplicate Objects", CanDuplicate(r))) Duplicate(r);
-    if (item("Duplicate Linked", CanDuplicateLinked(r))) action::Emit(action::object::DuplicateLinked{}, action::Phase::Stage);
+    if (item("Duplicate Linked", CanDuplicateLinked(r))) action::Emit(action::object::DuplicateLinked{.VisibleOnly = true}, action::Phase::Stage);
     Separator();
     if (BeginMenu("Link to Scene", selected && r.view<const Scene>().size() > 1)) {
         for (const auto e : gltf::OrderedScenes(r)) {
@@ -1281,9 +1282,10 @@ void DrawObjectMenu(state::Registry &r) {
         ui::Describe("Animate Face", "Animate the selected objects' faces from a recording of speech, with a model. It keys the morph targets that have the names of ARKit's blend shapes, such as jawOpen, and leaves the others. The animation is added as its own history step once the model ends.");
     }
     Separator();
-    if (BeginMenu("Show/Hide", selected)) {
-        if (MenuItem("Show Selected")) action::Emit(action::object::SetVisible{true});
-        if (MenuItem("Hide Selected")) action::Emit(action::object::SetVisible{false});
+    if (BeginMenu("Show/Hide")) {
+        if (MenuItem("Hide Selected", "H", false, hasObjects)) action::Emit(EyeAction{EyeAction::HideSelected});
+        if (MenuItem("Hide Unselected", "Shift H", false, hasObjects)) action::Emit(EyeAction{EyeAction::HideUnselected});
+        if (MenuItem("Reveal Hidden Objects", "Alt H")) action::Emit(EyeAction{EyeAction::RevealObjects});
         EndMenu();
     }
     Separator();

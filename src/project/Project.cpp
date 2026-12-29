@@ -19,10 +19,13 @@
 #include "render/RenderChanges.h"
 #include "render/RenderStores.h"
 #include "render/Textures.h"
+#include "scene/Collections.h"
 #include "selection/SelectionComponents.h"
+#include "state/Allocation.h"
 #include "viewport/FrameState.h"
 #include "viewport/GizmoDrag.h"
 #include "viewport/Viewport.h"
+#include "viewport/ViewportComponents.h"
 
 namespace project {
 namespace {
@@ -165,6 +168,7 @@ bool Project::Open(const std::filesystem::path &dir, const std::filesystem::path
         History.Release(left->Pin);
         Entities.Workspace.Trie.Release(left->Workspace);
     }
+    InactiveFocus.clear();
     ReleaseGesture();
     History.Evict(MemoryCap);
     if (lock) DirectoryLock = std::move(lock);
@@ -269,6 +273,7 @@ bool Project::ClearHistory() {
     }
     ReleasePlaybackBase(*this);
     if (!History.Clear(saved ? &saved->Position : nullptr)) return false;
+    InactiveFocus.clear();
     ResizeRecorded(0);
     ++Revision;
     return true;
@@ -277,6 +282,7 @@ bool Project::Close() {
     ReleaseGesture();
     ReleasePlaybackBase(*this);
     ResizeRecorded(0);
+    InactiveFocus.clear();
     const bool closed = History.Close();
     DirectoryLock = {};
     SavedPath.clear();
@@ -322,13 +328,49 @@ void Project::ReturnToLeft(const LeftDocument &left) {
     ReconcileWorkspace(R);
     Settle(EventPass::Settle);
 }
+namespace {
+// A first-generation slot already allocated at the fork cannot have been
+// recycled. Read generation pages only for references to reused slots.
+void ReconcileBranch(Project &project, store::History::BranchSwitch branch) {
+    auto &r = project.R;
+    auto &history = project.History;
+    const auto &fork = history.Nodes[branch.Fork];
+    const auto track = project.Entities.TableTrack;
+    const auto per_page = project.Entities.Table.P.PageBytes / sizeof(uint32_t);
+    std::optional<store::StateReader> reader;
+    std::unordered_map<uint32_t, std::vector<std::byte>> pages;
+    const auto replaced = [&](state::Entity e) {
+        if (e == state::Null) return false;
+        const auto slot = state::EntitySlot(e);
+        if (track >= fork.Stamps.size() || slot >= fork.Stamps[track].Length / sizeof(uint32_t)) return true;
+        if (!state::Generation(e)) return false;
+        if (track >= fork.Roots.size()) return true;
+        if (!reader) reader.emplace(history);
+        auto [it, first] = pages.try_emplace(slot / per_page);
+        if (first) {
+            auto page = reader->Read(track, fork.Roots[track], it->first);
+            if (page) it->second = std::move(*page);
+        }
+        const auto offset = (slot % per_page) * sizeof(uint32_t);
+        const auto expected = state::Alive | state::Generation(e);
+        return it->second.size() < offset + sizeof(uint32_t) || std::memcmp(&expected, it->second.data() + offset, sizeof(expected)) != 0;
+    };
+    for (const auto &[scene, view] : r.view<const CollectionView>().each()) {
+        if (replaced(view.Focus)) project.InactiveFocus[{branch.From, scene}] = std::exchange(r.edit<CollectionView>(scene).Focus, state::Null);
+        if (auto incoming = project.InactiveFocus.extract({branch.To, scene}); incoming && view.Focus == state::Null)
+            r.edit<CollectionView>(scene).Focus = incoming.mapped();
+    }
+}
+} // namespace
+
 void Project::Navigate(uint32_t node) {
     const profile::CpuScope scope{"Navigate"};
     CancelGesture();
     Editing.reset();
     ResizeRecorded(0);
     if (node == History.Present) History.Revert();
-    else History.Navigate(node);
+    else
+        for (auto branch : History.Navigate(node) | std::views::reverse) ReconcileBranch(*this, branch);
     History.Evict(MemoryCap);
     ++Revision;
 }

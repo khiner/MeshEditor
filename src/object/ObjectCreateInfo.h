@@ -14,7 +14,6 @@ struct MeshObjectCreateInfo {
         None,
     };
     SelectBehavior Select{SelectBehavior::Exclusive};
-    bool Visible{true};
     state::Entity Scene{state::Null};
     bool BeginTranslate{true};
     state::Entity Graph{state::Null};

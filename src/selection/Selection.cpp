@@ -1,5 +1,6 @@
 #include "selection/Selection.h"
 #include "TransformMath.h"
+#include "render/SceneUpdates.h"
 
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
@@ -14,12 +15,35 @@
 
 using std::ranges::find;
 
-static auto SceneSelection(const state::Registry &r) {
-    return r.view<const Selected>() | std::views::filter([&r, scene = FrameScene(r)](state::Entity e) { return InScene(r, e, scene); });
+bool VisibleInViewport(const state::Registry &r, state::Entity e) {
+    return e != state::Null && !HiddenIn(r, e, FrameScene(r));
 }
 
-std::vector<state::Entity> SelectedIn(const state::Registry &r) { return SceneSelection(r) | std::ranges::to<std::vector>(); }
-bool HasSelectedIn(const state::Registry &r) { return !SceneSelection(r).empty(); }
+static auto SceneSelection(const state::Registry &r, bool visibleOnly) {
+    return r.view<const Selected>() | std::views::filter([&r, scene = FrameScene(r), visibleOnly](state::Entity e) { return visibleOnly ? !HiddenIn(r, e, scene) : InScene(r, e, scene); });
+}
+
+std::vector<state::Entity> SelectedIn(const state::Registry &r, bool visibleOnly) { return SceneSelection(r, visibleOnly) | std::ranges::to<std::vector>(); }
+bool HasSelectedIn(const state::Registry &r, bool visibleOnly) { return !SceneSelection(r, visibleOnly).empty(); }
+
+static auto SceneInstancers(const state::Registry &r) {
+    return r.view<const PlacementSelection>(state::Documents) | std::views::filter([&r, scene = FrameScene(r)](state::Entity e) {
+               return !r.get<const PlacementSelection>(e).Placements.empty() && InScene(r, e, scene);
+           });
+}
+
+std::vector<state::Entity> SelectedInstancers(const state::Registry &r) { return SceneInstancers(r) | std::ranges::to<std::vector>(); }
+bool HasSelectedPlacements(const state::Registry &r) { return !SceneInstancers(r).empty(); }
+
+state::Entity ViewportMesh(const state::Registry &r) {
+    const auto &flags = r.get<const SelectionFlags>(state::Document);
+    if (flags.Meshes.empty()) return state::Null;
+    if (const auto active = FindActiveEntity(r); active != state::Null && flags.Visible.contains_index(state::Index(active))) {
+        const auto mesh = GetMeshEntity(r, active);
+        if (std::ranges::binary_search(flags.Meshes, mesh)) return mesh;
+    }
+    return flags.Meshes.front();
+}
 
 state::Entity FindArmatureObject(const state::Registry &r, state::Entity e) {
     if (e == state::Null) return state::Null;
@@ -66,10 +90,10 @@ StartPivot TransformPivot(const state::Registry &r) {
     return {mesh_edit ? EditSelectionCenter(r) : roots.PivotPosition, roots.PivotRotation};
 }
 
-bool CanDuplicate(const state::Registry &r) {
+bool CanDuplicate(const state::Registry &r, bool visibleOnly) {
     if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Pose) return false;
-    if (IsBoneEditMode(r)) return !r.view<BoneSelection>().empty();
-    return HasSelectedIn(r);
+    if (IsBoneEditMode(r)) return visibleOnly ? r.get<const SelectionFlags>(state::Document).HasTransformTarget : !r.view<BoneSelection>().empty();
+    return HasSelectedIn(r, visibleOnly);
 }
 bool CanDuplicateLinked(const state::Registry &r) { return CanDuplicate(r) && !IsBoneEditMode(r); }
 bool CanDelete(const state::Registry &r) { return CanDuplicate(r); }

@@ -110,13 +110,17 @@ struct History {
     bool Relocate(const std::filesystem::path &dir);
 
     // Record live state and return its node ID, reusing a matching present, child, or parent node.
-    uint32_t Commit(std::string label, std::vector<std::byte> actions, std::vector<uint32_t> workspaces = {});
+    uint32_t Commit(std::string label, std::vector<std::byte> actions, std::vector<uint32_t> workspaces = {}, bool reuse_parent = true);
     // Record live state as `node`'s new content under its label, drop the node's descendants, and make it present.
     uint32_t Replace(uint32_t node, std::vector<std::byte> actions, std::vector<uint32_t> workspaces = {});
     // Call after CPU and GPU writes complete.
     void SettleHashes();
     // Restore node from its snapshot, its stored data, or a replay from its nearest ancestor with state, and update Present.
-    void Navigate(uint32_t node);
+    struct BranchSwitch {
+        uint32_t Fork, From, To;
+    };
+    // Report changed redo links, deepest first, only after a successful restore.
+    std::vector<BranchSwitch> Navigate(uint32_t node);
     std::optional<uint32_t> UndoTarget() const { return Present ? Nodes[*Present].Parent : std::nullopt; }
     bool CanUndo() const { return UndoTarget().has_value(); }
     std::optional<uint32_t> RedoTarget() const { return Present ? Nodes[*Present].RedoChild : std::nullopt; }

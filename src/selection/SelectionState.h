@@ -3,6 +3,8 @@
 #include "gpu/InteractionMode.h"
 #include "selection/Selection.h"
 
+#include "state/Table.h"
+#include <unordered_map>
 #include <unordered_set>
 
 struct ModeScope {
@@ -39,6 +41,11 @@ struct SelectionFlags {
     bool Transformable{true}; // A scale-locked user of an edited mesh prevents transforms in Edit mode.
     bool Scalable{true}; // A selected scale-locked entity prevents scaling.
     bool HasTransformTarget{false};
+
+    // Keep selection aggregates current when only a few objects change visibility.
+    state::IndexSet Visible;
+    uint32_t NonMesh{}, Locked{};
+    std::unordered_map<state::Entity, uint32_t> Users;
 };
 
 // Sorted unique keyframes from selected objects' active clips and the active mesh's displayed material.
@@ -46,9 +53,6 @@ struct SelectedKeyframes {
     std::vector<double> Frames;
 };
 
-namespace state {
-struct IndexSet;
-}
 
 // List open subtrees depth first in scene or name order at each level.
 struct OutlinerRows {
@@ -73,4 +77,4 @@ std::vector<OutlinerRows::Row> UngroupedObjectRows(const state::Registry &, cons
 std::vector<OutlinerRows::Row> CollectionObjectRows(const state::Registry &, const OutlinerRows &, std::span<const state::Entity> members, std::vector<uint32_t> &sceneOrder);
 
 // After updating world transforms, refresh changed aggregates and return meshes whose primary edit object changed.
-std::vector<state::Entity> UpdateSelectionState(state::Registry &);
+std::vector<state::Entity> UpdateSelectionState(state::Registry &, bool rescope, const state::IndexSet &changed);

@@ -1112,7 +1112,7 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
     std::vector<bool> hidden(scene->Nodes.size());
     for (uint32_t n = 0; n < scene->Nodes.size(); ++n) {
         const auto &node = scene->Nodes[n];
-        hidden[n] = node.Invisible || (node.Parent != usd::NoIndex && hidden[node.Parent]);
+        hidden[n] = node.Visible == false || (node.Parent != usd::NoIndex && hidden[node.Parent]);
         if (node.Prototype != usd::NoIndex) continue;
         const auto found = prims.find(DumpPath(prims, stage, node.Path));
         if (found == prims.end()) return std::format("node {} is no prim of the dump", node.Path);

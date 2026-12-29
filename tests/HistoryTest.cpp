@@ -1,6 +1,7 @@
 #include "GraphFixture.h"
 #include "audio/AudioOutputConfig.h"
 #include "render/MaterialComponents.h"
+#include "scene/Collections.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportScene.h"
@@ -1440,8 +1441,10 @@ void TestHistory() {
         auto empty = f.AddEmpty("Empty");
         while (state::Index(empty) < state::Index(bone)) empty = f.AddEmpty("Empty");
         expect(boost::ut::fatal(empty == bone && r.get<const ObjectGeometry>(empty).Entity == bone_mesh));
-        const auto branch = *f.P->History.Present;
+        using Eye = action::scene::SetViewportVisibility;
+        const auto branch = f.Do(Eye{Eye::Hide, empty});
         for (const auto node : {rig, branch, rig}) f.Navigate(node);
+        expect(!r.get<const ViewportFilters>(FrameScene(r)).HiddenObjects.contains(bone));
     });
     Scenario(f, other, "deleting a subgraph breaks the feedback link", [](HistoryFixture &f) {
         using namespace action::nodes;

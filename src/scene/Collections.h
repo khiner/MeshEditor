@@ -40,10 +40,16 @@ inline bool ExactList(const Collection &c) {
            });
 }
 
-// Workspace choices belong to the scene, including when two viewports show it.
+// Like selection, viewport visibility participates in history but never changes authored visibility.
+struct ViewportFilters {
+    state::Entity Solo{state::Null};
+    std::set<state::Entity> Muted, HiddenObjects;
+    bool operator==(const ViewportFilters &) const = default;
+};
+
+// Keep browser navigation independent of undo and redo.
 struct CollectionView {
-    state::Entity Focus{state::Null}, Solo{state::Null};
-    std::vector<state::Entity> Muted;
+    state::Entity Focus{state::Null};
     std::set<uint64_t> Open;
     bool ShowCollections{true}, ShowObjects{true}, All{};
     float Rows{12};

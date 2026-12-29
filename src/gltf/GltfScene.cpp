@@ -1466,10 +1466,10 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
             auto node = SourceGltfNode(plan, node_index);
             state::Entity e = state::Null;
             if (primary_mesh != state::Null) {
-                const MeshObjectCreateInfo info{.Name = std::move(name), .Transform = transform, .Select = MeshObjectCreateInfo::SelectBehavior::None, .Visible = true};
+                const MeshObjectCreateInfo info{.Name = std::move(name), .Transform = transform, .Select = MeshObjectCreateInfo::SelectBehavior::None};
                 e = ::AddMeshObject(r, primary_mesh, info);
                 for (const auto extra : mesh_entities[*mesh_index] | std::views::drop(1)) {
-                    const auto extra_object = ::AddMeshObject(r, extra, {.Name = info.Name, .Transform = Transform{}, .Select = MeshObjectCreateInfo::SelectBehavior::None, .Visible = true});
+                    const auto extra_object = ::AddMeshObject(r, extra, {.Name = info.Name, .Transform = Transform{}, .Select = MeshObjectCreateInfo::SelectBehavior::None});
                     SetParent(r, extra_object, e);
                 }
             } else if (!mesh_index && camera_index) {
@@ -1965,20 +1965,8 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
 }
 
 void ApplySourceVisibility(state::Registry &r, const fastgltf::Asset &asset, const ImportedObjects &objects, std::span<const NodeEntity> bones) {
-    std::vector<state::Entity> stack;
     const auto hide = [&](uint32_t node_index, state::Entity e) {
-        if (asset.nodes[node_index].visible) return;
-        r.emplace<Visibility>(e, 0u);
-        if (r.all_of<Hidden>(e)) return;
-        stack.emplace_back(e);
-        while (!stack.empty()) {
-            const auto node = stack.back();
-            stack.pop_back();
-            Hide(r, node);
-            for (const auto child : Children{&r, node}) {
-                if (!r.all_of<Hidden>(child)) stack.emplace_back(child);
-            }
-        }
+        if (!asset.nodes[node_index].visible) r.store<Visibility>(e, Visibility{0});
     };
     for (const auto &[node_index, e] : objects.Entities) hide(node_index, e);
     for (const auto &[node_index, e] : objects.Stubs) hide(node_index, e);

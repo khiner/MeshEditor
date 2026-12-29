@@ -327,6 +327,7 @@ void TestRayTracing() {
             return mean;
         };
         const auto sync = [&](MaterialSync mode) { f.Do(action::UpdateOf<&SceneLight::Sync>(panel, mode)); };
+        using Eye = action::scene::SetViewportVisibility;
         const auto lamp = NamedMaterial(f, "Lamp");
         for (bool ray : {false, true}) {
             f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, ray));
@@ -335,6 +336,20 @@ void TestRayTracing() {
                 measure(unit);
             }
             const auto start = *f.P->History.Present;
+            f.Do(Eye{Eye::Hide, panel});
+            expect(measure() < 1.e-5) << "hidden emitter" << ray;
+            f.Do(Eye{Eye::RevealObjects});
+            measure(unit);
+            // A linked card behind the camera casts a shadow until hidden.
+            f.Do(action::selection::Select{EntityNamed(f.R, "Card")});
+            const auto blocker = f.Add(action::object::DuplicateLinked{});
+            f.Do(action::UpdateOf<&Transform::P>(blocker, vec3{0, .75f, 0}));
+            f.Do(action::UpdateOf<&Transform::R>(blocker, AngleAxis(std::numbers::pi_v<float>, vec3{1, 0, 0})));
+            expect(measure() < 1.e-5) << "blocked" << ray;
+            f.Do(Eye{Eye::Hide, blocker});
+            measure(unit);
+            f.Do(Eye{Eye::RevealObjects});
+            f.Navigate(start);
             f.Do(action::UpdateOf<&Transform::S>(panel, vec3{2, 1, 1}));
             f.Do(action::UpdateOf<&SceneLight::Normalize>(panel, 1u));
             measure(rectangle(2, 1) / 8.);

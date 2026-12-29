@@ -140,7 +140,7 @@ state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, 
         return ::AddEmpty(r, create_info);
     }
 
-    const MeshObjectCreateInfo info{.Name = create_info.Name, .Transform = create_info.Transform, .Select = create_info.Select, .Visible = !r.all_of<Hidden>(e)};
+    const MeshObjectCreateInfo info{.Name = create_info.Name, .Transform = create_info.Transform, .Select = create_info.Select};
     if (copy->Copy == state::Null) {
         const auto clone = clones[copy->Clone];
         copy->Copy = HasMesh(r, copy->Mesh) ? action::nodes::CopyGraph(r, copy->Mesh, clone) : ::AddMeshData(r, clone);
@@ -259,10 +259,10 @@ void GivePaintedTextures(state::Registry &r, std::span<const state::Entity> mesh
 void Apply(state::Registry &r, const Action &action) {
     auto &meshes = r.Resources.get<MeshStore>();
     auto begin_translate = [&] { r.emplace_or_replace<StartScreenTransform>(state::Document, TransformGizmo::TransformType::Translate); };
-    const auto duplicate = [&](bool linked) {
-        if (!(linked ? CanDuplicateLinked(r) : CanDuplicate(r))) return;
+    const auto duplicate = [&](bool linked, bool visibleOnly) {
+        if (!CanDuplicate(r, visibleOnly) || (linked && IsBoneEditMode(r))) return;
         const profile::CpuScope scope{linked ? "DuplicateLinked" : "Duplicate"};
-        auto entities = SelectedIn(r);
+        auto entities = SelectedIn(r, visibleOnly);
         std::erase_if(entities, [&](state::Entity e) { return r.all_of<SubElementOf>(e); });
         if (entities.empty()) return;
         const auto has_instance = [&](state::Entity e) { return r.all_of<Instance>(e); };
@@ -346,6 +346,7 @@ void Apply(state::Registry &r, const Action &action) {
                     if (const auto *materials = r.try_get<const ObjectMaterialVariants>(src); materials && !materials->Site.empty())
                         r.get_or_emplace<ObjectMaterialVariants>(duplicate).Site = materials->Site;
                     if (auto *sound = r.try_get<const AudioEmitter>(src)) r.emplace_or_replace<AudioEmitter>(duplicate, *sound);
+                    if (const auto *v = r.try_get<const Visibility>(src)) r.store<Visibility>(duplicate, *v);
                     if (auto *clips = r.try_get<const AnimationClips>(src)) r.emplace_or_replace<AnimationClips>(duplicate, *clips);
                     if (auto *edit = r.try_get<const UnkeyedPose>(src)) r.emplace_or_replace<UnkeyedPose>(duplicate, *edit);
                 }
@@ -381,7 +382,14 @@ void Apply(state::Registry &r, const Action &action) {
         ForEachTarget(
             target,
             [&] { return GetActiveMeshEntity(r); },
-            [&](auto &&f) { for (const auto e : r.get<const SelectionFlags>(state::Document).Meshes) f(e); },
+            [&](auto &&f) {
+                // Alt-edit in Properties includes explicitly selected hidden objects.
+                auto meshes = SelectedIn(r);
+                for (auto &e : meshes) e = GetMeshEntity(r, e);
+                SortUnique(meshes);
+                for (auto mesh : meshes)
+                    if (mesh != state::Null) f(mesh);
+            },
             fn
         );
     };
@@ -405,37 +413,31 @@ void Apply(state::Registry &r, const Action &action) {
     if (!valid_creation) return action::Fail(r, "The creation scene does not exist");
     std::visit(
         overloaded{
-            [&](Delete) {
-                if (!CanDelete(r)) return;
-                auto removed = SelectedIn(r) | std::views::filter([&](state::Entity e) { return !r.all_of<SubElementOf>(e); }) | std::ranges::to<std::vector>();
+            [&](Delete a) {
+                if (!CanDuplicate(r, a.VisibleOnly)) return;
+                auto removed = SelectedIn(r, a.VisibleOnly) | std::views::filter([&](state::Entity e) { return !r.all_of<SubElementOf>(e); }) | std::ranges::to<std::vector>();
                 SortUnique(removed);
                 Destroy(r, removed);
             },
-            [&](Duplicate) { duplicate(false); },
-            [&](DuplicateLinked) { duplicate(true); },
+            [&](Duplicate a) { duplicate(false, a.VisibleOnly); },
+            [&](DuplicateLinked a) { duplicate(true, a.VisibleOnly); },
             [&](const Instantiate &a) {
                 if (!IsSceneSubgraph(r, a.Subgraph)) return Fail(r, "Choose a scene subgraph to instance");
                 AddInstance(r, {.Base = {a.Subgraph}}, {.Name = std::string{NameStem(GetName(r, a.Subgraph))}});
             },
-            [&](ToggleHidden) {
-                for (const auto e : SelectedIn(r)) {
-                    if (!r.all_of<Hidden>(e)) Hide(r, e);
-                    else Show(r, e);
-                }
-            },
             [&](const SetVisible &a) {
                 ForEachObjectTarget(r, a.Target, [&](state::Entity e) {
                     if (!r.all_of<ObjectKind>(e) || r.all_of<SubElementOf>(e)) return;
-                    if (a.Visible) Show(r, e);
-                    else Hide(r, e); });
+                    if (a.Visible != LocallyVisible(r, e)) r.store<Visibility>(e, Visibility{a.Visible});
+                });
             },
             [&](const ShadeSelected &a) { append(r.get<const SelectionFlags>(state::Document).Meshes, graph::Shade{a.Mode, a.Angle}); },
             [&](const SetSelectedSharp &a) { append(edit_selection_meshes(a.Element), graph::MarkSharp{a.Sharp}); },
             [&](ParentToActive) {
                 const auto active = FindActiveEntity(r);
-                if (active == state::Null) return;
+                if (!VisibleInViewport(r, active)) return;
                 std::vector<state::Entity> targets;
-                for (const auto e : SelectedIn(r)) {
+                for (const auto e : SelectedIn(r, true)) {
                     if (e == active) continue;
                     if (ParentCycle(r, e, active)) return Fail(r, "Loop in parents");
                     targets.push_back(e);
@@ -447,8 +449,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const ClearParent &a) {
                 std::vector<state::Entity> targets;
                 ForEachObjectTarget(r, a.Target, [&](state::Entity e) {
-                    if (r.valid(e) && ParentOrNull(r, e) != state::Null) targets.push_back(e);
-                });
+                    if (r.valid(e) && ParentOrNull(r, e) != state::Null) targets.push_back(e); }, true);
                 SortUnique(targets);
                 for (const auto e : targets) ::SetParent(r, e, state::Null);
             },

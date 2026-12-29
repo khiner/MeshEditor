@@ -31,6 +31,17 @@ struct UnlinkSelected {
 std::vector<state::Entity> CollectionRoute(const state::Registry &, state::Entity);
 bool FrameGeometry(state::Registry &, state::Entity viewport, float aspect_ratio, const CollectionQuery *members = nullptr);
 
+struct SetViewportVisibility {
+    enum Op : uint8_t { Hide,
+                        Show,
+                        Isolate,
+                        HideSelected,
+                        HideUnselected,
+                        RevealObjects,
+                        ClearFilters } Operation;
+    state::Entity Target{state::Null}; // An object or collection. Isolate with no target restores the collection filters.
+    bool Children{};
+};
 struct AssignCollection {
     state::Entity To{state::Null}, From{state::Null};
     std::vector<state::Entity> Route; // Empty means the current object selection.
@@ -58,10 +69,7 @@ struct Browse {
                         Children,
                         CurrentScene,
                         Alphabetical,
-                        Resize,
-                        Mute,
-                        Isolate,
-                        Clear } Operation;
+                        Resize } Operation;
     state::Entity Target{state::Null};
     bool Enabled{};
     uint64_t Path{};
@@ -182,7 +190,7 @@ struct BindVariantMaterial {
     std::optional<state::Entity> Material;
 };
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, Browse, ExpandCollections, ExpandObject, BrowserText, EditCollection, CollectionText, EditSiteBinding, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant, AssignCollection, OpenCollectionPicker, FilterCollectionPicker>;
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, Browse, ExpandCollections, ExpandObject, BrowserText, EditCollection, CollectionText, EditSiteBinding, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant, AssignCollection, OpenCollectionPicker, FilterCollectionPicker, SetViewportVisibility>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

@@ -88,10 +88,10 @@ void SeparateSelected(state::Registry &r, const ::selection::PrimaryEditObjectMa
 void CombineSelected(state::Registry &r, const action::mesh::Boolean &boolean) {
     const auto active = FindActiveEntity(r);
     std::vector<state::Entity> others;
-    for (const auto e : SelectedIn(r)) {
+    for (const auto e : SelectedIn(r, true)) {
         if (e != active) others.push_back(e);
     }
-    if (active == state::Null || others.size() != 1u || !r.all_of<ObjectGeometry>(active) || !r.all_of<ObjectGeometry>(others.front())) {
+    if (!VisibleInViewport(r, active) || others.size() != 1u || !r.all_of<ObjectGeometry>(active) || !r.all_of<ObjectGeometry>(others.front())) {
         return action::Fail(r, "A boolean combines the active object with one other selected object");
     }
     const auto first = r.get<const ObjectGeometry>(active).Entity, second = r.get<const ObjectGeometry>(others.front()).Entity;
@@ -166,7 +166,7 @@ std::optional<graph::Shear> NodeOf(const state::Registry &r, state::Entity mesh_
     normal[axis] = 1.f;
     direction[ortho] = 1.f;
     if (a.Local) {
-        const auto active = PrimaryFrame(r, GetActiveMeshEntity(r));
+        const auto active = PrimaryFrame(r, ViewportMesh(r));
         if (!active) return {};
         normal = Normalize(Transpose(Inverse(active->Linear)) * normal);
         direction = Normalize(active->Linear * direction);

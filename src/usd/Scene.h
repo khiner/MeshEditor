@@ -154,7 +154,7 @@ struct SceneNode {
     uint32_t Parent{NoIndex};
     uint32_t Prototype{NoIndex}; // NoIndex outside prototypes
     mat4 Transform; // Local, in its parent's space
-    bool Invisible{false}; // Hide descendants too.
+    std::optional<bool> Visible; // Authored inherited and an absent opinion are distinct.
     float FogVoxelSize{}; // Zero if unauthored
     bool Dropped{false}; // Skip imported ancestors and weight-only skeletons during object creation.
     NodeContent Content;

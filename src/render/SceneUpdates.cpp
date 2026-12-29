@@ -84,9 +84,7 @@ bool VisibleDuring(const state::Registry &r, state::Entity e, double start, doub
                     if (key != channel->Times.end()) next = *key;
                     return true;
                 }
-                if (const auto *v = r.try_get<const Visibility>(at); v && !v->Visible) return true;
-                const auto parent = ParentOrNull(r, at);
-                if (r.all_of<Hidden>(at) && (parent == state::Null || !r.all_of<Hidden>(parent))) return true;
+                if (!LocallyVisible(r, at)) return true;
             }
             return false;
         };
@@ -97,7 +95,8 @@ bool VisibleDuring(const state::Registry &r, state::Entity e, double start, doub
 }
 
 bool SceneBuffers::Filtered(const state::Registry &r, state::Entity e) const {
-    if (FilterMatches.empty()) return false;
+    if (!HiddenObjects.empty() && MatchesPlacement(r, e, [&](state::Entity site) { return HiddenObjects.contains_index(state::Index(site)); })) return true;
+    if (FilterMatches.empty()) return Isolated;
     return Isolated != MatchesPlacement(r, e, [&](state::Entity site) { return FilterMatches.contains_index(state::Index(site)); });
 }
 
@@ -175,9 +174,12 @@ uint8_t WriteSlotStates(state::Registry &r, const state::IndexSet &owners, bool 
     std::vector<uint8_t> selection;
     each(r.view<const PlacedEntities>(state::Documents), [&](state::Entity object) {
         const auto &block = r.BlockAt(r.get<const PlacedEntities>(object).First);
-        const bool by_placement = !r.all_of<Instance>(object);
-        selection.resize(block.Count);
-        for (uint32_t p = 0; p < block.Count; ++p) selection[p] = SelectionBits(r, {object, by_placement ? p : InvalidOffset});
+        selection.assign(block.Count, SelectionBits(r, {object, InvalidOffset}));
+        if (const auto *selected = r.try_get<const PlacementSelection>(object); selected && !r.all_of<Instance>(object)) {
+            for (auto p : selected->Placements)
+                if (p < block.Count) selection[p] |= ElementStateSelected;
+            if (selected->Active < block.Count) selection[selected->Active] |= ElementStateActive;
+        }
         ForEachDrawingNode(r, block, [&](state::Entity first, const RenderInstance &ri) { restate(first, ri, selection); });
     });
     SortUnique(retallied);
@@ -678,7 +680,7 @@ bool SyncShownScenes(state::Registry &r) {
 }
 
 void DeriveRenderInstances(state::Registry &r) {
-    for (const auto e : r.Resources.get<const RenderChanges>().InstanceVisibility.Documents()) {
+    for (const auto e : r.Resources.get<const RenderChanges>().Geometry.Documents()) {
         if (!r.valid(e)) continue;
         const auto *geometry = r.try_get<const ObjectGeometry>(e);
         if (const auto *render = r.try_get<const RenderInstance>(e)) {

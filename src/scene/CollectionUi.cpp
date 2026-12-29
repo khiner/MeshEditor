@@ -36,6 +36,7 @@ using action::scene::AssignCollection, action::scene::CollectionRoute, action::s
 using state::Entity, state::Null;
 using Edit = action::scene::EditCollection;
 using action::scene::Browse, action::scene::BrowserText;
+using EyeAction = action::scene::SetViewportVisibility;
 using TextEdit = action::scene::CollectionText;
 
 namespace {
@@ -195,14 +196,6 @@ void Popup(const char *label, bool open, auto &&draw) {
 }
 } // namespace
 
-static auto SelectedInstancers(const state::Registry &r) {
-    return r.view<const PlacementSelection>(state::Documents) | std::views::filter([&r, scene = FrameScene(r)](Entity e) {
-               return !r.get<const PlacementSelection>(e).Placements.empty() && InScene(r, e, scene);
-           });
-}
-
-bool HasSelectedPlacements(const state::Registry &r) { return !SelectedInstancers(r).empty(); }
-
 static AssignCollection ObjectAssignment(const state::Registry &r, Entity e) {
     if (e == Null || r.all_of<Selected>(e)) return {};
     return {.Route = CollectionRoute(r, e)};
@@ -234,10 +227,26 @@ static void DragSource(const state::Registry &r, Entity e, bool fromTree = false
 }
 
 static std::string VisibilityReason(const state::Registry &r, Entity e) {
-    const auto *shown = r.try_get<const SceneBuffers>(FrameScene(r));
+    const auto scene = FrameScene(r);
+    const auto *shown = r.try_get<const SceneBuffers>(scene);
+    if (!InScene(r, e, scene)) return "Outside the current scene";
+    if (PlacedHidden(r, e)) {
+        if (const auto source = PlacedSource(r, e); r.all_of<Hidden>(source)) {
+            for (auto at = source; at != Null; at = ParentOrNull(r, at)) {
+                if (LocallyVisible(r, at)) continue;
+                const bool animated = animation::ActiveChannel(r, at, animation::Target<&Visibility::Visible>()) != nullptr;
+                const auto subject = at == source ? std::string{"Object"} : "Parent " + GetName(r, at);
+                if (animated) return std::format("{} is invisible at frame {:g} (animated)", subject, r.get<const TimelinePlayback>(state::Document).CurrentFrame);
+                return subject + " is set to Invisible";
+            }
+        }
+        return "Hidden by the instancer or placement";
+    }
     if (!shown || !shown->Filtered(r, e)) return {};
-    if (shown->Isolated) return "Outside isolation";
-    const auto &muted = View(r).Muted;
+    const auto &filters = r.get<const ViewportFilters>(scene);
+    if (MatchesPlacement(r, e, [&](Entity site) { return filters.HiddenObjects.contains(site); })) return "Hidden in this scene’s viewports";
+    if (shown->Isolated) return "Outside isolated collection " + CollectionLabel(r, {filters.Solo});
+    const auto &muted = filters.Muted;
     for (auto id : muted)
         if (DefinitionOf(r, {id}) && (muted.size() == 1 || MatchesPlacement(r, e, MembershipTest(r, State(r).Entries.at(id)))))
             return "Hidden by " + Definition(r, id).Label();
@@ -289,6 +298,28 @@ struct EyeButton {
     }
 };
 
+EyeButton ObjectEye(state::Registry &r, Entity e, bool hidden) {
+    const auto scene = FrameScene(r);
+    const auto owner = SelectionOwner(r, e).first;
+    const bool available = r.all_of<ViewportFilters>(scene) && InScene(r, owner, scene);
+    const bool closed = available && r.get<const ViewportFilters>(scene).HiddenObjects.contains(owner);
+    BeginDisabled(!available);
+    EyeButton eye{closed, hidden && !closed};
+    if (eye.Clicked) action::Emit(EyeAction{closed ? EyeAction::Show : EyeAction::Hide, owner, GetIO().KeyShift});
+    if (eye.Hovered) {
+        auto help = VisibilityReason(r, e);
+        if (available) {
+            if (!help.empty()) help += ". ";
+            help += closed ? "Show " : "Hide ";
+            help += (owner == e ? "this object" : "instance " + GetName(r, owner)) + std::string{" in this scene’s viewports. Shift-click includes children. Export is unchanged."};
+        }
+        CollectionInfo("Viewport visibility", std::move(help));
+    }
+    EndDisabled();
+    return eye;
+}
+
+// Reserve the same trailing column for the eye and unlink buttons.
 void Label(ImVec2 pos, float x, float right, const std::string &name, std::string_view detail, ImU32 color) {
     const float h = GetFrameHeight(), y = pos.y + GetStyle().FramePadding.y;
     auto *draw = GetWindowDrawList();
@@ -898,24 +929,25 @@ struct CollectionPanel {
     state::Registry &r;
     Browser &b;
     const CollectionView &view;
+    const ViewportFilters &filters;
     const OutlinerRows &tree;
     const OutlinerIcons &icons = r.Resources.get<const ViewportIcons>().Outliner;
     Entity revealObject{Null};
 
     void Eye(Entity id, std::optional<size_t> count) {
-        const bool solo = id == view.Solo;
-        const bool closed = std::ranges::contains(view.Muted, id);
-        EyeButton eye{closed && view.Solo == Null, view.Solo != Null && !solo};
+        const bool solo = id == filters.Solo;
+        const bool closed = filters.Muted.contains(id);
+        EyeButton eye{closed && filters.Solo == Null, filters.Solo != Null && !solo};
         const bool isolate = CtrlClick(eye.Clicked);
         if ((eye.Clicked || isolate || eye.Hovered) && !count) count = Matches(r, {id}).size();
-        if ((eye.Clicked || isolate) && (*count || (isolate ? solo : closed || view.Solo != Null))) {
-            if (isolate || view.Solo != Null) action::Emit(Browse{Browse::Isolate, isolate && !solo ? id : Null});
-            else action::Emit(Browse{Browse::Mute, id, !closed});
+        if ((eye.Clicked || isolate) && (*count || (isolate ? solo : closed || filters.Solo != Null))) {
+            if (isolate || filters.Solo != Null) action::Emit(EyeAction{EyeAction::Isolate, isolate && !solo ? id : Null});
+            else action::Emit(EyeAction{closed ? EyeAction::Show : EyeAction::Hide, id});
         }
         eye.Draw(icons);
         if (eye.Hovered) {
             std::string help;
-            if (view.Solo != Null) help = "Click to restore collection filters.";
+            if (filters.Solo != Null) help = "Click to restore collection filters.";
             else if (!*count && !closed) help = "No matching objects in this scene.";
             else if (closed) help = "Show this collection. Other hidden collections still apply.";
             else help = "Hide matching objects in this scene’s viewports.";
@@ -974,7 +1006,13 @@ struct CollectionPanel {
         const float h = GetFrameHeight(), width = GetContentRegionAvail().x, indent = Indent(span.Depth + item.Depth);
         ui::ScopedID objectID{e};
         // Claim the trailing hit area first so selection still spans the entire row.
-        const float right = pos.x + width - (direct ? h : 0.f);
+        std::optional<EyeButton> eye;
+        if (!bone) {
+            SetCursorScreenPos({pos.x + width - h, pos.y});
+            eye = ObjectEye(r, e, hidden);
+            SetCursorScreenPos(pos);
+        }
+        const float right = pos.x + width - (direct ? 2 : 1) * h;
         bool unlinkHovered = false;
         if (direct) {
             SetCursorScreenPos({right, pos.y});
@@ -1026,6 +1064,7 @@ struct CollectionPanel {
             EndPopup();
         }
         if (direct) UnlinkIcon(icons, {right, pos.y}, unlinkHovered);
+        if (eye) eye->Draw(icons);
     }
 
     void HeaderRow(const Browser::Span &span) {
@@ -1299,9 +1338,9 @@ struct CollectionPanel {
         Drop(r, key);
         if (!expanded) return;
         ui::ScopedID inspectorID{id};
-        const bool solo = view.Solo == id;
+        const bool solo = filters.Solo == id;
         BeginDisabled(!solo && Matches(r, key).empty());
-        if (Button(solo ? "Exit isolate" : "Isolate")) action::Emit(Browse{Browse::Isolate, solo ? Null : id});
+        if (Button(solo ? "Exit isolate" : "Isolate")) action::Emit(EyeAction{EyeAction::Isolate, solo ? Null : id});
         EndDisabled();
         ui::Describe("Isolate", solo ? "Restore the previous collection filters." : "Show only matching objects and lights.");
         SameLine();
@@ -1359,7 +1398,8 @@ void SceneBrowser(state::Registry &r) {
         if (view.ShowCollections && view.Focus != Null) b.Reveal = b.Rebuild = true;
     }
     ui::ScopedID sceneID{scene};
-    CollectionPanel panel{r, b, view, r.get<const OutlinerRows>(state::Document)};
+    const auto &filters = r.get<const ViewportFilters>(scene);
+    CollectionPanel panel{r, b, view, filters, r.get<const OutlinerRows>(state::Document)};
     // Creation sets the new focus when its action runs at frame end.
     if (view.ShowCollections && !b.Editing && Shortcut(ImGuiKey_F2)) action::Emit(Browse{Browse::Rename});
     const bool rename = std::exchange(b.RenameRequested, false);
@@ -1377,20 +1417,25 @@ void SceneBrowser(state::Registry &r) {
     if (IsItemActive() && GetIO().MouseDelta.y != 0) action::Emit(Browse{.Operation = Browse::Resize, .Rows = view.Rows + GetIO().MouseDelta.y / h});
     const auto lo = GetItemRectMin(), hi = GetItemRectMax();
     GetWindowDrawList()->AddLine({lo.x, lo.y + 3}, {hi.x, lo.y + 3}, GetColorU32(IsItemHovered() ? ImGuiCol_SeparatorHovered : ImGuiCol_Separator), 2);
-    if (view.Solo != Null || !view.Muted.empty()) {
-        if (view.Solo != Null) {
-            auto *shown = r.try_get<const SceneBuffers>(scene);
-            if (shown && shown->Isolated) TextWrapped("Isolated %s · other filters suspended", CollectionLabel(r, {view.Solo}).c_str());
+    const auto *shown = r.try_get<const SceneBuffers>(scene);
+    const auto hidden = shown ? shown->HiddenObjects.size() : 0;
+    if (filters.Solo != Null || !filters.Muted.empty() || hidden) {
+        if (filters.Solo != Null) {
+            if (shown && shown->Isolated) TextWrapped("Isolated %s · collection mutes suspended", CollectionLabel(r, {filters.Solo}).c_str());
             else TextDisabled("Isolation unavailable");
-            if (Button("Exit isolate")) action::Emit(Browse{Browse::Isolate});
-        } else {
-            const auto count = size_t(std::ranges::count_if(view.Muted, [&](Entity id) { return DefinitionOf(r, {id}) != nullptr; }));
+            if (Button("Exit isolate")) action::Emit(EyeAction{EyeAction::Isolate});
+        } else if (!filters.Muted.empty()) {
+            const auto count = size_t(std::ranges::count_if(filters.Muted, [&](Entity id) { return DefinitionOf(r, {id}) != nullptr; }));
             AlignTextToFramePadding();
             Text("%zu collection%s hidden", count, count == 1 ? "" : "s");
-            if (count < view.Muted.size()) TextDisabled("%zu unavailable", view.Muted.size() - count);
+            if (count < filters.Muted.size()) TextDisabled("%zu unavailable", filters.Muted.size() - count);
         }
-        SameLine();
-        if (Button("Clear filters")) action::Emit(Browse{Browse::Clear});
+        if (hidden) {
+            AlignTextToFramePadding();
+            Text("%zu object%s hidden", hidden, hidden == 1 ? "" : "s");
+        }
+        if (GetContentRegionAvail().x > 14 * GetFontSize()) SameLine();
+        if (Button("Clear filters")) action::Emit(EyeAction{EyeAction::ClearFilters});
     }
     if (view.Focus != Null && b.Entries.contains(view.Focus)) panel.Inspector(view.Focus);
     if (!b.DragTarget && DraggedItem() != Null) CollectionInfo(b.DragLabel, "Drop on a collection to add it.");

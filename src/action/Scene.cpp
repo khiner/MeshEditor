@@ -200,22 +200,50 @@ void BrowseScene(state::Registry &r, const Browse &a) {
         case Browse::Children: tree.ShowChildren = a.Enabled; break;
         case Browse::Alphabetical: tree.Alphabetical = a.Enabled; break;
         case Browse::Resize: view.Rows = std::clamp(a.Rows, 5.f, 60.f); return;
-        case Browse::Mute:
-            if (a.Enabled) view.Muted.push_back(a.Target);
-            else std::erase(view.Muted, a.Target);
-            r.patch<CollectionView>(scene);
-            return;
-        case Browse::Isolate:
-            view.Solo = a.Target;
-            r.patch<CollectionView>(scene);
-            return;
-        case Browse::Clear:
-            view.Muted.clear();
-            view.Solo = Null;
-            r.patch<CollectionView>(scene);
-            return;
     }
     BuildOutlinerRows(r, tree);
+}
+
+void ChangeViewportVisibility(state::Registry &r, const SetViewportVisibility &a) {
+    using Op = SetViewportVisibility;
+    const auto scene = FrameScene(r);
+    if (!r.all_of<ViewportFilters>(scene)) return;
+    r.patch<ViewportFilters>(scene, [&](ViewportFilters &v) {
+        switch (a.Operation) {
+            case Op::ClearFilters: v = {}; return;
+            case Op::RevealObjects: v.HiddenObjects.clear(); return;
+            case Op::Isolate:
+                if (a.Target == Null || r.all_of<SceneCollection>(a.Target)) v.Solo = a.Target;
+                return;
+            case Op::HideSelected:
+                v.HiddenObjects.insert_range(SelectedIn(r));
+                v.HiddenObjects.insert_range(SelectedInstancers(r));
+                return;
+            case Op::HideUnselected:
+                for (auto e : r.view<const ObjectKind>(state::Documents, state::Exclude<Selected, SubElementOf>)) {
+                    const auto *p = r.try_get<const PlacementSelection>(e);
+                    if ((!p || p->Placements.empty()) && InScene(r, e, scene)) v.HiddenObjects.insert(e);
+                }
+                return;
+            case Op::Hide:
+            case Op::Show: break;
+        }
+        const auto change = [&](auto &set, Entity e) {
+            if (a.Operation == Op::Hide) set.insert(e);
+            else set.erase(e);
+        };
+        if (r.all_of<SceneCollection>(a.Target)) return change(v.Muted, a.Target);
+        if (!r.all_of<ObjectKind>(a.Target) || !InScene(r, a.Target, scene)) return;
+        change(v.HiddenObjects, a.Target);
+        if (!a.Children) return;
+        std::vector<Entity> items{a.Target};
+        for (size_t i = 0; i < items.size(); ++i)
+            for (auto child : Children{&r, items[i]}) {
+                if (state::IsDerived(child) || r.all_of<SubElementOf>(child)) continue;
+                change(v.HiddenObjects, child);
+                items.push_back(child);
+            }
+    });
 }
 
 void StoreRules(state::Registry &r, CollectionKey key, Collection data) {
@@ -608,6 +636,7 @@ void Apply(state::Registry &r, const Action &action) {
                     }
                 }
             },
+            [&](const SetViewportVisibility &a) { ChangeViewportVisibility(r, a); },
             [&](const AssignCollection &a) {
                 std::vector<CollectionTarget> additions;
                 if (auto error = PrepareAssignment(r, a, &additions); !error.empty()) return Fail(r, error);

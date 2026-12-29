@@ -4,6 +4,7 @@
 #include "action/Nodes.h"
 #include "armature/ArmatureComponents.h"
 #include "mesh/MeshStore.h"
+#include "render/SceneUpdates.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
@@ -187,7 +188,7 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto arm_obj_entity = FindArmatureObject(r, active_entity);
                 const bool bone_select = interaction_mode == InteractionMode::Pose || (interaction_mode == InteractionMode::Edit && arm_obj_entity != state::Null);
                 if (bone_select) {
-                    if (arm_obj_entity == state::Null) return;
+                    if (arm_obj_entity == state::Null || HiddenIn(r, arm_obj_entity, FrameScene(r))) return;
                     const auto &arm_obj = r.get<const ArmatureObject>(arm_obj_entity);
                     r.clear<BoneActive, BoneSelection>();
                     for (const auto bone_entity : arm_obj.BoneEntities) r.emplace<BoneSelection>(bone_entity);
@@ -202,7 +203,7 @@ void Apply(state::Registry &r, const Action &action) {
                     r.clear<Selected, PlacementSelection>();
                     const auto scene = FrameScene(r);
                     for (const auto e : r.view<const ObjectKind>(state::Documents)) {
-                        if (InScene(r, e, scene)) r.emplace<Selected>(e);
+                        if (!r.all_of<SubElementOf>(e) && !HiddenIn(r, e, scene)) r.emplace<Selected>(e);
                     }
                 }
             },

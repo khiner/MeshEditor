@@ -27,6 +27,7 @@
 #include "usd/ShapeFields.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
+#include "viewport/ViewportComponents.h"
 #include "volume/VolumeStore.h"
 
 #include <random>
@@ -151,6 +152,25 @@ void HiddenObjectEscapesPick(Fixture &f) {
     expect(std::ranges::equal(r.view<const Selected>(), boxed));
     const auto pick = [&] { f.Do(action::selection::Pick{false, PickObject(r, viewport, {32, 32})}); };
     f.Do(action::selection::DeselectAll{});
+    pick();
+    expect(r.all_of<Selected>(cube));
+    using Eye = action::scene::SetViewportVisibility;
+    f.Do(Eye{Eye::Hide, cube});
+    f.Do(Eye{Eye::Show, cube});
+    f.Undo();
+    expect(!VisibleInViewport(r, cube));
+    f.Redo();
+    expect(VisibleInViewport(r, cube));
+    f.Undo();
+    expect(r.all_of<Selected>(cube) && !r.any_of<Hidden, Visibility>(cube));
+    expect(r.get<const TransformRoots>(state::Document).Roots.empty() && !CanDelete(r));
+    f.Do(action::view::SetInteractionMode{InteractionMode::Edit});
+    expect(r.get<const Interaction>(state::Document).Mode == InteractionMode::Object);
+    f.Do(action::selection::SelectAll{});
+    expect(!r.all_of<Selected>(cube));
+    pick();
+    expect(r.view<const Selected>().empty());
+    f.Do(Eye{Eye::RevealObjects});
     pick();
     expect(r.all_of<Selected>(cube));
     f.Do(action::object::SetVisible{false});
@@ -287,15 +307,11 @@ void ViewportBackfacePolicy(Fixture &f) {
     const auto scene = FrameScene(r);
     f.Do(action::scene::CollectionText{{}, "Plane", action::scene::CollectionText::FromSelection});
     const auto original = f.Image();
-    for (bool mute : {true, false}) {
-        r.patch<CollectionView>(scene, [&](auto &v) {
-            if (mute) v.Muted.push_back(v.Focus);
-            else v.Muted.clear();
-        });
-        f.P->Settle();
-        expect((f.Image() == original) != mute);
-        expect(PickObject(r, viewport, {32, 32}).has_value() != mute);
-    }
+    using Eye = action::scene::SetViewportVisibility;
+    f.Do(Eye{Eye::Hide, r.get<const CollectionView>(scene).Focus});
+    expect(f.Image() != original && !PickObject(r, viewport, {32, 32}));
+    f.Undo();
+    expect(f.Image() == original && PickObject(r, viewport, {32, 32}));
     for (const auto mode : {ViewportShadingMode::Solid, ViewportShadingMode::Wireframe, ViewportShadingMode::MaterialPreview, ViewportShadingMode::Rendered}) {
         f.Do(action::view::SetViewportShading{viewport, mode});
         for (const bool cull : {false, true}) {
@@ -491,7 +507,12 @@ void IncrementalLayout(Fixture &f) {
     const auto cube = f.AddCube();
     f.Do(action::object::SetVisible{false});
     const auto copy = f.Add(action::object::Duplicate{});
-    expect(r.all_of<Hidden>(copy));
+    expect(r.all_of<Hidden, Visibility>(copy));
+    f.Do(action::object::SetParent{copy, cube});
+    f.Do(action::object::SetVisible{true, copy});
+    expect(r.all_of<Hidden>(copy) && r.get<const Visibility>(copy).Visible);
+    f.Do(action::object::ClearParent{copy});
+    expect(!r.all_of<Hidden>(copy));
     f.Do(action::object::Delete{});
     f.Undo();
     f.Do(action::selection::Select{cube});
@@ -903,6 +924,7 @@ void ExportedRest(Fixture &f, const std::filesystem::path &dir) {
         {"material", material, animation::Target<&PBRMaterial::MetallicFactor>(), [&](float v) { f.Do(action::object::UpdateMaterial<float>{material, uint16_t(offsetof(PBRMaterial, MetallicFactor)), v}); }, .25f},
         {"light", light, animation::Target<&SceneLight::Range>(), [&](float v) { f.Do(action::UpdateOf<&SceneLight::Range>(light, v)); }, 7.f},
         {"camera", camera, animation::Target<&CameraOptics::NearClip>(), [&](float v) { f.Do(action::UpdateOf<&CameraOptics::NearClip>(camera, v)); }, .75f},
+        {"visibility", camera, animation::Target<&Visibility::Visible>(), [&](float v) { f.Do(action::object::SetVisible{v == 1.f, camera}); }, 0.f},
     };
     const auto read = [&](state::Entity owner, const ChannelTarget &target) {
         float value = -1.f;
@@ -2022,6 +2044,7 @@ def Xform "Rack" (
             rel collection:onlyLeft:includes = </Rack/PanelB>
             rel collection:lit:includes = </Rack/PanelA>
             over "Lamp" {
+                token visibility = "inherited"
                 rel collection:lightLink:includes = </Rack.collection:lit>
             }
         }
@@ -2172,10 +2195,11 @@ def Xform "World" (kind = "assembly") {
         expect(!usd::Includes(members, "/Rack/PanelA") && usd::Includes(members, "/Rack/PanelB"));
     }
     f.Do(Edit{lit, Edit::Set, true, 0, {EntityNamed(f.R, "PanelB")}});
-    f.R.patch<CollectionView>(scene, [&](auto &v) { v.Solo = left.Owner; });
-    f.P->Settle();
+    using Eye = action::scene::SetViewportVisibility;
+    f.Do(Eye{Eye::Isolate, left.Owner});
     expect(hidden(sheet) && !hidden(EntityNamed(f.R, "PanelB")));
     select("right");
+    expect(!f.R.all_of<Visibility>(lamp().Owner));
     expect(!hidden(sheet));
     expect(!matches(watch, "Lamp") && !DefinitionOf(f.R, left) && matches(later, "PanelA"));
     expect(!matches(lit, "PanelA") && matches(lit, "PanelB"));
@@ -2183,8 +2207,7 @@ def Xform "World" (kind = "assembly") {
     f.Do(Edit{lamp(), Edit::Share, true, 0, {lit.Owner}});
     select("left");
     expect(hidden(sheet));
-    f.R.patch<CollectionView>(scene, [](auto &v) { v.Solo = state::Null; });
-    f.P->Settle();
+    f.Do(Eye{Eye::Isolate});
     expect(matches(watch, "Lamp") && matches(left, "PanelB"));
     expect(matches(lamp(), "PanelA") && matches(lamp(), "PanelB") && !matches(later, "PanelA"));
     const auto visited = dir / "visited.usdc";
@@ -2195,7 +2218,9 @@ def Xform "World" (kind = "assembly") {
         const bool selected = std::string_view{side} == "left";
         expect(usd::CollectionsOf(*usd::PrimAt(*saved, "/Rack")).contains("/Rack.collection:onlyLeft") == selected) << side;
         expect(usd::Includes(usd::MembershipOf(*usd::PrimAt(*saved, "/Sets"), "watch"), "/Rack/Lamp") == selected) << side;
-        const auto members = usd::MembershipOf(*usd::PrimAt(*saved, "/Rack/Lamp"), "lightLink");
+        const auto light = *usd::PrimAt(*saved, "/Rack/Lamp");
+        expect(usd::IsAuthored(*usd::AttributeOf(light, "visibility")) == selected) << side;
+        const auto members = usd::MembershipOf(light, "lightLink");
         expect(usd::Includes(members, "/Rack/PanelA") && usd::Includes(members, "/Rack/PanelB") == (std::string_view{side} == "left")) << side;
     }
     select("right");
@@ -2243,9 +2268,10 @@ def Xform "World" (kind = "assembly") {
     f.Do(action::selection::Select{sheet});
     // A fresh branch may reuse the exact ID of a collection whose creation was undone.
     f.Do(Text{{}, "Discarded", Text::FromSelection});
-    f.R.patch<CollectionView>(scene, [](auto &v) { v.Muted = {v.Focus}; });
-    f.P->Settle();
+    f.Do(Eye{Eye::Hide, find("Discarded").Owner});
     expect(hidden(sheet));
+    f.Undo();
+    expect(!hidden(sheet));
     f.Undo();
     f.Do(Text{{}, "Upper", Text::FromSelection});
     const auto upper = find("Upper").Owner;
@@ -2256,14 +2282,10 @@ def Xform "World" (kind = "assembly") {
     f.Do(Edit{{west}, Edit::UnlinkSelection});
     expect(!matches({west}, "Sheet") && matches({west}, "Pane"));
     f.Undo();
-    const auto setFilters = [&](std::vector<state::Entity> muted, state::Entity solo = state::Null) {
-        f.R.patch<CollectionView>(scene, [&](auto &v) { v.Muted = std::move(muted); v.Solo = solo; });
-        f.P->Settle();
-        expect(!f.R.all_of<Hidden>(sheet) && f.R.all_of<Selected>(sheet));
-    };
-    setFilters({west, upper});
-    expect(hidden(sheet));
-    setFilters({west});
+    f.Do(Eye{Eye::Hide, west});
+    f.Do(Eye{Eye::Hide, upper});
+    expect(hidden(sheet) && !f.R.all_of<Hidden>(sheet) && f.R.all_of<Selected>(sheet));
+    f.Undo();
     expect(hidden(sheet));
     f.Do(Assign{upper, west, {sheet}});
     expect(!hidden(sheet) && matches({upper}, "Sheet"));
@@ -2272,10 +2294,18 @@ def Xform "World" (kind = "assembly") {
     f.Do(Assign{west, state::Null, route});
     auto glass = CollectionObject(f.R, {route});
     expect(hidden(glass) && !hidden(route.front()));
-    setFilters({west}, upper);
+    f.Do(Eye{Eye::Isolate, upper});
     expect(!hidden(sheet) && hidden(glass) && !f.R.get<const SceneBuffers>(scene).Lights.Count);
-    setFilters({});
+    f.Do(Eye{Eye::ClearFilters});
     expect(!hidden(sheet) && !hidden(glass));
+    f.Undo();
+    f.Do(Eye{Eye::Hide, route.front()});
+    f.Do(Eye{Eye::Hide, sheet});
+    expect(hidden(sheet) && hidden(glass));
+    f.Do(Eye{Eye::Isolate});
+    f.Do(Eye{Eye::Show, west});
+    expect(hidden(route.front()) && hidden(glass) && hidden(sheet));
+    f.Do(Eye{Eye::RevealObjects});
     f.Do(Assign{.To = upper, .Link = west});
     expect(!action::scene::CheckAssignment(f.R, Assign{.To = west, .Link = upper}).empty());
     // A parent reads the child's stored list even when its visible result is an expression.
@@ -2283,7 +2313,8 @@ def Xform "World" (kind = "assembly") {
     expect(matches({upper}, "Pane") && !matches({west}, "Pane"));
     expect(!action::scene::CheckAssignment(f.R, Assign{upper, state::Null, {frame}}).empty());
     f.Undo();
-    setFilters({west}, upper);
+    f.Do(Eye{Eye::Hide, west});
+    f.Do(Eye{Eye::Isolate, upper});
     f.Do(Edit{{upper}, Edit::Delete});
     expect(hidden(sheet) && !hidden(frame));
     f.Undo();
@@ -2291,7 +2322,8 @@ def Xform "World" (kind = "assembly") {
     f.Do(action::scene::Add{"Shared"});
     const auto other = EntityNamed(f.R, "Shared");
     f.Do(action::scene::LinkSelected{other});
-    setFilters({upper});
+    f.Do(Eye{Eye::Isolate});
+    f.Do(Eye{Eye::Hide, upper});
     f.Do(action::view::AddViewport{});
     f.Do(action::view::SetViewportScene{FindActiveViewport(f.R), other});
     expect(hidden(sheet) && !HiddenIn(f.R, sheet, other));

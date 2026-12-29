@@ -510,7 +510,7 @@ struct Writer {
     void WriteVisibility(PrimSpec prim, state::Entity e) {
         const auto *v = R.try_get<const Visibility>(e);
         const auto *channel = ChannelOf(e, animation::Target<&Visibility::Visible>());
-        if (channel || (v && !v->Visible))
+        if (channel || v)
             WriteField(prim, "visibility", "token", At(e, v ? *v : Visibility{}), channel, nullptr, [](const Visibility &value) { return Token{value.Visible ? "inherited" : "invisible"}; });
     }
 

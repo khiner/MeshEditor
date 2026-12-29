@@ -100,11 +100,16 @@ void ChangeShape(state::Registry &r, const EditShape &a) {
 }
 
 void ForEachKeyOwner(const state::Registry &r, const Target &target, auto &&fn) {
-    if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Pose) {
-        ForEachTarget(target, [&] { return FindActiveBone(r); }, [&](auto &&visit) { for (auto e : r.view<const BoneSelection>()) visit(e); }, fn);
-    } else {
-        ForEachTarget(target, [&] { return FindActiveEntity(r); }, [&](auto &&visit) { ForEachSelectedWith<Transform>(r, visit); }, fn);
-    }
+    const bool pose = r.get<const Interaction>(state::Document).Mode == InteractionMode::Pose;
+    // Viewport shortcuts key visible selection. Explicit inspector targets stay editable when hidden.
+    ForEachTarget(target, [&] { return pose ? FindActiveBone(r) : FindActiveEntity(r); }, [&](auto &&visit) {
+        if (pose) {
+            for (auto e : r.view<const BoneSelection>())
+                if (VisibleInViewport(r, e)) visit(e);
+        } else {
+            for (auto e : SelectedIn(r, true))
+                if (r.all_of<Transform>(e)) visit(e);
+        } }, fn);
 }
 
 std::vector<KeyTarget> Targets(const state::Registry &r, const KeyScope &keys) {

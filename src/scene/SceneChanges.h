@@ -10,6 +10,7 @@ struct PatternIndex;
 struct SceneChanges {
     state::DirtySet WorldTransform; // A world transform or a bone's display scale changed.
     state::DirtySet Parent;
+    state::DirtySet LocalVisibility;
     state::DirtySet Hierarchy;
     state::DirtySet Membership;
     state::DirtySet Names;

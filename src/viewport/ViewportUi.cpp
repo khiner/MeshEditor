@@ -9,6 +9,7 @@
 #include "action/Bone.h"
 #include "action/Io.h"
 #include "action/Object.h"
+#include "action/Scene.h"
 #include "action/Selection.h"
 #include "action/Timeline.h"
 #include "action/View.h"
@@ -51,6 +52,7 @@
 using numeric::Min;
 
 using namespace ImGui;
+using EyeAction = action::scene::SetViewportVisibility;
 
 rect ViewportImageRect(const state::Registry &r, state::Entity viewport) {
     const auto extent = r.get<const ViewportPanel>(viewport).Extent;
@@ -253,7 +255,7 @@ void UpdateMeshDrag(state::Registry &r, FrameState &frame) {
 }
 
 PointView ActivePoints(const state::Registry &r) {
-    const auto entity = GetActiveMeshEntity(r);
+    const auto entity = ViewportMesh(r);
     if (entity == state::Null) return {};
     const auto &store = r.Resources.get<const MeshStore>();
     const auto id = DrawnStoreId(r, entity);
@@ -464,7 +466,7 @@ const graph::OperationHandle *ActiveOperation(const state::Registry &r) {
     const auto outer = handle->Path.empty() ? handle->Node : handle->Path.front();
     const auto *node = r.try_get<const graph::GraphNode>(outer);
     const auto *object = r.try_get<const ObjectGeometry>(handle->Object);
-    return node && object && object->Entity == node->Graph && graph::CookedOf<graph::NodeHandle>(r, OccurrenceOf(*handle)) ? handle : nullptr;
+    return node && object && object->Entity == node->Graph && VisibleInViewport(r, handle->Object) && graph::CookedOf<graph::NodeHandle>(r, OccurrenceOf(*handle)) ? handle : nullptr;
 }
 
 bool DrawOperationHandle(state::Registry &r, FrameState &frame, const ViewCamera &camera, rect viewport_rect) {
@@ -595,6 +597,7 @@ void Interact(state::Registry &r, FrameState &frame) {
     const auto finish_key = [&](ImGuiKey key) { return frame.BoxDrag ? IsKeyPressed(key, false) : Shortcut(key, VKey); };
     const auto latch_transform = [&] {
         using TransformGizmo::TransformType;
+        if (!flags.HasTransformTarget) return false;
         if (key(ImGuiKey_G) && flags.Transformable) action::Emit(action::view::LatchTransform{TransformType::Translate}, action::Phase::Cancel);
         else if (key(ImGuiKey_R) && flags.Transformable) action::Emit(action::view::LatchTransform{TransformType::Rotate}, action::Phase::Cancel);
         else if (key(ImGuiKey_S) && flags.Scalable) action::Emit(action::view::LatchTransform{TransformType::Scale}, action::Phase::Cancel);
@@ -655,7 +658,7 @@ void Interact(state::Registry &r, FrameState &frame) {
         }
         const bool bone_edit = interaction_mode == InteractionMode::Edit && FindArmatureObject(r, active_entity) != state::Null;
         const bool mesh_edit = interaction_mode == InteractionMode::Edit && !bone_edit;
-        if (mesh_edit) {
+        if (mesh_edit && !flags.Meshes.empty()) {
             namespace mesh = action::mesh;
             using Op = MeshOperatorDrag::Op;
             using mesh::DissolveMode;
@@ -706,7 +709,7 @@ void Interact(state::Registry &r, FrameState &frame) {
                 BeginMeshDrag(r, frame, Op::Knife);
             }
         }
-        if (bone_edit) {
+        if (bone_edit && VisibleInViewport(r, active_entity)) {
             if (key(ImGuiMod_Shift | ImGuiKey_A)) {
                 action::Emit(action::bone::Add{});
             } else if (key(ImGuiKey_E)) {
@@ -726,22 +729,24 @@ void Interact(state::Registry &r, FrameState &frame) {
         } else if (ctrl_key(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_L)) {
             action::Emit(action::object::AddLight{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Select = MeshObjectCreateInfo::SelectBehavior::Exclusive})});
         }
-        const bool selected = HasSelectedIn(r);
-        if (interaction_mode == InteractionMode::Object && !GetIO().WantTextInput && !frame.BoxDrag && !selection_task && !r.get<const GizmoInteraction>(state::Document).IsUsing() &&
-            (selected || HasSelectedPlacements(r)) && key(ImGuiKey_M)) RequestCollectionPicker(r);
-        else if (selected) {
-            if (!bone_edit && !mesh_edit && key(ImGuiMod_Shift | ImGuiKey_D)) Duplicate(r);
-            else if (!bone_edit && !mesh_edit && key(ImGuiMod_Alt | ImGuiKey_D)) action::Emit(action::object::DuplicateLinked{}, action::Phase::Stage);
-            else if (!bone_edit && !mesh_edit && CanDelete(r) && (key(ImGuiKey_Delete) || key(ImGuiKey_Backspace))) Delete(r);
+        const bool selected = !flags.Visible.empty();
+        const bool objectMode = interaction_mode == InteractionMode::Object && !GetIO().WantTextInput && !frame.BoxDrag && !selection_task && !r.get<const GizmoInteraction>(state::Document).IsUsing();
+        const bool objectSelection = objectMode && (HasSelectedIn(r) || HasSelectedPlacements(r));
+        if (objectSelection && key(ImGuiKey_M)) RequestCollectionPicker(r);
+        else if (objectMode && key(ImGuiMod_Alt | ImGuiKey_H)) action::Emit(EyeAction{EyeAction::RevealObjects});
+        else if (objectSelection && key(ImGuiKey_H)) action::Emit(EyeAction{EyeAction::HideSelected});
+        else if (objectSelection && key(ImGuiMod_Shift | ImGuiKey_H)) action::Emit(EyeAction{EyeAction::HideUnselected});
+        else if (selected && (interaction_mode != InteractionMode::Pose || flags.HasTransformTarget)) {
+            if (interaction_mode == InteractionMode::Object && key(ImGuiMod_Shift | ImGuiKey_D)) Duplicate(r);
+            else if (interaction_mode == InteractionMode::Object && key(ImGuiMod_Alt | ImGuiKey_D)) action::Emit(action::object::DuplicateLinked{.VisibleOnly = true}, action::Phase::Stage);
+            else if (interaction_mode == InteractionMode::Object && CanDelete(r) && (key(ImGuiKey_Delete) || key(ImGuiKey_Backspace))) Delete(r);
             else if (interaction_mode == InteractionMode::Pose && key(ImGuiMod_Alt | ImGuiKey_G)) action::Emit(action::bone::ClearSelectedTransforms{.Position = true});
             else if (interaction_mode == InteractionMode::Pose && key(ImGuiMod_Alt | ImGuiKey_R)) action::Emit(action::bone::ClearSelectedTransforms{.Rotation = true});
             else if (interaction_mode == InteractionMode::Pose && key(ImGuiMod_Alt | ImGuiKey_S)) action::Emit(action::bone::ClearSelectedTransforms{.Scale = true});
             else if (latch_transform()) {
-            } else if (key(ImGuiKey_H)) {
-                action::Emit(action::object::ToggleHidden{});
-            } else if (ctrl_key(ImGuiMod_Ctrl | ImGuiKey_P)) {
+            } else if (interaction_mode == InteractionMode::Object && ctrl_key(ImGuiMod_Ctrl | ImGuiKey_P)) {
                 action::Emit(action::object::ParentToActive{});
-            } else if (key(ImGuiMod_Alt | ImGuiKey_P)) {
+            } else if (interaction_mode == InteractionMode::Object && key(ImGuiMod_Alt | ImGuiKey_P)) {
                 action::Emit(action::object::ClearParent{});
             }
         }
@@ -905,7 +910,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
             constexpr auto &modes = field::EnumValues<InteractionMode>;
             const float row_width = std::ranges::max(modes | std::views::transform(mode_width));
             for (const auto mode : modes) {
-                if (!CanEnterInteractionMode(r, mode, scope.Armature)) continue;
+                if (!CanEnterInteractionMode(r, mode)) continue;
                 ui::ScopedID modeID{int(mode)};
                 if (Selectable("##Mode", mode == scope.Mode, 0, {row_width, header_button_size.y}) && mode != scope.Mode) action::Emit(action::view::SetInteractionMode{.Mode = mode});
                 draw_mode(GetItemRectMin(), mode);
@@ -1235,7 +1240,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 Separator();
                 ui::Edit edit{r, viewport};
                 ui::DrawFields<ViewportOverlays>(edit.Sub<&ViewportDisplay::Overlays>());
-                if (HasSelectedIn(r)) {
+                if (!r.get<const SelectionFlags>(state::Document).Visible.empty()) {
                     edit.Section<&ViewportDisplay::Selection>();
                     ui::DrawFields<SelectionOverlays>(edit.Sub<&ViewportDisplay::Selection>());
                 }
@@ -1279,7 +1284,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         TextUnformatted("Input geometry | 1 Vertices  2 Edges  3 Faces");
     }
     if (const auto &display = r.get<const ViewportDisplay>(viewport); scope.MeshEdit && display.ShowOverlays && display.Overlays.Statistics) {
-        const auto mesh = task ? task->Mesh : GetActiveMeshEntity(r);
+        const auto mesh = ViewportMesh(r);
         const auto *summary = mesh != state::Null ? GetElementSelectionSummary(r, mesh, r.get<const EditMode>(state::Document).Value) : nullptr;
         if (mesh != state::Null) Text("%u selected", summary ? summary->SelectedCount : 0u);
     }
@@ -1312,7 +1317,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     r.edit<GizmoInteraction>(state::Document).RenderTransform.reset();
     if (!task && !DrawOperationHandle(r, frame, camera, viewport_rect) && r.get<const SelectionFlags>(state::Document).HasTransformTarget) {
         const auto gizmo_active_entity = mode_scope.Bone ? FindActiveBone(r) : FindActiveEntity(r);
-        const auto active_scale = gizmo_active_entity == state::Null ? vec3{1} : AxisScale(*WorldTransformOf(r, gizmo_active_entity));
+        const auto active_scale = VisibleInViewport(r, gizmo_active_entity) ? AxisScale(*WorldTransformOf(r, gizmo_active_entity)) : vec3{1};
         const auto *start_pivot = r.try_get<const StartPivot>(state::Document);
         auto pivot = start_pivot ? *start_pivot : TransformPivot(r);
         if (mode_scope.MeshEdit) {

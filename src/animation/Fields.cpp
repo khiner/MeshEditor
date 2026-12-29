@@ -128,8 +128,8 @@ const std::byte *FieldData(const state::Registry &r, state::Entity e, const Chan
         if constexpr (std::same_as<C, PosedLocal>)
             if (!field) read(r.try_get<const Transform>(e));
         if constexpr (std::same_as<C, Visibility>) {
-            static constexpr uint32_t visible[]{1, 0};
-            if (!field) read(&visible[r.all_of<Hidden>(e)]);
+            static constexpr Visibility inherited{};
+            if (!field) read(&inherited);
         }
     });
     return field;
@@ -231,7 +231,6 @@ void WriteField(state::Registry &r, state::Entity e, const AnimationChannel &ch,
                 write(value);
                 StoreEmitter(r, e, std::move(value));
             } else r.patch<C>(e, write);
-            if constexpr (std::same_as<C, Visibility>) ApplyVisibility(r, e);
         });
     });
 }

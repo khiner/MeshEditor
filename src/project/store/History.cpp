@@ -277,7 +277,7 @@ void PinNode(History &history, uint32_t node) {
 }
 
 // Update redo links up to the first ancestor already on the active branch.
-void SelectLineage(History &history, uint32_t node) {
+void SelectLineage(History &history, uint32_t node, std::vector<History::BranchSwitch> *switches = nullptr) {
     auto &lineage = history.Lineage;
     // Leave unvisited depths empty until traversal reaches them.
     lineage.resize(history.Nodes[node].Depth + 1u, ~0u);
@@ -285,14 +285,15 @@ void SelectLineage(History &history, uint32_t node) {
         lineage[history.Nodes[child].Depth] = child;
         const auto parent = history.Nodes[child].Parent;
         if (!parent) break;
-        history.Nodes[*parent].RedoChild = child;
+        const auto old = std::exchange(history.Nodes[*parent].RedoChild, child);
+        if (switches && old && *old != child) switches->push_back({*parent, *old, child});
         child = *parent;
     }
 }
 
-void SetPresent(History &history, uint32_t node) {
+void SetPresent(History &history, uint32_t node, std::vector<History::BranchSwitch> *switches = nullptr) {
     history.Present = node;
-    SelectLineage(history, node);
+    SelectLineage(history, node, switches);
     history.Nodes[node].LastVisited = ++history.VisitCounter;
 }
 
@@ -1127,7 +1128,7 @@ bool History::Relocate(const std::filesystem::path &dir) {
     return true;
 }
 
-uint32_t History::Commit(std::string label, std::vector<std::byte> actions, std::vector<uint32_t> workspaces) {
+uint32_t History::Commit(std::string label, std::vector<std::byte> actions, std::vector<uint32_t> workspaces, bool reuse_parent) {
     assert(Present);
     const auto stamps = CurrentStamps(*this);
     if (stamps == Nodes[*Present].Stamps) {
@@ -1147,7 +1148,7 @@ uint32_t History::Commit(std::string label, std::vector<std::byte> actions, std:
     for (const auto child : Nodes[*Present].Children) {
         if (Nodes[child].Stamps == stamps) return adopt(child);
     }
-    if (const auto parent = Nodes[*Present].Parent; parent && Nodes[*parent].Stamps == stamps) return adopt(*parent);
+    if (const auto parent = Nodes[*Present].Parent; reuse_parent && parent && Nodes[*parent].Stamps == stamps) return adopt(*parent);
     const auto id = uint32_t(Nodes.size());
     HistoryNode n{.Parent = Present, .Label = std::move(label), .Depth = Nodes[*Present].Depth + 1, .ReplayBaseline = false, .Stamps = stamps};
     StoreActions(n, actions, workspaces);
@@ -1178,8 +1179,9 @@ uint32_t History::Replace(uint32_t node, std::vector<std::byte> actions, std::ve
     return node;
 }
 
-void History::Navigate(uint32_t node) {
-    if (node == Present || node >= Nodes.size()) return;
+std::vector<History::BranchSwitch> History::Navigate(uint32_t node) {
+    if (node == Present || node >= Nodes.size()) return {};
+    std::vector<BranchSwitch> switches;
     auto original = Pin();
     const auto origin = StateOrigin(*this, node);
     std::expected<void, std::string> restored;
@@ -1189,13 +1191,14 @@ void History::Navigate(uint32_t node) {
     }
     if (restored) restored = ReplayPath(*this, origin, node);
     if (restored) {
-        SetPresent(*this, node);
+        SetPresent(*this, node, &switches);
         AppendTreeRecord(*this, RecordKind::Navigate, node, {});
     } else {
         AddIntegrityError(*this, restored.error());
         (void)Restore(original);
     }
     Release(original);
+    return switches;
 }
 
 void History::Revert() {

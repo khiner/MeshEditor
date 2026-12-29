@@ -11,12 +11,6 @@
 struct Armature;
 struct MeshStore;
 
-// These operations are idempotent.
-void Show(state::Registry &, state::Entity);
-void Hide(state::Registry &, state::Entity);
-// Propagate effective visibility changes through descendants using Visibility and the parent's Hidden state.
-void ApplyVisibility(state::Registry &, state::Entity);
-
 void ApplySelectBehavior(state::Registry &, state::Entity, MeshObjectCreateInfo::SelectBehavior);
 // Select only loaded objects and activate the first in scene order by priority (camera, mesh, armature, root empty, other).
 void SelectLoadedObjects(state::Registry &, std::span<const state::Entity> objects);

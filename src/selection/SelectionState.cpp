@@ -1,4 +1,5 @@
 #include "selection/SelectionState.h"
+#include "render/SceneUpdates.h"
 
 #include "TransformMath.h"
 #include "animation/AnimationChanges.h"
@@ -32,24 +33,29 @@ ModeScope ScopeOf(const state::Registry &r) {
 }
 
 namespace {
-void ComputeRoots(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected_objects, TransformRoots &out) {
-    // Views run in entity index order, so the candidates are searchable by index.
-    auto selected = scope.Bone ? r.view<const BoneSelection>() | std::ranges::to<std::vector>() : selected_objects | std::ranges::to<std::vector>();
-    if (scope.BoneEdit) {
-        out.Roots = std::move(selected);
-        return;
-    }
+// Objects carry a visible selection mask. Pose bones use their own selection.
+bool IsTransformRoot(const state::Registry &r, state::Entity e, const state::IndexSet *visible) {
+    for (auto parent = TransformParent(r, e); parent != state::Null; parent = TransformParent(r, parent))
+        if (visible ? visible->contains_index(state::Index(parent)) : r.all_of<BoneSelection>(parent) && VisibleInViewport(r, parent)) return false;
+    return true;
+}
+
+void ComputeRoots(const state::Registry &r, const ModeScope &scope, TransformRoots &out) {
     out.Roots.clear();
-    for (const auto e : selected) {
-        auto parent = TransformParent(r, e);
-        while (parent != state::Null && !ContainsInIndexOrder(selected, parent)) parent = TransformParent(r, parent);
-        if (parent == state::Null) out.Roots.push_back(e);
+    if (scope.Bone) {
+        for (auto e : r.view<const BoneSelection>())
+            if (VisibleInViewport(r, e) && (scope.BoneEdit || IsTransformRoot(r, e, nullptr))) out.Roots.push_back(e);
+    } else {
+        const auto &visible = r.get<const SelectionFlags>(state::Document).Visible;
+        state::ForEachMarked(r.view<const Selected>(state::Documents), visible, [&](auto e) {
+            if (IsTransformRoot(r, e, &visible)) out.Roots.push_back(e);
+        });
     }
 }
 
 void ComputePivot(const state::Registry &r, const ModeScope &scope, TransformRoots &out) {
     const auto active = scope.Bone ? FindActiveBone(r) : FindActiveEntity(r);
-    const auto *active_world = active != state::Null ? WorldTransformOf(r, active) : nullptr;
+    const auto *active_world = VisibleInViewport(r, active) ? WorldTransformOf(r, active) : nullptr;
     out.PivotRotation = active_world ? RotationOf(*active_world) : quat{1, 0, 0, 0};
     vec3 sum{};
     uint32_t count = 0;
@@ -81,44 +87,56 @@ bool PivotMoved(const state::Registry &r, const ModeScope &scope, const Transfor
     return std::ranges::any_of(roots.Roots, [&](state::Entity e) { return moved.contains(e); });
 }
 
-void ComputeElementFlags(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, SelectionFlags &out) {
-    const auto *task = r.try_get<const graph::SelectionEditing>(state::Document);
-    const auto element = r.get<const EditMode>(state::Document).Value;
-    out.HasTransformTarget = [&] {
-        if (task) return false;
-        if (scope.Bone) return !r.view<const BoneSelection>().empty();
-        if (selected.empty()) return false;
-        if (!scope.MeshEdit) return true;
-        for (const auto e : selected) {
-            const auto *geometry = r.try_get<const ObjectGeometry>(e);
-            if (!geometry || r.all_of<ScaleLocked>(e)) continue;
-            const auto *stats = GetElementSelectionSummary(r, geometry->Entity, element);
-            if (stats && stats->SelectedCount > 0) return true;
-        }
-        return false;
-    }();
-}
-
-void ComputeFlags(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, SelectionFlags &out) {
-    const auto *task = r.try_get<const graph::SelectionEditing>(state::Document);
-    out.Meshes.clear();
-    out.AllMeshes = std::ranges::none_of(selected, [&](state::Entity e) { const auto *kind = r.try_get<const ObjectKind>(e); return kind && kind->Value != ObjectType::Mesh; });
-    for (const auto e : selected) {
+// Both paths count visible users per mesh. A single eye change can edit the
+// sorted list in place, while bulk updates rebuild it once.
+bool UpdateFlags(const state::Registry &r, const ModeScope &scope, SelectionFlags &out, bool rebuild, const state::IndexSet &changed) {
+    const auto scene = FrameScene(r);
+    bool roots = rebuild, meshes = rebuild;
+    const auto update = [&](state::Entity e) {
+        const bool visible = !HiddenIn(r, e, scene);
+        if (visible == out.Visible.contains_index(state::Index(e))) return;
+        if (visible) out.Visible.emplace(e);
+        else out.Visible.erase(e);
+        if (!roots) roots = IsTransformRoot(r, e, &out.Visible);
+        const int delta = visible ? 1 : -1;
+        if (r.all_of<ScaleLocked>(e)) out.Locked += delta;
+        if (const auto *kind = r.try_get<const ObjectKind>(e); kind && kind->Value != ObjectType::Mesh) out.NonMesh += delta;
         const auto *geometry = r.try_get<const ObjectGeometry>(e);
-        if (!geometry) continue;
-        if (HasMesh(r, geometry->Entity)) out.Meshes.push_back(geometry->Entity);
-    }
+        if (!geometry || !HasMesh(r, geometry->Entity)) return;
+        const auto mesh = geometry->Entity;
+        auto &count = out.Users[mesh];
+        if (visible) {
+            if (++count > 1) return;
+        } else {
+            if (--count) return;
+            out.Users.erase(mesh);
+        }
+        if (rebuild || changed.size() > 1) meshes = true;
+        else {
+            const auto at = std::ranges::lower_bound(out.Meshes, mesh);
+            if (visible) out.Meshes.insert(at, mesh);
+            else out.Meshes.erase(at);
+        }
+    };
+    const auto selected = r.view<const Selected>(state::Documents);
+    if (rebuild) {
+        out.Visible.clear();
+        out.Users.clear();
+        out.NonMesh = out.Locked = 0;
+        for (auto e : selected) update(e);
+    } else state::ForEachMarked(selected, changed, update);
+    const auto *task = r.try_get<const graph::SelectionEditing>(state::Document);
     if (task) {
-        out.Meshes = {task->Mesh};
-        out.AllMeshes = true;
+        out.Meshes.clear();
+        if (!HiddenIn(r, task->Placement, scene)) out.Meshes.push_back(task->Mesh);
+    } else if (meshes) {
+        out.Meshes.assign_range(out.Users | std::views::keys);
+        std::ranges::sort(out.Meshes);
     }
-    SortUnique(out.Meshes);
-
-    const bool edit_locked = task || (scope.Mode == InteractionMode::Edit && std::ranges::any_of(r.view<const ObjectGeometry, const ScaleLocked>().each(), [&](const auto &entry) { return std::ranges::binary_search(out.Meshes, std::get<1>(entry).Entity); }));
-    out.Transformable = !edit_locked;
-    out.Scalable = !edit_locked && std::ranges::none_of(selected, [&](state::Entity e) { return r.all_of<ScaleLocked>(e); });
-
-    ComputeElementFlags(r, scope, selected, out);
+    out.AllMeshes = task || !out.NonMesh;
+    out.Transformable = !task && (scope.Mode != InteractionMode::Edit || std::ranges::none_of(r.view<const ObjectGeometry, const ScaleLocked>().each(), [&](const auto &entry) { return std::ranges::binary_search(out.Meshes, std::get<1>(entry).Entity); }));
+    out.Scalable = out.Transformable && !out.Locked;
+    return roots;
 }
 
 void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, SelectedKeyframes &out) {
@@ -223,7 +241,10 @@ int CompareNames(std::string_view a, std::string_view b) {
 } // namespace
 
 EditPrimaries ComputeEditPrimaries(const state::Registry &r) {
-    if (const auto *task = r.try_get<const graph::SelectionEditing>(state::Document)) return {{{task->Mesh, task->Placement}}, {}};
+    if (const auto *task = r.try_get<const graph::SelectionEditing>(state::Document)) {
+        if (HiddenIn(r, task->Placement, FrameScene(r))) return {};
+        return {{{task->Mesh, task->Placement}}, {}};
+    }
     const auto active = FindActiveEntity(r);
     const auto scene = FrameScene(r);
     const auto choose = [active](selection::PrimaryEditObjectMap &primaries, state::Entity mesh, state::Entity object) {
@@ -231,8 +252,8 @@ EditPrimaries ComputeEditPrimaries(const state::Registry &r) {
         if (object == active || (primary != active && object < primary)) primary = object;
     };
     EditPrimaries primaries;
-    for (const auto [e, geometry, kind, _] : r.view<const ObjectGeometry, const Selected, const ObjectKind, const RenderInstance>(state::Exclude<Hidden>).each()) {
-        if (kind.Value != ObjectType::Mesh || !InScene(r, e, scene)) continue;
+    for (const auto [e, geometry, kind, _] : r.view<const ObjectGeometry, const Selected, const ObjectKind, const RenderInstance>().each()) {
+        if (kind.Value != ObjectType::Mesh || HiddenIn(r, e, scene)) continue;
         choose(primaries.All, geometry.Entity, e);
         if (!r.all_of<ScaleLocked>(e)) choose(primaries.Transformable, geometry.Entity, e);
     }
@@ -322,7 +343,7 @@ std::vector<OutlinerRows::Row> CollectionObjectRows(const state::Registry &r, co
     return rows;
 }
 
-std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
+std::vector<state::Entity> UpdateSelectionState(state::Registry &r, bool rescope, const state::IndexSet &changed) {
     const auto &selection_changes = r.Resources.get<const SelectionChanges>();
     const auto &viewport_changes = r.Resources.get<const ViewportChanges>();
     const auto &scene_changes = r.Resources.get<const SceneChanges>();
@@ -336,17 +357,19 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
     const bool selection = rescoped || AnyChanged(selection_changes.Selected, selection_changes.ActiveObject, selection_changes.BoneSelection, selection_changes.Editing);
     const bool interaction = AnyChanged(viewport_changes.InteractionMode);
     const bool parents = AnyChanged(scene_changes.Parent);
-    const bool render_instances = AnyChanged(render_changes.InstanceVisibility, render_changes.InstanceCreated, render_changes.InstanceDestroyed, scene_changes.ScaleLocked);
+    const bool render_instances = AnyChanged(render_changes.InstanceCreated, render_changes.InstanceDestroyed, scene_changes.ScaleLocked, scene_changes.Hierarchy);
     const auto scope = ScopeOf(r);
 
-    const bool primaries_changed = selection || interaction || render_instances;
-    const bool roots_changed = selection || interaction || parents;
+    const bool primaries_changed = selection || interaction || rescope || render_instances || (!changed.empty() && scope.Mode != InteractionMode::Object);
     const bool flags_changed = primaries_changed || AnyChanged(viewport_changes.EditMode);
-    // Only mesh Edit mode flags depend on geometry or element selection changes alone.
     const bool element_flags_changed = AnyChanged(mesh_changes.Geometry) || r.Resources.get<const GpuSceneState>().EditSelectionDirty;
     const bool keyframes_changed = selection || interaction || AnyChanged(animation_changes.Edited, animation_changes.KeyframeSources, mesh_changes.Material, render_changes.ActiveMaterialVariant);
     const bool ancestors_changed = selection || parents;
-    const auto selected = roots_changed || flags_changed || keyframes_changed || ancestors_changed || (element_flags_changed && scope.MeshEdit) ? SelectedIn(r) : std::vector<state::Entity>{};
+    if (keyframes_changed || ancestors_changed) {
+        const auto selected = SelectedIn(r);
+        if (keyframes_changed) ComputeKeyframes(r, scope, selected, r.edit<SelectedKeyframes>(state::Document));
+        if (ancestors_changed) ComputeSelectedAncestors(r, selected, r.edit<OutlinerRows>(state::Document));
+    }
     std::vector<state::Entity> changed_primaries;
     if (primaries_changed) {
         auto &primaries = r.edit<EditPrimaries>(state::Document);
@@ -374,23 +397,29 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
             }
         }
     }
-    if (roots_changed) ComputeRoots(r, scope, selected, r.edit<TransformRoots>(state::Document));
+    bool roots_changed = parents;
+    if (flags_changed || !changed.empty()) roots_changed |= UpdateFlags(r, scope, r.edit<SelectionFlags>(state::Document), flags_changed, changed);
+    if (roots_changed) ComputeRoots(r, scope, r.edit<TransformRoots>(state::Document));
     // Preserve the initial pivot throughout the gesture.
-    if (roots_changed || AnyChanged(viewport_changes.TransformEnd) ||
+    if (roots_changed || changed.contains_index(state::Index(FindActiveEntity(r))) || AnyChanged(viewport_changes.TransformEnd) ||
         (!r.all_of<StartPivot>(state::Document) && PivotMoved(r, scope, r.get<const TransformRoots>(state::Document)))) {
         ComputePivot(r, scope, r.edit<TransformRoots>(state::Document));
     }
 
-    if (flags_changed) ComputeFlags(r, scope, selected, r.edit<SelectionFlags>(state::Document));
-    else if (element_flags_changed && scope.MeshEdit) ComputeElementFlags(r, scope, selected, r.edit<SelectionFlags>(state::Document));
-
-    if (keyframes_changed) {
-        ComputeKeyframes(r, scope, selected, r.edit<SelectedKeyframes>(state::Document));
+    if (flags_changed || !changed.empty() || (element_flags_changed && scope.MeshEdit)) {
+        auto &flags = r.edit<SelectionFlags>(state::Document);
+        if (r.all_of<graph::SelectionEditing>(state::Document)) flags.HasTransformTarget = false;
+        else if (scope.MeshEdit) {
+            const auto element = r.get<const EditMode>(state::Document).Value;
+            flags.HasTransformTarget = std::ranges::any_of(r.get<const EditPrimaries>(state::Document).Transformable | std::views::keys, [&](auto mesh) {
+                const auto *stats = GetElementSelectionSummary(r, mesh, element);
+                return stats && stats->SelectedCount;
+            });
+        } else flags.HasTransformTarget = scope.Bone ? !r.get<const TransformRoots>(state::Document).Roots.empty() : !flags.Visible.empty();
     }
 
     // Block publication leaves the document-only outliner unchanged.
     if (rescoped || state::AnyDocumentChanged(scene_changes.Hierarchy, scene_changes.Names)) BuildOutlinerRows(r, r.edit<OutlinerRows>(state::Document));
-    if (ancestors_changed) ComputeSelectedAncestors(r, selected, r.edit<OutlinerRows>(state::Document));
     r.Resources.get<SceneChanges>().Destroyed.clear();
     return changed_primaries;
 }

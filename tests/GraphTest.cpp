@@ -1503,8 +1503,8 @@ void InstancedPlacements(GraphFixture &f) {
     const auto scene = FrameScene(r);
     f.Do(action::scene::CollectionText{{}, "Nested", action::scene::CollectionText::New});
     f.Do(action::scene::AssignCollection{r.get<const CollectionView>(scene).Focus, state::Null, {instance, instancer}});
-    r.patch<CollectionView>(scene, [](auto &v) { v.Muted = {v.Focus}; });
-    f.P->Settle();
+    using Eye = action::scene::SetViewportVisibility;
+    f.Do(Eye{Eye::Hide, r.get<const CollectionView>(scene).Focus});
     const auto sites = CollectionQuery{.Root = CollectionQuery::Subtree}.Members(r, scene);
     expect(std::ranges::all_of(sites, [&](auto e) { return !action::scene::CollectionRoute(r, e).empty(); }));
     const auto recount = [&] {
@@ -1517,7 +1517,7 @@ void InstancedPlacements(GraphFixture &f) {
     recount();
     for (auto owner : {instance, outer})
         expect(std::ranges::all_of(PlacedPairs(r, owner), [&](auto pair) { return HiddenIn(r, pair.second, scene) == (owner == instance); }));
-    r.patch<CollectionView>(scene, [](auto &v) { v.Muted.clear(); });
+    f.Do(Eye{Eye::ClearFilters});
     toggle(outer);
     toggle(cube);
     // Include a light to force entity placement at every point.

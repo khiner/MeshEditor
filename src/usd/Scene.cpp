@@ -476,7 +476,7 @@ struct Reader {
         Matrix4 Local, World; // World coordinates relative to prototype or stage
 
         uint32_t Node{NoIndex};
-        bool Invisible;
+        std::optional<bool> Visible;
         bool Excluded{false}; // Hidden collider from excluded purpose
     };
     std::vector<Pending> Stack;
@@ -484,7 +484,7 @@ struct Reader {
 
     void AddNode(Pending &pending, uint32_t parent) {
         pending.Node = uint32_t(Out.Nodes.size());
-        Out.Nodes.push_back({.Path = ProxyPath(Path(pending.P)), .Name = DisplayName(pending.P), .Parent = parent, .Prototype = CurrentPrototype, .Transform = ToMat4(C.Transform(pending.Local)), .Invisible = pending.Invisible});
+        Out.Nodes.push_back({.Path = ProxyPath(Path(pending.P)), .Name = DisplayName(pending.P), .Parent = parent, .Prototype = CurrentPrototype, .Transform = ToMat4(C.Transform(pending.Local)), .Visible = pending.Visible});
         ReadTransform(pending.P, pending.Node);
     }
     uint32_t Ensure(size_t depth) {
@@ -1086,7 +1086,7 @@ struct Reader {
     // Only a static, top-level world can retain scene ownership after an external edit.
     bool SceneWorld(Prim prim) {
         if (Out.DomeLight || !Read<bool>(prim, "mesheditor:sceneWorld", false) || Stack.size() != 1 || CurrentPrototype != NoIndex ||
-            Stack.back().Invisible || !Children(prim).empty() || !VariantSets(prim).empty() || Read<bool>(prim, "inputs:shadow:enable", true)) return false;
+            Stack.back().Visible == false || !Children(prim).empty() || !VariantSets(prim).empty() || Read<bool>(prim, "inputs:shadow:enable", true)) return false;
         for (const auto &name : PropertyNames(prim)) {
             if (const auto attr = AttributeOf(prim, name); attr && IsAuthored(*attr)) {
                 if (HasTimeSamplesOrSpline(*attr) || !Connections(*attr).empty()) return false;
@@ -1143,7 +1143,7 @@ struct Reader {
         auto &node = Out.Nodes[index];
         if (IsSchema(prim, "Imageable"))
             if (const auto attr = AttributeOf(prim, "visibility"))
-                ReadTrack(node.Tracks, *attr, animation::Target<&Visibility::Visible>(), !node.Invisible, [](const Token &v) { return v.Text != "invisible"; }, Token{"inherited"});
+                ReadTrack(node.Tracks, *attr, animation::Target<&Visibility::Visible>(), node.Visible.value_or(true), [](const Token &v) { return v.Text != "invisible"; }, Token{"inherited"});
         if (type == "SpatialAudio") {
             double gain{};
             ReadField(prim, node, "gain", animation::Target<&AudioEmitter::Gain>(), gain, [](double g) { return g; }, 1.);
@@ -1299,7 +1299,10 @@ struct Reader {
         if (resets) {
             world = local;
         }
-        Stack.push_back({.P = prim, .Local = local, .World = world, .Invisible = excluded || (IsSchema(prim, "Imageable") && AuthoredToken(prim, "visibility") == "invisible"), .Excluded = excluded});
+        std::optional<bool> visible;
+        if (excluded) visible = false;
+        else if (IsSchema(prim, "Imageable")) visible = AuthoredToken(prim, "visibility").transform([](const auto &v) { return v != "invisible"; });
+        Stack.push_back({.P = prim, .Local = local, .World = world, .Visible = visible, .Excluded = excluded});
         if (ancestor) {
             VisitToward(prim);
             Stack.pop_back();

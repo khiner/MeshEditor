@@ -15,11 +15,16 @@ struct ElementRange;
 struct StartPivot;
 
 // The selected nodes in the frame's scene, in entity index order.
-std::vector<state::Entity> SelectedIn(const state::Registry &);
-bool HasSelectedIn(const state::Registry &);
+std::vector<state::Entity> SelectedIn(const state::Registry &, bool visibleOnly = false);
+bool HasSelectedIn(const state::Registry &, bool visibleOnly = false);
+std::vector<state::Entity> SelectedInstancers(const state::Registry &);
+bool HasSelectedPlacements(const state::Registry &);
+bool VisibleInViewport(const state::Registry &, state::Entity);
+// Use a visible selected mesh when the active object is hidden.
+state::Entity ViewportMesh(const state::Registry &);
 
 bool IsBoneEditMode(const state::Registry &);
-bool CanDuplicate(const state::Registry &);
+bool CanDuplicate(const state::Registry &, bool visibleOnly = true);
 bool CanDuplicateLinked(const state::Registry &);
 bool CanDelete(const state::Registry &);
 std::vector<ElementRange> GetElementRangesForSelected(const state::Registry &, std::optional<Element> = {});

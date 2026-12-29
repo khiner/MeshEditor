@@ -1,4 +1,5 @@
 #include "viewport/MaterialPreview.h"
+#include "render/ObjectGeometry.h"
 
 #include "Paths.h"
 #include "action/Io.h"
@@ -222,8 +223,7 @@ void SubmitMaterialPreview(state::Registry &r) {
         // Show node output as unlit base color on the default record.
         const bool value = !drawn.Subject.Path.empty();
         SetShape(*preview, drawn.Settings.Shape);
-        if (value) Hide(b, preview->Floor);
-        else Show(b, preview->Floor);
+        b.store<Visibility>(preview->Floor, Visibility{!value});
         b.patch<ViewportDisplay>(preview->Viewport, [&](ViewportDisplay &display) { display.DebugChannel = value ? DebugChannel::BaseColor : DebugChannel::None; });
         graph::ShowNodeValue(r, b, drawn.Subject.Material, drawn.Subject.Path);
         if (const auto scene = SceneOf(b, preview->Viewport); drawn.World) b.emplace_or_replace<ImageLight>(scene, *drawn.World);

@@ -30,8 +30,8 @@ template<typename T> void ForEachSelectedWith(const state::Registry &r, auto &&f
         if (r.all_of<T>(e)) fn(e);
     }
 }
-void ForEachObjectTarget(const state::Registry &r, const Target &target, auto &&fn) {
-    ForEachTarget(target, [&] { return FindActiveEntity(r); }, [&](auto &&f) { for (const auto e : SelectedIn(r)) f(e); }, fn);
+void ForEachObjectTarget(const state::Registry &r, const Target &target, auto &&fn, bool visibleOnly = false) {
+    ForEachTarget(target, [&] { return FindActiveEntity(r); }, [&](auto &&f) { for (const auto e : SelectedIn(r, visibleOnly)) f(e); }, fn);
 }
 template<typename T, typename F>
 void ForEachComponentTarget(state::Registry &r, const Target &target, F &&fn) {

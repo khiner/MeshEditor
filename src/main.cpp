@@ -1755,9 +1755,9 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
     }
     // Authored renders and disposable headless jobs bypass workspace visibility. Screenshots of the live viewport keep it.
     auto &changes = r.Resources.get<SceneChanges>();
-    changes.IgnoreFilters = fixed_step || driver.RenderMode();
+    changes.IgnoreFilters = driver.RenderMode() || driver.RecordingMode() || ExactOutput(r, viewport);
     if (changes.IgnoreFilters)
-        for (auto scene : r.view<const CollectionView>()) changes.Filters.emplace(scene);
+        for (auto scene : r.view<const ViewportFilters>()) changes.Filters.emplace(scene);
     r.Resources.get<FrameState>().FixedFrameStep = driver.FixedStep;
     // The viewport determines motion blur support for the active renderer.
     r.Resources.get<FrameState>().Capturing = driver.RecordingMode() && !driver.AudioOnly();

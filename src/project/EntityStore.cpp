@@ -5,7 +5,7 @@
 #include "state/Registry.h"
 
 namespace project {
-EntityStore::EntityStore(state::Registry &r, store::History &history, const snapshot::SnapshotEntries &components) : R(r), Workspace(r, components), Table(r.AllocationState().Generations) {
+EntityStore::EntityStore(state::Registry &r, store::History &history, const snapshot::SnapshotEntries &components) : R(r), Workspace(r, components), Table(r.AllocationState().Generations), TableTrack(history.Tracks.size()) {
     R.HistoryOwner = this;
     R.Capture = [](state::Registry &r, state::TypeId type, std::span<const state::PageMask> pages) {
         static_cast<EntityStore *>(r.HistoryOwner)->Capture(type, pages);

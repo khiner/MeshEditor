@@ -6,6 +6,8 @@
 #include "project/ProjectSchema.h"
 #include "project/store/History.h"
 
+#include <map>
+
 namespace project {
 struct Project;
 // Keep the full action type for recordings and drafts in ProjectActions.cpp.
@@ -61,6 +63,8 @@ struct Project {
     std::filesystem::path SavedPath;
     std::vector<std::byte> RestoredWorkspace;
     EntityStore Entities;
+    // Keep collection focus local to the branch that created the collection.
+    std::map<std::pair<uint32_t, state::Entity>, state::Entity> InactiveFocus;
     uint64_t MemoryCap{64ull << 20};
     uint64_t Revision{};
 

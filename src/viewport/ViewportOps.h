@@ -4,7 +4,7 @@
 
 #include "state/Entity.h"
 
-bool CanEnterInteractionMode(const state::Registry &, InteractionMode, bool active_is_armature);
+bool CanEnterInteractionMode(const state::Registry &, InteractionMode);
 
 // Returns false if the requested interaction mode is unavailable.
 bool SetInteractionMode(state::Registry &, InteractionMode);

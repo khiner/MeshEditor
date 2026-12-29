@@ -12,19 +12,21 @@
 #include "selection/SelectionState.h"
 #include "viewport/InteractionComponents.h"
 
-bool CanEnterInteractionMode(const state::Registry &r, InteractionMode mode, bool active_is_armature) {
+bool CanEnterInteractionMode(const state::Registry &r, InteractionMode mode) {
     switch (mode) {
         case InteractionMode::Object: return true;
+        case InteractionMode::Pose:
         case InteractionMode::Edit: {
+            if (const auto arm = FindArmatureObject(r, FindActiveEntity(r)); arm != state::Null) return VisibleInViewport(r, arm);
+            if (mode == InteractionMode::Pose) return false;
             const auto &flags = r.get<const SelectionFlags>(state::Document);
             const auto volume = [&](state::Entity mesh) {
                 const auto *record = TryRecordOf(r, mesh);
                 return record && !record->Grids.empty();
             };
-            return active_is_armature || (flags.AllMeshes && std::ranges::none_of(flags.Meshes, volume));
+            return !flags.Meshes.empty() && flags.AllMeshes && std::ranges::none_of(flags.Meshes, volume);
         }
-        case InteractionMode::Excite: return !r.view<const SoundVertices>().empty();
-        case InteractionMode::Pose: return active_is_armature;
+        case InteractionMode::Excite: return std::ranges::any_of(r.view<const SoundVertices>(), [&](auto e) { return VisibleInViewport(r, e); });
     }
 }
 
@@ -32,10 +34,7 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
     const auto current_mode = r.get<const Interaction>(state::Document).Mode;
     if (current_mode == mode) return false;
 
-    const auto active_entity = FindActiveEntity(r);
-    const auto active_arm = active_entity != state::Null ? FindArmatureObject(r, active_entity) : state::Null;
-    const bool active_is_armature = active_arm != state::Null;
-    if (!CanEnterInteractionMode(r, mode, active_is_armature)) return false;
+    if (!CanEnterInteractionMode(r, mode)) return false;
 
     if (current_mode == InteractionMode::Edit) r.replace<ShapeTarget>(state::Document);
     r.clear<VertexForce>();
@@ -71,8 +70,8 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
     }
 
     std::vector<state::Entity> converting;
-    if (mode == InteractionMode::Edit && !active_is_armature) {
-        const auto active = GetActiveMeshEntity(r);
+    if (mode == InteractionMode::Edit && FindArmatureObject(r, FindActiveEntity(r)) == state::Null) {
+        const auto active = ViewportMesh(r);
         if (const auto id = DrawnStoreId(r, active); id && meshes.Get(*id).PointData.Count && r.get<const EditMode>(state::Document).Value != Element::Vertex)
             r.patch<EditMode>(state::Document, [](auto &edit) { edit.Value = Element::Vertex; });
         // Initialize only selected meshes without saved selection.
@@ -108,9 +107,9 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
 
 void Delete(const state::Registry &r) {
     if (IsBoneEditMode(r)) action::Emit(action::bone::DeleteSelected{});
-    else action::Emit(action::object::Delete{});
+    else action::Emit(action::object::Delete{.VisibleOnly = true});
 }
 void Duplicate(const state::Registry &r) {
     if (IsBoneEditMode(r)) action::Emit(action::bone::DuplicateSelected{});
-    else action::Emit(action::object::Duplicate{}, action::Phase::Stage);
+    else action::Emit(action::object::Duplicate{.VisibleOnly = true}, action::Phase::Stage);
 }

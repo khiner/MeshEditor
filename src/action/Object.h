@@ -52,14 +52,19 @@ struct EditOutput {
 struct SetActiveOutput {
     std::string Path;
 };
-struct Delete {};
-struct Duplicate {};
-struct DuplicateLinked {};
+struct Delete {
+    bool VisibleOnly{};
+};
+struct Duplicate {
+    bool VisibleOnly{};
+};
+struct DuplicateLinked {
+    bool VisibleOnly{};
+};
 // Place an instancing Empty at the current scene's origin.
 struct Instantiate {
     state::Entity Subgraph;
 };
-struct ToggleHidden {};
 struct SetVisible {
     bool Visible;
     Target Target{OnSelected{}};
@@ -167,7 +172,7 @@ struct SetUdim {
 };
 
 using Action = std::variant<
-    Delete, Duplicate, DuplicateLinked, Instantiate, ToggleHidden, SetVisible, ShadeSelected,
+    Delete, Duplicate, DuplicateLinked, Instantiate, SetVisible, ShadeSelected,
     SetSelectedSharp,
     ParentToActive, ClearParent, SetParent, ApplyRig, PaintFromImage, ApplySkin,
     AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, AddVolumeBox, ImportMesh,

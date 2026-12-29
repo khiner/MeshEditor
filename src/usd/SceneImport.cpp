@@ -1,6 +1,7 @@
 #include "usd/SceneImport.h"
 #include "usd/AnimationImport.h"
 #include "usd/AudioImport.h"
+#include "usd/Geom.h"
 #include "usd/LightFields.h"
 #include "usd/PhysicsImport.h"
 #include "usd/ValueClips.h"
@@ -12,6 +13,8 @@
 #include "action/Errors.h"
 #include "action/Nodes.h"
 #include "action/Object.h"
+#include "animation/Clips.h"
+#include "animation/Fields.h"
 #include "animation/Keying.h"
 #include "armature/ArmatureComponents.h"
 #include "armature/BoneConstraint.h"
@@ -983,10 +986,8 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         const auto e = objects[n];
         if (e == state::Null) continue;
         if (const auto size = scene.Nodes[n].FogVoxelSize; size > 0) r.emplace_or_replace<FogVoxels>(e, size);
-        if (scene.Nodes[n].Invisible) r.emplace_or_replace<Visibility>(e, 0u);
-        else if (splice && n == splice->Root && r.all_of<Visibility>(e)) r.remove<Visibility>(e);
-        else continue;
-        ApplyVisibility(r, e);
+        if (const auto visible = scene.Nodes[n].Visible) r.store<Visibility>(e, Visibility{*visible});
+        else if (splice && n == splice->Root) r.remove<Visibility>(e);
     }
     std::vector<state::Entity> filters;
     const auto frames = ImportPhysics(r, scene, objects, mesh_entities, filters);
@@ -1338,7 +1339,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         return data;
     };
     struct Prior {
-        bool Selected, Active, ExplicitlyVisible;
+        bool Selected, Active;
     };
     std::vector<Prior> prior(scene.Nodes.size());
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
@@ -1354,7 +1355,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
                     if (const auto *saved = data->FindSet(path, name); saved && saved != kept) choice = *saved;
         }
         const auto *v = r.try_get<const Visibility>(e);
-        prior[n] = {r.all_of<Selected>(e), r.all_of<Active>(e), v && v->Visible};
+        prior[n] = {r.all_of<Selected>(e), r.all_of<Active>(e)};
         const auto old = PrimAt(*previous, node.Path), next = PrimAt(*stage, node.Path);
         if (!old || !next) continue;
         const auto changed = [&] {
@@ -1373,7 +1374,8 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
             return false;
         };
         const bool moved = changed();
-        const bool toggled = Get<Token>(*old, "visibility") != Get<Token>(*next, "visibility");
+        const auto visibility = AuthoredToken(*old, "visibility");
+        const bool toggled = visibility != AuthoredToken(*next, "visibility");
         if (moved || !in_place) {
             LocalTransformData local;
             if (auto *stack = r.try_get<const TransformStack>(e)) local.Stack = *stack;
@@ -1393,11 +1395,12 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
                 std::erase_if(node.Tracks, [](const auto &ch) { return ch.Target.Component == state::Key<PosedLocal>(); });
             }
         }
+        // Only carry static edits. A playback sample would override the source choice's default and animation.
+        const bool edited = v && (!visibility || v->Visible != (*visibility != "invisible")) && !animation::ActiveChannel(r, e, animation::Target<&Visibility::Visible>());
         if (toggled) {
-            outgoing.Visibility.emplace(node.Path, !v || v->Visible);
-            if (const auto vis = incoming.Visibility.find(node.Path); vis != incoming.Visibility.end()) node.Invisible = !vis->second;
-            prior[n].ExplicitlyVisible = false;
-        } else node.Invisible = v && !v->Visible;
+            if (edited) outgoing.Visibility.emplace(node.Path, v->Visible);
+            if (const auto vis = incoming.Visibility.find(node.Path); vis != incoming.Visibility.end()) node.Visible = vis->second;
+        } else if (edited) node.Visible = v->Visible;
         if (in_place) {
             if (moved) {
                 r.remove<TransformStack, StackPose, PosedLocal, UnkeyedPose, ResetTransform>(e);
@@ -1406,9 +1409,8 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
                 existing[n] = e;
             }
             if (toggled) {
-                if (node.Invisible) r.emplace_or_replace<Visibility>(e, 0u);
+                if (node.Visible) r.store<Visibility>(e, Visibility{*node.Visible});
                 else r.remove<Visibility>(e);
-                ApplyVisibility(r, e);
             }
             continue;
         }
@@ -1495,7 +1497,6 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         if (r.valid(incoming.Prototype)) splice.Prototypes.emplace(scene.Prototypes[instance->Prototype].Path, incoming.Prototype);
         carry();
         Import(r, *stage, scene, file, &splice, selections);
-        if (prior[splice.Root].ExplicitlyVisible) r.emplace_or_replace<Visibility>(owner, 1u);
         return owner;
     }
     const auto sibling = r.get<const SceneChildren>(root).NextSibling;
@@ -1632,8 +1633,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         if (!r.valid(objects[n]) || existing[n] == state::Null) continue;
         moved.emplace(existing[n], objects[n]);
         if (existing[n] == root && n != splice.Root && r.valid(sibling)) MoveBefore(r, objects[n], sibling);
-        const auto [is_selected, is_active, visible] = prior[n];
-        if (visible) r.emplace_or_replace<Visibility>(objects[n], 1u);
+        const auto [is_selected, is_active] = prior[n];
         if (n == splice.Root) continue;
         if (is_selected) r.emplace<Selected>(objects[n]);
         if (is_active) {

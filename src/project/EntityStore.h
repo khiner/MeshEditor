@@ -43,6 +43,7 @@ struct EntityStore {
     state::Registry &R;
     WorkspacePool Workspace;
     store::VersionedVector<uint32_t> &Table;
+    const size_t TableTrack;
     size_t PreviousLength{};
     std::array<std::unique_ptr<ComponentPool>, state::SchemaSize> Pools;
     std::vector<state::Change> Changes;

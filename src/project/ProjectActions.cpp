@@ -1,4 +1,5 @@
 #include "project/ProjectActions.h"
+#include "scene/SceneChanges.h"
 
 #include "Compress.h"
 #include "PathSerialize.h"
@@ -187,7 +188,7 @@ std::expected<void, std::string> RunRecorded(Project &session, store::History &s
         const auto inputs = session.R.get<const ActionInputs>(state::Document);
         frame.DisplayFramebufferScale = inputs.FramebufferScale;
         SettleRecordedFrame(session, inputs.CurrentFrame, inputs.PlaybackFrame);
-        if (frame.Scene != inputs.Scene) {
+        if (frame.Scene != inputs.Scene || !session.R.Resources.get<const SceneChanges>().Filters.empty()) {
             frame.Scene = inputs.Scene;
             session.Settle(EventPass::Settle);
         }
@@ -401,6 +402,7 @@ bool Project::Begin(const std::filesystem::path &dir) {
     const bool begun = History.Begin(dir, Encode(Recorded->Actions), std::exchange(RecordedWorkspaces, {}), states);
     ResizeRecorded(0);
     if (begun) {
+        InactiveFocus.clear();
         RecordMeshStates(R, states);
         History.Nodes.front().Editable = editable;
         DirectoryLock = std::move(lock);
@@ -492,7 +494,9 @@ uint32_t Project::Commit(std::string label, std::optional<uint32_t> replace) {
     auto bytes = Encode(Recorded->Actions);
     const bool in_place = replace && History.Nodes[*replace].Children.empty();
     const auto created = uint32_t(History.Nodes.size());
-    const auto node = in_place ? History.Replace(*replace, std::move(bytes), std::exchange(RecordedWorkspaces, {})) : History.Commit(std::move(label), std::move(bytes), std::exchange(RecordedWorkspaces, {}));
+    // Showing an object just hidden is another undoable click, even if it restores the parent state.
+    const bool reuse_parent = Recorded->Actions.empty() || !Is<action::scene::SetViewportVisibility>(Recorded->Actions.front());
+    const auto node = in_place ? History.Replace(*replace, std::move(bytes), std::exchange(RecordedWorkspaces, {})) : History.Commit(std::move(label), std::move(bytes), std::exchange(RecordedWorkspaces, {}), reuse_parent);
     RecordMeshStates(R);
     if (in_place || node == created) History.Nodes[node].Editable = editable;
     Editing.reset();
@@ -608,15 +612,11 @@ void Project::Frame() {
     if (emitted && !emitted->first.empty()) {
         auto &[actions, phase] = *emitted;
         if (phase == action::Phase::Cancel) {
-            std::optional<bool> duplicate;
-            for (const auto &recorded_action : Recorded->Actions) {
-                if (Is<action::object::Duplicate>(recorded_action)) duplicate = false;
-                if (Is<action::object::DuplicateLinked>(recorded_action)) duplicate = true;
-            }
+            std::optional<action::Action> duplicate;
+            for (auto &a : Recorded->Actions)
+                if (Is<action::object::Duplicate>(a) || Is<action::object::DuplicateLinked>(a)) duplicate.emplace(std::move(a));
             CancelGesture();
-            if (duplicate) {
-                Record(*this, *duplicate ? action::MakeAction(action::object::DuplicateLinked{}) : action::MakeAction(action::object::Duplicate{}), EventPass::Settle, true);
-            }
+            if (duplicate) Record(*this, std::move(*duplicate), EventPass::Settle, true);
             for (const auto &a : actions) {
                 Tick(*this, a, pass);
                 pass = EventPass::Settle;

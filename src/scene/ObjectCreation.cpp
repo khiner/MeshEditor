@@ -10,28 +10,6 @@
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
 #include "selection/Selection.h"
-void Show(state::Registry &r, state::Entity e) { r.remove<Hidden>(e); }
-
-void Hide(state::Registry &r, state::Entity e) {
-    if (!r.all_of<Hidden>(e)) r.emplace<Hidden>(e);
-}
-
-void ApplyVisibility(state::Registry &r, state::Entity e) {
-    const auto hidden_under = [&](state::Entity node, bool parent_hidden) {
-        const auto *visibility = r.try_get<const Visibility>(node);
-        return parent_hidden || (visibility && !visibility->Visible);
-    };
-    const auto parent = ParentOrNull(r, e);
-    const bool hidden = hidden_under(e, parent != state::Null && r.all_of<Hidden>(parent));
-    // Skip subtrees with unchanged effective visibility.
-    if (hidden == r.all_of<Hidden>(e)) return;
-    const auto apply = [&](this const auto &self, state::Entity node, bool node_hidden) -> void {
-        if (node_hidden) Hide(r, node);
-        else Show(r, node);
-        for (const auto child : Children{&r, node}) self(child, hidden_under(child, node_hidden));
-    };
-    apply(e, hidden);
-}
 
 void ApplySelectBehavior(state::Registry &r, state::Entity e, MeshObjectCreateInfo::SelectBehavior behavior) {
     switch (behavior) {
@@ -76,9 +54,7 @@ state::Entity PlaceObject(state::Registry &r, ObjectType type, state::Entity ins
 }
 
 state::Entity AddMeshObject(state::Registry &r, state::Entity mesh_entity, const MeshObjectCreateInfo &info) {
-    const auto e = PlaceObject(r, ObjectType::Mesh, mesh_entity, info, info.Name);
-    if (!info.Visible) Hide(r, e);
-    return e;
+    return PlaceObject(r, ObjectType::Mesh, mesh_entity, info, info.Name);
 }
 
 state::Entity AddMeshData(state::Registry &r, uint32_t store_id) {

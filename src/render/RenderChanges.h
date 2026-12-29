@@ -4,7 +4,8 @@
 
 // Render instance, material, lighting, and environment change sets, bound by RegisterSceneComponentHandlers.
 struct RenderChanges {
-    state::DirtySet InstanceVisibility; // ObjectGeometry or Hidden changes requiring RenderInstance updates
+    state::DirtySet Geometry; // Refresh render instances only when their geometry changes.
+    state::DirtySet InstanceVisibility;
     state::DirtySet InstanceCreated;
     state::DirtySet InstanceDestroyed;
     state::DirtySet Materials;

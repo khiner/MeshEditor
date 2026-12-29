@@ -4,6 +4,7 @@
 #include "animation/Fields.h"
 #include "gpu/MaterialPattern.h"
 #include "graph/GraphSchema.h"
+#include "render/ObjectGeometry.h"
 #include "state/Registry.h"
 #include "timeline/Timeline.h"
 
@@ -55,6 +56,8 @@ void InstallImportedChannels(state::Registry &r, uint32_t animation, std::span<s
     std::set<state::Entity> material_owners;
     for (auto &[entity, channel] : channels) {
         if (channel.Target.Component == StoreOf<PBRMaterial>()) material_owners.insert(entity);
+        // A visible default still needs a target before playback, including in inactive clips.
+        if (channel.Target.Component == state::Key<Visibility>()) r.get_or_emplace<Visibility>(entity);
         r.get_or_emplace<AnimationClips>(entity).Ensure(animation).Channels.push_back(std::move(channel));
     }
     for (const auto entity : material_owners) CanonicalizeImportedMaterialChannels(*r.edit<AnimationClips>(entity).Find(animation));
