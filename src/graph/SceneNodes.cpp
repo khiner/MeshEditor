@@ -345,7 +345,7 @@ void DrawInstance(state::Registry &r, NodesPanel &panel, state::Entity instance)
         DrawPromotedField(r, port, PlacedFor(r, instance, std::get<PromotedField>(port.Binding).Entity), true, instance);
         if (PortValueOf(held, port.Id)) {
             SameLine();
-            if (SmallButton("Reset")) action::Emit(action::nodes::ClearPortValue{instance, port.Id});
+            if (Button("Reset")) action::Emit(action::nodes::ClearPortValue{instance, port.Id});
             ui::Describe("Reset", "Read the subgraph's value in place of this instance's own.");
         }
         PopID();

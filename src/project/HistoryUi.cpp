@@ -6,6 +6,7 @@
 #include "materialx/Library.h"
 #include "project/ProjectActions.h"
 #include "render/MaterialComponents.h"
+#include "ui/ChoiceCombo.h"
 #include "ui/CtrlShortcut.h"
 #include "ui/FieldEdit.h"
 
@@ -53,36 +54,20 @@ template<typename T> void DrawValue(const state::Registry &r, const char *label,
             if constexpr (state::IsEntityRef<T>) return v.Value;
             else return v;
         }();
-        // Use item names for materials, textures and physics resources without Name components and titles for graph nodes.
-        const auto current = entity == state::Null || !r.valid(entity) ? std::string{"None"} : r.all_of<graph::GraphNode>(entity) ? graph::NodeTitle(r, entity) :
-                                                                                                                                    graph::ItemName(r, entity);
-        bool edited = false;
-        if (BeginCombo(label, current.c_str())) {
-            if (Selectable("None", entity == state::Null)) {
-                entity = state::Null;
-                edited = true;
-            }
-            const auto named = [&] {
-                if constexpr (state::IsEntityRef<T>) return r.view<const Name, const typename T::ComponentType>() | std::ranges::to<std::vector>();
-                else return r.view<const Name>() | std::ranges::to<std::vector>();
-            }();
-            ImGuiListClipper clipper;
-            clipper.Begin(int(named.size()));
-            while (clipper.Step()) {
-                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-                    const auto e = named[i];
-                    PushID(int(state::Integral(e)));
-                    if (Selectable(r.get<const Name>(e).Value.c_str(), e == entity)) {
-                        entity = e;
-                        edited = true;
-                    }
-                    PopID();
-                }
-            }
-            EndCombo();
-        }
-        changed |= edited;
-        finished |= edited;
+        const auto choices = [&] {
+            std::vector<state::Entity> items{state::Null};
+            if constexpr (state::IsEntityRef<T>) items.append_range(r.view<const Name, const typename T::ComponentType>());
+            else items.append_range(r.view<const Name>());
+            return items;
+        };
+        const auto name = [&](state::Entity e) {
+            if (!r.valid(e)) return std::string{"None"};
+            return r.all_of<graph::GraphNode>(e) ? graph::NodeTitle(r, e) : graph::ItemName(r, e);
+        };
+        ui::ChoiceCombo(label, entity, choices, name, [&](auto e) {
+            entity = e;
+            changed = finished = true;
+        });
     } else if constexpr (ui::DrawableField<T>) {
         ui::NoteGesture(ui::DrawField(label, v, spec), changed, finished);
     } else if constexpr (std::same_as<T, std::string>) {
@@ -93,7 +78,7 @@ template<typename T> void DrawValue(const state::Registry &r, const char *label,
         if (edited) v = text;
         ui::NoteGesture(edited, changed, finished);
     } else if constexpr (Optional<T>) {
-        PushID(label);
+        ui::ScopedID fieldID{label};
         bool present = v.has_value();
         if (Checkbox("##present", &present)) {
             if (present) v.emplace();
@@ -103,55 +88,42 @@ template<typename T> void DrawValue(const state::Registry &r, const char *label,
         SameLine();
         if (v) DrawValue(r, label, *v, spec, changed, finished);
         else TextUnformatted(label);
-        PopID();
     } else if constexpr (Variant<T>) {
         constexpr size_t N = std::variant_size_v<T>;
         static auto names = []<size_t... Is>(std::index_sequence<Is...>) { return std::array{LeafName<std::variant_alternative_t<Is, T>>()...}; }(std::make_index_sequence<N>{});
         auto index = int(v.index());
-        PushID(label);
+        ui::ScopedID variantID{label};
         if (Combo(label, &index, [](void *data, int i) { return static_cast<const std::string *>(data)[i].c_str(); }, names.data(), int(N))) {
             [&]<size_t... Is>(std::index_sequence<Is...>) { (..., (Is == size_t(index) ? void(v.template emplace<Is>()) : void())); }(std::make_index_sequence<N>{});
             changed = finished = true;
         }
         // Use a separate ImGui scope because the combo and alternative share a label.
-        PushID(index);
+        ui::ScopedID alternativeID{index};
         std::visit([&](auto &alternative) { DrawValue(r, label, alternative, spec, changed, finished); }, v);
-        PopID();
-        PopID();
     } else if constexpr (UniquePtr<T>) {
         if (v) DrawValue(r, label, *v, spec, changed, finished);
     } else if constexpr (Pair<T>) {
-        PushID(label);
+        ui::ScopedID pairID{label};
         DrawValue(r, std::format("{} First", label).c_str(), v.first, spec, changed, finished);
         DrawValue(r, std::format("{} Second", label).c_str(), v.second, spec, changed, finished);
-        PopID();
     } else if constexpr (field::IsArray<T>) {
         group([&] {
             for (size_t i = 0; i < v.size(); ++i) {
-                PushID(int(i));
+                ui::ScopedID itemID{int(i)};
                 DrawValue(r, std::format("{}", i).c_str(), v[i], spec, changed, finished);
-                PopID();
             }
         });
     } else if constexpr (Vector<T>) {
         // Defer drawing large selections until expanded and restrict work to visible elements.
         if (!TreeNodeEx(label, ImGuiTreeNodeFlags_None, "%s (%zu)", label, v.size())) return;
-        ImGuiListClipper clipper;
-        clipper.Begin(int(v.size()));
-        while (clipper.Step()) {
-            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-                PushID(i);
-                DrawValue(r, std::format("{}", i).c_str(), v[i], spec, changed, finished);
-                PopID();
-            }
-        }
-        if (SmallButton("Add")) {
+        ui::ClippedRows(v, [&](auto &item, int i) { DrawValue(r, std::format("{}", i).c_str(), item, spec, changed, finished); });
+        if (Button("Add")) {
             v.emplace_back();
             changed = finished = true;
         }
         if (!v.empty()) {
             SameLine();
-            if (SmallButton("Remove")) {
+            if (Button("Remove")) {
                 v.pop_back();
                 changed = finished = true;
             }
@@ -176,12 +148,11 @@ bool DrawSocket(const state::Registry &r, const char *label, state::Entity node,
     const auto current = std::ranges::find(titles, socket, &graph::SocketTitle::Id);
     if (BeginCombo(label, current == titles.end() ? std::format("{}", socket).c_str() : current->Label.c_str())) {
         for (const auto &[id, title] : titles) {
-            PushID(int(id));
+            ui::ScopedID nodeID{int(id)};
             if (Selectable(title.c_str(), id == socket)) {
                 socket = id;
                 changed = finished = true;
             }
-            PopID();
         }
         EndCombo();
     }
@@ -237,12 +208,11 @@ void DrawNodeEditor(Project &session, uint32_t node, bool interactive) {
     }
     bool changed = false, finished = false;
     for (size_t i = 0; auto &recorded_action : draft.RecordedActions) {
-        PushID(int(i++));
+        ui::ScopedID actionID{int(i++)};
         if (leaves > 1) SeparatorText(SpacedName(Label(recorded_action)).c_str());
         action::VisitLeaf(recorded_action, [&]<typename L>(L &leaf) {
             if constexpr (!std::is_empty_v<L>) DrawLeaf(session.R, leaf, changed, finished);
         });
-        PopID();
     }
     if (!interactive) return;
     if (changed) session.RequestRestage();
@@ -395,11 +365,7 @@ bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
             }
         };
         const auto draw_rows = [&](size_t begin, size_t end) {
-            ImGuiListClipper clipper;
-            clipper.Begin(int(end - begin), GetFrameHeightWithSpacing());
-            while (clipper.Step()) {
-                for (auto i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) draw_row(begin + size_t(i));
-            }
+            ui::VisibleRows(int(end - begin), [&](int i) { draw_row(begin + size_t(i)); }, GetFrameHeightWithSpacing());
         };
         const auto shown_row = shown && panel.RowByNode[*shown] ? size_t(*panel.RowByNode[*shown]) : panel.Rows.size();
         draw_rows(0, std::min(shown_row, panel.Rows.size()));

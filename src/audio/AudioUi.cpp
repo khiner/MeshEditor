@@ -533,7 +533,7 @@ std::string ChooseClip(const state::Registry &r, SampleClip &clip, bool required
     ui::ChoiceCombo(required ? "Clip" : "Clip output", graph::ClipOutput{clip.Node, clip.Socket}, [&] { return graph::ClipOutputs(r); }, name, pick);
     if (required) return name({clip.Node, clip.Socket});
     const auto &output = audio.Output(clip.Node, clip.Socket);
-    if (!output.File.empty() && !output.Stem && SmallButton("Unlink and keep selection")) clip = audio.Flatten(clip);
+    if (!output.File.empty() && !output.Stem && Button("Unlink and keep selection")) clip = audio.Flatten(clip);
     return {};
 }
 
@@ -624,8 +624,7 @@ void DrawStrike(state::Registry &r, state::Entity e, state::Entity mesh, const S
     ui::Describe("Vertex", "Choose a strike point. In Edit mode only selected vertices are listed.");
 
     if (point.Sample && point.ModalIndex) {
-        TextUnformatted("At shared points");
-        SameLine();
+        ui::InlineLabel("At shared points");
         const auto source = [&](const char *label, bool modal) {
             if (RadioButton(label, point.Modal == modal) && point.Modal != modal) action::Emit(action::audio::SetStrikeSource{e, modal});
             ui::Describe("Strike source", "Use this response for strikes and collisions at every vertex on this object with both a sample and a modal impact point.");
@@ -711,7 +710,7 @@ void DrawRecordedStrikes(state::Registry &r, state::Entity e) {
             if (target == state::Null || !StrikePointAt(r, target, hit.Vertex).ModalIndex) TextDisabled("Modal impact point unavailable");
         }
         if (InputDouble("Scene frame", &frame, 1., 10., "%.5f")) action::Emit(action::audio::EditStrike{id, (frame - 1.) / fps});
-        if (SmallButton("Delete strike")) action::Emit(action::audio::EditStrike{id, {}});
+        if (Button("Delete strike")) action::Emit(action::audio::EditStrike{id, {}});
         PopID();
     }
     if (open) TreePop();

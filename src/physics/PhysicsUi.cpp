@@ -7,6 +7,7 @@
 #include "timeline/Timeline.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/GoTo.h"
+#include "ui/InterfaceUi.h"
 #include "ui/ItemList.h"
 #include "ui/StatusColors.h"
 #include "viewport/ViewportIcons.h"
@@ -105,8 +106,7 @@ void RenderCollisionFilterBody(state::Registry &r, state::Entity filter_e) {
     });
 
     auto mode = int(filter.Mode);
-    TextUnformatted("Collide with:");
-    SameLine();
+    ui::InlineLabel("Collide with:");
     const bool mode_changed = RadioRow<CollideMode>(mode);
     if (mode_changed) action::Emit(action::UpdateOf<&CollisionFilter::Mode>(filter_e, CollideMode(mode)));
 
@@ -166,8 +166,7 @@ void RenderJointDescription(state::Entity jd_entity, const JointDescription &jd)
     static const char *const axis_names[]{"X", "Y", "Z"};
     RenderJointVecList<PhysicsJointLimit>(jd_entity, jd.Limits, "Limit", "Add limit", [&](const auto &limit, auto &&edit_limit) {
         const auto axes = [&](const char *label, auto member, bool angular) {
-            TextUnformatted(label);
-            SameLine();
+            ui::InlineLabel(label);
             for (uint8_t a = 0; a < 3; ++a) {
                 if (angular) PushID(a + 3);
                 bool active = std::ranges::contains(limit.*member, a);
@@ -295,9 +294,7 @@ void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity
     else if (motion && motion->IsKinematic) motion_type = int(MType::Kinematic);
     else if (motion) motion_type = int(MType::Dynamic);
 
-    AlignTextToFramePadding();
-    TextUnformatted("Motion type:");
-    SameLine();
+    ui::InlineLabel("Motion type:");
     if (RadioRow<MType>(motion_type)) action::Emit(action::physics::SetMotionType{MType(motion_type), scope()});
 
     if (collider) {

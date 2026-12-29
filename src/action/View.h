@@ -135,6 +135,10 @@ struct SetStudioEnvironment {
     std::string Name;
 };
 
+struct SetNodeSearch {
+    std::string Text;
+    int Choice{};
+};
 struct AddViewport {};
 // Preserve the last viewport.
 struct RemoveViewport {
@@ -148,7 +152,7 @@ using Action = std::variant<
     ResetViewCamera, ResetViewportTheme, ResetNodeTheme, ResetInterfaceTheme, ResetTimelineTheme, ResetPbrLighting, SetWorkspaceLights,
     SetViewCameraTarget, SetViewCameraLens, SetViewCameraTargetDirection,
     EditOp, MoveOp, RenameOp, RotateSelection, TransformSelection, TransformElements, SetActiveTool, LatchTransform,
-    SetStudioEnvironment, AddViewport, RemoveViewport>;
+    SetStudioEnvironment, SetNodeSearch, AddViewport, RemoveViewport>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::view

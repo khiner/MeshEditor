@@ -246,7 +246,7 @@ void RenderJsonBlock(const char *label, std::string_view json) {
         "##json", const_cast<char *>(json.data()), json.size() + 1,
         ImVec2{-FLT_MIN, row_h * 6.f}, ImGuiInputTextFlags_ReadOnly
     );
-    if (SmallButton("Copy")) SetClipboardText(std::string{json}.c_str());
+    if (Button("Copy")) SetClipboardText(std::string{json}.c_str());
     PopID();
 }
 
@@ -739,6 +739,7 @@ void RenderBlendShapes(const state::Registry &r, state::Entity object, state::En
     };
     if (current.Mesh == mesh)
         if (const auto *l = FindLayer(record->Shapes, current.Id)) {
+            AlignTextToFramePadding();
             Text("Editing %s", l->Name.c_str());
             SameLine();
             if (Button("Edit base")) action::Emit(SculptShape{mesh, 0});
@@ -747,7 +748,7 @@ void RenderBlendShapes(const state::Registry &r, state::Entity object, state::En
         const auto &shape = record->Shapes[i];
         const auto &main = shape.Primary;
         PushID(int(main.Id));
-        const bool open = TreeNodeEx("##details", ImGuiTreeNodeFlags_SpanLabelWidth, "%s", main.Name.c_str());
+        const bool open = TreeNodeEx("##details", ImGuiTreeNodeFlags_SpanLabelWidth | ImGuiTreeNodeFlags_FramePadding, "%s", main.Name.c_str());
         SameLine();
         const auto target = WeightTarget(i);
         const auto key = channels[i];
@@ -764,6 +765,7 @@ void RenderBlendShapes(const state::Registry &r, state::Entity object, state::En
         if (open) {
             for (const auto &l : shape.Inbetweens) {
                 PushID(int(l.Id));
+                AlignTextToFramePadding();
                 Text("%s   %.6g", l.Name.c_str(), l.Weight);
                 buttons(l, main.Id);
                 PopID();

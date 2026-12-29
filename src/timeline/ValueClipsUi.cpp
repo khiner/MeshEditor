@@ -234,7 +234,7 @@ void SetProperties(state::Registry &r, PanelsState &panels, Editor &editor, doub
                 PushID(i);
                 const auto name = (active == size_t(i) ? "•  " : "") + label(i);
                 const float h = GetFrameHeight();
-                if (Selectable(name.c_str(), active == size_t(i), 0, {std::max(h, GetContentRegionAvail().x - 2 * h - 2 * GetStyle().ItemSpacing.x), h}))
+                if (SelectableRow(name.c_str(), active == size_t(i), std::max(h, GetContentRegionAvail().x - 2 * h - 2 * GetStyle().ItemSpacing.x)))
                     Put(editor.Set().Active, t, i);
                 Describe("Source", "Select to switch to this file at the playhead. The timing curve stays unchanged.");
                 SameLine();

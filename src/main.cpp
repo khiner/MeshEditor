@@ -101,27 +101,15 @@ uint64_t RenderAndPresentFrame(const mtl::Context &ctx, mtl::ImGuiRenderer &ui, 
 
 using namespace ImGui;
 
-enum class FontFamily {
-    Main,
-    Monospace,
-    Count
-};
-
-constexpr float FontAtlasScale = 2;
-void AddFont(FontFamily family, const std::string_view font_file) {
-    static const auto FontsPath = Paths::Res() / "fonts";
-    static constexpr auto PixelsForFamily = [] {
-        std::array<uint, size_t(FontFamily::Count)> v{};
-        v[size_t(FontFamily::Main)] = 15;
-        v[size_t(FontFamily::Monospace)] = 17;
-        return v;
-    }();
-    GetIO().Fonts->AddFontFromFileTTF((FontsPath / font_file).c_str(), PixelsForFamily[size_t(family)] * FontAtlasScale);
-}
 void InitFonts(float scale = 1.f) {
-    AddFont(FontFamily::Main, "Inter-Regular.ttf");
-    AddFont(FontFamily::Monospace, "JetBrainsMono-Regular.ttf");
-    ImGui::GetIO().FontGlobalScale = scale / FontAtlasScale;
+    constexpr float FontAtlasScale = 2;
+    const auto fonts = Paths::Res() / "fonts";
+    auto &io = GetIO();
+    ImFontConfig inter;
+    inter.GlyphOffset.y = -FontAtlasScale; // Center Inter's capital letters in the line box.
+    io.Fonts->AddFontFromFileTTF((fonts / "Inter-Regular.ttf").c_str(), 15 * FontAtlasScale, &inter);
+    io.Fonts->AddFontFromFileTTF((fonts / "JetBrainsMono-Regular.ttf").c_str(), 17 * FontAtlasScale);
+    io.FontGlobalScale = scale / FontAtlasScale;
 }
 
 } // namespace

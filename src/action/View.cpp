@@ -1,6 +1,7 @@
 #include "action/View.h"
 #include "Camera.h"
 #include "MoveTo.h"
+#include "Panel.h"
 #include "TransformMath.h"
 #include "Variant.h"
 #include "action/Bone.h"
@@ -86,6 +87,11 @@ namespace action::view {
 void Apply(state::Registry &r, const Action &action) {
     std::visit(
         overloaded{
+            [&](const SetNodeSearch &a) {
+                auto &panel = r.Resources.get<PanelsState>().Nodes;
+                panel.Search = a.Text;
+                panel.SearchHighlight = a.Choice;
+            },
             [&](const SetInteractionMode &a) { ::SetInteractionMode(r, a.Mode); },
             [&](CycleInteractionMode) {
                 const auto interaction_mode = r.get<const Interaction>(state::Document).Mode;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <imgui.h>
+#include "ui/InterfaceUi.h"
 
 #include <optional>
 #include <string>
@@ -11,15 +11,14 @@ namespace ui {
 std::optional<uint32_t> ItemList(size_t count, auto &&label, auto &&body) {
     std::optional<uint32_t> deleted;
     for (uint32_t i = 0; i < count; ++i) {
-        ImGui::PushID(int(i));
-        const bool expanded = ImGui::TreeNodeEx("##node", ImGuiTreeNodeFlags_SpanLabelWidth, "%s", std::string{label(i)}.c_str());
+        ui::ScopedID itemID{int(i)};
+        const bool expanded = ImGui::TreeNodeEx("##node", ImGuiTreeNodeFlags_SpanLabelWidth | ImGuiTreeNodeFlags_FramePadding, "%s", std::string{label(i)}.c_str());
         ImGui::SameLine();
-        if (ImGui::SmallButton("X")) deleted = i;
+        if (RemoveButton("Remove", "Remove this entry from the list.")) deleted = i;
         if (expanded) {
             body(i);
             ImGui::TreePop();
         }
-        ImGui::PopID();
     }
     return deleted;
 }

@@ -1269,6 +1269,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     SetCursorScreenPos({header_min.x, std::round(below_header - GetFontBaked()->FindGlyph('H')->Y0)});
     Indent(text_indent);
     if (task) {
+        AlignTextToFramePadding();
         if (task->Port) Text("Edit selection: %s", graph::PortOf(r, task->Node, *task->Port)->Name.c_str());
         else graph::VisitKind(r.get<const graph::GraphNode>(task->Node).Kind, []<typename K> { Text("Edit selection: %s", field::TypeLabel<K>.c_str()); });
         SameLine();

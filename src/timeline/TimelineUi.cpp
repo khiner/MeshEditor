@@ -38,12 +38,14 @@ void DrawAnimationTargets(const state::Registry &r, PanelsState &panels, uint32_
             rows.emplace_back(owner, &channel);
     if (rows.empty()) return TextDisabled("No animated targets");
 
+    Spacing();
     const auto visible = std::min<size_t>(rows.size(), 16);
     if (rows.size() > visible) {
         auto &filter = panels.TargetFilter;
         if (IsWindowAppearing()) filter.clear();
         SetNextItemWidth(width);
         if (InputTextWithHint("##filter", "Filter targets or channels", &filter, ImGuiInputTextFlags_EscapeClearsAll)) SetNextWindowScroll({0, 0});
+        Spacing();
         const auto matches = [&](const std::string &text) { return ImStristr(text.c_str(), nullptr, filter.c_str(), nullptr); };
         if (!filter.empty()) std::erase_if(rows, [&](const Row &row) {
             return !matches(graph::ItemName(r, row.Owner)) && !matches(animation::FieldLabel(r, row.Owner, row.Channel->Target));
@@ -74,31 +76,26 @@ void DrawAnimationTargets(const state::Registry &r, PanelsState &panels, uint32_
         TextDisabled("No matches");
     }
     const auto active = FindActiveNode(r);
-    ImGuiListClipper list;
-    list.Begin(int(rows.size()));
-    while (list.Step())
-        for (int i = list.DisplayStart; i < list.DisplayEnd; ++i) {
-            const auto [owner, channel] = rows[i];
-            TableNextRow(0, row_height);
-            const auto name = graph::ItemName(r, owner);
-            const auto label = animation::FieldLabel(r, owner, channel->Target);
-            cell(name);
-            if (owner != state::Document) {
-                PushID(i);
-                if (Selectable("##target", owner == active, ImGuiSelectableFlags_SpanAllColumns, {0, GetTextLineHeight()}) && interactive) {
-                    graph::Reveal(r, panels.Nodes, owner);
-                    CloseCurrentPopup();
-                }
-                if (IsItemHovered()) {
-                    static std::string info;
-                    info = std::format("{} · {}", name, label);
-                    ui::Hovered = {.Label = "Animation target", .Help = info.c_str(), .Status = "Click to reveal in the node editor."};
-                }
-                PopID();
+    ui::ClippedRows(rows, [&](const Row &row, int) {
+        const auto [owner, channel] = row;
+        TableNextRow(0, row_height);
+        const auto name = graph::ItemName(r, owner);
+        const auto label = animation::FieldLabel(r, owner, channel->Target);
+        cell(name);
+        if (owner != state::Document) {
+            if (Selectable("##target", owner == active, ImGuiSelectableFlags_SpanAllColumns, {0, GetTextLineHeight()}) && interactive) {
+                graph::Reveal(r, panels.Nodes, owner);
+                CloseCurrentPopup();
             }
-            cell(label);
-            cell(std::to_string(channel->Times.size()), true);
+            if (IsItemHovered()) {
+                static std::string info;
+                info = std::format("{} · {}", name, label);
+                ui::Hovered = {.Label = "Animation target", .Help = info.c_str(), .Status = "Click to reveal in the node editor."};
+            }
         }
+        cell(label);
+        cell(std::to_string(channel->Times.size()), true);
+    });
     EndTable();
 }
 
