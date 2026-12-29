@@ -1,9 +1,12 @@
 #include "ml/Retarget.h"
 
+#include "File.h"
 #include "numeric/MatrixMath.h"
 
 #include <limits>
+#include <print>
 #include <ranges>
+#include <sstream>
 
 namespace ml {
 namespace {
@@ -263,11 +266,22 @@ vec3 Into(const std::array<vec3, 2> &centers, const std::array<float, 2> &radii)
 }
 } // namespace
 
-std::optional<Motion> Retarget(std::span<const Joint> skeleton, std::span<const quat> rotations, std::span<const vec3> root, std::span<const int32_t> parents, std::span<const mat4> rest) {
+Pose PoseOf(std::span<const Joint> skeleton, std::span<const quat> turns, vec3 root) {
+    Pose pose;
+    for (size_t j = 0u; j < skeleton.size(); ++j) {
+        const auto &[_, parent, offset] = skeleton[j];
+        pose.At.push_back(parent < 0 ? root : pose.At[size_t(parent)] + pose.Turned[size_t(parent)] * offset);
+        pose.Turned.push_back(Normalize(parent < 0 ? turns[j] : pose.Turned[size_t(parent)] * turns[j]));
+    }
+    return pose;
+}
+
+bool Retarget(std::span<const Joint> skeleton, std::span<const quat> rotations, std::span<const vec3> root, std::span<const int32_t> parents, std::span<const mat4> rest, const std::filesystem::path &file) {
+    const auto unfit = [] { return Failed("The motion model cannot animate the armature", "its bones do not have a human's layout"); };
     const size_t joints = skeleton.size(), bones = parents.size(), keys = root.size();
-    if (rest.size() != bones || rotations.size() != keys * joints) return {};
+    if (rest.size() != bones || rotations.size() != keys * joints) return unfit();
     const auto bones_tree = TreeOf(parents, rest);
-    if (!bones_tree) return {};
+    if (!bones_tree) return unfit();
     const auto &tree = *bones_tree;
 
     bool named = true;
@@ -282,18 +296,14 @@ std::optional<Motion> Retarget(std::span<const Joint> skeleton, std::span<const 
         model.Arms[side] = {.Upper = joint(name + "Arm"), .Lower = joint(name + "ForeArm"), .End = joint(name + "Hand"), .Chain = {joint(name + "Shoulder")}};
         model.Legs[side] = {.Upper = joint(name + "Leg"), .Lower = joint(name + "Shin"), .End = joint(name + "Foot"), .After = joint(name + "ToeBase")};
     }
-    if (!named) return {};
-    std::vector<vec3> at(joints);
-    for (size_t j = 0u; j < joints; ++j) {
-        if (skeleton[j].Parent >= int32_t(j)) return {};
-        at[j] = skeleton[j].Offset + (skeleton[j].Parent < 0 ? vec3{} : at[size_t(skeleton[j].Parent)]);
-    }
+    if (!named) return unfit();
+    const auto at = PoseOf(skeleton, std::vector<quat>(joints), {}).At;
     const auto ratio = [&](const Limb &limb) {
         const auto [upper, lower] = BonesOf(at, limb);
         return Length(upper) / Length(lower);
     };
     const auto body = BodyOf(tree, ratio(model.Arms[0]), ratio(model.Legs[0]));
-    if (!body) return {};
+    if (!body) return unfit();
 
     // Each driven bone turns from rest by its joints' turn from rest, after Align turns the bone's rest direction to the joint's.
     struct Drive {
@@ -341,7 +351,7 @@ std::optional<Motion> Retarget(std::span<const Joint> skeleton, std::span<const 
         const mat3 axes = ToMat3(rest[driven.Bone]);
         driven.Frame = {Normalize(axes[0]), Normalize(axes[1]), Normalize(axes[2])};
         // A scale of zero above a bone leaves it without axes.
-        if (!(std::abs(Determinant(driven.Frame)) > 1e-6f)) return {};
+        if (!(std::abs(Determinant(driven.Frame)) > 1e-6f)) return unfit();
         drive_of[driven.Bone] = uint32_t(motion.Bones.size());
         motion.Bones.push_back(driven.Bone);
     }
@@ -359,28 +369,20 @@ std::optional<Motion> Retarget(std::span<const Joint> skeleton, std::span<const 
     const float model_ankle = PlantedToeHeight + (at[model_left.End].y - at[model_left.After].y + at[model_right.End].y - at[model_right.After].y) * .5f;
 
     const quat axes = ToQuat(body->Axes);
-    std::vector<quat> turned(joints), turns(bones), bends(bones);
+    std::vector<quat> turns(bones), bends(bones);
     std::array<vec3, 2> ankles; // Each from its hip, in the model's axes
     vec3 start;
     for (size_t key = 0u; key < keys; ++key) {
-        for (size_t j = 0u; j < joints; ++j) {
-            const quat local = rotations[key * joints + j];
-            turned[j] = Normalize(skeleton[j].Parent < 0 ? local : turned[size_t(skeleton[j].Parent)] * local);
-        }
-        const vec3 model_at = root[key] + turned[hips] * (model_middle - at[hips]);
+        const auto [posed, turned] = PoseOf(skeleton, rotations.subspan(key * joints, joints), root[key]);
+        const vec3 model_at = (posed[model_left.Upper] + posed[model_right.Upper]) * .5f;
         if (key == 0u) start = model_at;
         const auto placed = [&](vec3 model) { return vec3{model.x - start.x, model.y - model_ankle, model.z - start.z} * scale; };
-        const auto posed = [&](const Limb &limb) {
-            const auto [upper, lower] = BonesOf(at, limb);
-            return std::pair{turned[limb.Upper] * upper, turned[limb.Lower] * lower};
-        };
         // An ankle is at the model's, moved aside along the foot by the difference in hip width.
         for (size_t side = 0u; side < 2u; ++side) {
             const auto &leg = model.Legs[side];
-            const auto [upper, lower] = posed(leg);
             const vec3 hip = to_model * (tree.At[body->Legs[side].Upper] - middle), aside = turned[leg.End] * vec3{1.f, 0.f, 0.f};
             const float flat = std::hypot(aside.x, aside.z);
-            ankles[side] = placed(model_at + turned[hips] * (at[leg.Upper] - model_middle) + upper + lower) - placed(model_at) - turned[hips] * hip;
+            ankles[side] = placed(posed[leg.End]) - placed(model_at) - turned[hips] * hip;
             if (flat > 1e-3f) ankles[side] += vec3{aside.x, 0.f, aside.z} * ((hip.x - (at[leg.Upper].x - model_middle.x) * scale) / flat);
         }
         // The hips move the least that brings both ankles within reach, as in Kovar et al., "Footskate Cleanup for Motion Capture Editing".
@@ -393,7 +395,7 @@ std::optional<Motion> Retarget(std::span<const Joint> skeleton, std::span<const 
             for (const bool leg : {false, true}) {
                 const auto &own = (leg ? body->Legs : body->Arms)[side], &by = (leg ? model.Legs : model.Arms)[side];
                 if (own.End == None) continue;
-                const auto [model_upper, model_lower] = posed(by);
+                const auto [model_upper, model_lower] = BonesOf(posed, by);
                 const float upper = tree.Span(own.Upper, own.Lower), lower = tree.Span(own.Lower, own.End);
                 const vec3 reach = leg ? ankles[side] - moved : (model_upper + model_lower) * ((upper + lower) / (Length(model_upper) + Length(model_lower)));
                 const float far = std::clamp(Length(reach), std::abs(upper - lower), upper + lower);
@@ -418,6 +420,22 @@ std::optional<Motion> Retarget(std::span<const Joint> skeleton, std::span<const 
             if (key > 0u && Dot(delta[0], delta[-1]) < 0.f) *delta = -*delta;
         }
     }
-    return motion;
+    const uint32_t counts[]{uint32_t(motion.Bones.size()), uint32_t(keys)};
+    return file.empty() || WriteRuns(file, std::array{std::as_bytes(std::span<const uint32_t>{counts}), std::as_bytes(std::span{motion.Bones}), std::as_bytes(std::span{motion.Rotations}), std::as_bytes(std::span{motion.Positions})});
+}
+
+// File format: one joint per line, as name, parent and offset.
+std::vector<Joint> ReadSkeleton(const std::filesystem::path &file) {
+    std::istringstream lines{File::ReadAsString(file).value_or("")};
+    std::vector<Joint> skeleton;
+    for (Joint joint; lines >> joint.Name >> joint.Parent >> joint.Offset[0] >> joint.Offset[1] >> joint.Offset[2]; skeleton.push_back(joint)) {
+        if (joint.Parent >= int32_t(skeleton.size())) return {};
+    }
+    return skeleton;
+}
+
+bool Failed(const char *what, const char *error) {
+    std::println(stderr, "{}: {}", what, error);
+    return false;
 }
 } // namespace ml

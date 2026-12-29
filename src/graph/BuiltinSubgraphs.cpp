@@ -183,16 +183,19 @@ void ImageToObject(state::Registry &r, state::Entity subgraph) {
     Expose(r, subgraph, simplify, ParameterSocket<&action::mesh::Simplify::Triangles>, "Triangles");
     Expose(r, subgraph, paint, Out(r, paint), "Mesh");
 }
+// The image has the shapes of the mesh seen from +Z, the side that the texture model takes it to show.
 // The texture model's authors cut the subject out first.
 void TextToTexture(state::Registry &r, state::Entity subgraph) {
+    const auto view = Inner(r, subgraph, KindOf<MeshToImage>);
     const auto image = InnerOp(r, subgraph, "text2image");
     const auto subject = InnerOp(r, subgraph, "cutout");
     const auto paint = Inner(r, subgraph, KindOf<MeshToTexture>);
+    Wire(r, subgraph, view, image, OpInput(r, image, "depth"));
     Wire(r, subgraph, image, subject, OpInput(r, subject, "in"));
     Wire(r, subgraph, subject, paint, 1u);
-    Expose(r, subgraph, paint, 0u, "Mesh");
+    WirePort(r, subgraph, Expose(r, subgraph, paint, 0u, "Mesh"), view, 0u);
     Expose(r, subgraph, image, OpInput(r, image, "prompt"), "Prompt");
-    Expose(r, subgraph, image, OpInput(r, image, "seed"), "Seed");
+    WirePort(r, subgraph, Expose(r, subgraph, image, OpInput(r, image, "seed"), "Seed"), paint, ParameterSocket<&MeshToTexture::Seed>);
     Expose(r, subgraph, paint, Out(r, paint), "Mesh");
 }
 void ToMaterial(state::Registry &r, state::Entity subgraph, const char *op, const char *input, const char *name) {
@@ -240,7 +243,7 @@ const std::array<BuiltinSubgraphSpec, BuiltinSubgraphCount> BuiltinSubgraphs{{
     {"Cross Section", KindGroup::Operators, "Leaves the region where a plane crosses the mesh", CrossSection},
     {"Symmetrize", KindGroup::Operators, "Replaces the side behind a plane with the reflection of the side in front, welded where the halves meet", Symmetrize},
     {"Image to Object", KindGroup::Generators, "Makes a mesh of the object an image shows, with a model, fills its small holes, simplifies it to Triangles triangles, deletes loose vertices and edges, unwraps it, and paints its textures from the image", ImageToObject, true},
-    {"Text to Texture", KindGroup::Attributes, "Makes an image from a prompt, with a model, cuts out its subject, and gives the mesh a material with textures painted from it. The mesh needs texture coordinates, such as an Unwrap node's. Describe the object as seen from the front for the closest textures. Each seed makes another image.", TextToTexture, true},
+    {"Text to Texture", KindGroup::Attributes, "Makes an image from a prompt, with a model, cuts out its subject, and gives the mesh a material with textures painted from it. The mesh needs texture coordinates, such as an Unwrap node's. Describe the object as seen from the front for the closest textures. Each seed makes another image and other textures.", TextToTexture, true},
     {"Text to Material", KindGroup::Materials, "Makes the inputs of a surface from a prompt, such as mossy cobblestones, with a model. Link each output to the Surface input of its name. Displacement moves the mesh's own vertices, so it needs a finely divided mesh. Each seed makes another material.", TextToMaterial, true},
     {"Image to Material", KindGroup::Materials, "Makes the inputs of a surface that resembles an image, with a model. It makes a new material, and does not separate the image itself into maps. Link each output to the Surface input of its name. Each seed makes another material.", ImageToMaterial, true},
 }};

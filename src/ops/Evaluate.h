@@ -5,7 +5,7 @@
 #include "ops/OpsSchema.h"
 
 #include "Range.h"
-#include "gpu/OpDriver.h"
+#include "gpu/BakeJob.h"
 #include "volume/VolumeStore.h"
 
 struct MeshPipelines;
@@ -59,14 +59,20 @@ Range RecordPoint(mtl::ComputeChain &, const Drivers &, const Compiled &, SlotOf
 Range RecordPoints(mtl::ComputeChain &, const Drivers &, OpProgramRef, std::span<const OpImageTexture> images, uint32_t attributes, uint32_t words, uint32_t points, float frame, float time);
 
 struct TexelGrid {
-    uint32_t Texcoords; // The attribute with the layout
-    uint32_t Width, Height, Margin;
+    uint32_t Texcoords{InvalidOffset}; // The attribute with the layout, or the grid is the view of Camera
+    uint32_t Width, Height, Margin{};
     uint32_t Tile{}; // Zero-based UDIM index
     std::span<const uint32_t> Triangles{}; // Empty selects all live triangles
+    TexelCamera Camera{};
 };
 constexpr uint32_t TexelStride(uint32_t components) { return components <= 2u ? components : 4u; }
+// Find the triangle at each texel, in a view the nearest one and its depth, in scratch that the grid's images of the same submit share.
+BakeJob RecordCover(mtl::ComputeChain &, const MeshPipelines &, const MeshStore &, uint32_t id, const TexelGrid &);
 // Write the first output top row first at TexelStride floats per texel with zeros beyond Margin.
-void RecordTexels(mtl::ComputeChain &, Drivers &, const MeshStore &, uint32_t id, const Compiled &, SlotOffset values, std::span<const OpAttributeRef> attributes, std::span<const OpImageTexture> images, TexelGrid, SlotOffset output, float frame, float time);
+// A texel of a view has the value at the nearest surface that it shows.
+void RecordTexels(mtl::ComputeChain &, Drivers &, const MeshStore &, uint32_t id, const Compiled &, SlotOffset values, std::span<const OpAttributeRef> attributes, std::span<const OpImageTexture> images, BakeJob cover, SlotOffset output, float frame, float time);
+// Write the distance in front of the view's camera, one float per texel, or with `normals` the normal in camera space from 0 to 1 and a one, four floats per texel.
+void RecordViewSurface(mtl::ComputeChain &, const MeshPipelines &, BakeJob cover, bool normals, SlotOffset output);
 
 // Extend the unit UV square by Apron texels on all sides.
 struct UvGrid {

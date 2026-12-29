@@ -43,7 +43,8 @@
 inline bool Render{true};
 inline std::array<uint32_t, 2> WalkSeeds{3u, 3u};
 
-inline const auto RiggedSimple = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/RiggedSimple/glTF/RiggedSimple.gltf";
+inline const std::filesystem::path SourceDir{MESHEDITOR_SOURCE_DIR}, Fixtures{SourceDir / "tests/fixtures"}, SampleModels{SourceDir / "external/glTF-Sample-Assets/Models"};
+inline const auto RiggedSimple = SampleModels / "RiggedSimple/glTF/RiggedSimple.gltf";
 
 using Corner = std::array<float, 3>;
 struct Shape {
@@ -137,6 +138,10 @@ struct Fixture : Engine {
         P->Frame();
         boost::ut::expect(R.Resources.get<action::Errors>().Messages.empty());
     }
+    void Emit(auto action) {
+        action::Emit(std::move(action));
+        P->Frame();
+    }
     void CommitGesture() {
         action::Commit();
         P->Frame();
@@ -144,9 +149,18 @@ struct Fixture : Engine {
         Audit();
         if (Step) Step(true);
     }
+    // Stage each action in its own frame, then commit them as one step.
+    void Gesture(this auto &self, auto... actions) {
+        (self.Stage(std::move(actions)), ...);
+        self.CommitGesture();
+    }
     void EnterEdit(Element element) {
         Do(action::view::SetInteractionMode{InteractionMode::Edit});
         Do(action::view::SetEditMode{.Mode = element});
+    }
+    void EditAll(Element element) {
+        EnterEdit(element);
+        Do(action::selection::SelectAll{});
     }
     void Undo() {
         P->Undo();
@@ -164,6 +178,23 @@ struct Fixture : Engine {
         Do(std::move(a));
         return FindActiveEntity(R);
     }
+    // Return the only entity with a matching component that an action creates.
+    template<typename C> state::Entity Created(auto a, auto &&matches) {
+        const auto before = SortedEntities(R.view<const C>());
+        Do(std::move(a));
+        auto created = SortedEntities(R.view<const C>());
+        std::erase_if(created, [&](state::Entity e) { return std::ranges::binary_search(before, e) || !matches(R.get<const C>(e)); });
+        boost::ut::expect(boost::ut::fatal(created.size() == 1u)) << created.size();
+        return created.front();
+    }
+    template<typename C> state::Entity Created(auto a) {
+        return Created<C>(std::move(a), [](const auto &) { return true; });
+    }
+    // Save as glTF or USD, by the extension.
+    void Export(const std::filesystem::path &file) {
+        if (file.extension().string().starts_with(".gl")) Do(action::io::SaveGltf{.Path = file});
+        else Do(action::io::SaveUsd{.Path = file});
+    }
     state::Entity AddCube() { return Add(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>()}); }
     std::pair<state::Entity, state::Entity> AddSourced(MeshSource source, const Transform &world = {}) {
         const auto added = ::AddMesh(R, CreateMesh(R, std::move(source)).StoreId, MeshObjectCreateInfo{.Transform = world});
@@ -179,6 +210,14 @@ struct Fixture : Engine {
     state::Entity Instantiate(state::Entity root) { return Add(action::object::Instantiate{CollapseHierarchy(root)}); }
     state::Entity AddEmpty(std::string name) {
         return Add(action::object::AddEmpty{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Name = std::move(name)})});
+    }
+    state::Entity AddImage(const std::filesystem::path &file) {
+        Do(action::object::AddImage{file});
+        return FindActiveNode(R);
+    }
+    void ShadeWithoutOverlays(state::Entity viewport, ViewportShadingMode mode) {
+        Do(action::view::SetViewportShading{viewport, mode});
+        Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     }
     MeshStore &Store() { return R.Resources.get<MeshStore>(); }
     std::vector<std::byte> Image(uvec2 extent = {64, 64}) {
@@ -699,11 +738,12 @@ inline void CheckHistory(Fixture &f, Fixture &other, const std::map<uint32_t, Li
         replay_cooks = Cooks(f.R) - cooks;
         p.Navigate(present);
     }
-    const TestDir saved{(dir.Path.string() + "-saved").c_str()};
+    const TestDir projects{(dir.Path.string() + "-saved").c_str()};
+    const auto saved = projects.Path / "Scene";
     const auto bytes = workspace::Serialize(workspace::Capture(f.R, f.R.Resources.emplace<PanelsState>()));
     expect(p.SaveAs(saved, bytes));
     expect(p.Close());
-    expect(other.P->Open(saved.Path / "working", saved.Path / "Saved.project"));
+    expect(other.P->Open(saved / "working", saved / "Saved.project"));
     expect(other.P->History.Present == present);
     expect(other.P->RestoredWorkspace == bytes);
     snapshot::ApplyWorkspace(other.R, live.Workspace);

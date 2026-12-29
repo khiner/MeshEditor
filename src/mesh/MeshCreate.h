@@ -26,6 +26,8 @@ struct CreatedMesh {
     std::vector<vec2> HeldCornerNormals{};
 };
 
+// Move the values that a record stores on corners there. CreateMeshes also does it, on the calling thread.
+void PlaceOnCorners(MeshSource &);
 // Create records in source order and preserve explicit sharpness or derive sharpness and custom offsets from authored normals.
 std::vector<CreatedMesh> CreateMeshes(state::Registry &, std::span<MeshSource>);
 CreatedMesh CreateMesh(state::Registry &, MeshSource);

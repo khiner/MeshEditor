@@ -518,10 +518,6 @@ AABB BoundsOf(const VolumeStore &store, const VolumeStore::Grid &grid, const num
     const auto &lattice = store.Lattices[grid.Lattice];
     return BoundsOf({lattice.Min, lattice.Max}, numeric::Multiply(placement, grid.Transform));
 }
-void Include(AABB &box, const AABB &other) {
-    box.Min = Min(box.Min, other.Min);
-    box.Max = Max(box.Max, other.Max);
-}
 AABB TransformBox(const Affine &transform, const AABB &box) {
     const auto center = TransformPoint(transform, .5f * (box.Min + box.Max)), half = .5f * (box.Max - box.Min);
     const auto reach = Abs(transform.Linear[0]) * half.x + Abs(transform.Linear[1]) * half.y + Abs(transform.Linear[2]) * half.z;

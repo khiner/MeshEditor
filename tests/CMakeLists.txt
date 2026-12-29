@@ -10,6 +10,7 @@ endfunction()
 
 mesheditor_test(MeshEditorTests RoundtripTest.cpp MeshEditorEditor
     fastgltf::fastgltf simdjson::simdjson basisu_transcoder meshoptimizer webp)
+add_dependencies(MeshEditorTests MeshEditorShaderLibraries)
 target_sources(MeshEditorTests PRIVATE SelectionTest.cpp ActionSerializeTest.cpp)
 target_compile_definitions(MeshEditorTests PRIVATE
     MESHEDITOR_BUILD_DIR="${CMAKE_BINARY_DIR}"
@@ -88,6 +89,7 @@ foreach(target IN ITEMS MeshEditorTests MeshEditorPhysicsTest)
 endforeach()
 
 mesheditor_test(MeshEditorProjectBench ProjectBench.cpp MeshEditorEditor)
+add_dependencies(MeshEditorProjectBench MeshEditorShaderLibraries)
 target_compile_definitions(MeshEditorProjectBench PRIVATE MESHEDITOR_BUILD_DIR="${CMAKE_BINARY_DIR}")
 rbp_copy_shaders(MeshEditorProjectBench)
 mesheditor_test(MeshEditorEditBench EditBench.cpp MeshEditorEditor)

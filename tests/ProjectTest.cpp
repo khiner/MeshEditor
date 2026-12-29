@@ -40,12 +40,7 @@ void TestRayTracing();
 void WriteRayTracingBenchmarks(const std::filesystem::path &dir);
 
 namespace {
-const auto UsdFixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
-
-void WriteFile(const std::filesystem::path &path, std::string_view text) {
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream{path, std::ios::binary} << text;
-}
+const auto UsdFixtures = Fixtures / "usd";
 
 // An image of the whole shutter, as in a capture.
 std::vector<std::byte> CapturedImage(Fixture &f, state::Entity viewport) {
@@ -59,7 +54,7 @@ std::vector<std::byte> CapturedImage(Fixture &f, state::Entity viewport) {
 
 void WriteTriangle(const std::filesystem::path &path, float x) {
     const std::array<vec3, 3> positions{vec3{0, 0, 0}, vec3{x, 0, 0}, vec3{0, 1, 0}};
-    WriteFile(path, {reinterpret_cast<const char *>(positions.data()), sizeof(positions)});
+    WriteFile(path, "", std::as_bytes(std::span{positions}));
 }
 
 void UnkeyedPoseAuthoring(Fixture &f) {
@@ -195,11 +190,8 @@ void ExtrudedClosedRegionVisibility(Fixture &f) {
         f.Do(action::view::SetViewportShading{viewport, modes[mode]});
         for (size_t i = 0; i < directions.size(); ++i) before[mode][i] = image(directions[i]);
     }
-    f.EnterEdit(Element::Face);
-    f.Do(action::selection::SelectAll{});
-    f.Stage(action::mesh::Extrude{});
-    f.Stage(action::view::TransformElements{{.P = {50, 50, 50}}});
-    f.CommitGesture();
+    f.EditAll(Element::Face);
+    f.Gesture(action::mesh::Extrude{}, action::view::TransformElements{{.P = {50, 50, 50}}});
     expect(GetMesh(r, cube).FaceCount() == 12u);
     for (size_t mode = 0; mode < modes.size(); ++mode) {
         f.Do(action::view::SetViewportShading{viewport, modes[mode]});
@@ -220,22 +212,21 @@ void ExtrudedClosedRegionVisibility(Fixture &f) {
 // Reopening allocates sampler slots for viewport targets before textures.
 void TexturesReopenWithTwoViewports(Fixture &f) {
     auto &r = f.R;
-    f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/BoxTextured/glTF/BoxTextured.gltf"});
+    f.Do(action::io::LoadGltf{SampleModels / "BoxTextured/glTF/BoxTextured.gltf"});
     f.Do(action::view::AddViewport{});
     const auto viewport = FirstViewport(r);
-    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
+    // The last action stores the camera.
     r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{1, 1, 1.5f}, vec3{}, v.Active.Data}; });
-    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::MaterialPreview});
+    f.ShadeWithoutOverlays(viewport, ViewportShadingMode::MaterialPreview);
 }
 
 // Use each scene's image light or the empty world for scenes without one.
 void SceneImageLights(Fixture &f, std::string_view fixture, std::array<std::string_view, 2> worlds) {
     auto &r = f.R;
-    f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures" / fixture / std::format("{}.gltf", fixture)});
+    f.Do(action::io::LoadGltf{Fixtures / fixture / std::format("{}.gltf", fixture)});
     const auto viewport = FirstViewport(r);
-    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
+    f.ShadeWithoutOverlays(viewport, ViewportShadingMode::Rendered);
     // Fill the frame with the floor to isolate each scene's lighting.
-    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{0, 1, .5f}, vec3{}, v.Active.Data}; });
     std::array<std::vector<std::byte>, 2> images;
     for (const auto scene : SortedEntities(r.view<const Scene>())) {
@@ -247,52 +238,97 @@ void SceneImageLights(Fixture &f, std::string_view fixture, std::array<std::stri
     expect(images[0] != images[1]) << fixture;
 }
 
+const auto ImageFixtures = Fixtures / "ImageFormats";
+
+// Reference the image as the material's normal map to trigger its upload.
+DecodedImageF32 UploadedImage(Fixture &f, state::Entity material, state::Entity image) {
+    f.Do(action::object::UpdateMaterial<uint32_t>{material, uint16_t(offsetof(PBRMaterial, NormalTexture) + offsetof(TextureInfo, Slot)), f.R.get<const Image>(image).Slot});
+    auto *texture = TextureOf(f.R.Resources.get<const TextureStore>(), {image});
+    DecodedImageF32 read{.Width = uint32_t(texture->width()), .Height = uint32_t(texture->height())};
+    const auto region = MTL::Region::Make2D(0, 0, read.Width, read.Height);
+    read.Pixels.resize(size_t(read.Width) * read.Height * 4);
+    if (texture->pixelFormat() == MTL::PixelFormatRGBA16Float) {
+        std::vector<_Float16> halves(read.Pixels.size());
+        texture->getBytes(halves.data(), read.Width * 4 * sizeof(_Float16), region, 0);
+        std::ranges::copy(halves, read.Pixels.begin());
+    } else {
+        std::vector<uint8_t> bytes(read.Pixels.size());
+        texture->getBytes(bytes.data(), read.Width * 4, region, 0);
+        std::ranges::transform(bytes, read.Pixels.begin(), [](uint8_t b) { return b / 255.f; });
+    }
+    return read;
+}
+
 void ImageFormats(Fixture &f) {
     auto &r = f.R;
-    const auto dir = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/ImageFormats";
-    // Reference each image as a normal map to trigger upload.
-    f.Do(action::object::AddMaterial{});
-    const auto material = FindActiveNode(r);
-    const auto uploaded = [&](state::Entity image) {
-        f.Do(action::object::UpdateMaterial<uint32_t>{material, uint16_t(offsetof(PBRMaterial, NormalTexture) + offsetof(TextureInfo, Slot)), r.get<const Image>(image).Slot});
-        auto *texture = TextureOf(r.Resources.get<const TextureStore>(), {image});
-        const mtl::Extent2D extent{uint32_t(texture->width()), uint32_t(texture->height())};
-        const auto region = MTL::Region::Make2D(0, 0, extent.Width, extent.Height);
-        std::vector<float> values(size_t(extent.Width) * extent.Height * 4);
-        if (texture->pixelFormat() == MTL::PixelFormatRGBA16Float) {
-            std::vector<_Float16> halves(values.size());
-            texture->getBytes(halves.data(), extent.Width * 4 * sizeof(_Float16), region, 0);
-            std::ranges::copy(halves, values.begin());
-        } else {
-            std::vector<uint8_t> bytes(values.size());
-            texture->getBytes(bytes.data(), extent.Width * 4, region, 0);
-            std::ranges::transform(bytes, values.begin(), [](uint8_t b) { return b / 255.f; });
-        }
-        return std::pair{extent, std::move(values)};
-    };
-    std::optional<std::pair<mtl::Extent2D, std::vector<float>>> png;
+    const auto material = f.Created<Material>(action::object::AddMaterial{});
+    std::optional<DecodedImageF32> png;
     for (const auto *file : {"Picture.png", "Picture.exr", "Picture.avif", "Picture.hdr"}) {
-        f.Do(action::object::AddImage{dir / file});
-        const auto [extent, texels] = uploaded(FindActiveNode(r));
-        if (!png) png.emplace(extent, texels);
-        expect(extent == png->first) << file;
+        const auto image = UploadedImage(f, material, f.AddImage(ImageFixtures / file));
+        if (!png) png = image;
+        expect(image.Width == png->Width && image.Height == png->Height) << file;
         // Radiance uses a shared exponent with eight truncated bits per color and implicit alpha one.
         const bool radiance = std::string_view{file} == "Picture.hdr";
-        expect(texels.size() == png->second.size()) << file;
-        for (size_t i = 0; i < texels.size() && i < png->second.size(); ++i) {
-            expect(std::abs(texels[i] - (radiance && i % 4 == 3 ? 1.f : png->second[i])) <= (radiance ? 2.f : .5f) / 255) << file << i;
+        expect(image.Pixels.size() == png->Pixels.size()) << file;
+        for (size_t i = 0; i < image.Pixels.size() && i < png->Pixels.size(); ++i) {
+            expect(std::abs(image.Pixels[i] - (radiance && i % 4 == 3 ? 1.f : png->Pixels[i])) <= (radiance ? 2.f : .5f) / 255) << file << i;
         }
     }
 
     f.Add(action::object::AddMeshPrimitive{primitive::UVSphere{}, std::make_unique<MeshObjectCreateInfo>()});
     const auto viewport = FirstViewport(r);
-    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
-    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
+    f.ShadeWithoutOverlays(viewport, ViewportShadingMode::Rendered);
     const auto scene = FrameScene(r);
     const auto unlit = f.Image();
-    f.Do(action::scene::SetEnvironmentImage{scene, dir / "Equirectangular.exr"});
+    f.Do(action::scene::SetEnvironmentImage{scene, ImageFixtures / "Equirectangular.exr"});
     expect(SceneWorld(r.Resources.get<const EnvironmentStore>(), r.try_get<const ImageLight>(scene)).Name == "Equirectangular.exr");
     expect(f.Image() != unlit);
+}
+
+// Each file stores one picture, three blocks of color above three others, for another orientation.
+bool ShowsPicture(const DecodedImageF32 &image) {
+    constexpr std::array<std::array<int, 3>, 6> Blocks{{{220, 40, 40}, {40, 200, 60}, {50, 80, 220}, {230, 210, 40}, {200, 60, 200}, {240, 240, 240}}};
+    if (image.Width != 24u || image.Height != 16u) return false;
+    return std::ranges::all_of(std::views::iota(0u, 6u), [&](uint32_t i) {
+        const auto *center = &image.Pixels[((i / 3 * 8 + 4) * 24 + i % 3 * 8 + 4) * 4];
+        return std::ranges::all_of(std::views::iota(0u, 3u), [&](uint32_t c) { return std::abs(center[c] * 255.f - Blocks[i][c]) < 8.f; });
+    });
+}
+// An opened picture is upright, and so are the files that an export writes for it. An image of a glTF file keeps its stored rows.
+void PictureOrientation(Fixture &f, const std::filesystem::path &dir) {
+    auto &r = f.R;
+    f.Add(action::object::AddMeshPrimitive{primitive::Plane{}, std::make_unique<MeshObjectCreateInfo>()});
+    const auto material = f.Created<Material>(action::object::AddMaterial{0u});
+    for (const auto *file : {"Orientation1.jpg", "Orientation2.jpg", "Orientation3.jpg", "Orientation4.jpg", "Orientation5.jpg", "Orientation6.jpg", "Orientation7.jpg", "Orientation8.jpg", "Orientation6.hif", "Orientation6.heic"}) {
+        const auto image = f.AddImage(ImageFixtures / file);
+        expect(ShowsPicture(UploadedImage(f, material, image))) << file;
+        const auto &store = r.Resources.get<const TextureStore>();
+        expect(std::abs(store.Textures[store.Index.at(image)].FieldOfView - 2.f * std::atan(12.f / 26.f)) < 1e-5f) << file;
+    }
+    // A name that the document holds already has a number before its extension.
+    const auto imported = [&](const std::filesystem::path &file, std::string_view stem, std::string_view extension) {
+        return UploadedImage(f, material, f.Created<Image>(action::io::Load{file}, [&](const Image &image) { return image.Name.starts_with(stem) && image.Name.ends_with(extension); }));
+    };
+    constexpr std::array Exports{"Picture.gltf", "Picture.glb", "Picture.usda", "Picture.usdz"};
+    for (const auto *name : Exports) f.Export(dir / name);
+    for (const auto *name : Exports) expect(ShowsPicture(imported(dir / name, "Orientation6", ".heic"))) << name;
+    std::filesystem::copy_file(ImageFixtures / "Orientation8.jpg", dir / "Orientation8.jpg");
+    WriteFile(dir / "Stored.gltf", R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{}], "images": [{"uri": "Orientation8.jpg", "name": "Orientation8"}]})");
+    const auto stored = imported(dir / "Stored.gltf", "Orientation8", "");
+    expect(stored.Width == 16u && stored.Height == 24u);
+
+    std::filesystem::create_directories(dir / "written");
+    std::filesystem::copy_file(ImageFixtures / "Orientation1.jpg", dir / "Frame_1.jpg");
+    std::filesystem::copy_file(ImageFixtures / "Orientation6.jpg", dir / "Frame_2.jpg");
+    f.Do(action::object::AddImage{dir / "Frame_1.jpg", state::Null, true});
+    graph::ImageExport images{dir / "written"};
+    const auto written = images.WriteImage(r, FindActiveNode(r));
+    expect(written == "./Frame_{frame}.png");
+    for (const int frame : {1, 2}) {
+        const auto file = dir / "written" / std::format("Frame_{}.png", frame);
+        const auto decoded = File::Read(file).and_then([&](const auto &bytes) { return DecodeImageRgba32f(bytes, file.string(), FloatImageSamples::Stored); });
+        expect(decoded && ShowsPicture(*decoded)) << frame;
+    }
 }
 
 // Drawing and object/face picking agree on visibility across viewport and material culling policies.
@@ -303,8 +339,7 @@ void ViewportBackfacePolicy(Fixture &f) {
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     f.Do(action::UpdateOf<&ViewportDisplay::XRayWireframe>(viewport, false));
     r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{0, -5, .1f}, vec3{}, v.Active.Data}; });
-    f.Do(action::object::AddMaterial{0u});
-    const auto material = SortedEntities(r.view<const Material>()).back();
+    const auto material = f.Created<Material>(action::object::AddMaterial{0u});
     const auto scene = FrameScene(r);
     f.Do(action::scene::CollectionText{{}, "Plane", action::scene::CollectionText::FromSelection});
     const auto original = f.Image();
@@ -475,8 +510,7 @@ void DuplicateDrawsAsItsSource(Fixture &f) {
     f.Do(action::selection::Select{source});
     f.Do(action::view::SetInteractionMode{InteractionMode::Edit});
     f.Do(action::selection::SelectAll{});
-    f.Stage(action::view::TransformElements{{.R = AngleAxis(std::numbers::pi_v<float> / 2.f, vec3{1.f, 0.f, 0.f})}});
-    f.CommitGesture();
+    f.Gesture(action::view::TransformElements{{.R = AngleAxis(std::numbers::pi_v<float> / 2.f, vec3{1.f, 0.f, 0.f})}});
     f.Do(action::view::SetInteractionMode{InteractionMode::Object});
     f.Do(action::object::SetVisible{false});
     f.Do(action::selection::Select{copy});
@@ -522,8 +556,7 @@ void IncrementalLayout(Fixture &f) {
     f.Undo();
     f.Do(action::selection::Select{cube});
     f.Do(action::object::SetVisible{true});
-    f.EnterEdit(Element::Face);
-    f.Do(action::selection::SelectAll{});
+    f.EditAll(Element::Face);
     const auto mesh_entity = r.get<const ObjectGeometry>(cube).Entity;
     f.Stage(action::view::TransformElements{{.P = {0.f, 1.f, 0.f}}});
     expect(r.all_of<graph::TransformElements>(r.get<const graph::GraphNodes>(mesh_entity).Last));
@@ -668,6 +701,13 @@ auto SaveAndOpenUsd(Fixture &f, const std::filesystem::path &file) {
     return std::move(*stage);
 }
 
+// Return a bit for each channel above one half at the center of the image: 1 for blue, 2 for green and 4 for red.
+int CenterColor(Fixture &f) {
+    const auto bytes = f.Image();
+    const auto *p = bytes.data() + (64 * 32 + 32) * 4;
+    return (int(p[2]) > 128) * 4 + (int(p[1]) > 128) * 2 + (int(p[0]) > 128);
+}
+
 // Sample in playback order and across jumps, including a return to an earlier frame.
 void CheckFrames(Fixture &f, std::initializer_list<std::pair<double, double>> samples, auto value) {
     for (const auto &[frame, expected] : samples) {
@@ -745,8 +785,7 @@ void ShapeEditing(Fixture &f, const std::filesystem::path &dir) {
     const auto primary = add(0, "Jaw", 1);
     f.Do(action::animation::SculptShape{mesh, primary});
     f.Do(action::selection::SelectAll{});
-    f.Stage(action::view::TransformElements{{.P = {0, 1, 0}}});
-    f.CommitGesture();
+    f.Gesture(action::view::TransformElements{{.P = {0, 1, 0}}});
     expect(std::abs(EditSelectionCenter(f.R).y - 1.f) < 1e-5f);
     f.Do(action::view::SetInteractionMode{InteractionMode::Object});
     const auto round = add(primary, "Round", .5f);
@@ -1024,8 +1063,9 @@ void ExportedUsdRest(Fixture &f, const std::filesystem::path &dir) {
     for (const auto &field : fields) expect(read(field) == 1.f) << field.Type << field.Name << read(field);
 }
 
-void ImageSequence(Fixture &f, const std::filesystem::path &dir) {
-    SequencePatterns(dir / "patterns");
+// Write a box whose material reads the shaders S and T of a second stage: S for its emission and T for its color.
+void WriteLookStage(const std::filesystem::path &dir, std::string_view shaders) {
+    WriteFile(dir / "mat.usda", shaders);
     WriteFile(dir / "sequence.usda", R"(#usda 1.0
 (
     metersPerUnit = 1
@@ -1048,7 +1088,11 @@ def Material "Look" (prepend references = @mat.usda@</Look> (offset=2)) {
     }
 }
 )");
-    WriteFile(dir / "mat.usda", R"(#usda 1.0
+}
+
+void ImageSequence(Fixture &f, const std::filesystem::path &dir) {
+    SequencePatterns(dir / "patterns");
+    WriteLookStage(dir, R"(#usda 1.0
 (
     timeCodesPerSecond = 24
 )
@@ -1078,7 +1122,7 @@ def Material "Look" {
 )");
     const auto write = [&](const char *name, uint32_t rgba) {
         const auto png = EncodeImagePngRgba8(std::as_bytes(std::span{&rgba, 1}), 1, 1, name).value();
-        WriteFile(dir / name, {reinterpret_cast<const char *>(png.data()), png.size()});
+        WriteFile(dir / name, "", png);
     };
     write("a.png", 0xff0000ff);
     write("b.1001.png", 0xff00ff00);
@@ -1087,19 +1131,37 @@ def Material "Look" {
     const auto start = *f.P->History.Present;
     f.Do(action::io::Load{dir / "sequence.usda"});
     const auto check = [&] {
-        f.Do(action::view::SetViewportShading{FirstViewport(f.R), ViewportShadingMode::Rendered});
-        f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(FirstViewport(f.R), false));
-        CheckFrames(f, {{3.49, 4}, {3.5, 2}, {6, 5}, {8, 1}, {9, 6}, {3.5, 2}}, [&] {
-            const auto bytes = f.Image();
-            const auto *p = bytes.data() + (64 * 32 + 32) * 4;
-            return (int(p[2]) > 128) * 4 + (int(p[1]) > 128) * 2 + (int(p[0]) > 128);
-        });
+        f.ShadeWithoutOverlays(FirstViewport(f.R), ViewportShadingMode::Rendered);
+        CheckFrames(f, {{3.49, 4}, {3.5, 2}, {6, 5}, {8, 1}, {9, 6}, {3.5, 2}}, [&] { return CenterColor(f); });
     };
     check();
     SaveAndOpenUsd(f, dir / "sequence.usdz");
     f.Navigate(start);
     f.Do(action::io::Load{dir / "sequence.usdz"});
     check();
+}
+
+// Frame 2 stores its rows turned. The box has the color of the upper left block, which is red in the picture and blue in those rows.
+void SequenceOrientation(Fixture &f, const std::filesystem::path &dir) {
+    auto &r = f.R;
+    std::filesystem::copy_file(ImageFixtures / "Orientation1.jpg", dir / "Frame_1.jpg");
+    std::filesystem::copy_file(ImageFixtures / "Orientation6.jpg", dir / "Frame_2.jpg");
+    WriteLookStage(dir, R"(#usda 1.0
+def Material "Look" {
+    def Shader "S" {
+        uniform token info:id = "UsdUVTexture"
+        float2 inputs:st = (0.1, 0.9)
+        asset inputs:file = @Frame_{frame}.jpg@
+        float3 outputs:rgb
+    }
+}
+)");
+    const auto image = f.Created<Image>(action::io::Load{dir / "sequence.usda"});
+    f.ShadeWithoutOverlays(FirstViewport(r), ViewportShadingMode::Rendered);
+    const auto color = [&] { return CenterColor(f); };
+    CheckFrames(f, {{1, 4}, {2, 1}}, color);
+    f.Do(action::object::AddImage{dir / "Frame_1.jpg", image, true});
+    CheckFrames(f, {{1, 4}, {2, 4}}, color);
 }
 
 void AnimatedPrimitive(Fixture &f, const std::filesystem::path &dir) {
@@ -1689,8 +1751,7 @@ void SplatViews(Fixture &f, const std::filesystem::path &file) {
     const auto write = [&](const std::filesystem::path &to, size_t count) {
         std::string text = std::format("ply\nformat binary_little_endian 1.0\nelement vertex {}\n", count);
         for (const auto *name : Properties) text += std::format("property float {}\n", name);
-        text += "end_header\n";
-        WriteFile(to, text.append(reinterpret_cast<const char *>(splats.data()), count * sizeof(splats[0])));
+        WriteFile(to, text + "end_header\n", std::as_bytes(std::span{splats}.first(count)));
     };
     write(file, splats.size());
 
@@ -1727,8 +1788,7 @@ void SplatViews(Fixture &f, const std::filesystem::path &file) {
         return std::views::iota(0u, meshes.Get(id).Vertices.Count) | std::views::transform([&](uint32_t i) { return std::tuple{rotations[i], scales[i], colors[i]}; }) | std::ranges::to<std::vector>();
     };
     const auto original = values();
-    f.EnterEdit(Element::Vertex);
-    f.Do(action::selection::SelectAll{});
+    f.EditAll(Element::Vertex);
     f.Do(action::mesh::Duplicate{});
     expect(values().size() == 2 * Count);
     f.Do(action::mesh::Delete{});
@@ -2216,8 +2276,7 @@ def Cube "Fog" (prepend apiSchemas = ["MaterialBindingAPI"]) {{
             WriteFile(file, UsdHeader + rows[i][s]);
             f.Navigate(empty);
             f.Do(action::io::Load{file});
-            f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
-            f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
+            f.ShadeWithoutOverlays(viewport, ViewportShadingMode::Rendered);
             f.R.patch<ViewCameraState>(viewport, [&](auto &v) { v.Active = ViewCamera{vec3{8, 4, 30}, vec3{8, 4, 0}, v.Active.Data}; });
             images[s].push_back(BlocksOf(f.Image()));
             for (const auto method : {MotionBlurMethod::Fast, MotionBlurMethod::FullSampling}) {
@@ -2245,11 +2304,7 @@ void SceneBranches(Fixture &f, const std::filesystem::path &file) {
 
     (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = file}));
     f.Audit();
-    f.Do(action::io::Load{file});
-    auto copy = state::Null;
-    for (const auto [e, instance] : f.R.view<const Instance>().each())
-        if (e != chair && instance.Sets.size() == 2) copy = e;
-    if (!expect(copy != state::Null)) return;
+    const auto copy = f.Created<Instance>(action::io::Load{file}, [](const Instance &instance) { return instance.Sets.size() == 2; });
 
     const auto heights = [&](state::Entity e) {
         const auto &nodes = f.R.get<const PlacedEntities>(e).Nodes;
@@ -2941,11 +2996,7 @@ def Xform "World"
 }
 )");
     const auto unbound = [&](const std::filesystem::path &file) {
-        const auto existing = SortedEntities(f.R.view<const Material>());
-        f.Do(action::io::Load{file});
-        const auto added = f.R.view<const Material>() | std::views::filter([&](auto e) { return !std::ranges::binary_search(existing, e) && f.R.get<const Material>(e).Name != "Blue"; }) | std::ranges::to<std::vector>();
-        expect(fatal(added.size() == 1u)) << file.string() << added.size();
-        return added.front();
+        return f.Created<Material>(action::io::Load{file}, [](const Material &material) { return material.Name != "Blue"; });
     };
     const auto mesh_colored = unbound(UsdFixtures / "unbound_faces.usda");
     const auto &record = GetMaterials(f.R)[f.R.get<const Material>(mesh_colored).Index];
@@ -3065,6 +3116,10 @@ void TestProject() {
         Scenario(f, other, "image light on the default scene", [](Fixture &f) { SceneImageLights(f, "ImageLightDefaultScene", {"Warm", "EmptySceneWorld"}); });
         Scenario(f, other, "image light per scene", [](Fixture &f) { SceneImageLights(f, "ImageLightPerScene", {"Warm", "Cool"}); });
         Scenario(f, other, "image formats", ImageFormats);
+        {
+            const TestDir pictures{"/tmp/mesheditor-scratch/picture-orientation"};
+            Scenario(f, other, "picture orientation", [&](Fixture &f) { PictureOrientation(f, pictures.Path); });
+        }
         // Compare the first stored OpenEXR level with ImageIO and check header dimensions and alpha.
         boost::ut::test("openexr header and stored level") = [] {
             const auto root = std::filesystem::path{MESHEDITOR_SOURCE_DIR};
@@ -3088,6 +3143,20 @@ void TestProject() {
             }
             expect(files > 2u);
         };
+        // The film of a 3:2 photo is 24 mm high. A picture that has another shape than its metadata states has no field of view, nor does one without metadata.
+        boost::ut::test("photo field of view") = [] {
+            for (const auto &[file, expected] : {std::pair{"Photo.jpg", 2.f * std::atan(12.f / 26.f)}, {"CroppedPhoto.jpg", 0.f}, {"Picture.png", 0.f}}) {
+                const auto held = ReadImageFileHeader(ImageFixtures / file, file), embedded = ReadImageHeader(*File::Read(ImageFixtures / file), file);
+                expect(held && embedded && std::abs(held->FieldOfView - expected) < 1e-5f && held->FieldOfView == embedded->FieldOfView) << file;
+            }
+        };
+        // The image source outputs black for pixels that it can't decode.
+        boost::ut::test("incomplete photo") = [] {
+            for (const auto *file : {"Orientation6.hif", "Orientation6.heic"}) {
+                const auto bytes = *File::Read(ImageFixtures / file);
+                expect(DecodeImageRgba8(bytes, file).has_value() && !DecodeImageRgba8(std::span{bytes}.first(bytes.size() - 40u), file)) << file;
+            }
+        };
         TestRayTracing();
     }
     Scenario(f, other, "object hierarchy", ObjectHierarchy);
@@ -3109,13 +3178,13 @@ def Xform "Group" {
     }
     {
         const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
-        std::filesystem::create_directories(package.Path);
         Scenario(f, other, "skinning methods", [&](Fixture &f) { SkinningMethods(f, package.Path); });
         Scenario(f, other, "shape editing", [&](Fixture &f) { ShapeEditing(f, package.Path); });
         Scenario(f, other, "face animation", [&](Fixture &f) { FaceAnimation(f, package.Path); });
         Scenario(f, other, "exported rest", [&](Fixture &f) { ExportedRest(f, package.Path); });
         Scenario(f, other, "exported USD rest", [&](Fixture &f) { ExportedUsdRest(f, package.Path); });
         Scenario(f, other, "image sequence", [&](Fixture &f) { ImageSequence(f, package.Path); });
+        Scenario(f, other, "sequence orientation", [&](Fixture &f) { SequenceOrientation(f, package.Path); });
         Scenario(f, other, "animated primitive", [&](Fixture &f) { AnimatedPrimitive(f, package.Path); });
         Scenario(f, other, "output variants", [&](Fixture &f) { OutputVariants(f, package.Path); });
         Scenario(f, other, "render outputs", [&](Fixture &f) { OutputJobs(f, package.Path); });

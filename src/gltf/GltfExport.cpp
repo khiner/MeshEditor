@@ -1106,24 +1106,24 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         const auto image = floating.find(read.Slot);
         return image != floating.end() ? image->second : (read.Sampling & SamplingSrgb) != 0u;
     };
-    const auto png_from_source = [&](const Image &image) -> std::expected<std::vector<std::byte>, std::string> {
-        std::vector<std::byte> storage;
-        const auto bytes = EncodedImageBytes(r, image, storage);
-        if (!bytes) return std::unexpected{bytes.error()};
-        if (image.MimeType == MimeType::AVIF) {
-            const auto decoded = DecodeImageRgba8(*bytes, image.Name);
-            if (!decoded) return std::unexpected{decoded.error()};
-            return EncodeImagePngRgba8(decoded->Pixels, decoded->Width, decoded->Height, image.Name);
-        }
-        const auto decoded = DecodeImageRgba32f(*bytes, image.Name);
+    // Why glTF cannot store the image as it is. A glTF reader ignores an orientation.
+    const auto unstorable = [&](const Image &image) -> std::string {
+        if (image.MimeType != MimeType::None && FromMimeType(image.MimeType) == fastgltf::MimeType::None) return std::format("is {}, which glTF cannot store", FormatOf(image.MimeType).Name);
+        return image.Upright && ImageHeaderOf(r, image).value_or(ImageHeader{}).Orientation != 1u ? "has an orientation, which glTF ignores" : "";
+    };
+    const auto png_from_source = [&](const Image &image, std::span<const std::byte> encoded) -> std::expected<std::vector<std::byte>, std::string> {
+        const auto linear = floating.find(image.Slot);
+        if (linear == floating.end()) return DecodeImageRgba8(encoded, image.Name, image.Upright).and_then([&](const DecodedImage &decoded) { return EncodeImagePngRgba8(decoded.Pixels, decoded.Width, decoded.Height, image.Name); });
+        const auto decoded = DecodeImageRgba32f(encoded, image.Name);
         if (!decoded) return std::unexpected{decoded.error()};
-        const bool srgb = floating.at(image.Slot);
         std::vector<std::byte> rgba8(decoded->Pixels.size());
-        for (size_t i = 0; i < rgba8.size(); ++i) rgba8[i] = std::byte(ChannelByte(decoded->Pixels[i], srgb && i % 4u != 3u));
+        for (size_t i = 0; i < rgba8.size(); ++i) rgba8[i] = std::byte(ChannelByte(decoded->Pixels[i], linear->second && i % 4u != 3u));
         return EncodeImagePngRgba8(rgba8, decoded->Width, decoded->Height, image.Name);
     };
     static const ImageSourceMeta DefaultImageMeta{};
+    const bool binary = path.extension() == ".glb";
     std::vector<const std::string *> image_extras;
+    std::vector<MimeType> image_types;
     asset.images.reserve(image_entities.size());
     for (const auto entity : image_entities) {
         const auto &image = r.get<const Image>(entity);
@@ -1131,20 +1131,23 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         const auto &meta = found_meta ? *found_meta : DefaultImageMeta;
         image_extras.push_back(&meta.Extras);
         const auto name = meta.Unnamed ? std::string{} : image.Name;
-        const auto *file = std::get_if<std::string>(&image.Source);
-        auto mime = image.MimeType;
-        std::vector<std::byte> owned;
+        const auto reason = unstorable(image);
+        const auto mime = image_types.emplace_back(reason.empty() ? image.MimeType : MimeType::PNG);
+        // Embed external images in a binary file, so that it stands alone.
+        const auto *file = reason.empty() && !binary ? std::get_if<std::string>(&image.Source) : nullptr;
+        std::vector<std::byte> storage;
         std::span<const std::byte> bytes;
-        if (const auto *embedded = std::get_if<std::vector<std::byte>>(&image.Source)) bytes = *embedded;
-        if (image.MimeType == MimeType::EXR || image.MimeType == MimeType::AVIF || image.MimeType == MimeType::HDR) {
-            std::println(stderr, "Warning: image '{}' is {}, which glTF cannot store. It exports as PNG.", image.Name, image.MimeType == MimeType::EXR ? "OpenEXR" : image.MimeType == MimeType::AVIF ? "AVIF" :
-                                                                                                                                                                                                        "Radiance HDR");
-            auto png = png_from_source(image);
+        if (!file) {
+            const auto encoded = EncodedImageBytes(r, image, storage);
+            if (!encoded) return std::unexpected{std::format("Image '{}': {}", image.Name, encoded.error())};
+            bytes = *encoded;
+        }
+        if (!reason.empty()) {
+            std::println(stderr, "Warning: image '{}' {}. It exports as PNG.", image.Name, reason);
+            auto png = png_from_source(image, bytes);
             if (!png) return std::unexpected{std::move(png.error())};
-            owned = std::move(*png);
-            mime = MimeType::PNG;
-            bytes = owned;
-            file = nullptr;
+            storage = std::move(*png);
+            bytes = storage;
         }
         if (file) {
             const auto source_path = project::ResolveAsset(r, *file);
@@ -1156,7 +1159,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 .name = name,
             });
         } else if (meta.DataUri && !bytes.empty()) {
-            const auto data_uri = "data:" + std::string{MimeTypeString(mime)} + ";base64," + fastgltf::base64::encode(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+            const auto data_uri = "data:" + std::string{FormatOf(mime).Mime} + ";base64," + fastgltf::base64::encode(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
             asset.images.emplace_back(fastgltf::Image{
                 .data = fastgltf::sources::URI{.fileByteOffset = 0, .uri = fastgltf::box<fastgltf::URI>{data_uri}, .mimeType = fastgltf::MimeType::None},
                 .name = name,
@@ -1173,7 +1176,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
 
     // Use extension sources for KTX2, DDS and WebP and the core source otherwise.
     const auto set_source = [&](fastgltf::Texture &texture, state::Entity image) {
-        const auto mime = r.get<const Image>(image).MimeType;
+        const auto mime = image_types[image_index_of.at(image)];
         auto &index = mime == MimeType::KTX2 ? texture.basisuImageIndex : mime == MimeType::DDS ? texture.ddsImageIndex :
             mime == MimeType::WEBP                                                              ? texture.webpImageIndex :
                                                                                                   texture.imageIndex;
@@ -1323,8 +1326,9 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                         return true;
                     };
                     std::vector<std::byte> storage;
-                    const auto bytes = entity != image_at_slot.end() ? EncodedImageBytes(r, r.get<const Image>(entity->second), storage) : std::unexpected{std::string{}};
-                    if (!bytes || !(floating.contains(channel->Texture.Slot) ? keep(DecodeImageRgba32f(*bytes, label)) : keep(DecodeImageRgba8(*bytes, label)))) {
+                    const auto *image = entity != image_at_slot.end() ? &r.get<const Image>(entity->second) : nullptr;
+                    const auto bytes = image ? EncodedImageBytes(r, *image, storage) : std::unexpected{std::string{}};
+                    if (!bytes || !(floating.contains(channel->Texture.Slot) ? keep(DecodeImageRgba32f(*bytes, label)) : keep(DecodeImageRgba8(*bytes, label, image->Upright)))) {
                         return std::unexpected{std::format("Material '{}' reads an image that does not decode, so its glTF {} texture cannot be composed", name, label)};
                     }
                 }
@@ -2603,8 +2607,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
     ExportExtras extras{sa.ExtrasByEntity, scene_sources, texture_sources, node_sources, image_extras, target_names};
     exporter.setUserPointer(&extras);
     exporter.setExtrasWriteCallback(EmitExtras);
-    const auto ext = path.extension();
-    const auto err = ext == ".glb" ? exporter.writeGltfBinary(asset, path) : exporter.writeGltfJson(asset, path);
+    const auto err = binary ? exporter.writeGltfBinary(asset, path) : exporter.writeGltfJson(asset, path);
     if (err != fastgltf::Error::None) {
         return std::unexpected{std::format("fastgltf export to '{}' failed: {}", path.string(), fastgltf::getErrorMessage(err))};
     }

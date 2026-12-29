@@ -5,6 +5,7 @@
 #include "audio/AudioSystem.h"
 #include "metal/ImGuiTexture.h"
 #include "render/GpuBuffers.h"
+#include "render/Image.h"
 #include "render/Pipelines.h"
 #include "render/Textures.h"
 #include "state/Registry.h"
@@ -16,25 +17,10 @@
 #include "viewport/ViewportIcons.h"
 #include "viewport/ViewportUi.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <print>
-
-namespace {
-
-std::pair<uvec2, mtl::Extent2D> GetCaptureRegion(const state::Registry &r, state::Entity viewport) {
-    const auto full = r.get<const Viewport>(viewport).Targets.Screen->FinalColorImage.Extent;
-    const auto output = OutputOf(r, viewport);
-    if (output.Fields.Camera == state::Null || output.Exact) return {{0, 0}, full};
-
-    const auto cam_aspect = AspectRatio(LookThroughLens(r, viewport, output));
-    const auto ratio = LookThroughFrameRatio(cam_aspect, float(full.Width) / float(full.Height));
-    // yuv420p requires even width and height.
-    // An aperture ratio rounded down by one ulp must not remove a column from both sides.
-    const auto w = uint32_t(std::nextafter(float(full.Height) * cam_aspect * ratio, INFINITY)) & ~1u;
-    const auto h = uint32_t(float(full.Height) * ratio) & ~1u;
-    return {{(full.Width - w) / 2, (full.Height - h) / 2}, {w, h}};
-}
-} // namespace
 
 void InitViewportMedia(state::Registry &r) {
     LoadViewportIcons(r);
@@ -132,21 +118,6 @@ void CaptureRecordFrame(state::Registry &r, state::Entity viewport) {
     if (rec->Monitor) MonitorFrames(r, rec->Drained, rec->Limiter);
     rec->Recorder->CaptureAudio(rec->Drained);
     rec->Recorder->CaptureFrame(targets.Screen->FinalColorImage);
-}
-
-std::expected<ViewportImageRgba8, std::string> ReadbackViewportImage(state::Registry &r, state::Entity viewport) {
-    const auto &targets = r.get<const Viewport>(viewport).Targets;
-    if (!targets.Screen) return std::unexpected{"render resources not ready"};
-
-    const auto [offset, extent] = GetCaptureRegion(r, viewport);
-    if (extent.Width == 0 || extent.Height == 0) return std::unexpected{"viewport extent is zero"};
-
-    const auto &ctx = r.Resources.get<const mtl::Context>();
-    auto pixels = ReadbackImageRgba8(ctx, targets.Screen->FinalColorImage, offset.x, offset.y, extent);
-    // Swap red and blue for BGRA Format::Color.
-    for (size_t i = 0; i < pixels.size(); i += 4) std::swap(pixels[i], pixels[i + 2]);
-
-    return ViewportImageRgba8{std::move(pixels), extent.Width, extent.Height};
 }
 
 std::string DebugBufferHeapUsage(const state::Registry &r) {

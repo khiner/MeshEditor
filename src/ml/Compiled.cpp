@@ -2,6 +2,7 @@
 #include "ml/Models.h"
 #include "mlx/config.h"
 #include "mlx/primitives.h"
+#include "project/store/Hash.h"
 
 #include <simdjson.h>
 
@@ -107,6 +108,8 @@ using Clock = std::chrono::steady_clock;
 struct Imported {
     ::ml::Function Function;
     Clock::time_point Used;
+    // By the shapes and hashes of recent inputs, latest first
+    std::vector<std::pair<std::string, mx::array>> Results;
 };
 // Each model thread's own, and never destroyed.
 // Keyed by canonical path, so names that resolve to one file or folder share its function and weights.
@@ -190,17 +193,37 @@ ExactProducts::ExactProducts() { Exact = true; }
 ExactProducts::~ExactProducts() { Exact = false; }
 bool JobRuns() { return Clock::now() < JobEnds.load(); }
 
-const Function &FunctionOf(std::string_view name) {
+namespace {
+Imported &ImportedOf(std::string_view name) {
     std::error_code failed;
     const auto path = fs::canonical(ModelsFolder() / name, failed);
     if (failed) throw std::runtime_error{"not installed"};
     auto found = Functions.find(path);
-    if (found == Functions.end()) found = Functions.emplace(path, Imported{FolderFunction(path), {}}).first;
+    if (found == Functions.end()) found = Functions.emplace(path, Imported{FolderFunction(path), {}, {}}).first;
     found->second.Used = Clock::now();
-    return found->second.Function;
+    return found->second;
 }
-void FreeFunction(const Function &function) {
-    std::erase_if(Functions, [&](const auto &entry) { return &entry.second.Function == &function; });
+} // namespace
+
+const Function &FunctionOf(std::string_view name) { return ImportedOf(name).Function; }
+mx::array Recalled(std::string_view name, const std::vector<mx::array> &inputs) {
+    // The prompt and the four pictures that an image reads at most
+    constexpr size_t Most{5};
+    auto &[function, _, results] = ImportedOf(name);
+    auto key = Signature(inputs, false);
+    for (const auto &input : inputs) key += store::Hex(store::HashBytes({input.data<std::byte>(), input.nbytes()}));
+    auto found = std::ranges::find(results, key, &std::pair<std::string, mx::array>::first);
+    if (found == results.end()) {
+        auto made = function(inputs)[0];
+        mx::async_eval(made);
+        if (results.size() == Most) results.pop_back();
+        found = results.emplace(results.end(), std::move(key), std::move(made));
+    }
+    std::rotate(results.begin(), found, found + 1);
+    return results.front().second;
+}
+ScopedFunction::~ScopedFunction() {
+    std::erase_if(Functions, [&](const auto &entry) { return &entry.second.Function == &Call; });
     mx::clear_cache();
 }
 
@@ -231,6 +254,12 @@ mx::array Floats(const mx::array &array, size_t count) {
     auto values = Evaluated(mx::contiguous(array));
     if (values.dtype() != mx::float32 || values.size() != count) throw std::runtime_error{"an unexpected shape"};
     return values;
+}
+
+mx::array ShownImage(std::span<const float> texels, mtl::Extent2D grid) {
+    const int height = int(grid.Height), width = int(grid.Width), views = int(texels.size() / (4u * size_t(width) * height));
+    const auto linear = mx::clip(mx::slice(View(texels, {views, height, width, 4}), {0, 0, 0, 0}, {views, height, width, 3}), mx::array{0.f}, mx::array{1.f});
+    return mx::where(linear <= mx::array{.0031308f}, linear * mx::array{12.92f}, mx::array{1.055f} * mx::power(linear, mx::array{1.f / 2.4f}) - mx::array{.055f});
 }
 
 mx::array ByteImage(std::span<const std::byte> image, uint32_t side) {

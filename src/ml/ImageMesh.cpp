@@ -5,6 +5,7 @@
 #include "FlatKeyMap.h"
 #include "image/ImageEncode.h"
 #include "mesh/TriangulatedFaces.h"
+#include "metal/Upscale.h"
 
 #include <format>
 #include <limits>
@@ -40,18 +41,16 @@ std::optional<std::vector<float>> ObjectImage(std::span<const std::byte> rgba, E
         const size_t at = size_t(y) * width + x;
         return vec3{float(rgba[at * 4u]), float(rgba[at * 4u + 1u]), float(rgba[at * 4u + 2u])} / 255.f * std::clamp(mask[at], 0.f, 1.f);
     };
-    const auto between = [&](vec2 at) {
-        const int x = int(std::floor(at.x - .5f)), y = int(std::floor(at.y - .5f));
-        const auto past = at - .5f - vec2{x, y};
-        return Mix(Mix(texel(x, y), texel(x + 1, y), past.x), Mix(texel(x, y + 1), texel(x + 1, y + 1), past.x), past.y);
-    };
     // Average a grid of bilinear taps over each output texel's footprint.
     const float step = side / float(MeshImageSide);
     const int taps = std::clamp(int(std::ceil(step)), 1, 8);
     std::vector<float> image;
     for (uint32_t i = 0u; i < MeshImageSide * MeshImageSide; ++i) {
         vec3 sum{};
-        for (int tap = 0; tap < taps * taps; ++tap) sum += between(origin + (vec2{i % MeshImageSide, i / MeshImageSide} + (vec2{tap % taps, tap / taps} + .5f) / float(taps)) * step);
+        for (int tap = 0; tap < taps * taps; ++tap) {
+            const auto at = origin + (vec2{i % MeshImageSide, i / MeshImageSide} + (vec2{tap % taps, tap / taps} + .5f) / float(taps)) * step - .5f;
+            sum += mtl::Bilinear(at.x, at.y, texel);
+        }
         image.append_range(Floats(std::array{sum / float(taps * taps)}));
     }
     return image;
@@ -66,12 +65,9 @@ struct Flow {
 };
 constexpr Flow Structure{"structure", 7.5f, .7f, 5.f}, Shape{"shape", 7.5f, .5f, 3.f}, Texture{"texture", 1.f, 0.f, 3.f};
 
-// A function of the object model. It is freed after its use: its traces, and the mapping of its weights, whose pages return to the file cache.
-struct ObjectFunction {
-    const Function &Call;
-    explicit ObjectFunction(std::string_view part) : Call(FunctionOf(std::format("image2mesh.trellis/{}.mlx", part))) {}
-    ObjectFunction(const ObjectFunction &) = delete;
-    ~ObjectFunction() { FreeFunction(Call); }
+// A function of the object model
+struct ObjectFunction : ScopedFunction {
+    explicit ObjectFunction(std::string_view part) : ScopedFunction(std::format("image2mesh.trellis/{}.mlx", part)) {}
 };
 // Euler steps from time 1 to 0, guided against an all-zero condition until time 0.6
 mx::array Sampled(const Flow &flow, mx::array x, const mx::array &coords, const mx::array &cond, const mx::array *beside = nullptr) {

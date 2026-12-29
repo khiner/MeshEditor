@@ -273,7 +273,7 @@ fs::path HeadlessDirectory;
 // Use the headless ImGui renderer for validation captures.
 mtl::ImGuiRenderer *HeadlessValidationRenderer{};
 #endif
-uint64_t RestoreGeneration{};
+[[maybe_unused]] uint64_t RestoreGeneration{};
 fs::path CachedWorkspacePath;
 std::vector<std::byte> CachedWorkspaceBytes;
 
@@ -705,8 +705,8 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
                 }
                 EndMenu();
             }
-            const auto import_dialog = [](const char *extensions) {
-                FileDialog::ShowOpen(extensions, [](const fs::path &path) { action::Emit(action::io::Load{.Path = path}); });
+            const auto import_dialog = [](const char *extensions, bool splats = false) {
+                FileDialog::ShowOpen(extensions, [splats](const fs::path &path) { action::Emit(action::io::Load{.Path = path, .Splats = splats}); });
             };
             if (BeginMenu("Import")) {
                 if (MenuItem("glTF 2.0 (.glb/.gltf)")) import_dialog("gltf;glb");
@@ -717,6 +717,9 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
                 if (MenuItem("MaterialX (.mtlx)")) import_dialog("mtlx");
                 if (ml::ModelNodesBuilt && MenuItem("Mesh from image", nullptr, false, ml::Installed("image2mesh"))) {
                     import_dialog(ImageFileExtensions);
+                }
+                if (ml::ModelNodesBuilt && MenuItem("Splats from image", nullptr, false, ml::Installed("image2splats"))) {
+                    import_dialog(ImageFileExtensions, true);
                 }
                 if (MenuItem("RealImpact")) {
                     FileDialog::ShowPickFolder([](const fs::path &path) { action::Emit(action::io::LoadRealImpact{.Path = path}); });
@@ -1969,7 +1972,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
             constexpr bool present_frame{true};
 #endif
 
-            uint64_t presented_frame{};
+            [[maybe_unused]] uint64_t presented_frame{};
             if (present_frame) {
                 if (const auto frame = RenderAndPresentFrame(ctx, *ui, layer, draw_data)) {
                     // ImGui makes newly bound dock nodes visible on the following frame.

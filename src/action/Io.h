@@ -8,9 +8,10 @@
 namespace action::io {
 struct LoadDefaultScene {};
 
-// An image file adds an object with an Image to Object node.
+// An image file adds an object with an Image to Object node, or an Image to Splats node with Splats.
 struct Load {
     std::filesystem::path Path;
+    bool Splats{};
 };
 struct LoadGltf {
     std::filesystem::path Path;

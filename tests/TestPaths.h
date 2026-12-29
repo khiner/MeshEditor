@@ -5,6 +5,7 @@
 #include <atomic>
 #include <fstream>
 #include <map>
+#include <span>
 #include <sstream>
 #include <unistd.h>
 
@@ -18,10 +19,17 @@ struct TestDir {
         static std::atomic_uint32_t next{};
         Path += "." + std::to_string(getpid()) + "." + std::to_string(next.fetch_add(1));
         std::filesystem::remove_all(Path);
+        std::filesystem::create_directories(Path);
     }
     ~TestDir() { std::filesystem::remove_all(Path); }
     operator const std::filesystem::path &() const { return Path; }
 };
+
+// Write text, and then the bytes.
+inline void WriteFile(const std::filesystem::path &path, std::string_view text, std::span<const std::byte> bytes = {}) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream{path, std::ios::binary}.write(text.data(), std::streamsize(text.size())).write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+}
 
 // List unreferenced fixture stages in path order before corpus stages with additional content.
 inline std::vector<std::filesystem::path> UsdDocumentStages(const std::filesystem::path &root) {

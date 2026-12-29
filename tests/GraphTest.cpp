@@ -27,6 +27,7 @@
 #include "usd/Scene.h"
 #include "usd/SceneExport.h"
 #include "viewport/FrameState.h"
+#include "viewport/ViewCameraOps.h"
 #include <imgui_internal.h>
 #include <thread>
 
@@ -361,10 +362,8 @@ void OperatorKinds(GraphFixture &f, Fixture &other) {
     Scenario(f, other, "FanOut", [](GraphFixture &f) {
         const auto mesh = f.AddMesh(primitive::Plane{});
         const auto source = f.SourceOf(mesh);
-        const auto first = f.Append(mesh, KindOf<graph::Extrude>);
-        const auto second = f.Append(mesh, KindOf<graph::Extrude>);
-        f.Do(Link{mesh, f.Node(mesh, 0u), 0u, first, 0u});
-        f.Do(Link{mesh, f.Node(mesh, 0u), 0u, second, 0u});
+        const auto first = f.Append(mesh, KindOf<graph::Extrude>, {From(0u, f.Node(mesh, 0u))});
+        const auto second = f.Append(mesh, KindOf<graph::Extrude>, {From(0u, f.Node(mesh, 0u))});
         for (const auto read : {first, second}) {
             f.Do(SetDisplay{mesh, read});
             expect(!f.Fault(first) && !f.Fault(second));
@@ -630,7 +629,7 @@ GraphCase StoreSelectionDelete(GraphFixture &f) {
     const auto mesh = f.AddMesh(primitive::Cube{});
     const auto store = f.Append(mesh, KindOf<StoreSelection>);
     const auto named = f.Append(mesh, "geompropvalue", {Literal("default", false)});
-    const auto remove = f.Append(mesh, KindOf<action::mesh::Delete>);
+    const auto remove = f.Append(mesh, KindOf<action::mesh::Delete>, {From(1u, named)});
     const auto subdivide = f.Append(mesh, KindOf<action::mesh::Subdivide>);
     f.Do(SetTextParameter{store, 0u, std::string{"upper"}});
     Text("geomprop", "upper")(f, named);
@@ -640,7 +639,6 @@ GraphCase StoreSelectionDelete(GraphFixture &f) {
     for (const auto face : cube.faces())
         if (test::Centroid(cube, face).y > .5f) upper.Faces.push_back(*face);
     f.Do(SetInlineSelection{store, std::make_unique<InlineSelection>(SelectionOf(upper, Element::Face))});
-    f.Do(Link{mesh, named, f.Out(named), remove, 1u});
     f.Route(mesh, {f.Node(mesh, 0u), store, remove});
     expect(Mesh{meshes, f.Output(mesh)}.FaceCount() == 5u);
     f.Do(InsertNode{mesh, subdivide, remove, 0u, 0u});
@@ -682,8 +680,7 @@ GraphCase HeatSubdivide(GraphFixture &f) {
     });
     f.Do(action::selection::Select{f.Object(mesh)});
     const auto original = Heat(meshes, f.Output(mesh));
-    f.EnterEdit(Element::Vertex);
-    f.Do(action::selection::SelectAll{});
+    f.EditAll(Element::Vertex);
     f.Do(action::mesh::Subdivide{1u});
     return {mesh, [mesh, original](GraphFixture &f) {
                 const auto split = Heat(f.Store(), f.Output(mesh));
@@ -767,9 +764,7 @@ GraphCase ObjectInfo(GraphFixture &f) {
     const auto mesh = f.AddMesh(primitive::Plane{});
     const auto plane = f.Shaped(mesh);
     const auto info = f.Append(mesh, KindOf<graph::ObjectInfo>, {Set<&graph::ObjectInfo::Object>(f.Object(mesh))});
-    const auto join = f.Append(mesh, KindOf<Join>);
-    f.Do(Link{mesh, f.Node(mesh, 0u), 0u, join, 0u});
-    f.Do(Link{mesh, info, 0u, join, 0u});
+    const auto join = f.Append(mesh, KindOf<Join>, {From(0u, f.Node(mesh, 0u)), From(0u, info)});
     f.Do(SetDisplay{mesh, join});
     expect(f.Fault(info) && !f.Fault(join));
     expect(f.Shaped(mesh) == plane);
@@ -809,16 +804,13 @@ template<bool Borrowed, bool Realize> GraphCase Instances(GraphFixture &f) {
     const auto mesh = f.AddGenerated(primitive::Plane{});
     const auto object = FindActiveEntity(r);
     const auto cube_mesh = f.AddGenerated(primitive::Cube{});
-    const auto to_points = f.Append(mesh, KindOf<MeshToPoints>);
-    const auto instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
     const auto instance = f.Append(mesh, Borrowed ? KindOf<graph::ObjectInfo> : KindOf<primitive::Cube>);
     if constexpr (Borrowed) f.Do(UpdateOf<&graph::ObjectInfo::Object>(instance, f.Object(cube_mesh)));
+    const auto to_points = f.Append(mesh, KindOf<MeshToPoints>);
+    const auto instancer = f.Append(mesh, KindOf<InstanceOnPoints>, {From(1u, instance)});
     f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
-    f.Do(Link{mesh, instance, f.Out(instance), instancer, 1u});
     if constexpr (Realize) {
-        const auto position = f.Append(mesh, "position");
-        const auto store = f.Append(mesh, KindOf<StoreNamedAttribute>, {Named("center")});
-        f.Do(Link{mesh, position, f.Out(position), store, 1u});
+        const auto store = f.Append(mesh, KindOf<StoreNamedAttribute>, {Named("center"), From(1u, f.Append(mesh, "position"))});
         f.Route(mesh, {to_points, store, instancer});
         const auto realizer = f.Append(mesh, KindOf<RealizeInstances>);
         f.Route(mesh, {instancer, realizer});
@@ -853,7 +845,7 @@ template<bool Borrowed, bool Realize> GraphCase Instances(GraphFixture &f) {
                             expect(Near(points, plane));
                         }
                     }};
-    if constexpr (Realize) graph.Edit = [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&InstanceOnPoints::Scale>(f.Node(mesh, 2u), vec3{.25f, .25f, .25f})); };
+    if constexpr (Realize) graph.Edit = [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&InstanceOnPoints::Scale>(f.Node(mesh, 3u), vec3{.25f, .25f, .25f})); };
     return graph;
 }
 
@@ -913,8 +905,7 @@ GraphCase NodeEditing(GraphFixture &f) {
     const auto sum = f.Append(mesh, "add", {From("in1", position)});
     f.Fails(InsertNode{mesh, subdivide, sum, f.OpSocket(sum, "in1"), 0u});
     f.Do(SelectItems{mesh, subdivide, {subdivide}});
-    f.Stage(InsertNode{mesh, subdivide, triangulate, 0u, 40u});
-    f.CommitGesture();
+    f.Gesture(InsertNode{mesh, subdivide, triangulate, 0u, 40u});
     expect(GraphPosition(r, mesh, subdivide) == uvec2{12u, 4u} && GraphPosition(r, mesh, triangulate) == uvec2{60u, 4u});
     const auto refined = f.Shaped(mesh);
     f.Do(action::nodes::SetBypass{subdivide, true});
@@ -980,8 +971,7 @@ void ViewportSelection(GraphFixture &f) {
                 if (crowded && !cancel && mode == InteractionMode::Edit) {
                     f.AddGenerated(primitive::UVSphere{.Radius = .25f, .Slices = 64u, .Stacks = 32u});
                     f.Do(action::selection::ExtendActive{f.Object(mesh)});
-                    action::Emit(action::nodes::EditSelection{node, f.Object(mesh), r.get<const GeometryGraph>(mesh).DisplayPath});
-                    f.P->Frame();
+                    f.Emit(action::nodes::EditSelection{node, f.Object(mesh), r.get<const GeometryGraph>(mesh).DisplayPath});
                     action::Emit(action::selection::DeselectAll{});
                     for (const auto pin : {f.Object(mesh), state::Null}) {
                         action::Post(action::view::PinObject{pin});
@@ -996,8 +986,7 @@ void ViewportSelection(GraphFixture &f) {
                 const auto selected = SelectedIn(r);
                 const auto element = r.get<const EditMode>(state::Document).Value;
                 const auto edit = [&](auto a) {
-                    action::Emit(std::move(a));
-                    f.P->Frame();
+                    f.Emit(std::move(a));
                     f.Audit();
                     expect(f.P->HasStaged() && f.P->History.Present == present);
                     expect(r.get<const GeometryGraph>(mesh).DisplayNode == display);
@@ -1054,8 +1043,7 @@ void ViewportSelection(GraphFixture &f) {
 GraphCase UnsubdivideSelection(GraphFixture &f) {
     const auto &meshes = f.Store();
     const auto mesh = f.AddMesh(primitive::Plane{});
-    f.EnterEdit(Element::Vertex);
-    f.Do(action::selection::SelectAll{});
+    f.EditAll(Element::Vertex);
     f.Do(action::mesh::Subdivide{.Cuts = 3u});
     const auto drawn = f.Output(mesh);
     const auto selected = EditorGeometrySelection(meshes, drawn);
@@ -1099,8 +1087,7 @@ void BeginKeepsStates(GraphFixture &f, const std::filesystem::path &next) {
 void GestureLodRepair(GraphFixture &f) {
     using namespace action::mesh;
     const auto mesh = f.AddGenerated(primitive::UVSphere{.Slices = 96, .Stacks = 48});
-    const auto smooth = f.Append(mesh, KindOf<SmoothVertices>);
-    f.Route(mesh, {f.Node(mesh, 0u), smooth});
+    const auto smooth = f.AppendShown(mesh, KindOf<SmoothVertices>);
     const auto &meshes = f.Store();
     const auto dirty = [&] { return meshes.HasDirtyGroups(meshes.Get(f.Output(mesh))); };
     const auto groups = [&] { return meshes.Get(f.Output(mesh)).GroupData.Count; };
@@ -1125,12 +1112,12 @@ void GestureOnNewRecord(GraphFixture &f) {
         f.CommitGesture();
     };
     const auto attribute = f.AddGenerated(primitive::Cube{});
-    f.Route(attribute, {f.Node(attribute, 0u), f.Append(attribute, KindOf<graph::StoreNamedAttribute>)});
+    f.AppendShown(attribute, KindOf<graph::StoreNamedAttribute>);
     stage(f.Object(attribute), [&](state::Entity node) {
         for (const auto domain : {AttributeDomain::Vertex, AttributeDomain::Face}) f.Stage(UpdateOf<&graph::StoreNamedAttribute::Domain>(node, domain));
     });
     const auto smoothed = f.AddGenerated(primitive::UVSphere{});
-    f.Route(smoothed, {f.Node(smoothed, 0u), f.Append(smoothed, KindOf<SmoothVertices>)});
+    f.AppendShown(smoothed, KindOf<SmoothVertices>);
     stage(f.Object(smoothed), [&](state::Entity node) {
         for (const float factor : {.2f, .35f}) f.Stage(UpdateOf<&SmoothVertices::Factor>(node, factor));
     });
@@ -1172,24 +1159,19 @@ void JoinDrags(GraphFixture &f, const JoinDrag &row) {
     }
     const auto built = Build(f, graph);
     const auto drag = [&](auto &&update, auto... values) { (f.Stage(update(values)), ...); };
+    const auto commit_drag = [&](auto &&update, auto... values) { f.Gesture(update(values)...); };
     const auto smooth = [&](uint32_t node) { return [e = built.Nodes[node]](float v) { return UpdateOf<&SmoothVertices::Factor>(e, v); }; };
     const auto fatten = [e = built.Nodes[Moved]](float v) { return UpdateOf<&ShrinkFatten::Distance>(e, v); };
     const auto cut = [e = built.Nodes[Cut]](uint32_t v) { return UpdateOf<&Subdivide::Cuts>(e, v); };
-    drag(smooth(First), .2f, .35f, .5f);
-    f.CommitGesture();
-    drag(smooth(Second), .2f, .35f, .5f);
-    f.CommitGesture();
-    drag(fatten, .1f, .2f, .15f);
-    f.CommitGesture();
-    drag(cut, 2u, 1u, 3u, 1u);
-    f.CommitGesture();
+    commit_drag(smooth(First), .2f, .35f, .5f);
+    commit_drag(smooth(Second), .2f, .35f, .5f);
+    commit_drag(fatten, .1f, .2f, .15f);
+    commit_drag(cut, 2u, 1u, 3u, 1u);
     if (!row.Shared) {
-        drag([e = built.Nodes[Generated]](float v) { return UpdateOf<&primitive::UVSphere::Radius>(e, v); }, 1.5f, 1.75f);
-        f.CommitGesture();
+        commit_drag([e = built.Nodes[Generated]](float v) { return UpdateOf<&primitive::UVSphere::Radius>(e, v); }, 1.5f, 1.75f);
     }
     if (row.After == KindOf<SmoothVertices>) {
-        drag(smooth(After), .2f, .3f);
-        f.CommitGesture();
+        commit_drag(smooth(After), .2f, .3f);
     }
     // Alternate the changed branch, and move elements before and after appending them again.
     drag(fatten, .05f, .1f);
@@ -1200,12 +1182,10 @@ void JoinDrags(GraphFixture &f, const JoinDrag &row) {
     // Undo discards the results that a drag holds.
     f.Undo();
     f.CheckFreshCooks();
-    drag(fatten, .3f, .35f);
-    f.CommitGesture();
+    commit_drag(fatten, .3f, .35f);
     f.Undo();
     f.Redo();
-    drag(fatten, .4f, .3f);
-    f.CommitGesture();
+    commit_drag(fatten, .4f, .3f);
     expect(!f.Fault(built.Nodes[Joined]));
 }
 
@@ -1552,11 +1532,7 @@ void InstancedPlacements(GraphFixture &f) {
     f.Do(action::nodes::MoveItems{FrameScene(r), outside, {gained}});
     f.Do(action::nodes::DeleteItems{{gained}});
     // Propagate the Instance material override through point placements.
-    f.Do(action::object::AddMaterial{});
-    auto material = state::Null;
-    for (const auto [e, added] : r.view<const Material>().each()) {
-        if (material == state::Null || added.Index > r.get<const Material>(material).Index) material = e;
-    }
+    const auto material = f.Created<Material>(action::object::AddMaterial{});
     f.Do(action::scene::BindVariantMaterial{.Owner = instance, .Object = cube, .Slot = 0u, .Purpose = BindingPurpose::All, .Material = material});
     // Picking a placed light targets the owning Instance for deletion.
     const auto placed = AllPlaced(r);
@@ -1575,10 +1551,10 @@ void InstancedPlacements(GraphFixture &f) {
 // Compare linked copies and two levels of nested instances against explicit expansion.
 void NestedPlacements(GraphFixture &f) {
     auto &r = f.R;
-    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/instancing.usda"});
+    f.Do(action::io::Load{Fixtures / "usd/instancing.usda"});
     // Offset the first cube's vertices from its origin to check box fitting.
     const auto offset_mesh = f.AddGenerated(primitive::Cube{});
-    f.Route(offset_mesh, {f.Node(offset_mesh, 0u), f.Append(offset_mesh, KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::P>(vec3{1, 0, 0})})});
+    f.AppendShown(offset_mesh, KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::P>(vec3{1, 0, 0})});
     const std::array cubes{f.Object(offset_mesh), f.Object(f.AddGenerated(primitive::Cube{}))};
     f.Do(action::physics::SetMotionType{action::physics::SetMotionType::Type::Static, cubes[0]});
     f.Do(action::physics::SetColliderShape{physics::Box{}, true, cubes[0]});
@@ -1689,12 +1665,8 @@ void ContextualSubgraph(GraphFixture &f) {
             const auto mesh = f.AddGenerated(primitive::Cube{});
             const auto object = f.Object(mesh), operand = f.Object(f.AddGenerated(primitive::Cube{}));
             f.Do(UpdateOf<&Transform::P>(operand, vec3{.5f, .25f, 0.f}));
-            const auto boolean = f.Append(mesh, KindOf<graph::Boolean>, {Set<&graph::Boolean::Operation>(BooleanOperation::Union)});
             const auto info = f.Append(mesh, KindOf<graph::ObjectInfo>, {Set<&graph::ObjectInfo::Object>(operand)});
-            f.Do(UpdateOf<&graph::Boolean::Space>(boolean, object));
-            f.Do(Link{mesh, f.Node(mesh, 0u), f.Out(f.Node(mesh, 0u)), boolean, 0u});
-            f.Do(Link{mesh, info, f.Out(info), boolean, 1u});
-            f.Do(SetDisplay{mesh, boolean});
+            const auto boolean = f.AppendShown(mesh, KindOf<graph::Boolean>, {Set<&graph::Boolean::Operation>(BooleanOperation::Union), Set<&graph::Boolean::Space>(object), From(1u, info)});
             if (collapsed) f.Do(action::nodes::Collapse{mesh, {boolean, info}});
             for (const auto child : {operand, object}) f.Do(action::object::SetParent{child, root});
             const auto shape = f.Shaped(mesh);
@@ -2259,8 +2231,7 @@ const std::array<GraphData, 92> DataGraphs{{
     {"LevelSetDraws", {primitive::Torus{}, {{KindOf<MeshToVolume>, {Set<&MeshToVolume::Type>(VolumeType::LevelSet), Set<&MeshToVolume::VoxelSize>(.1f)}}, {KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::P>(vec3{0.f, 1.f, 0.f}), Set<&TransformElements::Delta, &Transform::S>(vec3{1.f, 2.f, 1.f})}}, {KindOf<VolumeToMesh>, {Set<&VolumeToMesh::Threshold>(0.f)}}}, {{0, 1, 0}, {1, 2, 0}, {2, 3, 0}}, 2}, ExpectDrawsSurface, [](GraphFixture &f, state::Entity mesh) {
          for (const auto size : {.15f, .2f, .3f}) f.Stage(UpdateOf<&MeshToVolume::VoxelSize>(f.Node(mesh, 1u), size));
          f.CommitGesture();
-         f.Stage(UpdateOf<&TransformElements::Delta, &Transform::P>(f.Node(mesh, 2u), vec3{1.f, 0.f, 0.f}));
-         f.CommitGesture();
+         f.Gesture(UpdateOf<&TransformElements::Delta, &Transform::P>(f.Node(mesh, 2u), vec3{1.f, 0.f, 0.f}));
          const auto drawn = f.Shaped(mesh);
          f.Do(action::nodes::FreezeGraph{mesh});
          expect(Near(f.Shaped(mesh).Vertices, drawn.Vertices, 1e-4f) && f.Store().Get(f.Output(mesh)).Grids.front().File.starts_with("asset:/")); }},
@@ -2281,8 +2252,7 @@ const std::array<GraphData, 92> DataGraphs{{
          f.Do(SetDisplay{mesh, f.Node(mesh, 7u)}); }},
     // The captured positions stay with their voxels, which move.
     {"CapturedVoxels", {SampledPlane, {Box, {"position"}, {KindOf<Capture>, {Set<&Capture::Domain>(AttributeDomain::Voxel)}}, {KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::S>(vec3{2.f, 1.f, 1.f})}}, {"extract", {Literal("index", 0)}}, {KindOf<StoreNamedAttribute>, {Named("density"), OnVoxels}}, SampleHeat}, {{1, 3, 0}, {2, 3, 1}, {3, 4, 0}, {3, 5, 0, "in", 3}, {4, 6, 0}, {5, 6, 1}, {0, 7, 0}, {6, 7, 1}}, 7}, [](GraphFixture &f, const BuiltGraph &g) { ExpectHeat(f, g.Mesh, [](vec3 p) { return .5f * p.x; }); }, [](GraphFixture &f, state::Entity mesh) {
-         f.Stage(UpdateOf<&TransformElements::Delta, &Transform::S>(f.Node(mesh, 4u), vec3{4.f, 1.f, 1.f}));
-         f.CommitGesture();
+         f.Gesture(UpdateOf<&TransformElements::Delta, &Transform::S>(f.Node(mesh, 4u), vec3{4.f, 1.f, 1.f}));
          ExpectHeat(f, mesh, [](vec3 p) { return .25f * p.x; });
          f.Do(SetDisplay{mesh, f.Node(mesh, 6u)}); }},
     // A box with a side of 2 grows by 0.1, which rounds its corners, and loses the part on one side of a plane, and then a smaller box.
@@ -2304,18 +2274,16 @@ const std::array<GraphData, 92> DataGraphs{{
          f.Do(SetTextParameter{f.Node(mesh, 3u), 0u, std::string{"density"}});
          expect(OutputVolume(f, mesh) > 0.); }},
 }};
-const auto BoxTextured = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/BoxTextured/glTF/BoxTextured.gltf";
+const auto BoxTextured = SampleModels / "BoxTextured/glTF/BoxTextured.gltf";
 // Join appends both primitive tables before assigning a new primitive to the generated cube.
 GraphCase JoinedMaterials(GraphFixture &f) {
     auto &r = f.R;
     f.Do(action::io::LoadGltf{BoxTextured});
     const auto mesh = SortedEntities(r.view<const GeometryGraph>()).front();
     const auto source = f.Node(mesh, 0u);
-    const auto subdivide = f.Append(mesh, KindOf<action::mesh::Subdivide>);
+    const auto subdivide = f.Append(mesh, KindOf<action::mesh::Subdivide>, {From(0u, source)});
     const auto cube = f.Append(mesh, KindOf<primitive::Cube>);
-    const auto join = f.Append(mesh, KindOf<Join>);
-    f.Do(Link{mesh, source, f.Out(source), subdivide, 0u});
-    for (const auto input : {source, subdivide, cube}) f.Do(Link{mesh, input, f.Out(input), join, 0u});
+    const auto join = f.Append(mesh, KindOf<Join>, {From(0u, source), From(0u, subdivide), From(0u, cube)});
     f.Do(SetDisplay{mesh, join});
     const auto joined = [](GraphFixture &f, state::Entity mesh) {
         const auto &record = f.Store().Get(f.Output(mesh));
@@ -2626,7 +2594,6 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
 // Export voxels that change with time, with one file per frame.
 void ExportVolumes(GraphFixture &f) {
     static const TestDir files{"mesheditor-export-volumes"};
-    std::filesystem::create_directories(files.Path);
     const auto empty = *f.P->History.Present;
     f.Do(action::timeline::SetEndFrame{3});
     Build(f, {primitive::Cube{}, {{"position"}, {"magnitude"}, {"frame"}, {"multiply"}, {KindOf<VolumeBox>, {Set<&VolumeBox::VoxelSize>(.3f)}}, {KindOf<DifferentiateVolume>}}, {{1, 2, 0, "in"}, {2, 4, 0, "in1"}, {3, 4, 0, "in2"}, {4, 5, ParameterSocket<&VolumeBox::Density>}, {5, 6, 0}}, 6});
@@ -2732,12 +2699,7 @@ void MotionBlurKeepsPendingWork(GraphFixture &f) {
     expect(posted.empty());
     f.P->Frame();
     expect(posted.filename() == result.filename());
-    while (HasPendingModalSolves(r)) {
-        f.P->Frame();
-        std::this_thread::sleep_for(std::chrono::milliseconds{1});
-    }
-    f.P->Frame();
-    f.Step(true);
+    f.FinishModalSolves();
     expect(r.all_of<ModalModes>(cube));
 }
 
@@ -3140,15 +3102,11 @@ std::vector<state::Entity> BakeEach(GraphFixture &f, state::Entity mesh, std::sp
     std::vector<state::Entity> bakes;
     std::optional<state::Entity> offset;
     for (const auto value : values) {
-        const auto bake = bakes.emplace_back(f.Append(mesh, KindOf<Bake>, {Set<&Bake::Width>(width), Set<&Bake::Height>(height), Set<&Bake::Margin>(0u)}));
-        f.Do(Link{mesh, root, f.Out(root), bake, 0u});
-        f.Do(Link{mesh, value, f.Out(value), bake, 1u});
+        const auto bake = bakes.emplace_back(f.Append(mesh, KindOf<Bake>, {Set<&Bake::Width>(width), Set<&Bake::Height>(height), Set<&Bake::Margin>(0u), From(0u, root), From(1u, value)}));
         const auto read = f.Append(mesh, "image", {From("file", bake), Literal("default", vec3{})});
         offset = offset ? f.Append(mesh, "add", {From("in1", *offset), From("in2", read)}) : read;
     }
-    const auto set = f.Append(mesh, KindOf<SetPosition>);
-    f.Do(Link{mesh, *offset, f.Out(*offset), set, 1u});
-    f.Route(mesh, {root, set});
+    f.AppendShown(mesh, KindOf<SetPosition>, {From(1u, *offset)});
     return bakes;
 }
 std::pair<state::Entity, state::Entity> UvComponents(GraphFixture &f) {
@@ -3200,15 +3158,11 @@ const std::array<ImageRow, 13> ImageRows{{
     {"LinearNormal", ImageProperty::Derivative, [](GraphFixture &f) { const auto uv = UvComponents(f).first; return HeightNormal(f, f.Append(GraphOf(f.R, uv), "dotproduct", {From("in1", uv), Literal("in2", vec2{.8f, -.5f})}), 4.f); }, 4.f},
     {"SquareNormal", ImageProperty::Derivative, [](GraphFixture &f) {
          const auto xy = UvComponents(f).second;
-         const auto mesh = GraphOf(f.R, xy);
-         const auto square = f.Append(mesh, "multiply");
-         for (const auto *input : {"in1", "in2"}) f.Do(Link{mesh, xy, f.OpSocket(xy, "outx"), square, f.OpSocket(square, input)});
-         return HeightNormal(f, square, 4.f); }, 4.f},
+         return HeightNormal(f, f.Append(GraphOf(f.R, xy), "multiply", {From("in1", xy), From("in2", xy)}), 4.f); }, 4.f},
     {"WaveNormal", ImageProperty::Derivative, [](GraphFixture &f) {
          const auto xy = UvComponents(f).second;
          const auto mesh = GraphOf(f.R, xy);
-         const auto phase = f.Append(mesh, "multiply", {Literal("in2", 2.f * std::numbers::pi_v<float>)});
-         f.Do(Link{mesh, xy, f.OpSocket(xy, "outy"), phase, f.OpSocket(phase, "in1")});
+         const auto phase = f.Append(mesh, "multiply", {Literal("in2", 2.f * std::numbers::pi_v<float>), From("in1", xy, 1u)});
          return HeightNormal(f, f.Append(mesh, "multiply", {From("in1", f.Append(mesh, "sin", {From("in", phase)})), Literal("in2", .2f)}), 1.f); }, 1.f},
     {"ImageHeightNormal", ImageProperty::Derivative, [](GraphFixture &f) {
          const auto step = Step(f, UvComponents(f).second, "outx", .5f);
@@ -3226,14 +3180,30 @@ std::vector<float> DecodedTexture(GraphFixture &f, const ImageRead &read) {
 }
 // Delete images referenced by material, contact surface, six-face light and blur inputs.
 void DeleteImages(GraphFixture &f) {
-    const auto fixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures";
-    f.Do(action::io::LoadGltf{fixtures / "AudioSurface/AudioSurface.gltf"});
-    f.Do(action::io::LoadGltf{fixtures / "ImageLightShared/ImageLightShared.gltf"});
+    f.Do(action::io::LoadGltf{Fixtures / "AudioSurface/AudioSurface.gltf"});
+    f.Do(action::io::LoadGltf{Fixtures / "ImageLightShared/ImageLightShared.gltf"});
     f.Do(action::io::LoadGltf{BoxTextured});
-    f.Do(action::object::AddImage{fixtures / "ImageFormats/Picture.png"});
-    const auto blur = f.Append(SortedEntities(f.R.view<const GeometryGraph>()).front(), "blur", {Literal("size", .02f)});
-    f.Do(OpInputOf(blur, "in", ImageRead{FindActiveNode(f.R), true}));
+    const auto picture = f.AddImage(Fixtures / "ImageFormats/Picture.png");
+    f.Append(SortedEntities(f.R.view<const GeometryGraph>()).front(), "blur", {Literal("size", .02f), From("in", ImageRead{picture, true})});
     for (const auto image : SortedEntities(f.R.view<const Image>())) f.Do(action::nodes::DeleteItems{{image}});
+}
+// A blur keeps the shape and the field of view of a photo, and a bake has no field of view.
+void PhotoFieldOfView(GraphFixture &f) {
+    const auto [uv, xy] = UvComponents(f);
+    const auto mesh = GraphOf(f.R, uv);
+    const auto photo = f.Append(mesh, "documentimage", {From("in", ImageRead{f.AddImage(Fixtures / "ImageFormats/Photo.jpg"), true})});
+    const auto image = [&](state::Entity node) {
+        OccurrenceImageOf(f.R, mesh, std::array{node});
+        const auto *held = HeldOutput(f.R, mesh, {node}, 0u);
+        return held ? ValueOf(*held) : NoImage;
+    };
+    const auto fov = image(photo).FieldOfView;
+    expect(std::abs(fov - 2.f * std::atan(12.f / 26.f)) < 1e-5f);
+    for (const float size : {0.f, .1f, 1.28f}) {
+        const auto blurred = image(Blur(f, Blur(f, photo, size, "box"), size, "box"));
+        expect(blurred.FieldOfView == fov && 2u * blurred.Width == 3u * blurred.Height) << size;
+    }
+    expect(image(BakeOf(f, uv)).FieldOfView == 0.f);
 }
 bool Near(std::span<const float> a, std::span<const float> b, float tolerance) {
     return a.size() == b.size() && std::ranges::equal(a, b, [&](float x, float y) { return std::abs(x - y) <= tolerance; });
@@ -3286,6 +3256,153 @@ void CheckImage(GraphFixture &f, const ImageRow &row) {
     }
 }
 
+struct RayHit {
+    float Distance{}; // In lengths of the ray's direction, or zero for no hit
+    vec3 Normal{};
+};
+RayHit NearestHit(std::span<const std::array<vec3, 3>> triangles, vec3 origin, vec3 along) {
+    RayHit nearest;
+    for (const auto &[a, b, c] : triangles) {
+        const auto ab = b - a, ac = c - a, across = Cross(along, ac), from = origin - a, turned = Cross(from, ab);
+        const auto determinant = Dot(ab, across);
+        if (std::abs(determinant) < 1e-9f) continue;
+        const auto u = Dot(from, across) / determinant, v = Dot(along, turned) / determinant, distance = Dot(ac, turned) / determinant;
+        if (u >= 0.f && v >= 0.f && u + v <= 1.f && distance > 0.f && (nearest.Distance == 0.f || distance < nearest.Distance)) nearest = {distance, Normalize(Cross(ab, ac))};
+    }
+    return nearest;
+}
+std::vector<std::array<vec3, 3>> TrianglesOf(const Mesh &mesh) {
+    std::vector<std::array<vec3, 3>> triangles;
+    for (const auto corners : mesh.DerivedTriangles()) triangles.push_back(test::TrianglePositions(mesh, corners));
+    return triangles;
+}
+// Compare each texel with the nearest triangle on its ray.
+struct ViewRow {
+    std::string_view Name;
+    PrimitiveParameters Shape;
+    uint32_t Width, Height;
+    quat Turn{1, 0, 0, 0};
+    std::optional<vec3> Place{}; // Of a linked camera with a right angle of view, or a view that fits the mesh
+};
+const std::array<ViewRow, 5> ViewRows{{
+    {"FittedView", primitive::UVSphere{}, 61u, 43u},
+    {"TurnedView", primitive::Cube{.HalfExtents = {1.f, .3f, .6f}}, 40u, 57u, Normalize(quat{.8f, .3f, -.5f, .1f})},
+    {"CameraView", primitive::Torus{}, 53u, 53u, Normalize(quat{.9f, -.4f, .1f, 0.f}), vec3{.2f, 1.9f, 1.7f}},
+    {"ViewFromInside", primitive::Cube{}, 47u, 31u, Normalize(quat{.7f, .2f, .6f, .1f}), vec3{.3f, -.2f, .4f}},
+    // Its images pass the texels and scratch of one submit.
+    {"LargeView", primitive::Cube{}, 2560u, 2560u},
+}};
+void CheckView(GraphFixture &f, const ViewRow &row) {
+    const auto mesh = f.AddMesh(row.Shape);
+    const auto triangles = TrianglesOf(Mesh{f.Store(), f.Output(mesh)});
+    std::vector updates{Set<&MeshToImage::Width>(row.Width), Set<&MeshToImage::Height>(row.Height), Set<&MeshToImage::Rotation>(row.Turn), From(0u, f.Node(mesh, 0u)), From(2u, f.Append(mesh, "position"))};
+    if (row.Place) {
+        const vec4 turn{row.Turn.x, row.Turn.y, row.Turn.z, row.Turn.w};
+        const float fov = .5f * std::numbers::pi_v<float>;
+        MeshSource point{.Data = MeshData{{*row.Place}}};
+        point.Attrs.Custom = {CustomAttributeOf(CameraRotation, AttributeType::Vec4, std::as_bytes(std::span{&turn, 1u})), CustomAttributeOf(CameraFov, AttributeType::Float, std::as_bytes(std::span{&fov, 1u}))};
+        updates.push_back(From(1u, f.Append(mesh, KindOf<graph::ObjectInfo>, {Set<&graph::ObjectInfo::Object>(f.AddSourced(std::move(point)).second)})));
+    }
+    const auto view = f.Append(mesh, KindOf<MeshToImage>, updates);
+    // Force the view by reading its Value output in Set Position.
+    f.AppendShown(mesh, KindOf<SetPosition>, {From(1u, f.Append(mesh, "image", {Literal("default", vec3{}), From("file", view, 2u)}))});
+    expect(fatal(!f.Fault(view)));
+    const auto texels = [&](uint32_t output) {
+        const auto image = OccurrenceImageOf(f.R, mesh, std::array{view}, output);
+        expect(fatal(image.has_value() && image->Width == row.Width && image->Height == row.Height));
+        return Texels(image->Image);
+    };
+    const auto depths = texels(0u), normals = texels(1u), values = texels(2u);
+    const auto count = row.Width * row.Height, stride = uint32_t(values.size()) / count;
+    const auto value = [&](uint32_t t) { return vec3{values[t * stride], values[t * stride + 1u], values[t * stride + 2u]}; };
+    const float up = std::tan(row.Place ? .25f * std::numbers::pi_v<float> : .5f * MeshToImage{}.Fov);
+    const vec2 extent{up * float(row.Width) / float(row.Height), up};
+    const auto ray = [&](uint32_t t) { return row.Turn * vec3{(2.f * (float(t % row.Width) + .5f) / float(row.Width) - 1.f) * extent.x, (1.f - 2.f * (float(t / row.Width) + .5f) / float(row.Height)) * extent.y, -1.f}; };
+    const auto center = uint32_t(std::ranges::max_element(depths) - depths.begin());
+    const auto place = row.Place.value_or(value(center) - ray(center) * depths[center]);
+    if (!row.Place) {
+        // The view holds the mesh within nine tenths of its extent and reaches that along one axis.
+        float reach = 0.f;
+        for (const auto &corner : triangles | std::views::join) {
+            const auto point = Conjugate(row.Turn) * (corner - place);
+            reach = std::max({reach, std::abs(point.x) / (-point.z * extent.x), std::abs(point.y) / (-point.z * extent.y)});
+        }
+        expect(std::abs(reach - .9f) < 1e-3f) << reach;
+    }
+    uint32_t seen = 0u, wrong = 0u;
+    for (uint32_t t = 0u; t < count; ++t) {
+        const auto along = ray(t);
+        auto [nearest, facing] = NearestHit(triangles, place, along);
+        if (nearest == 0.f) {
+            wrong += depths[t] != 0.f || normals[t * 4u + 3u] != 0.f || Length(value(t)) != 0.f;
+            continue;
+        }
+        ++seen;
+        if (Dot(facing, along) > 0.f) facing = -facing;
+        const auto normal = row.Turn * (vec3{normals[t * 4u], normals[t * 4u + 1u], normals[t * 4u + 2u]} * 2.f - 1.f);
+        wrong += std::abs(depths[t] - nearest) > 1e-4f || Length(value(t) - (place + along * nearest)) > 1e-3f || normals[t * 4u + 3u] != 1.f || Dot(normal, facing) < .9f;
+    }
+    expect(seen > 0u && wrong == 0u) << seen << wrong;
+}
+// The drawn silhouette may differ from the rays' by one pixel.
+void CheckViewDepth(GraphFixture &f) {
+    const auto mesh = f.AddMesh(primitive::Torus{});
+    f.AddEmpty("Drawn without a surface");
+    const auto viewport = FirstViewport(f.R);
+    const auto triangles = TrianglesOf(Mesh{f.Store(), f.Output(mesh)});
+    // `ray_at` returns the origin and direction of the ray through a point of the frame, from -1 to 1 along x and y.
+    const auto check = [&](std::string_view name, float aspect, bool parallel, auto &&ray_at) {
+        f.Image({288u, 192u});
+        const auto map = ReadbackViewportDepth(f.R, viewport);
+        expect(fatal(map.has_value())) << name;
+        const auto [width, height] = map->Extent;
+        expect(std::abs(float(width) - aspect * float(height)) < 2.f) << name << width << height;
+        std::vector<float> nearness;
+        for (uint32_t t = 0u; t < width * height; ++t) {
+            const auto [origin, along] = ray_at(vec2{2.f * (float(t % width) + .5f) / float(width) - 1.f, 1.f - 2.f * (float(t / width) + .5f) / float(height)});
+            const auto depth = NearestHit(triangles, origin, along).Distance;
+            nearness.push_back(depth == 0.f ? 0.f : 1.f / depth);
+            if (parallel && depth > 0.f) nearness.back() = DefaultPerspectiveFarClip - depth;
+        }
+        NormalizeNearness(nearness);
+        uint32_t seen = 0u, wrong = 0u;
+        for (uint32_t t = 0u; t < nearness.size(); ++t) {
+            seen += nearness[t] > 0.f;
+            wrong += std::abs(nearness[t] - map->Nearness[t]) > .02f;
+        }
+        expect(seen > 500u && wrong * 20u < seen) << name << seen << wrong;
+    };
+    const auto view = ViewCameraOf(f.R, viewport);
+    check("free view", 1.5f, false, [&](vec2 at) {
+        const auto ray = view.PixelToWorldRay({1.5f * at.x, -at.y}, {{-1.5f, -1.f}, {3.f, 2.f}});
+        return std::pair{ray.o, ray.d / -Dot(ray.d, view.Forward())};
+    });
+
+    // The frame of a camera is part of the view, and the mesh continues outside it.
+    const Transform place{.P = {.4f, 1.7f, 3.6f}, .R = Normalize(quat{.96f, -.2f, .06f, .1f})};
+    const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Name = "Camera", .Transform = place})});
+    f.Do(action::view::SetLookThroughCamera{viewport, camera});
+    const auto frame = [&](std::string_view name, vec2 half, bool parallel, auto &&ray_at) {
+        f.Do(UpdateOf<&CameraOptics::Horizontal>(camera, half.x));
+        f.Do(UpdateOf<&CameraOptics::HalfHeight>(camera, half.y));
+        check(name, half.x / half.y, parallel, ray_at);
+    };
+    const auto lens = f.R.get<const CameraOptics>(camera).FocalLength();
+    for (const auto &[name, half] : {std::pair{"tall frame", vec2{.008f, .02f}}, std::pair{"wide frame", vec2{.02f, .007f}}}) {
+        frame(name, half, false, [&](vec2 at) { return std::pair{place.P, place.R * vec3{at.x * half.x / lens, at.y * half.y / lens, -1.f}}; });
+    }
+    f.Do(action::object::SetProjection{true, camera});
+    const vec2 half{.7f, 1.4f};
+    frame("parallel frame", half, true, [&](vec2 at) { return std::pair{place.P + place.R * vec3{at.x * half.x, at.y * half.y, 0.f}, place.R * vec3{0.f, 0.f, -1.f}}; });
+    // The menu's action adds the map as an image, in its own history step.
+    const auto images = SortedEntities(f.R.view<const Image>()).size();
+    const auto present = f.P->History.Present;
+    action::Post(action::view::AddViewDepth{viewport});
+    f.P->Frame();
+    f.P->Frame();
+    expect(SortedEntities(f.R.view<const Image>()).size() == images + 1u && f.P->History.Present != present);
+}
+
 std::filesystem::path WriteWav(const std::filesystem::path &path, uint32_t rate, std::span<const float> frames, uint32_t channels = 1u) {
     std::filesystem::create_directories(path.parent_path());
     WavWriter writer{path, rate, channels};
@@ -3304,9 +3421,8 @@ void SceneAudio(GraphFixture &f) {
     static const TestDir dir{"mesheditor-scene-audio"};
     auto &r = f.R;
     const auto rate = DeviceSampleRate(r);
-    const auto root = std::filesystem::path{MESHEDITOR_SOURCE_DIR};
-    f.Do(action::io::LoadGltf{root / "tests/fixtures/AudioModal/AudioModal.gltf"});
-    f.Do(action::io::LoadGltf{root / "external/glTF-Sample-Assets/Models/SimpleMorph/glTF/SimpleMorph.gltf"});
+    f.Do(action::io::LoadGltf{Fixtures / "AudioModal/AudioModal.gltf"});
+    f.Do(action::io::LoadGltf{SampleModels / "SimpleMorph/glTF/SimpleMorph.gltf"});
     const auto bodies = r.view<const ModalModes>();
     const auto morphs = r.view<const MorphWeightRange>();
     expect(fatal(!bodies.empty() && !morphs.empty()));
@@ -3428,8 +3544,7 @@ void AudioPage(GraphFixture &f) {
 
     // Compare the power of isolated noise with the same source passed through at zero Mix.
     const auto noise = f.Append(graph, KindOf<Noise>);
-    const auto isolate = f.Append(graph, KindOf<IsolateVoice>);
-    f.Do(Link{graph, noise, f.Out(noise), isolate, 0u});
+    const auto isolate = f.Append(graph, KindOf<IsolateVoice>, {From(0u, noise)});
     f.Do(Link{graph, isolate, f.Out(isolate), output, 0u, 1u});
     f.Do(DeleteNodes{graph, {tone}});
     const auto power = [&] {
@@ -3446,8 +3561,7 @@ void AudioPage(GraphFixture &f) {
     if (!ml::ModelNodesBuilt) {
         // An effect without its model passes its input through.
         const auto source = f.Append(graph, KindOf<Tone>);
-        const auto transfer = f.Append(graph, KindOf<TransferTimbre>);
-        f.Do(Link{graph, source, f.Out(source), transfer, 0u});
+        const auto transfer = f.Append(graph, KindOf<TransferTimbre>, {From(0u, source)});
         f.Do(Link{graph, transfer, f.Out(transfer), output, 0u});
         phase = 0.;
         sine(.25f, 220., 3u * AudioBlock);
@@ -3488,8 +3602,7 @@ void AudioPage(GraphFixture &f) {
     expect(!audio.Live->Preview && f.P->History.Present == before);
     playback(kept, .5f, true);
     // A reader inherits duration, multiplies levels and controls its own looping.
-    const auto reader = f.Append(graph, KindOf<Clip>, {Set<&Clip::Level>(2.f)});
-    f.Do(Link{graph, file, f.Out(file), reader, ParameterSocket<&Clip::File>});
+    const auto reader = f.Append(graph, KindOf<Clip>, {Set<&Clip::Level>(2.f), From(ParameterSocket<&Clip::File>, file)});
     f.Do(Link{graph, reader, f.Out(reader), output, 0u, 1u});
     // The two clips sum until the reader ends and the source continues looping alone.
     plays(8u * AudioBlock, [&](uint32_t i, auto) { return (i < kept ? 1.5f : .5f) * note[i % kept]; });
@@ -3520,7 +3633,9 @@ template<auto M> NodeUpdate SetText(field::Type<M> value) {
 
 // Read the installed models folder before the tests hide it.
 const std::string InstalledModels{ml::ModelsFolder().string()};
-const auto HumanFixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/Human", FaceFixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/Face";
+const auto HumanFixtures = Fixtures / "Human", FaceFixtures = Fixtures / "Face";
+// Half a second of https://commons.wikimedia.org/wiki/File:TPowell_tricking.ogv (CC0)
+const auto PersonVideo = Fixtures / "Video/Person.mp4";
 
 // Run frames until done, or until no model has run for three seconds.
 bool Await(GraphFixture &f, auto &&done) {
@@ -3547,16 +3662,22 @@ void ModelNodes(GraphFixture &f) {
     f.Do(action::io::LoadGltf{BoxTextured});
     const ImageRead texture{SortedEntities(r.view<const Image>()).front(), true};
     const auto mesh = f.AddSourced(UvSquare(8)).first;
-    const auto holds = [&](state::Entity node) { return OccurrenceImageOf(r, mesh, std::array{node}).has_value() || OccurrenceTextOf(r, mesh, std::array{node}).has_value(); };
+    const auto runs = [&](state::Entity graph, state::Entity node) {
+        return Await(f, [&] { return OccurrenceImageOf(r, graph, std::array{node}) || OccurrenceTextOf(r, graph, std::array{node}) || f.Fault(node); }) && !f.Fault(node);
+    };
     for (const auto &[op, prompt] : std::to_array<std::pair<std::string_view, std::string_view>>({{"image2depth", ""}, {"image2normal", ""}, {"image2points", ""}, {"image2metricdepth", ""}, {"denoise", ""}, {"cutout", ""}, {"upscale", ""}, {"text2image", "A red apple on a white table"}, {"edit", "Make it blue."}, {"image2mask", "person"}, {"text2text", "Name one fruit, in one word."}, {"image2text", ""}})) {
         const auto node = f.Append(mesh, op, prompt.empty() ? std::vector<NodeUpdate>{} : std::vector{Text("prompt", std::string{prompt})});
         if (!op.starts_with("text")) f.Do(OpInputOf(node, "in", texture));
-        expect(Await(f, [&] { return holds(node) || f.Fault(node); }) && !f.Fault(node)) << op;
+        expect(runs(mesh, node)) << op;
     }
+    const auto ball = f.AddMesh(primitive::IcoSphere{});
+    const auto view = f.Append(ball, KindOf<MeshToImage>, {From(0u, f.Node(ball, 0u))});
+    const auto follows = f.Append(ball, "text2image", {Text("prompt", "A glass ball"), From("depth", view)});
+    const auto combines = f.Append(ball, "edit", {Text("prompt", "Put the pattern of image 2 on image 1."), From("in", follows), From("in2", texture)});
+    for (const auto node : {follows, combines}) expect(runs(ball, node));
     const auto material = SortedEntities(r.view<const Material>()).front();
     f.Do(action::nodes::AddMaterialGraph{material});
-    const auto picture = f.Append(material, "documentimage");
-    f.Do(OpInputOf(picture, "in", texture));
+    const auto picture = f.Append(material, "documentimage", {From("in", texture)});
     for (const auto builtin : {BuiltinSubgraphId::TextToMaterial, BuiltinSubgraphId::ImageToMaterial}) {
         f.Do(AddNode{material, action::nodes::BuiltinSubgraphNode{builtin}});
         const auto use = ActiveNodeOf(r, material);
@@ -3574,14 +3695,12 @@ void ModelNodes(GraphFixture &f) {
     }
     for (const auto kind : {KindOf<MeshToQuads>, KindOf<MeshToParts>}) {
         const auto shape = f.AddMesh(primitive::IcoSphere{});
-        const auto node = f.Append(shape, kind);
-        f.Route(shape, {f.Node(shape, 0u), node});
+        const auto node = f.AppendShown(shape, kind);
         expect(AwaitResult(f, node));
     }
     // Mesh to Quads fails on a zero-area face: the node records the failed result and faults.
     const auto flat = f.AddSourced(MeshSource{.Data = MeshData{{{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {2.f, 0.f, 0.f}}, {{0u, 1u, 2u}}}}).first;
-    const auto layout = f.Append(flat, KindOf<MeshToQuads>);
-    f.Route(flat, {f.Node(flat, 0u), layout});
+    const auto layout = f.AppendShown(flat, KindOf<MeshToQuads>);
     const auto fails = [&] { return Await(f, [&] { return f.Fault(layout) == NodeFault::Model; }); };
     expect(fails() && r.all_of<HeldResult>(layout) && r.get<const HeldResult>(layout).Path.empty());
     f.Do(action::nodes::RetryModelResults{{layout}});
@@ -3615,8 +3734,7 @@ auto LayoutResults(GraphFixture &f, state::Entity mesh) {
 state::Entity AddMaterialPage(GraphFixture &f) {
     f.AddCube();
     f.Do(action::view::SetViewportShading{FirstViewport(f.R), ViewportShadingMode::MaterialPreview});
-    f.Do(action::object::AddMaterial{0u});
-    const auto material = NewestMaterial(f);
+    const auto material = f.Created<Material>(action::object::AddMaterial{0u});
     f.Do(action::nodes::AddMaterialGraph{material});
     return material;
 }
@@ -3640,10 +3758,20 @@ void RestoredRequests(GraphFixture &f) {
         return std::ranges::any_of(OccurrencesOf<HeldResult>(r), [&](const auto &held) { return held.first.front() == node && held.second.Path.filename() == result.filename(); });
     };
     auto &results = r.Resources.get<ModelResults>();
+    // The mesh's depth is part of the name, so read it from the step's request, which undo drops.
+    const auto painted_image = [&](const std::string &prompt) {
+        DropRequests(results); // Requests start no model until the next commit.
+        f.Do(action::nodes::SetPortText{paint, ports[1], prompt});
+        const auto request = std::ranges::find_if(results.Requests, [&](const auto &made) { return made.Holder.front() == paint; });
+        expect(fatal(request != results.Requests.end())) << prompt;
+        const auto result = request->Result;
+        f.Undo();
+        return result;
+    };
     // The later seeds and prompts replace ones that have a result.
     for (const uint32_t seed : {0u, 1u, 2u, 3u}) {
         const auto prompt = std::to_string(seed);
-        const auto text = AnswerRequest("text2text", prompt, 0).Result, image = ModelResultName("text2image", "0\n" + prompt, ".png");
+        const auto text = AnswerRequest("text2text", prompt, 0).Result;
         const auto restore = [&](state::Entity node, const std::filesystem::path &result, auto &&set) {
             // The result is there when the step requests it, so no model starts, and undo discards the posted step that sets it.
             WriteText(result);
@@ -3667,12 +3795,12 @@ void RestoredRequests(GraphFixture &f) {
             else f.Do(UpdateOf<&MeshToQuads::Seed>(quads, seed));
         });
         restore(answer, text, [&] { f.Do(action::nodes::TextParameterOf<&TextToText::Prompt>(answer, prompt)); });
-        restore(paint, image, [&] { f.Do(action::nodes::SetPortText{paint, ports[1], prompt}); });
+        restore(paint, painted_image(prompt), [&] { f.Do(action::nodes::SetPortText{paint, ports[1], prompt}); });
         restore(maps, MapsResult(prompt), [&] { f.Do(OpInputOf(maps, "prompt", prompt)); });
     }
     // One op's text is the prompt of another.
     const auto writer = f.Append(mesh, "text2text", {Text("prompt", "said")});
-    const auto told = ModelResultName("text2image", "0\ntold", ".png");
+    const auto told = painted_image("told"), kept = painted_image("kept");
     WriteText(AnswerRequest("text2text", "said", 0).Result, "told");
     WriteText(told);
     f.Do(Link{mesh, writer, f.Out(writer), paint, ports[1]});
@@ -3714,13 +3842,13 @@ void RestoredRequests(GraphFixture &f) {
         f.Do(action::nodes::SetPortText{node, PortIds(r, node)[1], "kept"});
         return node;
     };
-    replace(image, painted);
+    replace(kept, painted);
     // The copied nodes of a built-in subgraph keep the results its node held, so they request none.
-    WriteText(image);
+    WriteText(kept);
     const auto used = painted();
-    expect(Await(f, [&] { return holds(used, image); }));
+    expect(Await(f, [&] { return holds(used, kept); }));
     const auto keeps = [&](auto action) {
-        const auto held = [&] { return std::ranges::count_if(OccurrencesOf<HeldResult>(r), [&](const auto &held) { return held.second.Path.filename() == image.filename(); }); };
+        const auto held = [&] { return std::ranges::count_if(OccurrencesOf<HeldResult>(r), [&](const auto &held) { return held.second.Path.filename() == kept.filename(); }); };
         const auto before = held();
         f.Do(std::move(action));
         CheckModelPosts(f);
@@ -3729,6 +3857,12 @@ void RestoredRequests(GraphFixture &f) {
     };
     keeps(action::nodes::MakeUnique{used});
     keeps(action::nodes::Expand{used});
+    // A file of the system's own volume cannot be cloned into the project, so this result is copied.
+    const auto far = AnswerRequest("text2text", "far", 0).Result;
+    std::filesystem::create_symlink("/System/Library/CoreServices/SystemVersion.plist", far);
+    const auto copied = f.Append(page, KindOf<TextToText>, {SetText<&TextToText::Prompt>("far")});
+    expect(Await(f, [&] { return holds(copied, far); }));
+    expect(File::Read(HeldResultFile(r, std::array{copied})) == File::Read(far));
     f.ValidateReplay();
 }
 
@@ -3800,8 +3934,7 @@ void ResultsPerUse(GraphFixture &f) {
     const std::array layouts{layout(1u), layout(2u)};
     // The first is for the seed that a new use reads.
     for (const uint32_t seed : {0u, 1u, 2u}) WriteText(layout(seed));
-    const auto quads = f.Append(mesh, KindOf<MeshToQuads>);
-    f.Do(Link{mesh, source, f.Out(source), quads, 0u});
+    const auto quads = f.Append(mesh, KindOf<MeshToQuads>, {From(0u, source)});
     const auto quad_uses = use_twice(mesh, quads, f.Out(quads), ParameterSocket<&MeshToQuads::Seed>);
     const auto join = f.Append(mesh, KindOf<Join>);
     for (uint32_t i = 0u; i < 2u; ++i) {
@@ -3822,12 +3955,14 @@ void ModelScenes(GraphFixture &f) {
     const auto center = f.Append(mesh, "subtract", {From("in1", uv), Literal("in2", vec2{.5f, .5f})});
     const auto distance = f.Append(mesh, "magnitude", {From("in", center)});
     const auto images = BakeEach(f, mesh, std::array{distance, center}, 128u, 72u);
-    for (const bool metres : {false, true}) {
-        const auto scene = f.Append(mesh, KindOf<ImagesToScene>, {Set<&ImagesToScene::Metres>(metres)});
+    const auto made = [&](state::Entity scene, size_t count) {
         f.Route(mesh, {scene});
-        for (const auto image : std::span{images}.first(metres ? 1u : images.size())) f.Do(Link{mesh, image, f.Out(image), scene, 0u});
+        for (const auto image : std::span{images}.first(count)) f.Do(Link{mesh, image, f.Out(image), scene, 0u});
         expect(AwaitResult(f, scene));
-    }
+    };
+    for (const bool metres : {false, true}) made(f.Append(mesh, KindOf<ImagesToScene>, {Set<&ImagesToScene::Metres>(metres)}), metres ? 1u : images.size());
+    made(f.Append(mesh, KindOf<ImageToSplats>), 1u);
+    made(f.Append(mesh, KindOf<ImagesToSplats>), images.size());
 }
 
 void ModelAudioNodes(GraphFixture &f) {
@@ -3838,9 +3973,6 @@ void ModelAudioNodes(GraphFixture &f) {
     std::vector<float> tone(rate);
     for (uint32_t i = 0u; i < rate; ++i) tone[i] = .4f * std::sin(.05f * float(i)) * std::exp(-3.f * float(i) / float(rate));
     std::vector<float> played;
-    const auto reads = [graph](state::Entity from, uint16_t input, uint16_t result = 0u) -> NodeUpdate {
-        return [=](GraphFixture &f, state::Entity node) { f.Do(Link{graph, from, uint16_t(f.Out(from) + result), node, input}); };
-    };
     const auto runs = [&](uint16_t kind, const std::vector<NodeUpdate> &updates) {
         const auto node = f.Append(graph, kind, updates);
         f.Do(Link{graph, node, f.Out(node), output, 0u});
@@ -3852,8 +3984,8 @@ void ModelAudioNodes(GraphFixture &f) {
         return node;
     };
     const auto stems = runs(KindOf<SeparateStems>, {SetText<&SeparateStems::File>(WriteWav(files.Path / "tone.wav", rate, tone))});
-    runs(KindOf<Distort>, {reads(stems, 0u, 3u)});
-    const auto transfer = runs(KindOf<TransferTimbre>, {reads(stems, 0u, 3u)});
+    runs(KindOf<Distort>, {From(0u, stems, 3u)});
+    const auto transfer = runs(KindOf<TransferTimbre>, {From(0u, stems, 3u)});
     f.Do(Link{graph, transfer, f.Out(transfer), output, 0u});
     RenderAudioOffline(r, played, rate);
     f.Do(UpdateOf<&TransferTimbre::Timbre>(transfer, Timbre::AudiobookSpeaker));
@@ -3861,20 +3993,23 @@ void ModelAudioNodes(GraphFixture &f) {
     f.P->Frame();
     expect(!FaultAt(r, std::array{transfer}));
     f.Do(action::nodes::Unlink{graph, output, 0u});
-    runs(KindOf<TextToMusicStream>, {SetText<&TextToMusicStream::Prompt>("Warm electric piano"), reads(stems, ParameterSocket<&TextToMusicStream::File>)});
+    runs(KindOf<TextToMusicStream>, {SetText<&TextToMusicStream::Prompt>("Warm electric piano"), From(ParameterSocket<&TextToMusicStream::File>, stems)});
     runs(KindOf<TextToMusic>, {Set<&TextToMusic::Seconds>(10.f), SetText<&TextToMusic::Description>("A slow solo piano melody")});
     runs(KindOf<TextToSoundEffect>, {Set<&TextToSoundEffect::Seconds>(1.f), SetText<&TextToSoundEffect::Description>("A heavy wooden door slams shut")});
     const auto speech = runs(KindOf<TextToSpeech>, {SetText<&TextToSpeech::Text>("Hello there.")});
-    const auto clip = f.Append(graph, KindOf<Clip>, {reads(speech, ParameterSocket<&Clip::File>)});
-    const auto heard = f.Append(graph, KindOf<SpeechToText>, {reads(clip, ParameterSocket<&SpeechToText::File>)});
-    const auto answer = f.Append(graph, KindOf<TextToText>, {SetText<&TextToText::Prompt>("Say hello in three words."), reads(heard, ParameterSocket<&TextToText::Context>)});
-    runs(KindOf<TextToSpeech>, {reads(answer, ParameterSocket<&TextToSpeech::Text>)});
+    runs(KindOf<TextToSpeech>, {SetText<&TextToSpeech::Text>("Hello again."), From(ParameterSocket<&TextToSpeech::VoiceClip>, speech)});
+    runs(KindOf<ConvertVoice>, {From(ParameterSocket<&ConvertVoice::Speech>, speech), From(ParameterSocket<&ConvertVoice::Voice>, stems, 3u)});
+    const auto clip = f.Append(graph, KindOf<Clip>, {From(ParameterSocket<&Clip::File>, speech)});
+    const auto heard = f.Append(graph, KindOf<SpeechToText>, {From(ParameterSocket<&SpeechToText::File>, clip)});
+    const auto answer = f.Append(graph, KindOf<TextToText>, {SetText<&TextToText::Prompt>("Say hello in three words."), From(ParameterSocket<&TextToText::Context>, heard)});
+    runs(KindOf<TextToSpeech>, {From(ParameterSocket<&TextToSpeech::Text>, answer)});
     expect(!f.Fault(heard) && !f.Fault(answer));
 }
 
 void ModelImports(GraphFixture &f) {
     f.Do(action::io::Load{HumanFixtures / "Human.png"});
     expect(Await(f, [&] { return std::ranges::any_of(f.R.view<const Inner<HeldResult>>().each(), [](const auto &entry) { return std::get<1>(entry).Values.size() == 2u; }); }));
+    expect(AwaitResult(f, f.Created<GraphNode>(action::io::Load{.Path = HumanFixtures / "Human.png", .Splats = true}, [](const GraphNode &node) { return node.Kind == KindOf<ImageToSplats>; })));
 }
 
 void ModelCommands(GraphFixture &f) {
@@ -3898,6 +4033,11 @@ void ModelCommands(GraphFixture &f) {
     expect(AwaitResult(f, painted.front()));
     steps(RequestRig(r, object));
     steps(RequestMotion(r, object, "A person walks forward", 2.f, 0u));
+    steps(RequestVideoMotion(r, object, PersonVideo, {}));
+    f.Image();
+    const auto map = ReadbackViewportDepth(r, FirstViewport(r));
+    expect(fatal(map.has_value()));
+    steps(RequestViewImage(r, map->Nearness, map->Extent, "A bronze statue", 0u));
     const auto armature = r.get<const ArmatureModifier>(object).ArmatureObjectEntity;
     f.Do(action::io::LoadGltf{HumanFixtures / "Human.glb"});
     const auto second = rigged(object);
@@ -3922,10 +4062,11 @@ void ModelCommands(GraphFixture &f) {
     const auto skins = [&] { return RequestRig(r, second, armature); };
     // A command chosen again computes a result that failed.
     expect(fatal(skins()));
-    results.Failed.push_back(results.Requests.front().Result);
+    const auto retried = results.Requests.front().Result;
+    results.Failed.push_back(retried);
     results.Requests.clear();
     steps(skins());
-    expect(results.Failed.empty());
+    expect(!std::ranges::contains(results.Failed, retried));
     f.Undo();
     drops([&] { return RequestRig(r, second); }, second, "Rig");
     drops(skins, second, "Skin to Armature, mesh deleted");
@@ -3933,12 +4074,7 @@ void ModelCommands(GraphFixture &f) {
     drops([&] { return RequestMotion(r, object, "A person walks forward", 2.f, 0u); }, armature, "Animate");
     // An imported armature takes a motion on its own bones, and a quadruped's takes none.
     const auto imported = [&](const char *sample) {
-        const auto armatures = SortedEntities(r.view<const ArmatureObject>());
-        f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models" / sample / "glTF-Binary" / std::format("{}.glb", sample)});
-        const auto loaded = SortedEntities(r.view<const ArmatureObject>());
-        const auto found = std::ranges::find_if(loaded, [&](state::Entity e) { return !std::ranges::contains(armatures, e); });
-        expect(fatal(found != loaded.end()));
-        return *found;
+        return f.Created<ArmatureObject>(action::io::LoadGltf{SampleModels / sample / "glTF-Binary" / std::format("{}.glb", sample)});
     };
     steps(RequestMotion(r, imported("CesiumMan"), "A person walks forward", 2.f, 0u));
     auto &errors = r.Resources.get<action::Errors>().Messages;
@@ -4003,6 +4139,9 @@ void TestGraphs() {
     Scenario(f, other, "StoredFields", StoredFields);
     Scenario(f, other, "DeleteImages", DeleteImages);
     for (const auto &row : ImageRows) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { CheckImage(f, row); });
+    for (const auto &row : ViewRows) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { CheckView(f, row); });
+    Scenario(f, other, "ViewDepth", CheckViewDepth);
+    Scenario(f, other, "PhotoFieldOfView", PhotoFieldOfView);
     Scenario(f, other, "AudioPage", AudioPage);
     Scenario(f, other, "SceneAudio", SceneAudio);
     for (const auto &row : TimedGraphs) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { Timed(f, row); });

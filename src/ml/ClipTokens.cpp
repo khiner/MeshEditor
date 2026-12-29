@@ -1,10 +1,7 @@
 #include "ml/Models.h"
 
 #include "File.h"
-
-#include <CoreFoundation/CoreFoundation.h>
-#include <unicode/uchar.h>
-#include <unicode/utf8.h>
+#include "ml/Text.h"
 
 #include <map>
 #include <mutex>
@@ -29,12 +26,6 @@ const auto &NumbersOf(std::string_view node) {
     return numbers;
 }
 
-std::string Utf8(uint32_t c) {
-    std::string bytes(U8_LENGTH(c), '\0');
-    size_t at = 0u;
-    U8_APPEND_UNSAFE(bytes.data(), at, c);
-    return bytes;
-}
 // The vocabulary writes a printable byte as its own code point, and the others, in order, as code points from 256.
 std::string Shown(uint8_t byte) {
     const bool prints = (byte >= 33u && byte <= 126u) || (byte >= 161u && byte <= 172u) || byte >= 174u;
@@ -64,12 +55,9 @@ Kind KindOf(char32_t c) {
                                                                             Kind::Mark;
 }
 
-struct Release {
-    void operator()(const void *object) const { CFRelease(object); }
-};
 std::u32string Composed(std::u32string_view characters) {
-    const std::unique_ptr<const __CFString, Release> read{CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(characters.data()), CFIndex(characters.size() * sizeof(char32_t)), kCFStringEncodingUTF32LE, false)};
-    const std::unique_ptr<__CFString, Release> text{CFStringCreateMutableCopy(nullptr, 0, read.get())};
+    const CFOwned<CFStringRef> read{CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(characters.data()), CFIndex(characters.size() * sizeof(char32_t)), kCFStringEncodingUTF32LE, false)};
+    const CFOwned<CFMutableStringRef> text{CFStringCreateMutableCopy(nullptr, 0, read.get())};
     // Composing alone leaves the marks of a decomposed Tibetan vowel out of order.
     CFStringNormalize(text.get(), kCFStringNormalizationFormD);
     CFStringNormalize(text.get(), kCFStringNormalizationFormC);
@@ -81,13 +69,7 @@ std::u32string Composed(std::u32string_view characters) {
     return composed;
 }
 std::u32string Normalized(std::string_view text) {
-    std::u32string read;
-    for (size_t at = 0u; at < text.size();) {
-        UChar32 c;
-        U8_NEXT(text.data(), at, text.size(), c);
-        if (c < 0) return {};
-        read.push_back(char32_t(c));
-    }
+    const auto read = Characters(text);
     std::u32string characters;
     // A character that the composition does not know stays in place and separates those around it.
     for (const auto run : read | std::views::chunk_by([](char32_t a, char32_t b) { return !After(a, ComposedVersion) && !After(b, ComposedVersion); })) {

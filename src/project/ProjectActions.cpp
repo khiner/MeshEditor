@@ -166,6 +166,10 @@ void Dispatch(state::Registry &r, const action::Action &a) {
     r.Applying = true;
     std::visit([&](const auto &domain) { Apply(r, domain); }, a);
 }
+// Actions read selection state derived for the acting scene, so settle a change of scene before the next one.
+void EnterScene(Project &session, state::Entity scene) {
+    if (std::exchange(session.R.Resources.get<FrameState>().Scene, scene) != scene) session.Settle(EventPass::Settle);
+}
 void Tick(Project &session, const action::Action &a, EventPass pass = EventPass::Frame) {
     Dispatch(session.R, a);
     session.Settle(pass);
@@ -264,8 +268,8 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
             else *path = session.R.Resources.get<Assets>().Reference(absolute);
         }
         const bool keep = action::IsRecordable(a);
+        EnterScene(session, ActingScene(session.R));
         auto &frame = session.R.Resources.get<FrameState>();
-        frame.Scene = ActingScene(session.R);
         if (keep) {
             const auto &playback = session.R.get<const TimelinePlayback>(state::Document);
             ActionInputs inputs{frame.Scene, frame.DeltaTime, session.R.get<const PlaybackFrame>(state::Document).Value, playback.CurrentFrame, frame.FixedFrameStep, pass, frame.DisplayFramebufferScale, staged};
@@ -343,7 +347,7 @@ EventPass ApplyPosted(Project &session, EventPass pass, bool gesture_open = fals
     };
     for (auto &a : std::exchange(Steps, {})) {
         if (action::VisitLeaf(a, []<typename T>(const T &) { return action::PanelOnly<T>; })) {
-            session.R.Resources.get<FrameState>().Scene = ActingScene(session.R);
+            EnterScene(session, ActingScene(session.R));
             Dispatch(session.R, a);
         } else if (gesture_open && !LiveDuringGesture(a)) Steps.push_back(std::move(a));
         else if (takes(a)) {
@@ -605,7 +609,7 @@ std::optional<Command> Project::Frame() {
     auto emitted = std::exchange(Emitted, {});
     const bool commit_requested = std::exchange(CommitRequested, false), cancel_requested = std::exchange(CancelRequested, false);
     WaitForRender(R);
-    R.Resources.get<FrameState>().Scene = ActingScene(R);
+    EnterScene(*this, ActingScene(R));
     // The displayed overlay has consumed the previous action's one-shot transform request.
     if (R.all_of<StartScreenTransform>(state::Document)) {
         const auto *viewport = R.try_get<const Viewport>(FindActiveViewport(R));

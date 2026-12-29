@@ -178,6 +178,15 @@ struct AddViewport {};
 struct RemoveViewport {
     state::Entity Viewport;
 };
+// Add an image of how near each surface in the view is.
+struct AddViewDepth {
+    state::Entity Viewport;
+};
+struct RequestViewImage {
+    state::Entity Viewport;
+    std::string Prompt;
+    uint32_t Seed;
+};
 
 using Action = std::variant<
     SetInteractionMode, CycleInteractionMode, SetEditMode,
@@ -187,7 +196,7 @@ using Action = std::variant<
     SetViewCameraTarget, SetViewCameraLens, SetViewCameraTargetDirection,
     EditOp, MoveOp, RenameOp, RotateSelection, TransformSelection, TransformElements, SetActiveTool, LatchTransform,
     SetStudioEnvironment, SetPropertySearch, PinObject, FocusViewport, AddViewport, RemoveViewport,
-    SetPanelVisible, SetViewportOpen, StopCameraMotion, EnterGraph, EnterAudioGraph, NavigateCanvas, InspectNode, MarkReportsRead, RecompileShaders>;
+    SetPanelVisible, SetViewportOpen, StopCameraMotion, EnterGraph, EnterAudioGraph, NavigateCanvas, InspectNode, MarkReportsRead, RecompileShaders, AddViewDepth, RequestViewImage>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::view

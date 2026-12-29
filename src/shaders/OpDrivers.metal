@@ -51,34 +51,31 @@ kernel void OpPointDriver(
 
 // Use the texel center or nearest triangle point within the margin and offset weights by one texel along each axis for neighbors.
 // Inside the triangle, the baked layout's coordinate is the texel's center.
-kernel void OpTexelsDriver(JOB_TABLE_ARGS(OpTexelsJob), OpPrograms programs [[buffer(BufferIndex_Programs)]]) {
-    JOB_THREAD(job, i);
+kernel void OpTexelsDriver(JOB_TABLE_ARGS(BakeJob), OpPrograms programs [[buffer(BufferIndex_Programs)]]) {
+    JOB_THREAD(tiled, i);
+    const BakeJob job = tiled;
     if (i >= job.Width * job.Height) return;
-    const uint2 texel{i % job.Width, i / job.Width};
-    const float2 center = float2(texel) + 0.5f, size = float2(job.Width, job.Height);
+    const float2 center = float2(i % job.Width, i / job.Width) + 0.5f;
     uint out[OpMaxOutputWords], components = 0u;
     if (const uint held = OpWords(b, job.Texels)[i]) {
-        const ConnectivityView conn{b, job.Call.Geometry.Connectivity};
-        const uint3 corners = uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[held - 1u]);
-        const BakeTriangle t = BakeTriangleOf(b, job.Texcoords, corners, job.Width, job.Height, job.Tile);
-        const bool inside = job.Margin == 0u || BakeCovers(t, center);
-        const float3 w = inside ? BakeWeights(t, center) : BakeNearest(t, center);
-        if (inside || distance(BakePosition(t, w), center) <= float(job.Margin)) {
-            OpPoint p = OpTrianglePoint(b, job.Call, conn, corners, w);
-            OpPoint neighbors[2];
-            if (job.Call.Program.Needs & OpNeedsNeighbors) {
-                neighbors[0] = OpTrianglePoint(b, job.Call, conn, corners, w + BakeWeightsX(t));
-                neighbors[1] = OpTrianglePoint(b, job.Call, conn, corners, w + BakeWeightsY(t));
+        const uint3 corners = BakeCorners(b, job, held - 1u);
+        const BakeTriangle t = BakeTriangleOf(b, job, corners);
+        const bool inside = job.Margin == 0u || BakeDepth(t, center) > 0.0f;
+        const float3 weights = BakeWeights(t, center), w = inside ? weights : BakeNearest(t, center);
+        if (inside || BakeDistance(t, w, center) <= float(job.Margin)) {
+            const auto point = [&](float2 at) {
+                OpPoint p = OpTrianglePoint(b, tiled.Call, ConnectivityView{b, job.Call.Geometry.Connectivity}, corners, w + (BakeWeights(t, at) - weights));
                 if (inside) {
-                    neighbors[0].Baked = neighbors[1].Baked = job.Texcoords;
-                    neighbors[0].Texcoord = BakeOrigin(job.Tile) + float2(center.x + 1.0f, size.y - center.y) / size;
-                    neighbors[1].Texcoord = BakeOrigin(job.Tile) + float2(center.x, size.y - center.y - 1.0f) / size;
+                    p.Baked = job.Texcoords;
+                    p.Texcoord = BakeOrigin(job.Tile) + float2(at.x, float(job.Height) - at.y) / float2(job.Width, job.Height);
                 }
+                return p;
+            };
+            OpPoint p = point(center), neighbors[2];
+            if (job.Call.Program.Needs & OpNeedsNeighbors) {
+                neighbors[0] = point(center + float2(1.0f, 0.0f));
+                neighbors[1] = point(center + float2(0.0f, 1.0f));
                 p.Neighbors = neighbors;
-            }
-            if (inside) {
-                p.Baked = job.Texcoords;
-                p.Texcoord = BakeOrigin(job.Tile) + float2(center.x, size.y - center.y) / size;
             }
             OpRun(programs, b, job.Call.Program, p, out);
             components = job.Components;

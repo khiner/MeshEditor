@@ -24,8 +24,10 @@ constexpr struct {
     {"image2text", {".gguf", ".prompt"}},
     {"mesh2quads", {".mlx", ".extraction"}},
     {"mesh2rig", {".skintokens/libskintokens.dylib", ".skintokens/tokenrig.gguf"}},
+    {"speech-clone", {".encode.mlx", ".speak.mlx", ".prompt", ".vocab.gguf", ".verbalis/libverbalis.dylib"}},
+    {"speech-convert", {".read.mlx", ".speak.mlx"}},
     {"speech2face", {".sound.mlx", ".motion.mlx", ".claire.face", ".james.face", ".mark.face"}},
-    {"speech2text", {".ggml"}},
+    {"speech2text", {".ggml", ".vad.ggml"}},
     {"text2image", {".mlx", ".prompt", ".vocab.gguf"}},
     {"text2material", {".mlx", ".vocab"}},
     {"text2motion", {".kimodo/libkimodo.dylib", ".kimodo/motion.gguf", ".kimodo/text.gguf", ".kimodo/tokenizer.gguf", ".kimodo/soma30.skeleton"}},
@@ -34,6 +36,7 @@ constexpr struct {
     {"text2sfx", {".mlx", ".prompt", ".vocab.gguf"}},
     {"text2speech", {".text.mlx", ".speech.mlx", ".vocab"}},
     {"text2text", {".gguf", ".prompt"}},
+    {"video2motion", {".points.mlx", ".body.mlx", ".motion.mlx", ".skeleton"}},
 };
 } // namespace
 

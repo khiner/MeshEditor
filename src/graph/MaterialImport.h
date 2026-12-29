@@ -42,6 +42,8 @@ struct MaterialImport {
 };
 // The name of every frame of a numbered file, whose sequence is among `files` or beside it.
 std::expected<std::filesystem::path, std::string> SequencePattern(const std::filesystem::path &, bool tiled, std::span<const std::string> files = {});
+// The frames whose files a pattern names, in order.
+std::vector<int> SequenceFrames(const std::filesystem::path &pattern);
 // Discover sibling tiles from one numbered file. Keep existing readers of a relinked set.
 std::expected<state::Entity, std::string> LinkUdim(state::Registry &, const std::filesystem::path &, state::Entity set);
 // Reuse images and header decoding across imports in the same context.

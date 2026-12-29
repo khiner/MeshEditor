@@ -168,6 +168,7 @@ struct AddImage {
     std::filesystem::path Path;
     state::Entity Replace{state::Null};
     bool Sequence{}, Tiled{};
+    std::unique_ptr<std::string> Name{std::make_unique<std::string>()}; // Empty for the file's name. A null pointer does not encode.
 };
 struct SetUdim {
     std::filesystem::path Path;

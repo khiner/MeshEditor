@@ -150,6 +150,7 @@ struct OpImage {
 struct ImageValue {
     OpImageTexture Texture;
     uint32_t Width, Height, Components;
+    float FieldOfView{}; // Vertical, in radians, of the whole image as a photo, or zero if unknown
 };
 inline constexpr ImageValue NoImage{{}, 0u, 0u, 0u};
 OpImageTexture ImageTextureOf(MTL::Texture *);

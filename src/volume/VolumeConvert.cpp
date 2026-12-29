@@ -133,16 +133,6 @@ void ListBricks(std::shared_ptr<Voxelization> v) {
     });
 }
 
-AABB BoundsOf(size_t count, uint32_t per_run, auto &&include) {
-    std::vector<AABB> boxes(TileCount(count, per_run));
-    ParallelRuns(count, per_run, [&](uint32_t k, size_t from, size_t to) {
-        for (auto i = from; i < to; ++i) include(boxes[k], i);
-    });
-    AABB box;
-    for (const auto &b : boxes) Include(box, b);
-    return box;
-}
-
 // `write` stores elements in voxels, given the function from object space to them and its scale.
 void Voxelize(state::Registry &r, mtl::ComputeChain &chain, const AABB &bounds, bool spheres, uint32_t count, VoxelizeOptions options, TakeVoxels then, auto &&write) {
     if (!count) return then({}, false);

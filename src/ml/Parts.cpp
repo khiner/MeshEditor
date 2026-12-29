@@ -125,7 +125,7 @@ std::optional<std::vector<uint32_t>> MeshParts(const FacedMesh &mesh) {
                 }
             }
         }
-        const double squares = std::inner_product(feature, feature + PartFeatures, feature, 0., std::plus{}, [](double a, double b) { return a * b; });
+        const double squares = Energy({feature, PartFeatures});
         const float scale = squares > 0. ? float(1. / std::sqrt(squares)) : 0.f;
         for (uint32_t value = 0u; value < PartFeatures; ++value) feature[value] *= scale;
     });

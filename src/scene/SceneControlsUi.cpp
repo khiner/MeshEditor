@@ -3,6 +3,7 @@
 #include "FileDialog.h"
 #include "Path.h"
 #include "TransformMath.h"
+#include "VideoReader.h"
 #include "action/Animation.h"
 #include "action/Audio.h"
 #include "action/Bone.h"
@@ -1196,12 +1197,12 @@ void DrawObjectMenu(state::Registry &r) {
             FileDialog::ShowOpen(ImageFileExtensions, [active](const std::filesystem::path &path) { action::Emit(action::object::PaintFromImage{active, path}); });
         }
         ui::Describe("Texture from Image...", "Add a Mesh to Texture node to the active mesh's graph, which gives the mesh a material with base color, metallic and roughness textures painted from an image of the object. A mesh without texture coordinates gets an Unwrap node first. A model computes the textures in a few seconds, and the material is added as its own history step once it ends.");
-        if (BeginMenu("Animate", graph::CanAnimate(r, active))) {
+        if (BeginMenu("Animate", graph::CanAnimate(r, active, "text2motion"))) {
             auto &[prompt, seconds, seed] = ui::Context::Current().Motion;
             SetNextItemWidth(GetFontSize() * 20.f);
             InputTextWithHint("##MotionPrompt", "A person walks forward and waves", &prompt);
             SetNextItemWidth(GetFontSize() * 8.f);
-            SliderFloat("Seconds", &seconds, ml::MinMotionSeconds, ml::MaxMotionSeconds, "%.1f");
+            SliderFloat("Seconds", &seconds, ml::MinTextMotionSeconds, ml::MaxTextMotionSeconds, "%.1f");
             SetNextItemWidth(GetFontSize() * 8.f);
             InputInt("Seed", &seed);
             BeginDisabled(prompt.empty());
@@ -1213,6 +1214,21 @@ void DrawObjectMenu(state::Registry &r) {
             EndMenu();
         }
         ui::Describe("Animate", "Animate the active object's armature from a description of a human motion, with a model. The animation is added as its own history step once the model ends. The armature's bones need a human's layout: a trunk, two arms and two legs.");
+        if (BeginMenu("Animate from Video...", graph::CanAnimate(r, active, "video2motion"))) {
+            auto &motion = ui::Context::Current().VideoMotion;
+            bool changed = false;
+            PushItemWidth(GetFontSize() * 12.f);
+            ui::DrawFields<ml::VideoMotion>(ui::ValueEdit{motion, changed});
+            PopItemWidth();
+            if (Button("Generate from File...")) {
+                FileDialog::ShowOpen(VideoFileExtensions, [&r, epoch = r.Epoch, motion = motion](const std::filesystem::path &path) {
+                    if (epoch == r.Epoch) action::Post(action::animation::RequestVideoMotion{motion, path});
+                });
+                CloseCurrentPopup();
+            }
+            EndMenu();
+        }
+        ui::Describe("Animate from Video...", "Animate the active object's armature with the motion of a person in a video, with a model. It follows the person who takes up the most of the picture, and the camera may move. The animation is added as its own history step once the model ends, usually in less time than the video plays. The armature's bones need a human's layout: a trunk, two arms and two legs.");
         if (BeginMenu("Animate Face", ml::Installed("speech2face") && !graph::FacesIn(r, selectedObjects).empty())) {
             auto &[style, clip] = ui::Context::Current().Face;
             bool changed = false;
@@ -1710,7 +1726,7 @@ void RenderDocumentControls(state::Registry &r) {
             TableNextColumn();
             TextUnformatted(image.Name.c_str());
             TableNextColumn();
-            TextUnformatted(image.MimeType == MimeType::None ? "None" : MimeTypeString(image.MimeType).data());
+            TextUnformatted(image.MimeType == MimeType::None ? "None" : FormatOf(image.MimeType).Mime.data());
             TableNextColumn();
             TextUnformatted(file ? file->c_str() : "embedded");
             TableNextColumn();

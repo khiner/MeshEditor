@@ -15,6 +15,7 @@ struct ImageViews {
 struct OccurrenceImage {
     std::shared_ptr<ImageViews> Views;
     uint32_t Components{};
+    float FieldOfView{}; // ImageValue's
     std::optional<std::string> Text;
     ImageValue Passed{NoImage};
 };

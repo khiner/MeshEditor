@@ -334,7 +334,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         if (const auto *path = std::get_if<std::string>(&image->Source)) TextWrapped("Source: %s", path->c_str());
         else TextUnformatted("Embedded image");
         DrawSequence(r, entity, true, state::Null, 0);
-        if (image->MimeType != MimeType::None) Text("Format: %s", std::string{MimeTypeString(image->MimeType)}.c_str());
+        if (image->MimeType != MimeType::None) Text("Format: %s", FormatOf(image->MimeType).Mime.data());
         DrawUsers(r, panel, entity);
     } else if (r.all_of<SubgraphItems>(entity)) {
         DrawSubgraphOfItems(r, entity, true);

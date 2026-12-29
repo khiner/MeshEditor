@@ -1,3 +1,4 @@
+#include "File.h"
 #include "MeshWalk.h"
 #include "Paths.h"
 #include "RunSuites.h"
@@ -702,8 +703,8 @@ size_t CompareGltfJson(const fs::path &a_path, const fs::path &b_path, std::stri
                 if (!uri_a || !uri_b || !uri_a->uri->isLocalPath() || !uri_b->uri->isLocalPath()) continue;
                 const auto ref_path = std::format("images[{}].uri", i);
                 std::erase_if(all_diffs, [&](const auto &diff) { return diff.Path == ref_path; });
-                const auto file_a = (fs::absolute(a_path).parent_path() / uri_a->uri->fspath()).lexically_normal();
-                const auto file_b = (fs::absolute(b_path).parent_path() / uri_b->uri->fspath()).lexically_normal();
+                const auto file_a = fs::weakly_canonical((fs::absolute(a_path).parent_path() / uri_a->uri->fspath()).lexically_normal());
+                const auto file_b = fs::weakly_canonical((fs::absolute(b_path).parent_path() / uri_b->uri->fspath()).lexically_normal());
                 if (file_a != file_b) all_diffs.emplace_back(ref_path, std::format("referenced file '{}' vs '{}'", file_a.string(), file_b.string()));
             }
         } else all_diffs.emplace_back("meshes", std::format("geometry parse failed: {}", !asset_a ? asset_a.error().Message : asset_b.error().Message));
@@ -796,6 +797,12 @@ bool Load(const fs::path &path, SceneFixture &fx) {
     const auto load = gltf::LoadGltf(path, fx.R);
     boost::ut::expect(load.has_value()) << "load failed:" << path.string() << (load ? "" : load.error().Message);
     return load.has_value();
+}
+
+bool Save(const fs::path &path, SceneFixture &fx) {
+    const auto save = gltf::SaveGltf(path, fx.R);
+    boost::ut::expect(save.has_value()) << "save failed:" << path.string() << (save ? "" : save.error());
+    return save.has_value();
 }
 
 // Load into a fresh project document under dir and return whether loading succeeded.
@@ -1146,6 +1153,15 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Regis
                     };
                     return frames(a, a.get<const VertexSamples>(ea)) == frames(b, b.get<const VertexSamples>(eb));
                 }
+                if (name == "AudioEmitter") {
+                    // A package holds its own copy of the sound file.
+                    auto sound = a.get<const AudioEmitter>(ea);
+                    const auto &other = b.get<const AudioEmitter>(eb);
+                    const auto frames = [](const state::Registry &r, const SampleClip &clip) { return LoadClipMedia(project::ResolveAsset(r, clip.File)).Read({}, true); };
+                    if (frames(a, sound.Clip) != frames(b, other.Clip)) return false;
+                    sound.Clip.File = other.Clip.File;
+                    return sound == other;
+                }
                 if (name == "CameraOptics") {
                     // USD encodes a physical aperture even for cameras authored in angular units.
                     auto camera = a.get<const CameraOptics>(ea);
@@ -1303,9 +1319,7 @@ std::unique_ptr<SceneFixture> RoundtripEdited(const fs::path &sample, const fs::
     if (!Load(sample, fx)) return nullptr;
     edit(fx);
     ProcessComponentEvents(fx.R); // Update world transforms before saving.
-    const auto save = gltf::SaveGltf(out_path, fx.R);
-    expect(save.has_value()) << "save failed: " << (save ? "" : save.error());
-    if (!save) return nullptr;
+    if (!Save(out_path, fx)) return nullptr;
     auto reloaded = std::make_unique<SceneFixture>();
     if (!Load(out_path, *reloaded)) return nullptr;
     return reloaded;
@@ -1498,7 +1512,6 @@ int main(int argc, const char **argv) {
 
     const TestDir roundtrip_dir{"MeshEditor-roundtrip"};
     const auto &tmp_root = roundtrip_dir.Path;
-    fs::create_directories(tmp_root);
     Paths::SetProject(tmp_root);
     std::vector<std::pair<fs::path, std::span<const std::string_view>>> samples;
     for (const auto &root : SampleRoots) {
@@ -1727,32 +1740,36 @@ int main(int argc, const char **argv) {
         };
     }
 
-    // External images still require the referenced file after GPU upload.
+    // External images still require the referenced file after GPU upload, except in a binary file, which embeds them.
     const fs::path box_external = SamplePath("external/glTF-Sample-Assets/Models/BoxTextured/glTF/BoxTextured.gltf");
     if (fs::exists(box_external)) {
-        boost::ut::test("missing_external_source_errors") = [&] {
+        boost::ut::test("external_image_sources") = [&] {
             const auto stage_dir = edit_root / "BoxTextured external";
             const auto staged_gltf = StageSample(box_external, stage_dir);
             const auto staged_png = stage_dir / "CesiumLogoFlat.png";
             expect(fs::exists(staged_png)) << "fixture missing PNG";
             SceneFixture fx;
             if (!Load(staged_gltf, fx)) return;
-            const auto source_file = [](const state::Registry &r) -> std::optional<fs::path> {
+            const auto only_image = [](const state::Registry &r) {
                 const auto images = r.view<const Image>();
-                if (images.size() != 1u) return {};
-                const auto *file = std::get_if<std::string>(&r.get<const Image>(*images.begin()).Source);
+                return images.size() == 1u ? &r.get<const Image>(*images.begin()) : nullptr;
+            };
+            const auto source_file = [&](const state::Registry &r) -> std::optional<fs::path> {
+                const auto *image = only_image(r);
+                const auto *file = image ? std::get_if<std::string>(&image->Source) : nullptr;
                 return file ? std::optional{project::ResolveAsset(r, *file)} : std::nullopt;
             };
             expect(source_file(fx.R) == staged_png) << "external image lost its file";
             ProcessComponentEvents(fx.R); // Update world transforms before saving.
             const auto relocated_path = edit_root / "relocated" / "BoxTextured.gltf";
             fs::create_directories(relocated_path.parent_path());
-            const auto relocated_save = gltf::SaveGltf(relocated_path, fx.R);
-            expect(relocated_save.has_value()) << "relocated export failed: " << (relocated_save ? "" : relocated_save.error());
-            if (!relocated_save) return;
+            if (!Save(relocated_path, fx)) return;
             SceneFixture relocated;
             if (!Load(relocated_path, relocated)) return;
             expect(source_file(relocated.R) == staged_png) << "relocated URI references another file";
+            const auto binary_path = edit_root / "relocated" / "BoxTextured.glb";
+            const auto png = File::Read(staged_png);
+            if (!Save(binary_path, fx) || !expect(png.has_value())) return;
             ProcessComponentEvents(fx.R);
             const auto &textures = fx.R.Resources.get<TextureStore>().Textures;
             expect(textures.size() == 1u && textures.front().Texture) << "image was not uploaded";
@@ -1760,6 +1777,11 @@ int main(int argc, const char **argv) {
             const auto saved = gltf::SaveGltf(stage_dir / "BoxTextured-missing.gltf", fx.R);
             expect(!saved.has_value()) << "missing external image exported";
             if (!saved) expect(saved.error().contains(staged_png.string())) << saved.error();
+            SceneFixture binary;
+            if (!Load(binary_path, binary)) return;
+            const auto *image = only_image(binary.R);
+            const auto *embedded = image ? std::get_if<std::vector<std::byte>>(&image->Source) : nullptr;
+            expect(embedded && *embedded == *png && image->MimeType == MimeType::PNG) << "binary export lost its image";
         };
     }
 

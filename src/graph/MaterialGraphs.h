@@ -93,7 +93,7 @@ bool HasPreviewValue(state::Registry &, state::Entity material, std::span<const 
 // Disable computation for an empty path, incompatible output or failed program.
 void ShowNodeValue(state::Registry &, state::Registry &borrower, state::Entity material, std::span<const state::Entity> path);
 
-// Write an edited or embedded set once per export, with one filename pattern for all its tiles.
+// Write an edited or embedded set, or a turned sequence, once per export, with one filename pattern for all its tiles or frames.
 // Clear Created on success. An abandoned export removes only the files it added.
 struct ImageExport {
     std::filesystem::path Directory;
@@ -102,10 +102,14 @@ struct ImageExport {
     std::set<std::filesystem::path> Created;
     std::map<state::Entity, std::string> Patterns;
     std::map<std::string, state::Entity> ByFile;
-    std::expected<std::string, std::string> WriteAsset(std::string_view name, std::span<const std::byte>, bool png = false);
-    std::expected<std::string, std::string> WriteTiles(const state::Registry &, state::Entity);
+    std::expected<std::string, std::string> WriteAsset(std::string_view name, std::span<const std::byte>, bool png = false, bool upright = false);
+    // Return the path of an image or tile set, and write PNG files for a picture that its orientation turns, as other readers use the stored rows.
+    std::expected<std::string, std::string> WriteImage(const state::Registry &, state::Entity);
     std::string TilePattern(const std::string &name) const;
     ~ImageExport();
+
+private:
+    std::expected<std::string, std::string> WriteTiles(const state::Registry &, state::Entity);
 };
 // Compare numeric shader defaults before allocating storage for an authored value.
 inline bool MatchesDefault(const mx::Port &port, const auto &value) {

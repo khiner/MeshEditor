@@ -56,7 +56,7 @@ constexpr std::array Families{
     PassFamily{MeshPass::AttributeSelectionMasks, MeshPass::AttributeSelectionMasks, "AttributeField.metal"},
     PassFamily{MeshPass::OpElements, MeshPass::OpVoxels, "OpDrivers.metal", "", "Driver", true},
     PassFamily{MeshPass::OpPositions, MeshPass::OpPositions, "VertexPositionEdit.metal", "", "Driver", true},
-    PassFamily{MeshPass::BakeTriangleCounts, MeshPass::BakeMarginJump, "Bake.metal"},
+    PassFamily{MeshPass::BakeTriangleCounts, MeshPass::BakeViewSurface, "Bake.metal"},
     PassFamily{MeshPass::BlurRows, MeshPass::BlurColumns, "ImageFilter.metal", "Image"},
     PassFamily{MeshPass::FieldBoundary, MeshPass::FieldConvertDomain, "AttributeField.metal", "Attribute"},
     PassFamily{MeshPass::SimplifyVertexSetup, MeshPass::SimplifyTrim, "Simplify.metal"},

@@ -2,6 +2,8 @@
 
 #include "MeshProperties.h"
 #include "ProjectFixture.h"
+#include "editor/AudioIntegration.h"
+#include "editor/AudioJobs.h"
 #include "gpu/MaterialPattern.h"
 #include "graph/NodeEditor.h"
 #include "graph/OpNodes.h"
@@ -12,6 +14,7 @@
 #include "ui/Context.h"
 #include "viewport/ViewportIcons.h"
 #include <imgui.h>
+#include <thread>
 
 using Matrix33 = std::array<float, 9>;
 using OpLiteral = std::variant<float, int32_t, bool, vec2, vec3, vec4, Matrix33>;
@@ -64,6 +67,7 @@ inline const Viewport &Draw(Fixture &f, unsigned frames) {
     return view;
 }
 using NodeUpdate = std::function<void(GraphFixture &, state::Entity)>;
+using AppendedKind = std::variant<uint16_t, std::string_view>;
 
 struct GraphFixture : Fixture {
     // Preserve the Nodes page between steps.
@@ -104,7 +108,7 @@ struct GraphFixture : Fixture {
         return mesh;
     }
     // Apply updates to an unlinked node without changing the displayed stage.
-    state::Entity Append(state::Entity graph, std::variant<uint16_t, std::string_view> kind, const std::vector<NodeUpdate> &updates = {}) {
+    state::Entity Append(state::Entity graph, AppendedKind kind, const std::vector<NodeUpdate> &updates = {}) {
         const auto spec = std::visit(overloaded{[](uint16_t k) -> action::nodes::NodeSpec { return action::nodes::KindNode{k}; }, [](std::string_view op) -> action::nodes::NodeSpec { return action::nodes::OpNode{std::string{op}}; }}, kind);
         Do(action::nodes::AddNode{graph, spec});
         const auto node = graph::NodesOf(R, graph).back();
@@ -115,6 +119,12 @@ struct GraphFixture : Fixture {
     uint16_t OpSocket(state::Entity node, std::string_view name) const {
         const auto sockets = graph::DefinitionOf(R.get<const graph::Op>(node).Node)->Sockets;
         return uint16_t(std::ranges::find(sockets, name, [](const graph::Socket &socket) { return std::string_view{socket.Name}; }) - sockets.begin());
+    }
+    // Append a node to the first one and display it.
+    state::Entity AppendShown(state::Entity mesh_entity, AppendedKind kind, const std::vector<NodeUpdate> &updates = {}) {
+        const auto node = Append(mesh_entity, kind, updates);
+        Route(mesh_entity, {Node(mesh_entity, 0u), node});
+        return node;
     }
     // Connect first outputs to first inputs and display the last node.
     void Route(state::Entity mesh_entity, std::initializer_list<state::Entity> nodes) {
@@ -156,6 +166,18 @@ struct GraphFixture : Fixture {
         meshes.EnsureSelectionState(R, chain, std::array{id});
         chain.Submit();
         return id;
+    }
+    // The next frame applies the result.
+    void AwaitModalSolves() {
+        while (HasPendingModalSolves(R)) {
+            P->Frame();
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+    }
+    void FinishModalSolves() {
+        AwaitModalSolves();
+        P->Frame();
+        Step(true);
     }
     // Pass a temporary clone of the first Source to read and release it by direct commit.
     auto WithSource(state::Entity mesh_entity, auto &&read) {
@@ -233,8 +255,15 @@ inline void SetLiteral(GraphFixture &f, state::Entity node, std::string_view inp
     );
     f.Do(OpInputOf(node, input, action::nodes::OpLiteral{type, words}));
 }
-inline NodeUpdate From(std::string_view input, state::Entity from) {
-    return [input, from](GraphFixture &f, state::Entity node) { f.Do(action::nodes::Link{graph::GraphOf(f.R, node), from, f.Out(from), node, f.OpSocket(node, input)}); };
+// Link an output, counted from the first one, to an input.
+inline NodeUpdate From(uint16_t input, state::Entity from, uint16_t output = 0u) {
+    return [=](GraphFixture &f, state::Entity node) { f.Do(action::nodes::Link{graph::GraphOf(f.R, node), from, uint16_t(f.Out(from) + output), node, input}); };
+}
+inline NodeUpdate From(std::string_view input, state::Entity from, uint16_t output = 0u) {
+    return [=](GraphFixture &f, state::Entity node) { From(f.OpSocket(node, input), from, output)(f, node); };
+}
+inline NodeUpdate From(std::string_view input, ImageRead image) {
+    return [=](GraphFixture &f, state::Entity node) { f.Do(OpInputOf(node, input, image)); };
 }
 inline NodeUpdate Literal(std::string_view input, OpLiteral value) {
     return [input, value](GraphFixture &f, state::Entity node) { SetLiteral(f, node, input, value); };
@@ -246,7 +275,7 @@ inline NodeUpdate Text(std::string_view input, std::string text) {
 // Number nodes in authoring order with Source at index zero.
 struct GraphDescription {
     struct Node {
-        std::variant<uint16_t, std::string_view> Kind;
+        AppendedKind Kind;
         std::vector<NodeUpdate> Updates{};
     };
     // Default to the first output and address the destination by socket index or op input name.

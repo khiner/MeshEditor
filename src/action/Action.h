@@ -48,11 +48,11 @@ template<typename T> inline constexpr bool PanelOnly = InTypeList<T, TypeList<vi
 
 // A viewport's existence and scene are document edits. Its view settings are live workspace state.
 template<typename T> inline constexpr bool Live = PanelOnly<T> ||
-    (requires(const T &a) { a.Viewport; } && !InTypeList<T, TypeList<view::SetViewportScene, view::RemoveViewport>>) ||
+    (requires(const T &a) { a.Viewport; } && !InTypeList<T, TypeList<view::SetViewportScene, view::RemoveViewport, view::AddViewDepth, view::RequestViewImage>>) ||
     InTypeList<T, TypeList<view::PinObject, view::LatchTransform, view::StopCameraMotion, view::RecompileShaders, scene::Browse, scene::ExpandObject, scene::SetOutlinerSearch, timeline::EnterPresentation, audio::SetPreview, audio::Retrigger, audio::CancelModalSolve>>;
 
 // Run exports and job requests only on committed data. Record the worker result separately.
-template<typename T> inline constexpr bool Recordable = !Live<T> && !InTypeList<T, TypeList<io::SaveGltf, io::SaveUsd, io::SaveMaterialX, audio::SetOutputDevice, audio::StartModalSolve, object::RequestRig, object::RequestSkin, animation::RequestMotion, animation::RequestFace, animation::RequestFaceFile>>;
+template<typename T> inline constexpr bool Recordable = !Live<T> && !InTypeList<T, TypeList<io::SaveGltf, io::SaveUsd, io::SaveMaterialX, audio::SetOutputDevice, audio::StartModalSolve, object::RequestRig, object::RequestSkin, animation::RequestMotion, animation::RequestFace, animation::RequestFaceFile, animation::RequestVideoMotion, view::AddViewDepth, view::RequestViewImage>>;
 
 template<typename A, typename F> decltype(auto) VisitLeaf(A &&a, F &&fn) {
     return std::visit([&](auto &&domain) { return std::visit(fn, domain); }, std::forward<A>(a));

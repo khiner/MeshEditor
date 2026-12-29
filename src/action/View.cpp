@@ -7,14 +7,18 @@
 #include "action/Bone.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
+#include "action/Object.h"
 #include "animation/Clips.h"
 #include "animation/Evaluate.h"
 #include "animation/Keying.h"
 #include "armature/ArmatureComponents.h"
 #include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
+#include "graph/ModelResults.h"
 #include "graph/NodeEditor.h"
 #include "graph/NodeTheme.h"
+#include "image/ImageEncode.h"
+#include "project/Assets.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
@@ -28,6 +32,7 @@
 #include "viewport/GizmoDrag.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/ViewCameraOps.h"
+#include "viewport/Viewport.h"
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportEvents.h"
 #include "viewport/ViewportOps.h"
@@ -188,6 +193,23 @@ void Apply(state::Registry &r, const Action &action) {
                 reports.Read = std::clamp(a.Through, reports.Read, reports.Log.size());
             },
             [&](RecompileShaders) { r.Resources.get<FrameState>().RecompileShaders = true; },
+            [&](AddViewDepth a) {
+                const auto encode = [](const ViewportDepthMap &map) {
+                    std::vector<std::byte> pixels(map.Nearness.size() * 4u, std::byte{255});
+                    for (size_t i = 0u; i < pixels.size(); ++i) {
+                        if (i % 4u != 3u) pixels[i] = std::byte{ChannelByte(map.Nearness[i / 4u], false)};
+                    }
+                    return EncodeImagePngRgba8(pixels, map.Extent.Width, map.Extent.Height, "View Depth");
+                };
+                const auto asset = ReadbackViewportDepth(r, a.Viewport).and_then(encode).and_then([&](const auto &png) { return r.Resources.get<project::Assets>().Store("View Depth.png", png); });
+                if (asset) Post(object::AddImage{*asset});
+                else Fail(r, std::format("The view's depth was not added: {}", asset.error()));
+            },
+            [&](const RequestViewImage &a) {
+                const auto map = ReadbackViewportDepth(r, a.Viewport);
+                if (!map) Fail(r, std::format("The image was not generated: {}", map.error()));
+                else if (!graph::RequestViewImage(r, map->Nearness, map->Extent, a.Prompt, a.Seed)) Fail(r, "The image was not generated. Check the prompt and that the image model is installed.");
+            },
             [&](const SetPropertySearch &a) { r.Resources.get<PanelsState>().Nodes.PropertySearch = a.Text; },
             [&](const PinObject &a) {
                 if (a.Object == state::Null || r.all_of<ObjectKind>(a.Object)) r.edit<WorkspaceFocus>(state::Document).PinnedObject = a.Object;

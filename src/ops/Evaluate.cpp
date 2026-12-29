@@ -1,7 +1,6 @@
 #include "ops/Evaluate.h"
 #include "TransformMath.h"
 #include "Variant.h"
-#include "gpu/BakeJob.h"
 #include "gpu/ImageFilterPushConstants.h"
 #include "mesh/MeshStore.h"
 #include "mesh/PositionOperations.h"
@@ -59,7 +58,54 @@ void GatherDriver(mtl::ComputeChain &chain, const mtl::ComputeDriver &driver, au
     job.Call.Program.Images = UploadTable(chain, images);
     mtl::GatherPass(chain, driver, job, threads);
 }
+void Write(BakeJob &job, SlotOffset output, uint32_t components) { job.Output = output, job.Components = components, job.Stride = TexelStride(components); }
 } // namespace
+
+BakeJob RecordCover(mtl::ComputeChain &chain, const MeshPipelines &pipelines, const MeshStore &meshes, uint32_t id, const TexelGrid &grid) {
+    const auto scratch = chain.Scratch.Buffer.Slot;
+    const bool view = grid.Texcoords == InvalidOffset;
+    const auto triangles = BlocksOf(meshes, id, MeshStore::ElementDomain::Triangle);
+    const auto slots = grid.Triangles.empty() ? triangles.Count * MeshElementBlockSize : uint32_t(grid.Triangles.size()), texels = grid.Width * grid.Height;
+    BakeJob job{
+        .Call = {.Geometry = GeometryOf(meshes, id, Domain::Corner)},
+        .Triangles = triangles,
+        .TrianglesSlot = meshes.Arenas().Triangles.Buffer.Slot,
+        .Texcoords = view ? NamedAttributeRef{} : meshes.AttributeRef(grid.Texcoords),
+        .Camera = grid.Camera,
+        .Counts = {scratch, TakeScratch(chain, slots + 1u).Offset},
+        .Texels = {scratch, TakeScratch(chain, texels).Offset},
+        .Jumped = {scratch, TakeScratch(chain, grid.Margin ? texels : 0u).Offset},
+        .Nearest = view ? SlotOffset{scratch, TakeScratch(chain, texels).Offset} : SlotOffset{},
+        .StoresDepths = view,
+        .Width = grid.Width,
+        .Height = grid.Height,
+        .Addresses = UploadTable(chain, grid.Triangles),
+        .Slots = slots,
+        .Tile = grid.Tile,
+        .Margin = grid.Margin,
+    };
+    std::vector<ScratchFillRun> fills{{job.Texels.Offset, texels, 0u}};
+    if (view) fills.push_back({job.Nearest.Offset, texels, BakeFar});
+    FillScratch(chain, pipelines, fills);
+    mtl::GatherPass(chain, pipelines[MeshPass::BakeTriangleCounts], job, slots + 1u);
+    ScanScratch(chain, pipelines, std::array{Range{job.Counts.Offset, slots + 1u}});
+    const auto cover = [&] { mtl::GatherPass(chain, pipelines[MeshPass::BakeCoverTexels], job, std::max(texels, slots)); };
+    cover();
+    if (view) {
+        job.StoresDepths = 0u;
+        cover();
+    }
+    // Use the covering triangle or the nearest one within reach of the margin passes.
+    if (grid.Margin) {
+        for (auto step = std::bit_ceil(grid.Margin);; step /= 2u) {
+            job.Step = std::max(step, 1u);
+            mtl::GatherPass(chain, pipelines[MeshPass::BakeMarginJump], job, texels);
+            std::swap(job.Texels, job.Jumped);
+            if (step == 0u) break;
+        }
+    }
+    return job;
+}
 
 store::Hash128 ShapeOf(const Graph &graph, Domain domain) {
     std::vector<std::byte> shape;
@@ -217,52 +263,16 @@ Range RecordPoints(mtl::ComputeChain &chain, const Drivers &drivers, OpProgramRe
     return result;
 }
 
-void RecordTexels(mtl::ComputeChain &chain, Drivers &drivers, const MeshStore &meshes, uint32_t id, const Compiled &compiled, SlotOffset values, std::span<const OpAttributeRef> attributes, std::span<const OpImageTexture> images, TexelGrid grid, SlotOffset output, float frame, float time) {
-    const auto &pipelines = drivers.Pipelines;
-    const auto scratch = chain.Scratch.Buffer.Slot;
-    const auto triangles = BlocksOf(meshes, id, MeshStore::ElementDomain::Triangle);
-    const auto slots = grid.Triangles.empty() ? triangles.Count * MeshElementBlockSize : uint32_t(grid.Triangles.size()), texels = grid.Width * grid.Height;
-    BakeJob job{
-        .Triangles = triangles,
-        .TrianglesSlot = meshes.Arenas().Triangles.Buffer.Slot,
-        .Texcoords = meshes.AttributeRef(grid.Texcoords),
-        .Counts = {scratch, TakeScratch(chain, slots + 1u).Offset},
-        .Texels = {scratch, TakeScratch(chain, texels).Offset},
-        .Jumped = {scratch, TakeScratch(chain, grid.Margin ? texels : 0u).Offset},
-        .Width = grid.Width,
-        .Height = grid.Height,
-        .Addresses = UploadTable(chain, grid.Triangles),
-        .Slots = slots,
-        .Tile = grid.Tile,
-    };
-    // Use the covering triangle or the nearest one within reach of the margin passes.
-    FillScratch(chain, pipelines, std::array{ScratchFillRun{job.Texels.Offset, texels, 0u}});
-    mtl::GatherPass(chain, pipelines[MeshPass::BakeTriangleCounts], job, slots + 1u, BakeTile);
-    ScanScratch(chain, pipelines, std::array{Range{job.Counts.Offset, slots + 1u}});
-    mtl::GatherPass(chain, pipelines[MeshPass::BakeCoverTexels], job, std::max(texels, slots), BakeTile);
-    if (grid.Margin) {
-        for (auto step = std::bit_ceil(grid.Margin);; step /= 2u) {
-            job.Step = std::max(step, 1u);
-            mtl::GatherPass(chain, pipelines[MeshPass::BakeMarginJump], job, texels, BakeTile);
-            std::swap(job.Texels, job.Jumped);
-            if (step == 0u) break;
-        }
-    }
-    const auto components = mx::Words(compiled.Program->Outputs.front());
-    const OpTexelsJob call{
-        .Call = CallOf(meshes, id, Domain::Texel, compiled, values, frame, time),
-        .Texels = job.Texels,
-        .Output = output,
-        .TrianglesSlot = job.TrianglesSlot,
-        .Texcoords = job.Texcoords,
-        .Width = grid.Width,
-        .Height = grid.Height,
-        .Margin = grid.Margin,
-        .Components = components,
-        .Stride = TexelStride(components),
-        .Tile = grid.Tile,
-    };
-    GatherDriver(chain, Registered(drivers, drivers.Texels, MeshPass::OpTexels), call, attributes, images, texels);
+void RecordTexels(mtl::ComputeChain &chain, Drivers &drivers, const MeshStore &meshes, uint32_t id, const Compiled &compiled, SlotOffset values, std::span<const OpAttributeRef> attributes, std::span<const OpImageTexture> images, BakeJob cover, SlotOffset output, float frame, float time) {
+    cover.Call = CallOf(meshes, id, Domain::Texel, compiled, values, frame, time);
+    Write(cover, output, mx::Words(compiled.Program->Outputs.front()));
+    GatherDriver(chain, Registered(drivers, drivers.Texels, MeshPass::OpTexels), cover, attributes, images, cover.Width * cover.Height);
+}
+void RecordViewSurface(mtl::ComputeChain &chain, const MeshPipelines &pipelines, BakeJob cover, bool normals, SlotOffset output) {
+    cover.Call.Program.Needs = OpNeedsNormal;
+    cover.StoresDepths = !normals;
+    Write(cover, output, normals ? 4u : 1u);
+    mtl::GatherPass(chain, pipelines[MeshPass::BakeViewSurface], cover, cover.Width * cover.Height);
 }
 
 bool ReadsOneLayout(const Program &program) {

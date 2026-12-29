@@ -175,16 +175,6 @@ std::optional<GprimShape> ShapeOf(const state::Registry &r, state::Entity mesh_e
     return shape;
 }
 
-std::string_view ExtensionOf(MimeType type) {
-    switch (type) {
-        case MimeType::JPEG: return ".jpg";
-        case MimeType::KTX2: return ".ktx2";
-        case MimeType::DDS: return ".dds";
-        case MimeType::WEBP: return ".webp";
-        default: return ".png";
-    }
-}
-
 struct StrikeTrack {
     SceneStrike Strike;
     std::vector<AudioStrike> Impacts;
@@ -413,6 +403,13 @@ struct Writer {
         for (const auto &tile : tiles) copy(tile.Path, tile.Number);
     }
 
+    std::string FileOf(state::Entity image) {
+        auto file = Images.WriteImage(R, image);
+        if (file) return std::move(*file);
+        Error = std::move(file.error());
+        return {};
+    }
+
     // Return an asset path and copy packaged or embedded files alongside the stage.
     std::string AssetOf(const std::string &file, bool identifier = false) {
         if (file.empty()) return file;
@@ -427,7 +424,7 @@ struct Writer {
         const auto *embedded = e == state::Null ? nullptr : R.try_get<const Image>(e);
         if (embedded && std::holds_alternative<std::vector<std::byte>>(embedded->Source)) {
             auto name = std::filesystem::path{std::string{InnermostPath(embedded->Name)}}.filename().string();
-            if (std::filesystem::path{name}.extension().empty()) name += ExtensionOf(embedded->MimeType);
+            if (std::filesystem::path{name}.extension().empty()) name += FormatOf(embedded->MimeType).Extension;
             asset = WriteAsset(name, std::get<std::vector<std::byte>>(embedded->Source));
         } else if (const auto member = MapPackageMember(file)) {
             asset = WriteAsset(InnermostPath(file), member->Bytes);
@@ -858,7 +855,7 @@ struct Writer {
             };
             write.template operator()<&L::Profile>("inputs:shaping:ies:file", "asset", profile, !light.Profile);
             if (!assets->Images.empty() && light.UsesImage()) {
-                const auto file = [&](uint32_t i) { return i ? ImageFile(R, assets->Images.at(i - 1).ImageEntity) : std::string{}; };
+                const auto file = [&](uint32_t i) { return i ? FileOf(assets->Images.at(i - 1).ImageEntity) : std::string{}; };
                 if (auto map = write.template operator()<&L::Map>("inputs:texture:file", "asset", [&](uint32_t i) { return asset(file(i)); }, !light.Map)) {
                     const auto &space = assets->Images.at(light.Map ? light.Map - 1 : 0).ColorSpace;
                     if (!space.empty()) SetMetadata(*map, "colorSpace", ScalarValue(Token{std::string{mx::ColorInteropName(space)}}));
@@ -913,7 +910,7 @@ struct Writer {
         SetMetadata(color, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
         const auto *image = std::get_if<LightTexture>(&light.Source);
         if (image) {
-            const auto file = ImageFile(R, image->ImageEntity);
+            const auto file = FileOf(image->ImageEntity);
             const auto texture = Attr(prim, "inputs:texture:file", "asset");
             Set(texture, AssetPath{AssetOf(file), ""});
             if (!image->ColorSpace.empty()) SetMetadata(texture, "colorSpace", ScalarValue(Token{std::string{mx::ColorInteropName(image->ColorSpace)}}));
@@ -1076,7 +1073,7 @@ struct Writer {
         // Visit only the interval where this held filename is active. The first key extends back to the start.
         const auto write_file = [&](AttributeSpec attr, const std::string &file, uint32_t n, const AnimationChannel *ch = nullptr, size_t i = 0) {
             const bool timed = IsSequence(file);
-            const bool copy = (Package || file.ends_with(']')) && (timed || (file.contains(UdimToken) && std::filesystem::path{file}.is_absolute()));
+            const bool copy = (Package || file.ends_with(']')) && (timed || file.contains(UdimToken)) && std::filesystem::path{file}.is_absolute();
             const auto code = i ? Time{CodeOf(ch->Times[i - 1])} : Time{};
             // UsdUVTexture has no frameoffset, so a shifted origin requires concrete paths.
             const bool shifted = timed && range.StartFrame != 1 && lib.Declarations[graph.Nodes[n].Declaration].Node == "UsdUVTexture";
@@ -1112,13 +1109,7 @@ struct Writer {
                 const auto put = [&](size_t i, Time code) {
                     const auto &choice = a->Choices()[i];
                     if (const auto *image = std::get_if<ImageRead>(&choice)) {
-                        const auto e = image->ImageEntity;
-                        const auto path = R.all_of<Udim>(e) ? Images.WriteTiles(R, e) : std::expected<std::string, std::string>{ImageFile(R, e)};
-                        if (!path) {
-                            Error = path.error();
-                            return;
-                        }
-                        write_file(attr, *path, n, a, i);
+                        write_file(attr, FileOf(image->ImageEntity), n, a, i);
                     } else if (a->Token || name == "sourceColorSpace") Set(attr, Token{std::get<std::string>(choice)}, code);
                     else Set(attr, std::get<std::string>(choice), code);
                 };
@@ -1174,7 +1165,7 @@ struct Writer {
                             animate(Attr(*PrimAt(S, graph_path), target, storage), type, sample->second, n, name);
                         } else if (type == mx::Type::Filename) {
                             // Another reader can reach different sequence members through its own offset.
-                            for (size_t i = 1; i < ch->Choices().size(); ++i) write_file({}, ImageFile(R, std::get<ImageRead>(ch->Choices()[i]).ImageEntity), n, ch, i);
+                            for (size_t i = 1; i < ch->Choices().size(); ++i) write_file({}, FileOf(std::get<ImageRead>(ch->Choices()[i]).ImageEntity), n, ch, i);
                         }
                         SetConnections(attribute, std::array{graph_path + "." + target});
                     } else animate(attribute, type, sample->second, n, name);
@@ -1345,7 +1336,7 @@ struct Writer {
             SetConnections(Attr(prim, "inputs:st", "float2"), std::array{st});
             return texture_path;
         };
-        const auto image_of = [&](const TextureInfo &t) { return t.Slot == InvalidSlot ? std::string{} : ImageFile(R, ImageAt(R, t.Slot)); };
+        const auto image_of = [&](const TextureInfo &t) { return t.Slot == InvalidSlot ? std::string{} : FileOf(ImageAt(R, t.Slot)); };
         const auto connect = [&](std::string_view input, std::string_view type, const std::string &texture_path, std::string_view output) {
             Attr(*PrimAt(S, texture_path), std::format("outputs:{}", output), output == "rgb" ? "float3" : "float");
             SetConnections(Attr(surface, std::format("inputs:{}", input), type), std::array{std::format("{}.outputs:{}", texture_path, output)});
@@ -3493,8 +3484,8 @@ struct Writer {
                 }
                 if (!surface->Profile.empty()) put_array("contactSurface:profile", "float[]", std::span<const float>{surface->Profile});
                 if (const auto &texture = surface->NormalTexture; texture && R.valid(texture->ImageEntity)) {
-                    put("contactSurface:normalTexture", "asset", AssetPath{AssetOf(ImageFile(R, texture->ImageEntity)), ""});
-                    PutHeldImage(prim, ImageFile(R, texture->ImageEntity), "contactSurface:normalTexture:");
+                    put("contactSurface:normalTexture", "asset", AssetPath{AssetOf(FileOf(texture->ImageEntity)), ""});
+                    PutHeldImage(prim, FileOf(texture->ImageEntity), "contactSurface:normalTexture:");
                     put("contactSurface:normalTexture:varname", "string", texture->Uv);
                     put("contactSurface:normalTexture:scale", "float", texture->Scale);
                 }
@@ -5375,9 +5366,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
         if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Active < animations->Names.size()) w.PutCustom(default_prim, "animation", "string", animations->Names[animations->Active]);
         // Images that nothing in the stage reads stay with the default prim.
         for (uint32_t i = 0; i < unread.size(); ++i) {
-            auto written = r.all_of<Udim>(unread[i]) ? w.Images.WriteTiles(r, unread[i]) : std::expected<std::string, std::string>{ImageFile(r, unread[i])};
-            if (!written) return std::unexpected{written.error()};
-            const auto file = std::move(*written);
+            const auto file = w.FileOf(unread[i]);
             const auto prefix = std::format("image{}:", i);
             w.PutCustom(default_prim, prefix + "file", "asset", AssetPath{w.AssetOf(file), ""});
             w.PutHeldImage(default_prim, file, prefix);

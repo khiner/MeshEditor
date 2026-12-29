@@ -361,7 +361,9 @@ if(MESHEDITOR_ML)
     endforeach()
     find_path(LLAMA_INCLUDE_DIR llama.h REQUIRED)
     find_path(WHISPER_INCLUDE_DIR whisper.h REQUIRED)
-    target_sources(MeshEditorModels PRIVATE src/ml/AudioModels.cpp src/ml/ClipTokens.cpp src/ml/Compiled.cpp src/ml/Denoise.cpp src/ml/Face.cpp src/ml/Glb.cpp src/ml/ImageMesh.cpp src/ml/Language.cpp src/ml/Mask.cpp src/ml/Models.cpp src/ml/MusicStream.cpp src/ml/Parts.cpp src/ml/Quads.cpp src/ml/Retarget.cpp src/ml/Rig.cpp src/ml/Speech.cpp src/ml/Subject.mm src/ml/Voxels.cpp)
+    target_sources(MeshEditorModels PRIVATE src/ml/AudioModels.cpp src/ml/CameraTurns.cpp src/ml/ClipTokens.cpp src/ml/Compiled.cpp src/ml/Denoise.cpp src/ml/Face.cpp src/ml/Glb.cpp src/ml/ImageMesh.cpp src/ml/ImageSplats.cpp src/ml/Language.cpp src/ml/Mask.cpp src/ml/Models.cpp src/ml/MusicStream.cpp src/ml/Parts.cpp src/ml/Quads.cpp src/ml/Retarget.cpp src/ml/Rig.cpp src/ml/Speech.cpp src/ml/Subject.mm src/ml/VideoMotion.cpp src/ml/VoiceCloning.cpp src/ml/VoiceConversion.cpp src/ml/Voxels.cpp)
+    target_sources(mesheditor_image_codecs PRIVATE src/VideoReader.mm)
+    target_link_libraries(mesheditor_image_codecs PRIVATE "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation" "-framework VideoToolbox")
     target_sources(MeshEditorMetal PRIVATE src/metal/Upscale.cpp)
     target_link_libraries(MeshEditorMetal PRIVATE "-framework MetalFX")
     # MLX's compile needs RTTI for the function it receives, which this file creates.
@@ -389,5 +391,5 @@ target_link_libraries(MeshEditorUi PUBLIC MeshEditorEditor MeshEditorPlatform me
 target_include_directories(MeshEditorUi SYSTEM PUBLIC lib/imspinner)
 # Limit recompilation of the full action variant in action/Action.h to these files.
 set_source_files_properties(src/project/ProjectActions.cpp src/project/HistoryUi.cpp PROPERTIES COMPILE_DEFINITIONS MESHEDITOR_FULL_ACTION)
-set_source_files_properties(src/FileDialog.mm src/MacPlatform.mm src/VideoRecorder.mm src/ml/Subject.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+set_source_files_properties(src/FileDialog.mm src/MacPlatform.mm src/VideoReader.mm src/VideoRecorder.mm src/ml/Subject.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 set_property(SOURCE src/project/Sessions.cpp APPEND PROPERTY COMPILE_DEFINITIONS RESTORE_SESSION_RETAIN=${RESTORE_SESSION_RETAIN})

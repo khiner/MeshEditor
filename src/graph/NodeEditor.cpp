@@ -3109,15 +3109,17 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
         } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, active, a.get<const K>(active), linked, interactive && editable, nullptr});
     });
     if (kind == KindOf<Op>) DrawOp(a, view, node, interactive && editable);
-    if (editable && (kind == KindOf<TextToText> || kind == KindOf<SpeechToText>)) DrawNodeText(AudioNodeText(r, active), kind == KindOf<TextToText> ? "The answer appears once the node has a prompt or a context, and its model ends." : "The words appear once the node has a file or a clip, and its model ends.");
-    if (editable && (kind == KindOf<TextToSpeech> || kind == KindOf<TextToMusic> || kind == KindOf<TextToSoundEffect> || kind == KindOf<SeparateStems>)) {
+    if (editable && (kind == KindOf<TextToText> || kind == KindOf<SpeechToText>)) DrawNodeText(AudioNodeText(r, active), kind == KindOf<TextToText> ? "The answer appears once the node has a prompt or a context, and its model ends." : "The words appear once the node has a file or a clip, and its model ends. A clip without speech has none.");
+    if (editable && (kind == KindOf<TextToSpeech> || kind == KindOf<TextToMusic> || kind == KindOf<TextToSoundEffect> || kind == KindOf<SeparateStems> || kind == KindOf<ConvertVoice>)) {
         SeparatorText(kind == KindOf<SeparateStems> ? "Stems" : "Clip");
         const bool exists = AudioNodeClipExists(r, active);
         TextWrapped("%s", kind == KindOf<SeparateStems> ? (exists ? "The drums, bass, other and vocals are separated. Each output gives one stem as a clip." : "The stems appear once the node has a file or a clip, and its model ends.") : exists ? "The model has made the clip. An audio input linked to the output plays it." :
                         kind == KindOf<TextToSpeech>                                                                                                                                                                                                ? "An audio input linked to the output plays the speech as the model speaks it. The clip is whole once the model ends." :
+                        kind == KindOf<ConvertVoice>                                                                                                                                                                                                ? "The clip appears once the node has speech and a voice, and its model ends." :
                                                                                                                                                                                                                                                       "The clip appears once the node has a description, and its model ends.");
     }
     if (editable && kind == KindOf<Bake>) DrawNodeImages(r, panel, page, active, "The image appears once the geometry and value bake.");
+    if (editable && kind == KindOf<MeshToImage>) DrawNodeImages(r, panel, page, active, "The images appear once the node has a mesh with faces.");
     const auto image_graph = ImageGraphOf(r, page);
     const auto *op = editable && kind == KindOf<Op> && image_graph != state::Null ? &r.get<const Op>(active) : nullptr;
     const auto *filter = op ? DefinitionOf(op->Node) : nullptr;

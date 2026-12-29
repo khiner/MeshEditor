@@ -283,6 +283,7 @@ enum class MeshPass : uint16_t {
     BakeTriangleCounts,
     BakeCoverTexels,
     BakeMarginJump,
+    BakeViewSurface,
     BlurRows,
     BlurColumns,
     FieldBoundary,

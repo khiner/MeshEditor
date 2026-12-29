@@ -1,9 +1,9 @@
 #pragma once
 
 #include "File.h"
-#include "gpu/AABB.h"
 #include "gpu/Transform.h"
 #include "gpu/VolumeGrid.h"
+#include "mesh/Bounds.h"
 #include "metal/BufferArena.h"
 #include "project/store/Hash.h"
 #include "volume/Vdb.h"
@@ -152,7 +152,6 @@ VolumeRead ReadOf(const GridSource &, const numeric::Matrix4 &object_from_point 
 float LargestMagnitude(const VolumeStore &, const VolumeStore::Grid &);
 // Bounds of the grid's voxels after its transform and then `placement`.
 AABB BoundsOf(const VolumeStore &, const VolumeStore::Grid &, const numeric::Matrix4 &placement);
-void Include(AABB &, const AABB &);
 AABB BoundsOf(const std::pair<vdb::Coord, vdb::Coord> &voxels, const numeric::Matrix4 &transform);
 AABB TransformBox(const Affine &, const AABB &);
 inline vec3 ToVec3(vdb::Coord c) { return {float(c[0]), float(c[1]), float(c[2])}; }

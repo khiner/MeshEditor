@@ -85,6 +85,7 @@ MeshSource SplatCloud(const SplatSource &source) {
         for (uint32_t k = 0; k < source.HarmonicCount; ++k) harmonics[k][i] = values[k];
     });
     for (const auto &[name, type, words, domain, interpolation, corners] : source.Attributes) {
+        if (std::ranges::contains(attributes, name, &CustomAttribute::Name)) continue;
         const auto width = AttributeComponents(type);
         auto &ordered = attributes.emplace_back(name, type, std::vector<uint32_t>(count * width), domain, interpolation, corners).Words;
         ParallelEach(count, [&](size_t i) { std::copy_n(words.begin() + size_t(order[i].Splat) * width, width, ordered.begin() + i * width); });

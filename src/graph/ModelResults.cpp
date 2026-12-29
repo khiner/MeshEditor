@@ -1,5 +1,6 @@
 #include "graph/ModelResults.h"
 
+#include "Parallel.h"
 #include "TransformMath.h"
 #include "action/Animation.h"
 #include "action/Emit.h"
@@ -10,12 +11,15 @@
 #include "armature/ArmatureComponents.h"
 #include "graph/AudioGraphs.h"
 #include "graph/Cook.h"
+#include "graph/GeometryCache.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/OpNodes.h"
+#include "image/ImageEncode.h"
 #include "mesh/Mesh.h"
 #include "mesh/MeshStore.h"
 #include "mesh/Neighborhood.h"
+#include "metal/Upscale.h"
 #include "physics/PhysicsTypes.h"
 #include "project/Assets.h"
 #include "render/ObjectGeometry.h"
@@ -67,6 +71,10 @@ std::optional<fs::path> HeldModelResult(state::Registry &r, std::span<const stat
     } else pending.Requests.push_back(std::move(request));
     return fs::path{};
 }
+std::optional<ResultGeometry> TakeResultGeometry(state::Registry &r, const fs::path &held) {
+    auto taken = r.Resources.get<ModelResults>().Posted.extract(held);
+    return taken ? std::optional{std::move(taken.mapped())} : std::nullopt;
+}
 void DropModelRequest(state::Registry &r, std::span<const state::Entity> path) {
     if (!KeepsRequests(r)) std::erase_if(r.Resources.get<ModelResults>().Requests, [&](const auto &request) { return !request.Post && std::ranges::equal(request.Holder, path); });
 }
@@ -110,10 +118,11 @@ std::optional<Mesh> FacedMeshObject(const state::Registry &r, state::Entity obje
     return drawn && drawn->FaceCount() > 0u ? drawn : std::nullopt;
 }
 // Choosing a command again computes a result that failed.
-void RequestCommand(state::Registry &r, ModelResults::Request request) {
+bool RequestCommand(state::Registry &r, ModelResults::Request request) {
     auto &results = r.Resources.get<ModelResults>();
     std::erase(results.Failed, request.Result);
     results.Requests.push_back(std::move(request));
+    return true;
 }
 std::span<const ArmatureBone> BonesOf(const state::Registry &r, state::Entity armature) {
     const auto *object = r.valid(armature) && !state::IsDerived(armature) ? r.try_get<const ArmatureObject>(armature) : nullptr;
@@ -148,18 +157,17 @@ bool RequestRig(state::Registry &r, state::Entity object, state::Entity armature
             joints.insert(joints.end(), {bone.RestWorld[3].x, bone.RestWorld[3].y, bone.RestWorld[3].z});
         }
     }
-    RequestCommand(r, {
-                          ModelResultName("mesh2rig", IdentityOf(mesh, parents, joints), ".glb"),
-                          [mesh = std::move(mesh), parents, joints](const fs::path &file) { return ml::RigMesh(mesh, parents, joints, file); },
-                          {object},
-                          [object, armature, skins](const state::Registry &r) { return skins ? TakesSkin(r, object, armature) : TakesRig(r, object); },
-                          [object, armature, bind, skins](fs::path asset) {
-                              if (skins) action::Post(action::object::ApplySkin{object, armature, std::move(asset), std::make_unique<Affine>(bind)});
-                              else action::Post(action::object::ApplyRig{object, std::move(asset)});
-                          },
-                          skins ? "The rigging model could not bind the mesh to the armature." : "The rigging model could not rig the mesh.",
-                      });
-    return true;
+    return RequestCommand(r, {
+                                 ModelResultName("mesh2rig", IdentityOf(mesh, parents, joints), ".glb"),
+                                 [mesh = std::move(mesh), parents, joints](const fs::path &file) { return ml::RigMesh(mesh, parents, joints, file); },
+                                 {object},
+                                 [object, armature, skins](const state::Registry &r) { return skins ? TakesSkin(r, object, armature) : TakesRig(r, object); },
+                                 [object, armature, bind, skins](fs::path asset) {
+                                     if (skins) action::Post(action::object::ApplySkin{object, armature, std::move(asset), std::make_unique<Affine>(bind)});
+                                     else action::Post(action::object::ApplyRig{object, std::move(asset)});
+                                 },
+                                 skins ? "The rigging model could not bind the mesh to the armature." : "The rigging model could not rig the mesh.",
+                             });
 }
 
 std::pair<std::vector<int32_t>, std::vector<mat4>> SkeletonOf(const state::Registry &r, state::Entity armature) {
@@ -173,22 +181,37 @@ std::pair<std::vector<int32_t>, std::vector<mat4>> SkeletonOf(const state::Regis
     return skeleton;
 }
 
-bool CanAnimate(const state::Registry &r, state::Entity object) { return ml::Installed("text2motion") && !SkeletonOf(r, ArmatureOf(r, object)).first.empty(); }
+bool CanAnimate(const state::Registry &r, state::Entity object, std::string_view model) { return ml::Installed(model) && !SkeletonOf(r, ArmatureOf(r, object)).first.empty(); }
 
-bool RequestMotion(state::Registry &r, state::Entity object, std::string prompt, float seconds, uint32_t seed) {
+namespace {
+// `write` writes the motion of the bones with these parents and rest matrices to a file.
+bool RequestMotionOf(state::Registry &r, state::Entity object, std::string_view model, std::string_view inputs, std::string name, auto write, std::string failure) {
+    if (!CanAnimate(r, object, model)) return false;
     const auto armature = ArmatureOf(r, object);
     const auto skeleton = SkeletonOf(r, armature);
-    if (!CanAnimate(r, object) || prompt.empty()) return false;
-    seconds = std::clamp(seconds, ml::MinMotionSeconds, ml::MaxMotionSeconds);
-    RequestCommand(r, {
-                          ModelResultName("text2motion", IdentityOf(skeleton.first, skeleton.second, std::format("\n{}\n{}\n{}", seconds, seed, prompt)), ".motion"),
-                          [skeleton, prompt, seconds, seed](const fs::path &file) { return ml::WriteMotion(prompt, seconds, seed, skeleton.first, skeleton.second, file); },
-                          {armature},
-                          [armature, skeleton](const state::Registry &r) { return SkeletonOf(r, armature) == skeleton; },
-                          [armature, prompt](fs::path asset) { action::Post(action::animation::ApplyMotion{armature, std::move(asset), std::make_unique<std::string>(prompt)}); },
-                          "The motion model could not animate the armature. Its bones may not have a human's layout.",
-                      });
-    return true;
+    return RequestCommand(r, {
+                                 ModelResultName(model, IdentityOf(skeleton.first, skeleton.second, "\n", inputs), ".motion"),
+                                 [skeleton, write = std::move(write)](const fs::path &file) { return write(skeleton.first, skeleton.second, file); },
+                                 {armature},
+                                 [armature, skeleton](const state::Registry &r) { return SkeletonOf(r, armature) == skeleton; },
+                                 [armature, name = std::move(name)](fs::path asset) { action::Post(action::animation::ApplyMotion{armature, std::move(asset), std::make_unique<std::string>(name)}); },
+                                 std::move(failure),
+                             });
+}
+} // namespace
+
+bool RequestMotion(state::Registry &r, state::Entity object, std::string prompt, float seconds, uint32_t seed) {
+    if (prompt.empty()) return false;
+    seconds = std::clamp(seconds, ml::MinTextMotionSeconds, ml::MaxTextMotionSeconds);
+    const auto write = [prompt, seconds, seed](const auto &parents, const auto &rest, const fs::path &file) { return ml::WriteMotion(prompt, seconds, seed, parents, rest, file); };
+    return RequestMotionOf(r, object, "text2motion", std::format("{}\n{}\n{}", seconds, seed, prompt), prompt, write, "The motion model could not animate the armature. Its bones may not have a human's layout.");
+}
+
+bool RequestVideoMotion(state::Registry &r, state::Entity object, fs::path video, const ml::VideoMotion &inputs) {
+    const auto identity = FileIdentity(r, video);
+    if (!identity) return false;
+    const auto write = [video, inputs](const auto &parents, const auto &rest, const fs::path &file) { return ml::WriteVideoMotion(video, inputs, parents, rest, file); };
+    return RequestMotionOf(r, object, "video2motion", std::format("{}\n{}\n{}\n{}\n{}", store::Hex(*identity), inputs.Start, inputs.Seconds, inputs.FieldOfView, inputs.LevelGround), video.stem().string(), write, "The motion model could not animate the armature from the video. The video may be unreadable or show no person, or the armature's bones may not have a human's layout.");
 }
 
 std::vector<state::Entity> FacesIn(const state::Registry &r, std::span<const state::Entity> objects) {
@@ -199,15 +222,42 @@ bool RequestFace(state::Registry &r, std::span<const state::Entity> objects, Hea
     const auto faces = FacesIn(r, objects);
     if (!ml::Installed("speech2face") || faces.empty() || sound.Identity.empty()) return false;
     const bool neutral = style.Emotion == ml::FaceEmotion::Neutral;
-    RequestCommand(r, {
-                          ModelResultName("speech2face", std::format("{}\n{}\n{}\n{}\n{}", sound.Identity, uint32_t(style.Identity), uint32_t(style.Emotion), neutral ? 0.f : style.EmotionStrength, style.Strength), ".face"),
-                          [samples = std::move(sound.Samples), style](const fs::path &file) { return ml::WriteFace(samples(), style, file); },
-                          {faces.front()},
-                          [faces](const state::Registry &r) { return !FacesIn(r, faces).empty(); },
-                          [faces, name](fs::path asset) { action::Post(action::animation::ApplyFace{std::make_unique<std::vector<state::Entity>>(faces), std::move(asset), std::make_unique<std::string>(name)}); },
-                          "The face model could not animate the face. The sound may be empty or unreadable.",
-                      });
-    return true;
+    return RequestCommand(r, {
+                                 ModelResultName("speech2face", std::format("{}\n{}\n{}\n{}\n{}", sound.Identity, uint32_t(style.Identity), uint32_t(style.Emotion), neutral ? 0.f : style.EmotionStrength, style.Strength), ".face"),
+                                 [samples = std::move(sound.Samples), style](const fs::path &file) { return ml::WriteFace(samples(), style, file); },
+                                 {faces.front()},
+                                 [faces](const state::Registry &r) { return !FacesIn(r, faces).empty(); },
+                                 [faces, name](fs::path asset) { action::Post(action::animation::ApplyFace{std::make_unique<std::vector<state::Entity>>(faces), std::move(asset), std::make_unique<std::string>(name)}); },
+                                 "The face model could not animate the face. The sound may be empty or unreadable.",
+                             });
+}
+
+bool RequestViewImage(state::Registry &r, std::span<const float> nearness, mtl::Extent2D extent, std::string prompt, uint32_t seed) {
+    if (!ml::Installed("text2image") || prompt.empty()) return false;
+    // Center the view in an extent that the model draws, with no surface around it, and cut the view's part from the result.
+    constexpr auto Side = ml::TextImageSide;
+    const float scale = float(Side) / float(std::max(extent.Width, extent.Height));
+    const mtl::Extent2D part{std::max(1u, uint32_t(std::round(float(extent.Width) * scale))), std::max(1u, uint32_t(std::round(float(extent.Height) * scale)))};
+    const mtl::Extent2D whole{ml::DepthImageSide(part.Width), ml::DepthImageSide(part.Height)};
+    const auto left = (whole.Width - part.Width) / 2u, top = (whole.Height - part.Height) / 2u;
+    const auto fitted = mtl::Resampled(nearness, extent, part);
+    std::vector<std::byte> map(size_t(whole.Width) * whole.Height);
+    for (size_t t = 0u; t < fitted.size(); ++t) map[(top + t / part.Width) * whole.Width + left + t % part.Width] = std::byte{ChannelByte(fitted[t], false)};
+    return RequestCommand(r, {
+                                 ModelResultName("text2image", IdentityOf(std::format("{}\n{}\nview {}x{}\n", seed, prompt, part.Width, part.Height), map), ".png"),
+                                 [=, map = std::move(map)](const fs::path &file) {
+                                     const auto drawn = ml::TextImage("text2image", prompt, int32_t(seed), {}, map, whole);
+                                     if (drawn.empty()) return false;
+                                     std::vector<std::byte> view;
+                                     for (uint32_t row = top; row < top + part.Height; ++row) view.append_range(std::span{drawn}.subspan((size_t(row) * whole.Width + left) * 4u, part.Width * 4u));
+                                     const auto encoded = EncodeImagePngRgba8(view, part.Width, part.Height, "view");
+                                     return encoded && WriteValues(file, *encoded);
+                                 },
+                                 {},
+                                 [](const state::Registry &) { return true; },
+                                 [prompt](fs::path asset) { action::Post(action::object::AddImage{.Path = std::move(asset), .Name = std::make_unique<std::string>(prompt)}); },
+                                 "The image model could not generate an image of the view.",
+                             });
 }
 
 bool TakesModelResult(const state::Registry &r, state::Entity node) {
@@ -261,19 +311,36 @@ bool ComputingModelResults(const state::Registry &r, std::span<const state::Enti
     return std::ranges::any_of(results.Jobs, counts) || std::ranges::any_of(results.Requests, [&](const auto &request) { return (results.Committed || request.Post) && counts(request); });
 }
 
+namespace {
+std::optional<ModelResults::Computed> HashAndRead(const fs::path &result, const auto &read) {
+    const auto mapped = File::Map(result);
+    if (!mapped) return {};
+    ModelResults::Computed made;
+    ParallelFor(read ? 2u : 1u, [&](uint32_t part) {
+        if (part) made.Geometry = read(result);
+        else made.Hash = store::HashBytes(mapped->Bytes);
+    });
+    return made;
+}
+} // namespace
+
 void PollModelResults(state::Registry &r, EventPass pass) {
     if constexpr (ml::ModelNodesBuilt) ml::ReleaseIdleModels();
     auto &results = r.Resources.get<ModelResults>();
     std::erase_if(results.Jobs, [&](auto &job) {
-        const auto computed = job.Work.Poll();
-        if (computed && !*computed) results.Failed.push_back(job.Result);
-        return computed.has_value();
+        auto computed = job.Work.Poll();
+        if (!computed) return false;
+        if (*computed) results.Results.insert_or_assign(job.Result, std::move(**computed));
+        else results.Failed.push_back(job.Result);
+        return true;
     });
     if (pass != EventPass::Frame) return;
     // An open gesture applies no posted step and may discard one, so post nothing until it ends.
     const bool posts = !r.Resources.get<const FrameState>().GestureOpen;
+    // The steps of the last frame that posted are cooked.
+    if (posts) results.Posted.clear();
     std::erase_if(results.Requests, [&](ModelResults::Request &request) {
-        const auto &[result, compute, holder, takes, post, failure] = request;
+        const auto &[result, compute, holder, takes, post, failure, read] = request;
         if (takes ? !takes(r) : !TakesModelResult(r, holder)) return true;
         if (!post && !results.Committed) return false;
         std::error_code failed;
@@ -282,29 +349,48 @@ void PollModelResults(state::Registry &r, EventPass pass) {
             else if (posts) action::Post(action::nodes::FailModelResult{std::make_unique<NodePath>(holder), result.filename().string()});
             return posts;
         }
-        if (!fs::exists(result, failed)) {
+        if (std::ranges::contains(results.Jobs, result, &ModelResults::Running::Result)) return false;
+        const auto run = [&](auto &&work) { results.Jobs.push_back({result, holder, {result.filename().string(), std::move(work)}}); };
+        const auto computed = results.Results.find(result);
+        const bool known = computed != results.Results.end();
+        if (const bool exists = fs::exists(result, failed); !exists || (read && !known)) {
             // Run one computation per holder, so a node whose inputs keep changing computes for its latest.
-            if (std::ranges::any_of(results.Jobs, [&](const auto &job) { return job.Result == result || job.Holder == holder; })) return false;
-            if (!compute) return true;
-            results.Jobs.push_back({result, holder, {result.filename().string(), [result, compute = std::move(request.Compute)](std::monostate) {
-                                                         const auto writing = fs::path{result} += ".writing";
-                                                         std::error_code failed;
-                                                         fs::create_directories(result.parent_path(), failed);
-                                                         fs::remove_all(writing, failed);
-                                                         if (!compute(writing)) return false;
-                                                         fs::rename(writing, result, failed);
-                                                         return !failed;
-                                                     }}});
+            if (!exists && std::ranges::contains(results.Jobs, holder, &ModelResults::Running::Holder)) return false;
+            if (!exists && !compute) return true;
+            run([result, compute = std::move(request.Compute), read, exists](std::monostate) -> std::optional<ModelResults::Computed> {
+                if (!exists) {
+                    const auto writing = fs::path{result} += ".writing";
+                    std::error_code failed;
+                    fs::create_directories(result.parent_path(), failed);
+                    fs::remove_all(writing, failed);
+                    if (!compute(writing)) return {};
+                    fs::rename(writing, result, failed);
+                    if (failed) return {};
+                }
+                return HashAndRead(result, read);
+            });
             return false;
         }
         if (!posts) return false;
-        const auto bytes = File::Read(result);
-        if (!bytes) return true;
-        auto stored = r.Resources.get<project::Assets>().Store(result.filename().string(), *bytes);
-        if (!stored) action::Fail(r, std::format("A model's result does not store: {}", stored.error()));
+        auto made = known ? std::move(results.Results.extract(computed).mapped()) : HashAndRead(result, read);
+        if (!made) return true;
+        auto &assets = r.Resources.get<project::Assets>();
+        auto stored = assets.Clone(result, made->Hash);
+        if (!stored && made->CopyError.empty()) {
+            // The next frame finds the asset that this job copies.
+            run([result, assets, made = std::move(made)](std::monostate) mutable {
+                const auto copied = File::Map(result).and_then([&](const auto &mapped) { return assets.Store(result.filename().string(), mapped.Bytes, made->Hash); });
+                if (!copied) made->CopyError = copied.error();
+                return std::move(made);
+            });
+            return false;
+        }
+        if (stored && made->Geometry) results.Posted.insert_or_assign(assets.Resolve(*stored), std::move(*made->Geometry));
+        if (!stored) action::Fail(r, std::format("A model's result does not store: {}", made->CopyError));
         else if (post) post(std::move(*stored));
         else action::Post(action::nodes::ApplyModelResult{std::make_unique<NodePath>(holder), std::move(*stored)});
         return true;
     });
+    std::erase_if(results.Results, [&](const auto &computed) { return !std::ranges::contains(results.Requests, computed.first, &ModelResults::Request::Result); });
 }
 } // namespace graph

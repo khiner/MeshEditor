@@ -36,6 +36,7 @@ struct TextureEntry {
     mtl::Texture Texture, View;
     mtl::Extent2D Extent{};
     bool Alpha{false};
+    float FieldOfView{}; // ImageHeader's
     uint32_t TexelBits{0};
     uint32_t Drop{0};
     bool Compressed{false};
@@ -45,7 +46,7 @@ struct TextureEntry {
 struct TextureSource {
     std::string File, Layer;
     state::Entity Embedded{state::Null};
-    bool Srgb{}, Auto{};
+    bool Srgb{}, Auto{}, Upright{};
     auto operator<=>(const TextureSource &) const = default;
 };
 

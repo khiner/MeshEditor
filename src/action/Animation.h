@@ -97,8 +97,12 @@ struct RequestFaceFile {
     ml::FaceStyle Style;
     std::filesystem::path File;
 };
+struct RequestVideoMotion {
+    ml::VideoMotion Motion;
+    std::filesystem::path File;
+};
 
-using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve, EditValueClips, ApplyMotion, ApplyFace, RequestMotion, RequestFace, RequestFaceFile>;
+using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve, EditValueClips, ApplyMotion, ApplyFace, RequestMotion, RequestFace, RequestFaceFile, RequestVideoMotion>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::animation

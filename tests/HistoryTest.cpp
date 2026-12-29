@@ -15,16 +15,13 @@ namespace {
 struct HistoryFixture : GraphFixture {
     // Exclude the first viewport panel during rendering because the fixture controls its image size.
     state::Entity AddViewport() {
-        const auto before = R.view<const ViewportScene>() | std::ranges::to<std::vector>();
-        Do(action::view::AddViewport{});
-        const auto viewport = *std::ranges::find_if(R.view<const ViewportScene>(), [&](state::Entity e) { return !std::ranges::contains(before, e); });
+        const auto viewport = Created<ViewportScene>(action::view::AddViewport{});
         const bool sized = ::Render && viewport == FirstViewport(R);
         [&]<typename... Cs>(TypeList<Cs...>) { (expect((std::same_as<Cs, ViewportPanel> && sized) || R.get<const Cs>(viewport) == ViewDefault<Cs>()), ...); }(ViewValues{});
         return viewport;
     }
     state::Entity AddGraphedMaterial(state::Entity mesh) {
-        Do(action::object::AddMaterial{0u, mesh});
-        const auto material = NewestMaterial(*this);
+        const auto material = Created<Material>(action::object::AddMaterial{0u, mesh});
         Do(action::nodes::AddMaterialGraph{material});
         return material;
     }
@@ -321,8 +318,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
     };
     // Apply one gesture to every element in the domain and return to Object mode even on cancellation.
     const auto edit_gesture = [&](Element element, auto &&steps) {
-        f.EnterEdit(element);
-        f.Do(action::selection::SelectAll{});
+        f.EditAll(element);
         const bool done = gesture(below(3) != 0u, steps);
         f.Do(action::view::SetInteractionMode{InteractionMode::Object});
         return done;
@@ -649,7 +645,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     const auto way = below(3);
                     return way == 0u ? attempt(MakeUnique{e}) : attempt(Expand{e, way == 2u});
                 }
-                case WalkStep::LoadRig: return r.view<const ArmatureObject>().size() < 2u && attempt(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/CesiumMan/glTF-Binary/CesiumMan.glb"});
+                case WalkStep::LoadRig: return r.view<const ArmatureObject>().size() < 2u && attempt(action::io::LoadGltf{SampleModels / "CesiumMan/glTF-Binary/CesiumMan.glb"});
                 case WalkStep::SetFrame: return attempt(action::timeline::SetFrame{1. + int(below(30))});
                 case WalkStep::AddMaterial: {
                     const auto mesh = pick(meshes());
@@ -1034,8 +1030,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                 case WalkStep::WireframeDrag: return placing_drag(Element::Face, [offset = below(2) ? 0.f : .5f](float s) { return action::mesh::Wireframe{.Thickness = s, .Offset = offset}; });
                 case WalkStep::ViewportOperator: {
                     if (select_mesh() == state::Null) return false;
-                    f.EnterEdit(std::array{Element::Vertex, Element::Edge, Element::Face}[below(3)]);
-                    f.Do(action::selection::SelectAll{});
+                    f.EditAll(std::array{Element::Vertex, Element::Edge, Element::Face}[below(3)]);
                     const bool done = [&] {
                         switch (below(4)) {
                             case 0: return attempt(action::mesh::Subdivide{});
@@ -1218,8 +1213,6 @@ void TestDocumentSwitch(HistoryFixture &f, HistoryFixture &other) {
     expect(Decompress(archives.Path / "Cube.actions", exported.Path));
     expect(other.P->SaveAs(saved.Path, other_workspace));
     expect(other.P->History.Begin(undecodable_source.Path, std::vector<std::byte>(8, std::byte{0xff})));
-    std::filesystem::create_directories(undecodable.Path);
-    std::filesystem::create_directories(damaged.Path);
     expect(other.P->History.WriteActions(undecodable.Path / store::History::ActionsLogName).has_value());
     auto &messages = f.R.Resources.get<action::Errors>().Messages;
     constexpr uint64_t Offsets{8};
@@ -1257,7 +1250,6 @@ std::vector<std::byte> RecordedHistory(HistoryFixture &f, auto &&script) {
     f.Begin(dir.Path);
     script(f);
     const auto &history = f.P->History;
-    std::filesystem::create_directories(exported.Path);
     expect(f.P->Save());
     expect(history.WriteActions(exported.Path / store::History::ActionsLogName).has_value());
     std::vector<std::byte> bytes;
@@ -1476,22 +1468,41 @@ void TestHistory() {
     // The second staged change restores that store.
     Scenario(f, other, "restage after a published selection", [](HistoryFixture &f) {
         const auto mesh = f.AddGenerated(primitive::UVSphere{.Slices = 12, .Stacks = 6});
-        f.EnterEdit(Element::Face);
-        f.Do(action::selection::SelectAll{});
-        f.Stage(action::mesh::Inset{});
-        f.CommitGesture();
+        f.EditAll(Element::Face);
+        f.Gesture(action::mesh::Inset{});
         f.Do(action::view::SetInteractionMode{InteractionMode::Object});
         const auto sphere = graph::NodesOf(f.R, mesh).front(), inset = graph::NodesOf(f.R, mesh).back();
-        const auto subdivide = f.Append(mesh, graph::KindOf<action::mesh::Subdivide>);
-        f.Do(action::nodes::Link{mesh, sphere, f.Out(sphere), subdivide, 0u});
+        const auto subdivide = f.Append(mesh, graph::KindOf<action::mesh::Subdivide>, {From(0u, sphere)});
         f.Do(action::nodes::Link{mesh, subdivide, f.Out(subdivide), inset, 0u});
         f.Do(action::nodes::Link{mesh, subdivide, uint16_t(f.Out(subdivide) + 1u), inset, 1u});
-        const auto capture = f.Append(mesh, graph::KindOf<graph::Capture>);
-        f.Do(action::nodes::Link{mesh, inset, f.Out(inset), capture, 0u});
+        const auto capture = f.Append(mesh, graph::KindOf<graph::Capture>, {From(0u, inset)});
         f.Do(action::nodes::SetDisplay{mesh, capture, graph::ResultSocket(f.R, capture)});
         f.Do(action::UpdateOf<&action::mesh::Inset::Thickness>(inset, .05f));
-        for (const auto domain : {AttributeDomain::Face, AttributeDomain::Edge}) f.Stage(action::UpdateOf<&graph::Capture::Domain>(capture, domain));
-        f.CommitGesture();
+        const auto capture_on = [&](AttributeDomain domain) { return action::UpdateOf<&graph::Capture::Domain>(capture, domain); };
+        f.Gesture(capture_on(AttributeDomain::Face), capture_on(AttributeDomain::Edge));
+    });
+    // The change of element mode converts only the selections of the acting scene, so the cube keeps its Face selection in Edge mode.
+    Scenario(f, other, "restoring an edit selection of another scene", [](HistoryFixture &f) {
+        f.AddCube();
+        f.EnterEdit(Element::Face);
+        f.Do(action::scene::Add{"Other"});
+        f.Do(action::view::SetViewportScene{FirstViewport(f.R), SortedEntities(f.R.view<const Scene>()).back()});
+        f.Do(action::view::SetEditMode{Element::Edge});
+        const auto before = f.P->History.MaterializeLive();
+        f.AddEmpty("Empty");
+        f.Undo();
+        expect(f.P->History.MaterializeLive() == before);
+        f.Redo();
+    });
+    Scenario(f, other, "restoring a material assigned after a variant change", [](HistoryFixture &f) {
+        const auto empty = *f.P->History.Present;
+        f.Do(action::io::LoadGltf{SampleModels / "MaterialsVariantsShoe/glTF/MaterialsVariantsShoe.gltf"});
+        f.Do(action::UpdateOf<&MaterialVariants::Active>(state::Document, std::optional<uint32_t>{1u}));
+        const auto assigned = f.Do(action::object::AddMaterial{0u, *f.R.view<const MaterialVariantMappings>().begin()});
+        const auto before = f.P->History.MaterializeLive();
+        f.Navigate(empty);
+        f.Navigate(assigned);
+        expect(f.P->History.MaterializeLive() == before);
     });
     Scenario(f, other, "material inputs across display changes and restore", [](HistoryFixture &f) {
         const auto mesh = f.AddGenerated(primitive::Cylinder{.Slices = 8});

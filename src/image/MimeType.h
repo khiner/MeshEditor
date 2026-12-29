@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <span>
 #include <string_view>
 
@@ -13,21 +16,26 @@ enum class MimeType : uint8_t {
     EXR,
     AVIF,
     HDR,
+    HEIF,
 };
 
-constexpr std::string_view MimeTypeString(MimeType m) {
-    switch (m) {
-        case MimeType::None: return "";
-        case MimeType::JPEG: return "image/jpeg";
-        case MimeType::PNG: return "image/png";
-        case MimeType::KTX2: return "image/ktx2";
-        case MimeType::DDS: return "image/vnd-ms.dds";
-        case MimeType::WEBP: return "image/webp";
-        case MimeType::EXR: return "image/x-exr";
-        case MimeType::AVIF: return "image/avif";
-        case MimeType::HDR: return "image/vnd.radiance";
-    }
-    return "";
+struct ImageFormat {
+    std::string_view Mime, Extension, Name;
+};
+constexpr const ImageFormat &FormatOf(MimeType m) {
+    static constexpr std::array<ImageFormat, size_t(MimeType::HEIF) + 1u> Formats{{
+        {"", ".png", ""},
+        {"image/jpeg", ".jpg", "JPEG"},
+        {"image/png", ".png", "PNG"},
+        {"image/ktx2", ".ktx2", "KTX2"},
+        {"image/vnd-ms.dds", ".dds", "DDS"},
+        {"image/webp", ".webp", "WebP"},
+        {"image/x-exr", ".exr", "OpenEXR"},
+        {"image/avif", ".avif", "AVIF"},
+        {"image/vnd.radiance", ".hdr", "Radiance HDR"},
+        {"image/heif", ".heic", "HEIF"},
+    }};
+    return Formats[size_t(m)];
 }
 
 inline MimeType SniffMimeType(std::span<const std::byte> bytes) {
@@ -40,12 +48,17 @@ inline MimeType SniffMimeType(std::span<const std::byte> bytes) {
     if (at(0, "DDS ")) return MimeType::DDS;
     if (at(0, "v/1\x01")) return MimeType::EXR;
     if (at(0, "#?RADIANCE") || at(0, "#?RGBE")) return MimeType::HDR;
-    // Check both major and compatible brands for AVIF images and sequences.
+    // Check both major and compatible brands. AVIF images and sequences are HEIF files as well.
     if (at(4, "ftyp")) {
         const size_t box_end = std::min(bytes.size(), size_t(u8[0]) << 24 | size_t(u8[1]) << 16 | size_t(u8[2]) << 8 | size_t(u8[3]));
-        for (size_t brand = 8; brand + 4 <= box_end; brand += brand == 8 ? 8 : 4) {
-            if (at(brand, "avif") || at(brand, "avis")) return MimeType::AVIF;
-        }
+        const auto has = [&](std::initializer_list<std::string_view> brands) {
+            for (size_t brand = 8; brand + 4 <= box_end; brand += brand == 8 ? 8 : 4) {
+                if (std::ranges::any_of(brands, [&](std::string_view name) { return at(brand, name); })) return true;
+            }
+            return false;
+        };
+        if (has({"avif", "avis"})) return MimeType::AVIF;
+        if (has({"heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1"})) return MimeType::HEIF;
     }
     return MimeType::None;
 }

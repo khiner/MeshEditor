@@ -2,6 +2,7 @@
 #include "ml/Models.h"
 
 #include "File.h"
+#include "ml/Text.h"
 
 #include <espeak-ng/speak_lib.h>
 
@@ -34,9 +35,6 @@ const Vocabulary &Loaded() {
     }();
     return vocabulary;
 }
-
-// UTF-8 continuation byte
-bool Continues(char byte) { return (uint8_t(byte) & 0xC0u) == 0x80u; }
 
 using Rewrite = std::pair<std::string_view, std::string_view>;
 void Replace(std::string &text, std::span<const Rewrite> pairs) {
@@ -164,7 +162,7 @@ std::vector<float> SpeechSamples(std::span<const int32_t> tokens, std::span<cons
         samples.resize(std::min(samples.size(), size_t(count) * FrameSamples));
         return samples;
     },
-               size_t{64} << 20u);
+               SmallCacheBytes);
 }
 } // namespace
 

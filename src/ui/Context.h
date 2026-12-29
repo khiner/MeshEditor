@@ -150,6 +150,11 @@ struct Context {
         ml::FaceStyle Style;
         SampleClip Clip;
     } Face;
+    ml::VideoMotion VideoMotion;
+    struct ViewImageInput {
+        std::string Prompt;
+        int Seed{};
+    } ViewImage;
     struct WaveDrag {
         enum class Hit { None,
                          Start,

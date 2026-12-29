@@ -49,6 +49,8 @@
 
 #include "gizmo/OrientationGizmo.h"
 
+#include <imgui_stdlib.h>
+
 using numeric::Min;
 using ui::BoxSelectDrag, ui::MeshOperatorDrag;
 
@@ -930,7 +932,7 @@ void InteractOverlay(state::Registry &r, ui::PointerInput &frame, state::Entity 
             PopStyleVar();
         };
         if (scope.Mode == InteractionMode::Object) {
-            header_menu("Add", [] {
+            header_menu("Add", [&] {
                 if (BeginMenu("Mesh")) {
                     for (const auto &[label, parameters] : primitive::Presets) {
                         if (MenuItem(label)) action::Emit(action::object::AddMeshPrimitive{parameters, std::make_unique<MeshObjectCreateInfo>()});
@@ -950,6 +952,26 @@ void InteractOverlay(state::Registry &r, ui::PointerInput &frame, state::Entity 
                     if (MenuItem("Volume Box")) action::Emit(action::object::AddVolumeBox{std::make_unique<MeshObjectCreateInfo>()});
                     if (MenuItem("Import OpenVDB")) FileDialog::ShowOpen("vdb", [](const std::filesystem::path &path) { action::Emit(action::io::Load{.Path = path}); });
                     EndMenu();
+                }
+                Separator();
+                if (MenuItem("View Depth")) action::Post(action::view::AddViewDepth{viewport});
+                ui::Describe("View Depth", "Add an image of how near each surface in the view is: white for the nearest, darker with distance, and black where there is none. Through a camera, the image covers the camera's frame.");
+                if (ml::ModelNodesBuilt) {
+                    if (BeginMenu("Image from View", ml::Installed("text2image"))) {
+                        auto &[prompt, seed] = ui::Context::Current().ViewImage;
+                        SetNextItemWidth(GetFontSize() * 20.f);
+                        InputTextWithHint("##ViewPrompt", "A stone village square on a sunny day", &prompt);
+                        SetNextItemWidth(GetFontSize() * 8.f);
+                        InputInt("Seed", &seed);
+                        BeginDisabled(prompt.empty());
+                        if (Button("Generate")) {
+                            action::Post(action::view::RequestViewImage{viewport, prompt, uint32_t(std::max(seed, 0))});
+                            CloseCurrentPopup();
+                        }
+                        EndDisabled();
+                        EndMenu();
+                    }
+                    ui::Describe("Image from View", "Generate an image that a prompt describes, with the layout and shapes of the surfaces in the view, with a model. Its longer side is 1024 texels. The image is added to the document as its own history step once the model ends.");
                 }
             });
             header_menu("Object", [&] { DrawObjectMenu(r); });

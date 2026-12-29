@@ -43,7 +43,8 @@ bool AutoSrgb(std::span<const std::byte> bytes) {
                 i += 2u + (size_t(u8[i + 2]) << 8u | u8[i + 3]);
             }
             return false;
-        case MimeType::WEBP: return true;
+        case MimeType::WEBP:
+        case MimeType::HEIF: return true;
         default: return false;
     }
 }
@@ -80,7 +81,16 @@ std::optional<int64_t> ImageFrame(double frame, int offset, std::string_view ran
 
 void Reset(EmbeddedImageNames &names, state::Registry &) { names = {}; }
 
-state::Entity AddImage(state::Registry &r, std::variant<std::string, std::vector<std::byte>> source, MimeType mime_type, std::string name, bool tile) {
+void NormalizeNearness(std::span<float> values) {
+    constexpr float Farthest{.15f};
+    float low = std::numeric_limits<float>::max(), high = 0.f;
+    for (const auto value : values) {
+        if (value > 0.f) low = std::min(low, value), high = std::max(high, value);
+    }
+    for (auto &value : values) value = value > 0.f ? std::lerp(Farthest, 1.f, high > low ? (value - low) / (high - low) : 1.f) : 0.f;
+}
+
+state::Entity AddImage(state::Registry &r, std::variant<std::string, std::vector<std::byte>> source, MimeType mime_type, std::string name, bool tile, bool upright) {
     if (std::holds_alternative<std::vector<std::byte>>(source)) {
         if (name.empty()) name = "Image";
         auto &names = r.Resources.get<EmbeddedImageNames>();
@@ -99,7 +109,7 @@ state::Entity AddImage(state::Registry &r, std::variant<std::string, std::vector
         if (const auto &messages = r.Resources.get<const action::Errors>().Messages; messages.empty() || messages.back() != message) action::FailDocument(r, std::move(message));
     }
     const auto e = r.create();
-    r.emplace<Image>(e, std::move(source), mime_type, std::move(name), slot, tile);
+    r.emplace<Image>(e, std::move(source), mime_type, std::move(name), slot, tile, upright);
     return e;
 }
 
@@ -108,7 +118,7 @@ std::expected<state::Entity, std::string> AddImageFile(state::Registry &r, const
     if (!bytes) return std::unexpected{std::format("Cannot read image '{}': {}", path.string(), bytes.error())};
     const auto mime = SniffMimeType(*bytes);
     if (mime == MimeType::None) return std::unexpected{std::format("Image '{}' is not in a supported format", path.string())};
-    return AddImage(r, project::AssetReference(r, path).string(), mime, path.filename().string(), tile);
+    return AddImage(r, project::AssetReference(r, path).string(), mime, path.filename().string(), tile, !tile);
 }
 
 bool IsDocumentImage(const state::Registry &r, state::Entity e, bool tiled) {
@@ -138,6 +148,11 @@ state::Entity ImageAt(const state::Registry &r, uint32_t slot) {
     return state::Null;
 }
 
+std::expected<ImageHeader, std::string> ImageHeaderOf(const state::Registry &r, const Image &image) {
+    if (const auto *path = std::get_if<std::string>(&image.Source)) return ReadImageFileHeader(project::ResolveAsset(r, *path), image.Name, image.Upright);
+    return ReadImageHeader(std::get<std::vector<std::byte>>(image.Source), image.Name, image.Upright);
+}
+
 std::expected<std::span<const std::byte>, std::string> EncodedImageBytes(const state::Registry &r, const Image &image, std::vector<std::byte> &storage) {
     return std::visit(
         overloaded{
@@ -159,7 +174,7 @@ std::optional<DecodedImage> DecodeImageRgba8(const state::Registry &r, state::En
     std::vector<std::byte> storage;
     const auto bytes = EncodedImageBytes(r, *image, storage);
     if (!bytes) return {};
-    auto decoded = DecodeImageRgba8(*bytes, image->Name);
+    auto decoded = DecodeImageRgba8(*bytes, image->Name, image->Upright);
     return decoded ? std::optional{std::move(*decoded)} : std::nullopt;
 }
 

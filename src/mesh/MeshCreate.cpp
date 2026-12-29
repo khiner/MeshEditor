@@ -109,22 +109,14 @@ void OrderFaces(MeshData &data, MeshAttributes &attrs, MeshPrimitives &primitive
 }
 
 PreparedMesh PrepareMeshSources(MeshSource &source) {
-    auto &data = source.Data;
-    auto &attrs = source.Attrs;
-    const auto face_count = data.FaceCount();
+    auto &normals = source.Attrs.Normals;
     // Corner values attach to polygon corners before welding rewrites vertex indices.
     PreparedMesh prepared;
-    if (face_count > 0) {
-        if (attrs.Normals) prepared.AuthoredCornerNormals = GatherCorners(data, attrs.Normals->Domain, std::move(attrs.Normals->Values), 1u, false);
-        attrs.Normals.reset();
-        // Only welding changes vertex indices. Otherwise keep other vertex and varying fields on vertices.
-        for (auto &custom : attrs.Custom) {
-            const bool on_vertices = custom.Domain == AttributeDomain::Vertex, on_faces = custom.Domain == AttributeDomain::Face;
-            if (!(on_vertices && (source.Weld || custom.OnCorners)) && !(on_faces && custom.OnCorners)) continue;
-            custom.Words = GatherCorners(data, custom.Domain, std::move(custom.Words), AttributeComponents(custom.Type), true);
-            custom.Domain = AttributeDomain::Corner;
-        }
+    if (source.Data.FaceCount() > 0) {
+        if (normals) prepared.AuthoredCornerNormals = GatherCorners(source.Data, normals->Domain, std::move(normals->Values), 1u, false);
+        normals.reset();
     }
+    PlaceOnCorners(source);
     return prepared;
 }
 
@@ -290,6 +282,17 @@ MeshStore::LayerChanges ApplySourceLayers(MeshStore &store, const Mesh &mesh, co
     return changes;
 }
 } // namespace
+
+void PlaceOnCorners(MeshSource &source) {
+    if (source.Data.FaceCount() == 0u) return;
+    // Only welding changes vertex indices. Otherwise keep other vertex and varying fields on vertices.
+    for (auto &custom : source.Attrs.Custom) {
+        const bool on_vertices = custom.Domain == AttributeDomain::Vertex, on_faces = custom.Domain == AttributeDomain::Face;
+        if (!(on_vertices && (source.Weld || custom.OnCorners)) && !(on_faces && custom.OnCorners)) continue;
+        custom.Words = GatherCorners(source.Data, custom.Domain, std::move(custom.Words), AttributeComponents(custom.Type), true);
+        custom.Domain = AttributeDomain::Corner;
+    }
+}
 
 std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, MeshSource &source) {
     auto &store = r.Resources.get<MeshStore>();

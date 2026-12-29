@@ -55,8 +55,8 @@ inline Extent2D NearestExtent(std::span<const Extent2D> extents, Extent2D image)
     const auto aspect = float(image.Width) / float(image.Height);
     return *std::ranges::min_element(extents, {}, [&](Extent2D e) { return std::abs(std::log(float(e.Width) / float(e.Height) / aspect)); });
 }
-// Grids listed in MeshEditorML's models/depth-anything-3/export.py
-inline constexpr Extent2D DepthExtents[]{{504, 504}, {504, 280}, {280, 504}, {504, 378}, {378, 504}};
+// Grids listed in MeshEditorML's common/standalone/depth_anything_3.py
+inline constexpr Extent2D DepthExtents[]{{504, 504}, {504, 448}, {448, 504}, {504, 406}, {406, 504}, {504, 378}, {378, 504}, {504, 336}, {336, 504}, {504, 308}, {308, 504}, {504, 280}, {280, 504}, {504, 252}, {252, 504}, {504, 210}, {210, 504}};
 // Grids listed in MeshEditorML's models/moge-3/export.py
 inline constexpr Extent2D NormalExtents[]{{672, 672}, {768, 576}, {576, 768}, {896, 512}, {512, 896}};
 struct Estimator {
@@ -74,8 +74,8 @@ inline constexpr Estimator Estimators[]{
     // Metres in front of the camera, or zero for no surface
     {"image2metricdepth", "image2normal", NormalExtents, 1u},
 };
-// Four linear floats per texel
-MODEL_FUNCTION(bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2D grid, std::span<float> estimate));
+// `texels` has four linear floats per texel, of an image of width over height `aspect`. Points and metric depth are fitted to `fov`, its vertical field of view in radians, if it isn't zero.
+MODEL_FUNCTION(bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2D grid, float fov, float aspect, std::span<float> estimate));
 
 struct FacedMesh {
     std::vector<float> Positions; // Three per vertex
@@ -113,10 +113,18 @@ struct Motion {
     std::vector<float> Rotations; // Per bone of Bones, then per key: x, y, z, w
     std::vector<float> Positions; // Per key: three floats
 };
-inline constexpr float MinMotionSeconds{2.f}, MaxMotionSeconds{10.f}, MotionRate{30.f}; // Keys per second
+inline constexpr float MotionRate{30.f}; // Keys per second
+inline constexpr float MinTextMotionSeconds{2.f}, MaxTextMotionSeconds{10.f}, MinVideoMotionSeconds{.1f}, MaxVideoMotionSeconds{60.f};
 // `parents` has -1 for a root and each bone after its parent. `rest` has each bone's rest matrix in the armature's space, without its own scale.
 // File layout: the counts of bones and keys, then a Motion's Bones, Rotations and Positions.
 MODEL_FUNCTION(bool WriteMotion(std::string_view prompt, float seconds, uint64_t seed, std::span<const int32_t> parents, std::span<const numeric::mat4> rest, const std::filesystem::path &file));
+struct VideoMotion {
+    float Start{0.f}, Seconds{10.f};
+    float FieldOfView{.9272952f}; // Of the picture's diagonal. The focal length is then the diagonal, as the model's authors assume for an unknown camera.
+    bool LevelGround{true};
+};
+// The motion of the person who takes up the most of the video. The side of the armature that faces +Z faces the video's camera when the person does.
+MODEL_FUNCTION(bool WriteVideoMotion(const std::filesystem::path &video, const VideoMotion &, std::span<const int32_t> parents, std::span<const numeric::mat4> rest, const std::filesystem::path &file));
 std::optional<Motion> ReadMotion(const std::filesystem::path &file);
 
 // Encoded image files. MetallicRoughness has metallic in blue and roughness in green.
@@ -140,8 +148,12 @@ std::vector<int32_t> Tokens(std::string_view node, std::string_view prompt, std:
 std::vector<int32_t> ClipTokens(std::string_view node, std::string_view prompt, size_t length);
 
 inline constexpr uint32_t TextImageSide{1024};
-// With a picture, edit it as the prompt describes. Both are TextImageSide texels a side, and the image is opaque.
-MODEL_FUNCTION(std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::byte> picture));
+// Up to four pictures, which the prompt changes or names as `image 1` and so on, or a depth map with near white for the image to follow.
+// All are TextImageSide texels a side, the map with one byte per texel, and the image is opaque.
+// A map and its image may instead have an `extent` of DepthImageSide for one side and TextImageSide for the other.
+MODEL_FUNCTION(std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::vector<std::byte>> pictures, std::span<const std::byte> depth = {}, Extent2D extent = {TextImageSide, TextImageSide}));
+// The shortest side of an image from a depth map that holds `texels`, which are at most TextImageSide
+constexpr uint32_t DepthImageSide(uint32_t texels) { return std::max((texels + 63u) / 64u * 64u, 256u); }
 
 // Linear floats, row by row from the top
 struct ModelImage {
@@ -158,9 +170,11 @@ MODEL_FUNCTION(std::vector<ModelImage> MaterialMaps(std::string_view node, std::
 
 // The system's mask of a photo's subject: a float per texel, all zero without a subject
 MODEL_FUNCTION(bool SubjectMask(std::span<const std::byte> rgba, Extent2D extent, std::span<float> mask));
+// The system's boxes around each person in a picture, from head to feet: left, top, right and bottom, in texels from the picture's left and top
+MODEL_FUNCTION(std::vector<numeric::vec4> PeopleBoxes(std::span<const std::byte> rgba, Extent2D extent));
 
 inline constexpr uint32_t HearingRate{16000};
-// One channel at HearingRate
+// One channel at HearingRate. Empty for a clip without speech.
 MODEL_FUNCTION(std::optional<std::string> HeardText(std::span<const float> samples));
 
 enum class FaceIdentity : uint8_t { Claire,
@@ -259,6 +273,11 @@ MODEL_FUNCTION(std::vector<float> TextMusic(std::string_view description, uint32
 inline constexpr uint32_t SpeechRate{24000};
 // Call `spoken` with each sentence or two, one channel at SpeechRate, as the model finishes it. A voice whose name starts with b is British, and any other American.
 MODEL_FUNCTION(bool Speak(std::string_view text, std::string_view voice, const std::function<void(std::span<const float>)> &spoken));
+inline constexpr std::array<std::string_view, 7> SpeechLanguages{"en", "de", "es", "fr", "it", "pl", "pt"};
+// The part of a voice's recording that CloneSpeech takes: all of it, or 5 to 10 seconds between two pauses of one over 10 seconds. One channel at SpeechRate
+MODEL_FUNCTION(std::span<const float> VoicePart(std::span<const float> samples));
+// Speak in the voice of a recording whose words `words` returns, as Speak does. `language` is one of SpeechLanguages.
+MODEL_FUNCTION(bool CloneSpeech(std::string_view text, std::string_view language, std::span<const float> voice, const std::function<std::string()> &words, uint32_t seed, const std::function<void(std::span<const float>)> &spoken));
 
 // Positions and linear Colors hold three floats per vertex, Metallic and Roughness one. Triangles wind counterclockwise seen from outside.
 struct ColoredMesh {
@@ -289,6 +308,8 @@ std::vector<int32_t> RowsWithin(std::span<const int32_t> rows, std::span<const i
 std::vector<int32_t> TableAmong(std::span<const int32_t> rows, std::span<const int32_t> among, std::span<const int32_t> table, uint32_t width, size_t count);
 // SurfaceValues floats per position: the trilinear blend of the eight voxels whose centers surround it, normalized over those that exist, or zeros if none does
 std::vector<float> VoxelValues(std::span<const float> values, std::span<const int32_t> coords, std::span<const float> positions);
+// Print the failure, and return false.
+bool Failed(const char *what, const char *error);
 // Write the runs one after another.
 bool WriteRuns(const std::filesystem::path &file, std::span<const std::span<const std::byte>> runs);
 // A binary glTF file with one buffer view per run. `members` is the rest of its JSON, without the outer braces.
@@ -300,6 +321,10 @@ MODEL_FUNCTION(bool DenoiseImage(std::span<const float> color, Extent2D extent, 
 inline constexpr uint32_t StemRate{44'100}, StemCount{4};
 // Stereo frames, each of which becomes the drums, bass, other and vocals in stereo
 MODEL_FUNCTION(std::vector<float> SeparateAudio(std::span<const float> stereo));
+
+inline constexpr uint32_t VoiceRate{44'100};
+// Speak `speech` in the voice of `voice`, with its timing and level. Both are one channel at HearingRate, and the result one at VoiceRate. Empty if `voice` is silent.
+MODEL_FUNCTION(std::vector<float> ConvertVoice(std::span<const float> speech, std::span<const float> voice));
 
 inline constexpr uint32_t PedalBlock{128}; // Frames per call
 // An effect on one mono stream

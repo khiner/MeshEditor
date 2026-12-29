@@ -9,12 +9,6 @@ using namespace boost::ut;
 namespace fs = std::filesystem;
 
 namespace {
-void Write(const fs::path &path, std::string_view bytes) {
-    fs::create_directories(path.parent_path());
-    std::ofstream out{path, std::ios::binary};
-    out.write(bytes.data(), std::streamsize(bytes.size()));
-}
-
 std::map<std::string, std::vector<std::byte>> Snapshot(const fs::path &dir) {
     std::map<std::string, std::vector<std::byte>> files;
     for (const auto &e : fs::recursive_directory_iterator{dir}) {
@@ -29,10 +23,10 @@ const boost::ut::suite Archives = [] {
         const auto &root = dir.Path;
         const auto src = root / "src", archive = root / "out.project", dst = root / "dst";
 
-        Write(src / "a.txt", "hello");
-        Write(src / "nested/deep/b.bin", std::string{'\0', '\x01', '\x7f', '\0', 'z', '\0'});
-        Write(src / "empty", "");
-        Write(src / "big", std::string(3'000'000, 'x')); // spans multiple stream chunks
+        WriteFile(src / "a.txt", "hello");
+        WriteFile(src / "nested/deep/b.bin", std::string{'\0', '\x01', '\x7f', '\0', 'z', '\0'});
+        WriteFile(src / "empty", "");
+        WriteFile(src / "big", std::string(3'000'000, 'x')); // spans multiple stream chunks
 
         const std::vector<std::byte> metadata{std::byte{1}, std::byte{0}, std::byte{3}};
         expect(Compress(src, archive, metadata));

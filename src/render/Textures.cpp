@@ -513,7 +513,7 @@ uint32_t DropFor(mtl::Extent2D extent, uint32_t limit) {
 TextureSource SourceOf(const state::Registry &r, state::Entity e, bool srgb, bool automatic = false, std::string_view layer = {}) {
     const auto *image = r.try_get<const Image>(e);
     const bool embedded = !image || std::holds_alternative<std::vector<std::byte>>(image->Source);
-    return {ImageFile(r, e), std::string{layer}, embedded ? e : state::Null, srgb, automatic};
+    return {ImageFile(r, e), std::string{layer}, embedded ? e : state::Null, srgb, automatic, image && image->Upright};
 }
 
 std::span<const std::byte> EmbeddedBytes(const state::Registry &r, const TextureSource &source) {
@@ -536,7 +536,7 @@ std::expected<DecodedTexture, std::string> DecodeTexture(const mtl::Context &ctx
     }
     const bool srgb = source.Auto ? AutoSrgb(bytes) : source.Srgb;
     if (budget) {
-        if (auto head = ReadImageHeader(bytes, source.File)) {
+        if (auto head = ReadImageHeader(bytes, source.File, source.Upright)) {
             const mtl::Extent2D extent{head->Width, head->Height};
             const auto bits = TexelBits(ctx, SniffMimeType(bytes));
             while (drop < DropFor(extent, 1) && TextureBytes(extent, bits, {.Mips = true}, drop, false) > *budget) ++drop;
@@ -556,7 +556,7 @@ std::expected<DecodedTexture, std::string> DecodeTexture(const mtl::Context &ctx
             case MimeType::KTX2: return TranscodeKtx2(ctx, bytes, srgb, drop, source.File);
             case MimeType::EXR:
             case MimeType::HDR: return DecodeImageRgba16f(bytes, source.File).transform(half);
-            default: return DecodeImageRgba8(bytes, source.File).transform([&](DecodedImage &&image) { return DecodedTexture{.Data = std::move(image.Pixels), .Format = srgb ? MTL::PixelFormatRGBA8Unorm_sRGB : MTL::PixelFormatRGBA8Unorm, .Width = image.Width, .Height = image.Height, .BytesPerPixel = 4u}; });
+            default: return DecodeImageRgba8(bytes, source.File, source.Upright).transform([&](DecodedImage &&image) { return DecodedTexture{.Data = std::move(image.Pixels), .Format = srgb ? MTL::PixelFormatRGBA8Unorm_sRGB : MTL::PixelFormatRGBA8Unorm, .Width = image.Width, .Height = image.Height, .BytesPerPixel = 4u}; });
         }
     }();
     for (uint32_t level = 0; decoded && decoded->Mips.empty() && level < drop; ++level) HalveTexture(*decoded);
@@ -700,7 +700,7 @@ std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(const state::Regi
     std::vector<std::byte> storage;
     const auto bytes = EncodedImageBytes(r, *image, storage);
     if (!bytes) return std::unexpected{bytes.error()};
-    return ::DecodeImageRgba32f(*bytes, image->Name, samples);
+    return ::DecodeImageRgba32f(*bytes, image->Name, samples, image->Upright);
 }
 
 std::expected<CubemapMipFacesF32, std::string> DecodeCubeFaces(const state::Registry &r, const std::array<state::Entity, 6> &images) {
@@ -823,16 +823,11 @@ static TextureSync UploadTextures(state::Registry &r, std::unordered_map<uint32_
     std::ranges::sort(uploads, {}, &TextureEntry::Slot);
     ParallelFor(uint32_t(uploads.size()), [&](uint32_t i) {
         const auto &image = r.get<const Image>(uploads[i].ImageEntity);
-        const auto header = std::visit(
-            overloaded{
-                [&](const std::string &path) { return ReadImageFileHeader(project::ResolveAsset(r, path), image.Name); },
-                [&](const std::vector<std::byte> &bytes) { return ReadImageHeader(bytes, image.Name); },
-            },
-            image.Source
-        );
+        const auto header = ImageHeaderOf(r, image);
         if (!header) return;
         uploads[i].Extent = {header->Width, header->Height};
         uploads[i].Alpha = header->Alpha;
+        uploads[i].FieldOfView = header->FieldOfView;
     });
     // Reupload when the budget changes mip selection or compression.
     const uint64_t budget_bytes = ctx.Device->recommendedMaxWorkingSetSize() / TextureBudgetDivisor;
@@ -841,7 +836,7 @@ static TextureSync UploadTextures(state::Registry &r, std::unordered_map<uint32_
     std::erase_if(textures.Textures, [&](TextureEntry &entry) {
         if (!entry.Texture || (DropFor(entry.Extent, budget.Limit) == entry.Drop && compress(entry) == entry.Compressed)) return false;
         sync.Changed.push_back(entry.ImageEntity);
-        uploads.push_back({.ImageEntity = entry.ImageEntity, .Slot = entry.Slot, .Use = entry.Use, .Extent = entry.Extent, .Alpha = entry.Alpha, .TexelBits = entry.TexelBits});
+        uploads.push_back({.ImageEntity = entry.ImageEntity, .Slot = entry.Slot, .Use = entry.Use, .Extent = entry.Extent, .Alpha = entry.Alpha, .FieldOfView = entry.FieldOfView, .TexelBits = entry.TexelBits});
         return true;
     });
     if (uploads.empty()) return sync;

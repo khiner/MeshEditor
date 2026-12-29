@@ -1,6 +1,7 @@
 #include "ml/Models.h"
 
 #include "File.h"
+#include "ml/Text.h"
 
 #include <ggml-backend.h>
 #include <llama-cpp.h>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <set>
 
 namespace ml {
 namespace {
@@ -104,6 +106,23 @@ std::vector<llama_token> Tokenized(const llama_model_ptr &model, std::string_vie
     tokens.resize(size_t(std::max(count, 0)));
     return tokens;
 }
+
+struct Transcript {
+    std::string Text;
+    std::set<whisper_token> Tokens;
+};
+std::optional<Transcript> Transcribe(const whisper_full_params &params, std::span<const float> samples) {
+    auto *hearing = Hearing.get();
+    if (whisper_full(hearing, params, samples.data(), int(samples.size())) != 0) return {};
+    Transcript transcript;
+    for (int segment = 0; segment < whisper_full_n_segments(hearing); ++segment) {
+        transcript.Text += whisper_full_get_segment_text(hearing, segment);
+        for (int i = 0; i < whisper_full_n_tokens(hearing, segment); ++i) {
+            if (const auto token = whisper_full_get_token_id(hearing, segment, i); token < whisper_token_eot(hearing)) transcript.Tokens.insert(token);
+        }
+    }
+    return transcript;
+}
 } // namespace
 
 std::optional<std::string> Answer(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::byte> rgba, Extent2D extent) {
@@ -150,12 +169,21 @@ std::vector<int32_t> Tokens(std::string_view node, std::string_view prompt, std:
     const std::scoped_lock lock{Lock};
     // Never freed: a vocabulary is a few megabytes.
     static auto &vocabularies = *new std::map<std::filesystem::path, llama_model_ptr>;
-    auto &vocabulary = vocabularies[FileOf(node, ".vocab.gguf")];
-    if (!vocabulary) vocabulary = ModelOf(FileOf(node, ".vocab.gguf"), true);
+    std::error_code failed;
+    const auto file = std::filesystem::canonical(FileOf(node, ".vocab.gguf"), failed);
+    if (failed) return {};
+    auto &vocabulary = vocabularies[file];
+    if (!vocabulary) vocabulary = ModelOf(file, true);
     return vocabulary ? Tokenized(vocabulary, *text, false, special) : std::vector<int32_t>{};
 }
 
 std::optional<std::string> HeardText(std::span<const float> samples) {
+    const float peak = std::ranges::fold_left(samples, 0.f, [](float most, float sample) { return std::max(most, std::abs(sample)); });
+    if (peak == 0.f) return std::string{};
+    // The detector misses speech that the model reads, from about -60 dB down.
+    std::vector<float> loud{samples.begin(), samples.end()};
+    for (auto &sample : loud) sample /= peak;
+
     const std::scoped_lock lock{HearingLock};
     if (!Hearing) {
         whisper_log_set(Silent, nullptr);
@@ -165,13 +193,38 @@ std::optional<std::string> HeardText(std::span<const float> samples) {
         if (!Hearing) return {};
         [[maybe_unused]] static const int registered = std::atexit(FreeAtExit);
     }
+    const auto detector = FileOf("speech2text", ".vad.ggml").string();
     auto params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     params.print_progress = params.print_realtime = params.print_timestamps = params.print_special = false;
     params.language = "auto";
     params.suppress_nst = true;
-    if (whisper_full(Hearing.get(), params, samples.data(), int(samples.size())) != 0) return {};
-    std::string text;
-    for (int segment = 0; segment < whisper_full_n_segments(Hearing.get()); ++segment) text += whisper_full_get_segment_text(Hearing.get(), segment);
+    // The model returns words for sound without speech, and can skip speech that follows a long silence.
+    params.vad = true;
+    params.vad_model_path = detector.c_str();
+    params.vad_params.threshold = 0.6f;
+    // A clip of one short word has less speech than the usual minimum.
+    params.vad_params.min_speech_duration_ms = std::min(params.vad_params.min_speech_duration_ms, int(samples.size() * 1000 / WHISPER_SAMPLE_RATE / 4));
+    // The detector misses words under loud noise and in songs, so cut only long gaps, and not close to the speech.
+    params.vad_params.min_silence_duration_ms = 4000;
+    params.vad_params.speech_pad_ms = 2000;
+    auto heard = Transcribe(params, loud);
+    if (!heard) return {};
+    // In hundredths of a second.
+    int64_t left_out = int64_t(loud.size()) * 100 / WHISPER_SAMPLE_RATE;
+    for (int i = 0; i < whisper_full_n_vad_segments(Hearing.get()); ++i) {
+        left_out -= whisper_full_get_vad_segment_t1(Hearing.get(), i) - whisper_full_get_vad_segment_t0(Hearing.get(), i);
+    }
+    // The detector misses most singing over music. The words that the model returns for sound without words are few or repeated.
+    if (left_out > 200) {
+        params.vad = false;
+        // The first reading found the language, unless the detector left it nothing to read.
+        if (whisper_full_n_vad_segments(Hearing.get()) > 0) params.language = whisper_lang_str(whisper_full_lang_id(Hearing.get()));
+        auto whole = Transcribe(params, loud);
+        if (whole && whole->Tokens.size() >= 16 && whole->Tokens.size() * 2 >= heard->Tokens.size() * 3) heard = std::move(whole);
+    }
+    auto &text = heard->Text;
+    // The model can return only punctuation or signs such as ¶.
+    if (!HasWords(text)) text.clear();
     HearingUsed = Clock::now();
     return Trimmed(text);
 }

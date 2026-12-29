@@ -270,6 +270,9 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const RequestFace &a) { face(a.Style, a.Clip, graph::ClipOutputName(r, a.Clip)); },
             [&](const RequestFaceFile &a) { face(a.Style, a.File, a.File.stem().string()); },
+            [&](const RequestVideoMotion &a) {
+                if (!graph::RequestVideoMotion(r, FindActiveEntity(r), a.File, a.Motion)) Fail(r, "The animation did not start. The video may be empty or unreadable, or the armature may have changed.");
+            },
             [&](const ApplyMotion &a) {
                 const auto *object = r.valid(a.Armature) ? r.try_get<const ArmatureObject>(a.Armature) : nullptr;
                 const auto *armature = object ? r.try_get<const Armature>(object->Entity) : nullptr;

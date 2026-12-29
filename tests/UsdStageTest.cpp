@@ -1311,7 +1311,6 @@ int main(int argc, const char **argv) {
 suite<"UsdStage"> usd_stage_tests = [] {
     "A failed crate encode preserves the destination"_test = [] {
         const TestDir dir{"UsdCrateFailure"};
-        std::filesystem::create_directories(dir.Path);
         usd::Layer layer;
         usd::DefinePrim(layer, "/First", "Xform");
         for (const auto extension : {".usdc", ".usdz"}) {
@@ -1328,7 +1327,6 @@ suite<"UsdStage"> usd_stage_tests = [] {
     };
     "Reads equal the oracle dump"_test = [] {
         const TestDir dir{"UsdStageTest"};
-        std::filesystem::create_directories(dir.Path);
         const auto manifest = Manifest();
         std::vector<std::pair<size_t, uint32_t>> costs(manifest.size());
         ParallelFor(uint32_t(manifest.size()), [&](uint32_t i) { costs[i] = {ReadCost(manifest[i]), i}; });

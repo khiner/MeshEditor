@@ -1308,8 +1308,8 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
                 reader = graph.Images[image->Slot].Frame;
                 const auto source = PassedImage(r, material, plan, op_images[image->Slot]);
                 const auto e = source.Read.ImageEntity;
-                std::expected<std::string, std::string> file = !source.Path.empty() ? WriteOpImage(r, material, plan, source, images) : r.all_of<Udim>(e) && images ? images->WriteTiles(r, e) :
-                                                                                                                                                                      ImageFile(r, e);
+                std::expected<std::string, std::string> file = !source.Path.empty() ? WriteOpImage(r, material, plan, source, images) : images ? images->WriteImage(r, e) :
+                                                                                                                                                 ImageFile(r, e);
                 if (!file) return std::unexpected{file.error()};
                 const auto &read = source.Read;
                 const auto *files = choice(input.Name);
@@ -1395,6 +1395,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
                 ch};
     };
     std::map<const TextureInfo *, mx::NodeOutput> channel_samples;
+    std::expected<std::string, std::string> texture_file;
     // Preserve sample type, channel and address modes.
     const auto sample = [&](const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel = {}, std::optional<mx::NodeOutput> *rotation = nullptr) -> mx::Source {
         const auto extract = [&](mx::NodeOutput from) { return node("extract", {{"in", from, mx::Type::Color4}, {"index", words(*channel), mx::Type::Integer}}); };
@@ -1415,7 +1416,10 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
             for (const auto &[name, source] : graph_node.Inputs) {
                 if (const auto *literal = std::get_if<ops::Literal>(&source)) sources.emplace_back(name, literal->Value, literal->Type);
                 else if (const auto *link = std::get_if<ops::Link>(&source)) sources.emplace_back(name, mx::NodeOutput{first + link->Node, link->Output}, mx::Type{});
-                else sources.emplace_back(name, mx::Value{ImageFile(r, entity)}, mx::Type::Filename, bool(texture.Sampling & SamplingSrgb));
+                else {
+                    if (texture_file) texture_file = images ? images->WriteImage(r, entity) : ImageFile(r, entity);
+                    sources.emplace_back(name, mx::Value{texture_file.value_or("")}, mx::Type::Filename, bool(texture.Sampling & SamplingSrgb));
+                }
             }
             append(declaration, sources);
             // Emit filter extensions only for deviations from filtertype.
@@ -1612,6 +1616,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
             setting(preview ? "opacityThreshold" : "alpha_cutoff", mx::Type::Float, offsetof(PBRMaterial, AlphaCutoff), [](const auto &m) { return m.AlphaCutoff; }, unlit && record.AlphaMode != MaterialAlphaMode::Mask && record.AlphaCutoff == PBRMaterial{}.AlphaCutoff);
         }
     }
+    if (!texture_file) return std::unexpected{std::move(texture_file.error())};
     return document;
 }
 
@@ -1625,11 +1630,11 @@ bool ImageExport::PackageExtension(const std::filesystem::path &path) {
     return std::ranges::contains(extensions, path.extension().string());
 }
 
-std::expected<std::string, std::string> ImageExport::WriteAsset(std::string_view name, std::span<const std::byte> bytes, bool png) {
+std::expected<std::string, std::string> ImageExport::WriteAsset(std::string_view name, std::span<const std::byte> bytes, bool png, bool upright) {
     auto target = Directory / std::filesystem::path{name}.filename();
     std::vector<std::byte> storage;
     if (png || (Package && !PackageExtension(target))) {
-        auto encoded = DecodeImageRgba8(bytes, name).and_then([&](const DecodedImage &in) { return EncodeImagePngRgba8(in.Pixels, in.Width, in.Height, name); });
+        auto encoded = DecodeImageRgba8(bytes, name, upright).and_then([&](const DecodedImage &in) { return EncodeImagePngRgba8(in.Pixels, in.Width, in.Height, name); });
         if (!encoded) return std::unexpected{encoded.error()};
         storage = std::move(*encoded);
         bytes = storage;
@@ -1651,26 +1656,48 @@ std::expected<std::string, std::string> ImageExport::WriteAsset(std::string_view
     return "./" + target.filename().string();
 }
 
-// Reserve the whole pattern, including gaps. Never overwrite source tiles.
+// Reserve the whole pattern, including gaps. Never overwrite source files.
 std::string ImageExport::TilePattern(const std::string &name) const {
     const auto dir = Directory.empty() ? std::filesystem::current_path() : std::filesystem::absolute(Directory);
     auto pattern = name;
-    for (uint32_t n = 1; !UdimTiles((dir / pattern).string()).empty(); ++n) pattern = std::format("{}_{}", n, name);
+    for (uint32_t n = 1; !UdimTiles((dir / pattern).string()).empty() || !SequenceFrames(dir / pattern).empty(); ++n) pattern = std::format("{}_{}", n, name);
     return pattern;
 }
 
-std::expected<std::string, std::string> ImageExport::WriteTiles(const state::Registry &r, state::Entity entity) {
+std::expected<std::string, std::string> ImageExport::WriteImage(const state::Registry &r, state::Entity entity) {
+    if (!r.valid(entity)) return {};
     if (const auto found = Patterns.find(entity); found != Patterns.end()) return found->second;
-    const auto keep = [&](const std::string &pattern) {
-        ByFile.emplace(pattern, entity);
-        return Patterns.emplace(entity, pattern).first->second;
+    const auto keep = [&](const std::string &path) {
+        ByFile.emplace(path, entity);
+        return Patterns.emplace(entity, path).first->second;
     };
+    if (r.all_of<Udim>(entity)) return WriteTiles(r, entity).transform(keep);
+    const auto file = ImageFile(r, entity);
+    if (const auto *image = r.try_get<const Image>(entity); !image || !image->Upright) return file;
+    const bool sequence = IsSequence(file);
+    const auto frames = sequence ? SequenceFrames(file) : std::vector{0};
+    const auto turned = [&](int frame) {
+        const auto header = ReadImageFileHeader(FrameFile(file, frame), file);
+        return header && header->Orientation != 1u;
+    };
+    if (std::ranges::none_of(frames, turned)) return file;
+    const auto name = TilePattern(std::filesystem::path{file}.filename().replace_extension(".png").string());
+    std::string path = "./" + name;
+    for (const auto frame : frames) {
+        const auto written = File::Read(FrameFile(file, frame)).and_then([&](const auto &bytes) { return WriteAsset(FrameFile(name, frame), std::as_bytes(std::span{bytes}), true, true); });
+        if (!written) return std::unexpected{written.error()};
+        if (!sequence) path = *written;
+    }
+    return keep(path);
+}
+
+std::expected<std::string, std::string> ImageExport::WriteTiles(const state::Registry &r, state::Entity entity) {
     const auto &set = r.get<const Udim>(entity);
     const auto file = ImageFile(r, entity);
     const auto numbered = [](std::string pattern, uint32_t tile) { return pattern.replace(pattern.find(UdimToken), UdimToken.size(), std::to_string(tile)); };
     if (set.Tiles.empty() || (!Package && !set.Pattern.empty() && std::ranges::all_of(set.Tiles, [&](const auto &pair) {
             return ImageFile(r, pair.second) == numbered(file, pair.first);
-        }))) return keep(file);
+        }))) return file;
 
     auto name = std::filesystem::path{file}.filename();
     const auto ext = name.extension().string();
@@ -1690,7 +1717,7 @@ std::expected<std::string, std::string> ImageExport::WriteTiles(const state::Reg
         const auto written = WriteAsset(numbered(pattern, number), *bytes, png && image.MimeType != MimeType::PNG);
         if (!written) return std::unexpected{written.error()};
     }
-    return keep("./" + pattern);
+    return "./" + pattern;
 }
 
 std::expected<std::string, std::string> WriteMaterialX(const state::Registry &r, state::Entity material, ImageExport *images) {
@@ -1880,9 +1907,12 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                 const auto &out = graph.Graph.Nodes[graph.Graph.Outputs.front().Node];
                 const auto &d = mx::Libraries().Declarations[std::get<uint32_t>(out.Op)];
                 const auto width = mx::Words(d.Outputs.front().Type);
-                const auto image = graph.Images[read.Image].Read.ImageEntity;
-                const auto tiled = preview->Patterns.find(image);
-                bake.Textures.emplace(std::pair{material, input}, MaterialBake::TextureRead{tiled != preview->Patterns.end() ? tiled->second : ImageFile(r, image), uv, read.Sampling, width == 3 ? "rgb" : std::string(1, "rgba"[read.Channel]), copy(read.Fallback, {}, d.Node == "image" ? width : 4u), copy(read.Scale, {1, 1, 1, 1}), copy(read.Bias, {})});
+                auto file = preview->WriteImage(r, graph.Images[read.Image].Read.ImageEntity);
+                if (!file) {
+                    bake.Unbaked.push_back(std::move(file.error()));
+                    continue;
+                }
+                bake.Textures.emplace(std::pair{material, input}, MaterialBake::TextureRead{std::move(*file), uv, read.Sampling, width == 3 ? "rgb" : std::string(1, "rgba"[read.Channel]), copy(read.Fallback, {}, d.Node == "image" ? width : 4u), copy(read.Scale, {1, 1, 1, 1}), copy(read.Bias, {})});
                 continue;
             }
             const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Texel);
@@ -2047,7 +2077,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, ImageExport *
                     const auto range = TakeScratch(batch, words);
                     const SlotOffset output{batch.Scratch.Buffer.Slot, range.Offset};
                     if (job.Grid) ops::RecordGrid(batch, drivers, job.Compiled, job.Values, job.Images, {extent, extent, 0u, tile}, output, float(frame), time);
-                    else ops::RecordTexels(batch, drivers, meshes, id, job.Compiled, job.Values, attributes, job.Images, {meshes.FindTexcoords(id, job.Uv), extent, extent, extent, tile, triangles}, output, float(frame), time);
+                    else ops::RecordTexels(batch, drivers, meshes, id, job.Compiled, job.Values, attributes, job.Images, ops::RecordCover(batch, drivers.Pipelines, meshes, id, {meshes.FindTexcoords(id, job.Uv), extent, extent, extent, tile, triangles}), output, float(frame), time);
                     batch.AfterSubmit([=, &batch, &bake] {
                         const auto values = batch.Scratch.Buffer.GetSpan<float>(range);
                         if (texture) {

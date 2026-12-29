@@ -635,7 +635,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             }
         }
     };
-    if (!render_changes.ActiveMaterialVariant.empty()) select_variants(r.view<const MaterialVariantMappings>());
+    if (pass != EventPass::Restore && !render_changes.ActiveMaterialVariant.empty()) select_variants(r.view<const MaterialVariantMappings>());
     // Capture selection edits before evaluation because they read the edited node's unchanged input.
     // Other requests require the evaluated meshes.
     const bool selection_editing = r.all_of<graph::SelectionEditing>(state::Document);
@@ -956,7 +956,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const auto &active_tracker = selection_changes.ActiveObject;
         const auto mode = r.get<const Interaction>(state::Document).Mode;
         if ((!selected_tracker.empty() || !active_tracker.empty()) && mode == InteractionMode::Edit) scene_state.EditPositionsPending = true;
-        if (const auto element = r.get<const EditMode>(state::Document).Value; mode == InteractionMode::Edit && element != Element::None && !selected_tracker.empty()) {
+        // A restore keeps the stored domain, which a selection in another scene can hold from an earlier element mode.
+        if (const auto element = r.get<const EditMode>(state::Document).Value; pass != EventPass::Restore && mode == InteractionMode::Edit && element != Element::None && !selected_tracker.empty()) {
             std::vector<state::Entity> converting;
             for (const auto e : selected_tracker) {
                 const auto *geometry = r.valid(e) && r.all_of<Selected>(e) ? r.try_get<const ObjectGeometry>(e) : nullptr;

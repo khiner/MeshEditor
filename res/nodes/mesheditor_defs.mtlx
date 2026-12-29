@@ -292,16 +292,20 @@
     <output name="out" type="filename" />
   </nodedef>
 
-  <nodedef name="ND_text2image_filename" node="text2image" nodegroup="texture2d" doc="Make a 1024 by 1024 image from a prompt with the FLUX.2 klein 4B model. Each seed makes another image. The result is kept on disk, and the node's image is empty until the model ends.">
+  <nodedef name="ND_text2image_filename" node="text2image" nodegroup="texture2d" doc="Make a 1024 by 1024 image from a prompt with the FLUX.2 klein 4B model. Each seed makes another image. With a depth image, such as Mesh to Image's or Image to Depth's, the picture has its layout and shapes, and the prompt describes the rest. The first component of a depth image is the distance from the camera, with zero for no surface. An image of three or four components is a picture of a depth map instead, such as View Depth's, in which white is near. A depth image is stretched to the size of the result. The result is kept on disk, and the node's image is empty until the model ends.">
     <input name="prompt" type="string" value="" />
     <input name="seed" type="integer" value="0" />
+    <input name="depth" type="filename" value="" />
     <output name="out" type="filename" />
   </nodedef>
 
-  <nodedef name="ND_edit_filename" node="edit" nodegroup="texture2d" doc="Change an image as a prompt describes with the FLUX.2 klein model. The image is stretched to 1024 by 1024 texels, the size of the result. The result is kept on disk, and the node's image is empty until the model ends.">
+  <nodedef name="ND_edit_filename" node="edit" nodegroup="texture2d" doc="Change an image as a prompt describes with the FLUX.2 klein model. The prompt can name more images as sources of a subject or a look: the linked ones are image 1, image 2 and so on, in order. Each image is stretched to 1024 by 1024 texels, the size of the result. The result is kept on disk, and the node's image is empty until the model ends.">
     <input name="in" type="filename" value="" />
     <input name="prompt" type="string" value="" />
     <input name="seed" type="integer" value="0" />
+    <input name="in2" type="filename" value="" />
+    <input name="in3" type="filename" value="" />
+    <input name="in4" type="filename" value="" />
     <output name="out" type="filename" />
   </nodedef>
 

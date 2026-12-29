@@ -368,7 +368,7 @@ void Registry::destroy(Entity e) {
 }
 void Registry::destroy(std::span<const Entity> entities) {
     if (DocumentReadOnly) throw std::logic_error("Entity destruction during derived restoration");
-    for (const auto e : entities) assert(valid(e) && !IsDerived(e));
+    assert(std::ranges::all_of(entities, [&](Entity e) { return valid(e) && !IsDerived(e); }));
     const auto pages = RemovalPages(*this, entities);
     RemoveComponentPages(*this, pages, true);
     std::vector<uint32_t> freed;
@@ -394,7 +394,7 @@ void Registry::destroy(std::span<const Entity> entities) {
     if (!freed.empty()) std::memcpy(free.P.Storage.data() + before, freed.data(), freed.size() * sizeof(uint32_t));
 }
 void Registry::RemoveComponents(std::span<const Entity> entities) {
-    for (const auto e : entities) assert(!IsDerived(e));
+    assert(std::ranges::none_of(entities, IsDerived));
     RemoveComponentPages(*this, RemovalPages(*this, entities), false);
 }
 bool Registry::remove(TypeId type, Entity e) {

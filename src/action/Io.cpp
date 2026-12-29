@@ -67,18 +67,28 @@ void LoadUsdFile(state::Registry &r, const std::filesystem::path &path) {
     if (!camera) return Fail(r, std::format("Error loading USD file '{}': {}", path.string(), camera.error()));
     if (*camera != state::Null) r.get_or_emplace<PendingViewSetup>(state::Document).LookThroughEntity = *camera;
 }
-void LoadImageFile(state::Registry &r, const std::filesystem::path &path) {
+void LoadImageFile(state::Registry &r, const std::filesystem::path &path, bool splats) {
     using namespace graph;
-    if (!ml::Installed("image2mesh")) return Fail(r, "No model that makes a mesh of an image is installed");
+    if (!ml::Installed(splats ? "image2splats" : "image2mesh")) return Fail(r, std::format("No model that makes {} of an image is installed", splats ? "splats" : "a mesh"));
     const auto added = AddImageFile(r, path);
     if (!added) return Fail(r, added.error());
     const auto mesh = r.create(), image = r.create();
     r.emplace<Op>(image, Op{.Node = "documentimage", .Images = {{"in", ImageRead{*added, true}}}});
     RootGraph(r, mesh, image, KindOf<Op>);
-    const auto made = CreateSubgraphNode(r, mesh, BuiltinSubgraphId::ImageToObject);
-    const auto &ports = InterfaceOf(r, made)->Ports;
-    action::nodes::Apply(r, action::nodes::Link{mesh, image, InputCountOf(r, image), made, ports.front().Id});
-    action::nodes::Apply(r, action::nodes::SetDisplay{mesh, made, ports.back().Id});
+    state::Entity made;
+    uint16_t input{};
+    std::optional<uint16_t> output;
+    if (splats) {
+        action::nodes::Apply(r, action::nodes::AddNode{mesh, action::nodes::KindNode{KindOf<ImageToSplats>}});
+        made = r.get<const GraphNodes>(mesh).Last;
+    } else {
+        made = CreateSubgraphNode(r, mesh, BuiltinSubgraphId::ImageToObject);
+        const auto &ports = InterfaceOf(r, made)->Ports;
+        input = ports.front().Id;
+        output = ports.back().Id;
+    }
+    action::nodes::Apply(r, action::nodes::Link{mesh, image, InputCountOf(r, image), made, input});
+    action::nodes::Apply(r, action::nodes::SetDisplay{mesh, made, output});
     AddMeshObject(r, mesh, MeshObjectCreateInfo{.Name = path.stem().string()});
 }
 } // namespace
@@ -98,11 +108,12 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const LoadEmptyScene &) { add_scene(); },
             [&](const Load &a) {
                 const auto &path = a.Path;
-                const auto ext = path.extension().string();
+                auto ext = path.extension().string();
+                std::ranges::transform(ext, ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
                 if (ext == ".gltf" || ext == ".glb") LoadGltfFile(r, a.Path);
                 else if (std::ranges::contains(usd::StageExtensions, ext)) LoadUsdFile(r, a.Path);
                 else if (ext == ".obj" || ext == ".ply") RequestImportMesh(r, path, MeshObjectCreateInfo{.Name = path.stem().string()});
-                else if (ext.size() > 1 && std::format(";{};", ImageFileExtensions).contains(std::format(";{};", ext.substr(1)))) LoadImageFile(r, path);
+                else if (ext.size() > 1 && std::format(";{};", ImageFileExtensions).contains(std::format(";{};", ext.substr(1)))) LoadImageFile(r, path, a.Splats);
                 else if (ext == ".mtlx") {
                     if (const auto imported = graph::ImportMaterialX(r, path); !imported) Fail(r, std::format("Error loading MaterialX file '{}': {}", path.string(), imported.error()));
                 } else Fail(r, std::format("Unsupported file format: '{}'", ext));

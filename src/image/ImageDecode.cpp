@@ -1,4 +1,5 @@
 #include "image/ImageDecode.h"
+#include "CFOwned.h"
 #include "image/MimeType.h"
 
 #include <Accelerate/Accelerate.h>
@@ -50,10 +51,7 @@ std::expected<void, std::string> ValidateDimensions(int width, int height, std::
     return {};
 }
 
-struct CFReleaser {
-    void operator()(CFTypeRef ref) const { CFRelease(ref); }
-};
-template<typename T> using CFOwned = std::unique_ptr<std::remove_pointer_t<T>, CFReleaser>;
+template<typename Decoded> vImage_Buffer BufferOf(Decoded &image) { return {.data = image.Pixels.data(), .height = image.Height, .width = image.Width, .rowBytes = image.Width * 4u * sizeof(image.Pixels[0])}; }
 
 // Return straight-alpha RGBA rows in the source RGB space.
 // Convert other color models to sRGB or, for float components, extended linear sRGB.
@@ -73,21 +71,47 @@ std::expected<Result, std::string> ConvertImage(const CFOwned<CGImageRef> &image
     const auto width = uint32_t(CGImageGetWidth(image.get())), height = uint32_t(CGImageGetHeight(image.get()));
     if (auto valid = ValidateDimensions(int(width), int(height), image_name); !valid) return std::unexpected{std::move(valid.error())};
     Result decoded{.Pixels = std::vector<Pixel>(size_t(width) * height * 4u), .Width = width, .Height = height};
-    vImage_Buffer buffer{.data = decoded.Pixels.data(), .height = height, .width = width, .rowBytes = size_t(width) * 4u * sizeof(Pixel)};
+    auto buffer = BufferOf(decoded);
     if (const auto error = vImageBuffer_InitWithCGImage(&buffer, &format, nullptr, image.get(), kvImageNoAllocate); error != kvImageNoError) {
         return std::unexpected{std::format("Failed to convert image '{}' to RGBA (vImage error {}).", image_name, error)};
     }
     return decoded;
 }
 
+// Hold the decoded pixels, or return null if they do not decode, as an image source only finds that out when it draws them, in black.
+CFOwned<CGImageRef> Decoded(CGImageRef image) {
+    const CFOwned<CFDataRef> pixels{CGDataProviderCopyData(CGImageGetDataProvider(image))};
+    if (!pixels) return nullptr;
+    const CFOwned<CGDataProviderRef> provider{CGDataProviderCreateWithCFData(pixels.get())};
+    return CFOwned<CGImageRef>{CGImageCreate(CGImageGetWidth(image), CGImageGetHeight(image), CGImageGetBitsPerComponent(image), CGImageGetBitsPerPixel(image), CGImageGetBytesPerRow(image), CGImageGetColorSpace(image), CGImageGetBitmapInfo(image), provider.get(), CGImageGetDecode(image), false, CGImageGetRenderingIntent(image))};
+}
+CFOwned<CGImageRef> Drawn(CGImageRef image, CGColorSpaceRef space, size_t component_bits, CGBitmapInfo components) {
+    const auto width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    const CFOwned<CGContextRef> context{CGBitmapContextCreate(nullptr, width, height, component_bits, 0, space, CGBitmapInfo(kCGImageAlphaPremultipliedLast) | components)};
+    if (!context) return nullptr;
+    CGContextSetBlendMode(context.get(), kCGBlendModeCopy);
+    CGContextDrawImage(context.get(), CGRectMake(0, 0, width, height), image);
+    return CFOwned<CGImageRef>{CGBitmapContextCreateImage(context.get())};
+}
+
+enum class PhotoRange { Stored,
+                        Standard, // Map the HLG or PQ range of an HDR photo to the standard range
+                        Linear };
 template<typename Result, typename Pixel>
-std::expected<Result, std::string> DecodeImageIO(std::span<const std::byte> encoded, std::string_view image_name) {
+std::expected<Result, std::string> DecodeImageIO(std::span<const std::byte> encoded, std::string_view image_name, PhotoRange range = PhotoRange::Stored) {
     const CFOwned<CFDataRef> data{CFDataCreateWithBytesNoCopy(nullptr, reinterpret_cast<const UInt8 *>(encoded.data()), CFIndex(encoded.size()), kCFAllocatorNull)};
-    const void *keys[]{kCGImageSourceShouldAllowFloat, kCGImageSourceShouldCache};
-    const void *values[]{kCFBooleanTrue, kCFBooleanFalse};
-    const CFOwned<CFDictionaryRef> options{CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)};
+    const void *keys[]{kCGImageSourceShouldAllowFloat, kCGImageSourceShouldCache, kCGImageSourceDecodeRequest};
+    const void *values[]{kCFBooleanTrue, kCFBooleanFalse, kCGImageSourceDecodeToSDR};
+    const CFOwned<CFDictionaryRef> options{CFDictionaryCreate(nullptr, keys, values, range == PhotoRange::Standard ? 3 : 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)};
     const CFOwned<CGImageSourceRef> source{CGImageSourceCreateWithData(data.get(), options.get())};
-    const CFOwned<CGImageRef> image{source ? CGImageSourceCreateImageAtIndex(source.get(), 0, options.get()) : nullptr};
+    CFOwned<CGImageRef> image{source ? CGImageSourceCreateImageAtIndex(source.get(), CGImageSourceGetPrimaryImageIndex(source.get()), options.get()) : nullptr};
+    if (image) image = Decoded(image.get());
+    // vImage converts neither HLG and PQ colors nor the packed 10-bit pixels of deep photos.
+    if (image && range == PhotoRange::Linear) {
+        image = Drawn(image.get(), CFOwned<CGColorSpaceRef>{CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB)}.get(), 32, CGBitmapInfo(kCGBitmapFloatComponents) | kCGBitmapByteOrder32Little);
+    } else if (image && CGImageGetPixelFormatInfo(image.get()) != kCGImagePixelFormatPacked) {
+        image = Drawn(image.get(), CGImageGetColorSpace(image.get()), 16, kCGBitmapByteOrder16Little);
+    }
     if (!image) return std::unexpected{std::format("Failed to decode image '{}'.", image_name)};
     return ConvertImage<Result, Pixel>(image, image_name);
 }
@@ -155,29 +179,78 @@ std::optional<ImageHeader> Ktx2Header(std::span<const std::byte> header) {
     return read;
 }
 
-std::expected<ImageHeader, std::string> SourceHeader(CGImageSourceRef source, std::string_view image_name) {
-    const CFOwned<CFDictionaryRef> properties{source ? CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr) : nullptr};
-    const auto number = [&](CFStringRef key) {
-        int32_t value{0};
-        if (const auto *ref = properties ? static_cast<CFNumberRef>(CFDictionaryGetValue(properties.get(), key)) : nullptr) CFNumberGetValue(ref, kCFNumberSInt32Type, &value);
-        return value;
-    };
-    const auto width = number(kCGImagePropertyPixelWidth), height = number(kCGImagePropertyPixelHeight);
+// The dictionary's value if it is of the type, or null
+template<typename T> T ValueOf(CFDictionaryRef dictionary, CFStringRef key, CFTypeID type) {
+    const auto *value = dictionary ? CFDictionaryGetValue(dictionary, key) : nullptr;
+    return value && CFGetTypeID(value) == type ? static_cast<T>(value) : nullptr;
+}
+int32_t NumberOf(CFDictionaryRef dictionary, CFStringRef key) {
+    int32_t value{0};
+    if (const auto *number = ValueOf<CFNumberRef>(dictionary, key, CFNumberGetTypeID())) CFNumberGetValue(number, kCFNumberSInt32Type, &value);
+    return value;
+}
+
+// Use only the 35 mm equivalent focal length. The metadata's sensor resolution describes the camera's pixels, and programs that resize a photo leave it as it was.
+// The focal length describes the camera's whole frame, so exclude crops and panoramas: a shape that differs from the one the metadata states, or from every frame between 5:4 and 16:9.
+float PhotoFieldOfView(CFDictionaryRef properties, int32_t width, int32_t height) {
+    const auto *exif = ValueOf<CFDictionaryRef>(properties, kCGImagePropertyExifDictionary, CFDictionaryGetTypeID());
+    const auto focal_length = NumberOf(exif, kCGImagePropertyExifFocalLenIn35mmFilm);
+    const auto stated_width = NumberOf(exif, kCGImagePropertyExifPixelXDimension), stated_height = NumberOf(exif, kCGImagePropertyExifPixelYDimension);
+    const auto shape = [](int32_t w, int32_t h) { return float(std::max(w, h)) / float(std::min(w, h)); };
+    constexpr float Tolerance{.01f};
+    const float held = shape(width, height), stated = stated_width > 0 && stated_height > 0 ? shape(stated_width, stated_height) : held;
+    const bool whole = std::abs(stated / held - 1.f) < Tolerance && held > 5.f / 4.f - Tolerance && held < 16.f / 9.f + Tolerance;
+    return focal_length > 0 && whole ? FilmFieldOfView(float(focal_length), float(width) / float(height)) : 0.f;
+}
+
+constexpr bool ExchangesAxes(uint32_t orientation) { return orientation >= 5u; }
+
+std::expected<ImageHeader, std::string> SourceHeader(CGImageSourceRef source, std::string_view image_name, bool upright) {
+    const CFOwned<CFDictionaryRef> properties{source ? CGImageSourceCopyPropertiesAtIndex(source, CGImageSourceGetPrimaryImageIndex(source), nullptr) : nullptr};
+    auto width = NumberOf(properties.get(), kCGImagePropertyPixelWidth), height = NumberOf(properties.get(), kCGImagePropertyPixelHeight);
     if (width <= 0 || height <= 0) return std::unexpected{std::format("Failed to read the extent of image '{}'.", image_name)};
-    const auto *alpha = properties ? static_cast<CFBooleanRef>(CFDictionaryGetValue(properties.get(), kCGImagePropertyHasAlpha)) : nullptr;
-    return ImageHeader{uint32_t(width), uint32_t(height), alpha && CFBooleanGetValue(alpha)};
+    const auto *alpha = ValueOf<CFBooleanRef>(properties.get(), kCGImagePropertyHasAlpha, CFBooleanGetTypeID());
+    const auto stated = NumberOf(properties.get(), kCGImagePropertyOrientation);
+    const uint32_t orientation = stated >= 1 && stated <= 8 ? uint32_t(stated) : 1u;
+    if (upright && ExchangesAxes(orientation)) std::swap(width, height);
+    return ImageHeader{uint32_t(width), uint32_t(height), alpha && CFBooleanGetValue(alpha), PhotoFieldOfView(properties.get(), width, height), orientation};
+}
+
+// An orientation is quarter turns counterclockwise, and then a mirror image for 2, 4, 5 and 7.
+template<typename Decoded> void Turn(Decoded &image, uint32_t orientation) {
+    if (orientation == 1u) return;
+    using Pixel = std::array<typename decltype(image.Pixels)::value_type, 4>;
+    constexpr std::array<uint8_t, 9> QuarterTurns{0, 0, 0, 2, 2, 3, 3, 1, 1};
+    const bool exchanged = ExchangesAxes(orientation);
+    Decoded upright{.Pixels = decltype(image.Pixels)(image.Pixels.size()), .Width = exchanged ? image.Height : image.Width, .Height = exchanged ? image.Width : image.Height};
+    const auto stored = BufferOf(image), turned = BufferOf(upright);
+    const auto rotate = [&] {
+        if constexpr (std::same_as<Decoded, DecodedImage>) return vImageRotate90_ARGB8888(&stored, &turned, QuarterTurns[orientation], Pixel_8888{}, kvImageNoFlags);
+        else return vImageRotate90_ARGBFFFF(&stored, &turned, QuarterTurns[orientation], Pixel_FFFF{}, kvImageNoFlags);
+    };
+    if (rotate() != kvImageNoError) throw std::bad_alloc{};
+    if (orientation == 2u || orientation == 4u || orientation == 5u || orientation == 7u) {
+        for (uint32_t y = 0; y < upright.Height; ++y) std::ranges::reverse(std::span{reinterpret_cast<Pixel *>(upright.Pixels.data()) + size_t(y) * upright.Width, upright.Width});
+    }
+    image = std::move(upright);
+}
+template<typename Decoded> std::expected<Decoded, std::string> Upright(std::expected<Decoded, std::string> decoded, std::span<const std::byte> encoded, std::string_view image_name) {
+    if (decoded) {
+        if (const auto header = ReadImageHeader(encoded, image_name)) Turn(*decoded, header->Orientation);
+    }
+    return decoded;
 }
 } // namespace
 
-std::expected<ImageHeader, std::string> ReadImageHeader(std::span<const std::byte> encoded, std::string_view image_name) {
+std::expected<ImageHeader, std::string> ReadImageHeader(std::span<const std::byte> encoded, std::string_view image_name, bool upright) {
     if (const auto header = Ktx2Header(encoded)) return *header;
     if (const auto header = ExrHeader(encoded)) return *header;
     const CFOwned<CFDataRef> data{CFDataCreateWithBytesNoCopy(nullptr, reinterpret_cast<const UInt8 *>(encoded.data()), CFIndex(encoded.size()), kCFAllocatorNull)};
     const CFOwned<CGImageSourceRef> source{CGImageSourceCreateWithData(data.get(), nullptr)};
-    return SourceHeader(source.get(), image_name);
+    return SourceHeader(source.get(), image_name, upright);
 }
 
-std::expected<ImageHeader, std::string> ReadImageFileHeader(const std::filesystem::path &path, std::string_view image_name) {
+std::expected<ImageHeader, std::string> ReadImageFileHeader(const std::filesystem::path &path, std::string_view image_name, bool upright) {
     // Use ImageIO for headers larger than the initial read.
     std::vector<std::byte> header(64u << 10);
     std::ifstream file{path, std::ios::binary};
@@ -188,15 +261,17 @@ std::expected<ImageHeader, std::string> ReadImageFileHeader(const std::filesyste
     const auto &text = path.native();
     const CFOwned<CFURLRef> url{CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8 *>(text.data()), CFIndex(text.size()), false)};
     const CFOwned<CGImageSourceRef> source{CGImageSourceCreateWithURL(url.get(), nullptr)};
-    return SourceHeader(source.get(), image_name);
+    return SourceHeader(source.get(), image_name, upright);
 }
 
-std::expected<DecodedImage, std::string> DecodeImageRgba8(std::span<const std::byte> encoded, std::string_view image_name) {
+std::expected<DecodedImage, std::string> DecodeImageRgba8(std::span<const std::byte> encoded, std::string_view image_name, bool upright) {
+    if (upright) return Upright(DecodeImageRgba8(encoded, image_name), encoded, image_name);
     if (encoded.empty()) return std::unexpected{std::format("Image '{}' has no encoded bytes.", image_name)};
     const auto mime = SniffMimeType(encoded);
     if (mime == MimeType::WEBP) return DecodeWebpRgba8(encoded, image_name);
     if (mime == MimeType::KTX2) return DecodeKtx2Rgba8(encoded, image_name);
-    if (mime == MimeType::EXR || mime == MimeType::AVIF) return DecodeImageIO<DecodedImage, std::byte>(encoded, image_name);
+    if (mime == MimeType::EXR) return DecodeImageIO<DecodedImage, std::byte>(encoded, image_name);
+    if (mime == MimeType::AVIF || mime == MimeType::HEIF) return DecodeImageIO<DecodedImage, std::byte>(encoded, image_name, PhotoRange::Standard);
     return DecodeStb<DecodedImage>(encoded, image_name, stbi_load_from_memory);
 }
 
@@ -237,10 +312,12 @@ std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> 
     return converted ? std::optional{std::move(*converted)} : std::nullopt;
 }
 
-std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const std::byte> encoded, std::string_view image_name, FloatImageSamples samples) {
+std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const std::byte> encoded, std::string_view image_name, FloatImageSamples samples, bool upright) {
+    if (upright) return Upright(DecodeImageRgba32f(encoded, image_name, samples), encoded, image_name);
     if (encoded.empty()) return std::unexpected{std::format("Image '{}' has no encoded bytes.", image_name)};
     const auto mime = SniffMimeType(encoded);
-    if (mime == MimeType::EXR || mime == MimeType::AVIF) return DecodeImageIO<DecodedImageF32, float>(encoded, image_name);
+    if (mime == MimeType::EXR) return DecodeImageIO<DecodedImageF32, float>(encoded, image_name);
+    if (mime == MimeType::AVIF || mime == MimeType::HEIF) return DecodeImageIO<DecodedImageF32, float>(encoded, image_name, samples == FloatImageSamples::Automatic ? PhotoRange::Linear : PhotoRange::Stored);
     const auto *data = reinterpret_cast<const stbi_uc *>(encoded.data());
     if (samples == FloatImageSamples::Automatic || mime == MimeType::HDR) {
         return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_loadf_from_memory);

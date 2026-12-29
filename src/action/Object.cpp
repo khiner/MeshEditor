@@ -565,13 +565,14 @@ void Apply(state::Registry &r, const Action &action) {
                     auto ref = project::AssetReference(r, *pattern).string();
                     if (a.Replace != state::Null) {
                         if (!r.valid(a.Replace) || !r.all_of<Image>(a.Replace)) return;
-                        r.patch<Image>(a.Replace, [&](Image &image) {image.Source=std::move(ref);image.Name=name; });
+                        r.patch<Image>(a.Replace, [&](Image &image) { image.Source = std::move(ref); image.Name = name; image.Upright = !a.Tiled; });
                         return;
                     }
-                    return ::Select(r, ::AddImage(r, std::move(ref), MimeType::None, name));
+                    return ::Select(r, ::AddImage(r, std::move(ref), MimeType::None, name, false, !a.Tiled));
                 }
                 const auto image = AddImageFile(r, a.Path);
                 if (!image) return Fail(r, image.error());
+                if (!a.Name->empty()) r.patch<Image>(*image, [&](Image &added) { added.Name = *a.Name; });
                 ::Select(r, *image);
             },
             [&](const SetUdim &a) {

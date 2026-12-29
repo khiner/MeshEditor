@@ -937,11 +937,8 @@ void RecordedOperators(GraphFixture &f, GraphFixture &other) {
         f.Do(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = Placed})});
         const auto active = FindActiveEntity(r);
         const Transform world{.P = {1.f, .5f, -.25f}, .R = numeric::AngleAxis(.6f, Normalize(vec3{0.f, 1.f, 1.f})), .S = {.75f, 1.f, 1.25f}};
-        f.Do(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = world, .Select = MeshObjectCreateInfo::SelectBehavior::Additive})});
+        const auto tool = f.Created<ObjectGeometry>(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = world, .Select = MeshObjectCreateInfo::SelectBehavior::Additive})});
         expect(fatal(FindActiveEntity(r) == active));
-        state::Entity tool = state::Null;
-        for (const auto e : r.view<const ObjectGeometry>())
-            if (e != active) tool = e;
         return std::tuple{active, r.get<const ObjectGeometry>(active).Entity, tool};
     };
     // Evaluate Object Info in the active object's space before Boolean subtraction.
@@ -1221,8 +1218,7 @@ std::array<state::Entity, 2> AddPair(GraphFixture &f, const std::array<Transform
     f.Commit("Add pair");
     f.Do(action::selection::Select{objects[0]});
     f.Do(action::selection::ToggleSelected{objects[1]});
-    f.EnterEdit(Element::Vertex);
-    f.Do(action::selection::SelectAll{});
+    f.EditAll(Element::Vertex);
     return meshes;
 }
 void ExpectPair(GraphFixture &f, const std::array<state::Entity, 2> &meshes, const std::array<std::array<vec3, 3>, 2> &expected) {

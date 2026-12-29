@@ -11,7 +11,6 @@ constexpr uint32_t SampleRate = 48'000;
 const boost::ut::suite AudioFile = [] {
     "streaming a wav agrees with decoding the whole file"_test = [] {
         const TestDir dir{"MeshEditor-audio-file-test"};
-        std::filesystem::create_directories(dir.Path);
         const auto path = dir.Path / "test.wav";
         std::vector<float> source(8'192);
         for (size_t i = 0; i < source.size(); ++i) source[i] = float(int(i % 257) - 128) / 128.f;
@@ -38,7 +37,6 @@ const boost::ut::suite AudioFile = [] {
 
     "a trim spanning two pages plays like its exported WAV"_test = [] {
         const TestDir dir{"MeshEditor-long-clip"};
-        std::filesystem::create_directories(dir.Path);
         constexpr size_t edge = 150 * ClipPages::Block;
         std::vector<float> stereo(2 * (edge + 43));
         for (size_t i = 0; i < stereo.size(); ++i) stereo[i] = float(int(i % 127) - 63) / 128.f;

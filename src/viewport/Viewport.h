@@ -141,8 +141,16 @@ struct ViewportImageRgba8 {
     std::vector<std::byte> Pixels;
     uint32_t Width, Height;
 };
+// The part of a viewport's image that a capture reads: the camera's frame when the view looks through one.
+std::pair<numeric::uvec2, mtl::Extent2D> GetCaptureRegion(const state::Registry &, state::Entity viewport);
 // Wait for WaitForRender() before reading the source image.
 // Returns an error message on failure.
 std::expected<ViewportImageRgba8, std::string> ReadbackViewportImage(state::Registry &, state::Entity viewport);
+struct ViewportDepthMap {
+    std::vector<float> Nearness; // As NormalizeNearness writes it
+    mtl::Extent2D Extent;
+};
+// The surfaces that the last frame drew, in the region of ReadbackViewportImage
+std::expected<ViewportDepthMap, std::string> ReadbackViewportDepth(state::Registry &, state::Entity viewport);
 
 std::string DebugBufferHeapUsage(const state::Registry &);

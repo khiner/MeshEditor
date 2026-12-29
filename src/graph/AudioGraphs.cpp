@@ -10,6 +10,7 @@
 #include "graph/GeometryCache.h"
 #include "graph/ModelResults.h"
 #include "graph/NodeView.h"
+#include "ml/LastRead.h"
 #include "project/Assets.h"
 #include "state/Registry.h"
 
@@ -40,6 +41,12 @@ ClipMedia Decode(const fs::path &file, std::optional<uint32_t> stem) {
     return LoadClipMedia(file, 0, stem.value_or(0), stem ? ml::StemCount : 1u);
 }
 
+std::vector<float> Resampled(std::span<const float> frames, uint32_t from, uint32_t to, uint32_t channels = 1u) {
+    const auto convert = MakeResampler(from, to, channels);
+    auto result = convert(frames);
+    result.append_range(convert({}));
+    return result;
+}
 std::vector<float> ClipFrames(const ModelClip &clip, uint32_t rate, uint32_t &channels) {
     const auto loaded = clip.Pending.valid() ? clip.Pending.get() : clip.Media;
     const auto fallback = loaded ? ClipMedia{} : Decode(clip.File, clip.Stem);
@@ -48,11 +55,9 @@ std::vector<float> ClipFrames(const ModelClip &clip, uint32_t rate, uint32_t &ch
     if (part.empty()) return {};
     channels = media.Channels;
     if (media.Rate == rate) return part;
-    const auto convert = MakeResampler(media.Rate, rate, channels);
-    auto result = convert(part);
-    result.append_range(convert({}));
-    return result;
+    return Resampled(part, media.Rate, rate, channels);
 }
+bool WriteWav(const fs::path &file, uint32_t rate, uint32_t channels, std::span<const float> frames) { return !frames.empty() && WavWriter{file, rate, channels}.Write(frames); }
 // The model separates stereo, so each stem of a mono clip is the mean of the model's two channels.
 bool WriteStems(const ModelClip &clip, const fs::path &file) {
     uint32_t channels{1u};
@@ -61,12 +66,15 @@ bool WriteStems(const ModelClip &clip, const fs::path &file) {
     channels = std::min(channels, 2u);
     auto stems = ml::SeparateAudio(stereo);
     if (channels == 1u) stems = MixChannels(std::move(stems), 2u, 1u);
-    return !stems.empty() && WavWriter{file, ml::StemRate, channels * ml::StemCount}.Write(stems);
+    return WriteWav(file, ml::StemRate, channels * ml::StemCount, stems);
 }
 std::vector<float> MonoFrames(const ModelClip &clip, uint32_t rate) {
     uint32_t channels{1u};
     auto frames = ClipFrames(clip, rate, channels);
     return MixChannels(std::move(frames), channels, 1u);
+}
+bool WriteConverted(const ModelClip &speech, const ModelClip &voice, const fs::path &file) {
+    return WriteWav(file, ml::VoiceRate, 1u, ml::ConvertVoice(MonoFrames(speech, ml::HearingRate), MonoFrames(voice, ml::HearingRate)));
 }
 bool WriteTranscript(const ModelClip &clip, const fs::path &file) {
     const auto samples = MonoFrames(clip, ml::HearingRate);
@@ -85,12 +93,14 @@ struct AudioGraphChanges {
 void Reset(AudioGraphChanges &changes, state::Registry &) { changes.Samples.clear(); }
 
 namespace {
-void SetFault(state::Registry &r, state::Entity node, NodeFault fault) { r.Resources.get<AudioGraphChanges>().Faults.insert_or_assign(node, fault); }
+GraphClip SetFault(state::Registry &r, state::Entity node, NodeFault fault) {
+    r.Resources.get<AudioGraphChanges>().Faults.insert_or_assign(node, fault);
+    return {};
+}
 GraphClip HeldOf(state::Registry &r, state::Entity node, ModelResults::Request request, std::string_view model) {
     auto name = request.Result;
     if (auto held = HeldModelResult(r, std::array{node}, std::move(request), model)) return {{std::move(*held)}, std::move(name)};
-    SetFault(r, node, NodeFault::Model);
-    return {};
+    return SetFault(r, node, NodeFault::Model);
 }
 // Of the frames that play. Empty if the file does not read.
 std::string ModelInput(state::Registry &r, ModelClip &clip) {
@@ -105,38 +115,51 @@ std::string ModelInput(state::Registry &r, ModelClip &clip) {
     }
     return revision + (clip.Stem ? std::format("\nstem {}", *clip.Stem) : "") + std::format("\n{}:{}", clip.Range.First, clip.Range.End.value_or(UINT64_MAX));
 }
-GraphClip FileResult(state::Registry &r, state::Entity node, std::string_view model, SampleClip source, std::string_view extension, bool (*write)(const ModelClip &, const fs::path &)) {
-    if (source.File.empty()) return {};
-    ModelClip clip{std::move(source)};
-    const auto identity = ModelInput(r, clip);
-    if (identity.empty()) {
-        SetFault(r, node, NodeFault::Parameter);
-        return {};
+template<typename... Clips> GraphClip FileResult(state::Registry &r, state::Entity node, std::string_view model, std::string_view extension, bool (*write)(const Clips &..., const fs::path &), Clips... clips) {
+    if ((clips.File.empty() || ...)) return {};
+    std::string identity;
+    for (const auto &part : {ModelInput(r, clips)...}) {
+        if (part.empty()) return SetFault(r, node, NodeFault::Parameter);
+        identity += (identity.empty() ? "" : "\n") + part;
     }
-    return HeldOf(r, node, {ModelResultName(model, identity, extension), [clip, write](const fs::path &writing) { return write(clip, writing); }}, model);
+    return HeldOf(r, node, {ModelResultName(model, identity, extension), [=](const fs::path &writing) { return write(clips..., writing); }}, model);
 }
-ModelResults::Request SpeechRequest(state::Registry &r, const std::string &text, SpeechVoice voice) {
-    const std::string name{VoiceNames[uint32_t(voice)]};
-    auto result = ModelResultName("text2speech", name + '\n' + text, ".wav");
+using Spoken = std::function<void(std::span<const float>)>;
+// `speak` calls its argument with each finished run, which is also appended to Samples.
+GraphClip SpeechResult(state::Registry &r, state::Entity node, std::string_view model, std::string_view identity, std::function<bool(const Spoken &)> speak) {
+    auto result = ModelResultName(model, identity, ".wav");
     auto &samples = r.Resources.get<AudioGraphChanges>().Samples[result];
     if (!samples) samples = std::make_shared<ClipSamples>(ml::SpeechRate);
-    return {std::move(result), [text, name, samples](const fs::path &writing) {
-                samples->Begin();
-                WavWriter writer{writing, ml::SpeechRate};
-                bool wrote = writer.IsOpen();
-                const bool spoke = ml::Speak(text, name, [&](std::span<const float> run) {
-                    wrote = wrote && writer.Write(run);
-                    samples->Append(run);
-                });
-                samples->End();
-                return spoke && wrote;
-            }};
+    return HeldOf(r, node, {std::move(result), [speak = std::move(speak), samples](const fs::path &writing) {
+                                samples->Begin();
+                                WavWriter writer{writing, ml::SpeechRate};
+                                bool wrote = writer.IsOpen();
+                                const bool spoke = speak([&](std::span<const float> run) {
+                                    wrote = wrote && writer.Write(run);
+                                    samples->Append(run);
+                                });
+                                samples->End();
+                                return spoke && wrote;
+                            }},
+                  model);
+}
+bool SpeakAs(const ModelClip &voice, const std::string &words, std::string_view text, std::string_view language, uint32_t seed, const Spoken &spoken) {
+    const auto samples = MonoFrames(voice, ml::SpeechRate);
+    const auto part = ml::VoicePart(samples);
+    const auto words_of = [&] {
+        if (!words.empty() && part.size() == samples.size()) return words;
+        return ml::LastRead(part, [&] { return ml::HeardText(Resampled(part, ml::SpeechRate, ml::HearingRate)).value_or({}); });
+    };
+    return ml::CloneSpeech(text, language, part, words_of, seed, spoken);
 }
 
 const GraphClip &OutputClip(state::Registry &, state::Entity node, uint16_t socket);
-template<auto M> std::string TextOf(state::Registry &r, state::Entity node) {
+// Null while a linked text does not exist yet
+template<auto M> std::optional<std::string> TextOf(state::Registry &r, state::Entity node) {
     const auto link = InputOf(r, node, ParameterSocket<M>);
-    return link.FromNode != state::Null ? AudioNodeText(r, link.FromNode) : r.get<const field::Owner<M>>(node).*M;
+    if (link.FromNode == state::Null) return r.get<const field::Owner<M>>(node).*M;
+    auto text = AudioNodeText(r, link.FromNode);
+    return text.empty() ? std::nullopt : std::optional{std::move(text)};
 }
 template<auto M> GraphClip ClipOf(state::Registry &r, state::Entity node) {
     const auto link = InputOf(r, node, ParameterSocket<M>);
@@ -145,15 +168,11 @@ template<auto M> GraphClip ClipOf(state::Registry &r, state::Entity node) {
     return {{project::ResolveAsset(r, AudioNodeText(r, link.FromNode))}};
 }
 template<auto M> GraphClip DescribedClip(state::Registry &r, state::Entity node, std::string_view model, uint32_t rate, std::span<const uint32_t> lengths, std::vector<float> (*make)(std::string_view, uint32_t, int32_t)) {
-    const auto text = TextOf<M>(r, node);
+    const auto text = TextOf<M>(r, node).value_or("");
     if (text.empty()) return {};
     const auto &p = r.get<const field::Owner<M>>(node);
     const auto seconds = ml::NearestLength(lengths, p.Seconds);
-    return HeldOf(r, node, {ModelResultName(model, std::format("{}\n{}\n{}", seconds, p.Seed, text), ".wav"), [text, seconds, seed = int32_t(p.Seed), rate, make](const fs::path &writing) {
-                                const auto stereo = make(text, seconds, seed);
-                                return !stereo.empty() && WavWriter{writing, rate, 2u}.Write(stereo);
-                            }},
-                  model);
+    return HeldOf(r, node, {ModelResultName(model, std::format("{}\n{}\n{}", seconds, p.Seed, text), ".wav"), [text, seconds, seed = int32_t(p.Seed), rate, make](const fs::path &writing) { return WriteWav(writing, rate, 2u, make(text, seconds, seed)); }}, model);
 }
 GraphClip EvaluateClip(state::Registry &r, state::Entity node, uint16_t socket) {
     DropModelRequest(r, std::array{node});
@@ -165,18 +184,37 @@ GraphClip EvaluateClip(state::Registry &r, state::Entity node, uint16_t socket) 
         return value;
     }
     if (const auto *speech = r.try_get<const TextToSpeech>(node)) {
-        const auto text = TextOf<&TextToSpeech::Text>(r, node);
-        return text.empty() ? GraphClip{} : HeldOf(r, node, SpeechRequest(r, text, speech->Voice), "text2speech");
+        auto text = TextOf<&TextToSpeech::Text>(r, node).value_or("");
+        if (speech->VoiceClip.empty() && InputOf(r, node, ParameterSocket<&TextToSpeech::VoiceClip>).FromNode == state::Null) {
+            const std::string name{VoiceNames[uint32_t(speech->Voice)]};
+            return text.empty() ? GraphClip{} : SpeechResult(r, node, "text2speech", name + '\n' + text, [text, name](const Spoken &spoken) { return ml::Speak(text, name, spoken); });
+        }
+        ModelClip voice{ClipOf<&TextToSpeech::VoiceClip>(r, node)};
+        auto words = TextOf<&TextToSpeech::ClipWords>(r, node);
+        if (text.empty() || voice.File.empty() || !words) return {};
+        const auto identity = ModelInput(r, voice);
+        if (identity.empty()) return SetFault(r, node, NodeFault::Parameter);
+        if (words->empty() && !ml::Installed("speech2text")) return SetFault(r, node, NodeFault::Model);
+        const auto language = ml::SpeechLanguages[uint32_t(speech->Language)];
+        const auto inputs = std::format("{}\n{}\n{}\n{}\n{}", identity, language, speech->Seed, *words, text);
+        return SpeechResult(r, node, "speech-clone", inputs, [voice = std::move(voice), words = std::move(*words), text = std::move(text), language, seed = speech->Seed](const Spoken &spoken) { return SpeakAs(voice, words, text, language, seed, spoken); });
     }
     if (r.all_of<TextToMusic>(node)) return DescribedClip<&TextToMusic::Description>(r, node, "text2music", ml::MusicRate, ml::MusicSeconds, ml::TextMusic);
     if (r.all_of<TextToSoundEffect>(node)) return DescribedClip<&TextToSoundEffect::Description>(r, node, "text2sfx", ml::SoundRate, ml::SoundSeconds, ml::TextSound);
     if (r.all_of<SeparateStems>(node)) {
         // A stem already has the source's length.
         auto value = ClipOf<&SeparateStems::File>(r, node);
-        auto stems = FileResult(r, node, "audio-separate", value, ".wav", WriteStems);
+        auto stems = FileResult(r, node, "audio-separate", ".wav", WriteStems, ModelClip{value});
         const auto stem = uint32_t(socket) - InputCountOf(r, node);
         if (stems.Name.empty() || stem >= ml::StemCount) return {};
         return {{.File = std::move(stems.File), .Level = value.Level, .Stem = stem}, stems.Name / std::to_string(stem), value.Loop};
+    }
+    if (r.all_of<ConvertVoice>(node)) {
+        const auto speech = ClipOf<&ConvertVoice::Speech>(r, node), voice = ClipOf<&ConvertVoice::Voice>(r, node);
+        auto converted = FileResult(r, node, "speech-convert", ".wav", WriteConverted, ModelClip{speech}, ModelClip{voice});
+        converted.Level = speech.Level;
+        converted.Loop = speech.Loop;
+        return converted;
     }
     return {};
 }
@@ -225,16 +263,13 @@ std::string AudioNodeText(state::Registry &r, state::Entity node) {
     DropModelRequest(r, std::array{node});
     fs::path file;
     if (r.all_of<SpeechToText>(node)) {
-        file = FileResult(r, node, "speech2text", ClipOf<&SpeechToText::File>(r, node), ".txt", WriteTranscript).File;
+        file = FileResult(r, node, "speech2text", ".txt", WriteTranscript, ModelClip{ClipOf<&SpeechToText::File>(r, node)}).File;
     } else if (const auto *answer = r.try_get<const TextToText>(node)) {
         auto prompt = TextOf<&TextToText::Prompt>(r, node);
         const auto context = TextOf<&TextToText::Context>(r, node);
-        // Wait for the text of a linked prompt or context.
-        const auto waits = [&](uint16_t input, const std::string &text) { return text.empty() && InputOf(r, node, input).FromNode != state::Null; };
-        const bool lacks = (prompt.empty() && context.empty()) || waits(ParameterSocket<&TextToText::Prompt>, prompt) || waits(ParameterSocket<&TextToText::Context>, context);
-        if (lacks) return {};
-        if (!context.empty()) prompt += (prompt.empty() ? "" : "\n\n") + context;
-        file = HeldOf(r, node, AnswerRequest("text2text", std::move(prompt), int32_t(answer->Seed)), "text2text").File;
+        if (!prompt || !context || (prompt->empty() && context->empty())) return {};
+        if (!context->empty()) *prompt += (prompt->empty() ? "" : "\n\n") + *context;
+        file = HeldOf(r, node, AnswerRequest("text2text", std::move(*prompt), int32_t(answer->Seed)), "text2text").File;
     }
     return file.empty() ? std::string{} : File::ReadAsString(file).value_or({});
 }
@@ -367,8 +402,8 @@ void SettleAudioGraph(state::Registry &r, EventPass pass) {
             step.Choice = choice;
             if (held && old->Worker && callback == live.CallbackFrames && old->Choice == choice && !old->Worker->Failed()) step.Worker = old->Worker;
             else if (auto stream = make()) step.Worker = std::make_shared<WorkerStream>(std::move(stream), rate, callback, held ? WorkerStream::Playing(old->Worker) : nullptr);
-            if (!step.Worker) return SetFault(r, node, NodeFault::Model);
-            static_cast<Stream &>(*step.Worker->Stream).Set(std::move(settings));
+            if (step.Worker) static_cast<Stream &>(*step.Worker->Stream).Set(std::move(settings));
+            else SetFault(r, node, NodeFault::Model);
         };
         if (const auto *tone = r.try_get<const Tone>(node)) {
             step.Kind = AudioStepKind::Tone;
@@ -386,7 +421,7 @@ void SettleAudioGraph(state::Registry &r, EventPass pass) {
             auto clip = HeardOf(r, input);
             if (!input.File.empty() && clip.Identity.empty()) SetFault(r, node, NodeFault::Parameter);
             add_worker(ml::MakeMusicStream, ml::MusicSteering{
-                                                .Prompt = TextOf<&TextToMusicStream::Prompt>(r, node),
+                                                .Prompt = TextOf<&TextToMusicStream::Prompt>(r, node).value_or(""),
                                                 .ClipName = std::move(clip.Identity),
                                                 .Clip = std::move(clip.Samples),
                                                 .ClipShare = music->FileShare,

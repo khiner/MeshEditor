@@ -44,7 +44,8 @@ inline fastgltf::MimeType FromMimeType(MimeType m) {
         case MimeType::None:
         case MimeType::EXR:
         case MimeType::AVIF:
-        case MimeType::HDR: return fastgltf::MimeType::None;
+        case MimeType::HDR:
+        case MimeType::HEIF: return fastgltf::MimeType::None;
     }
 }
 

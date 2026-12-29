@@ -7,9 +7,7 @@
 
 #include <format>
 #include <mutex>
-#include <print>
 #include <ranges>
-#include <sstream>
 
 namespace ml {
 namespace {
@@ -50,19 +48,6 @@ std::string SkeletonMembers(std::span<const Joint> skeleton) {
         nodes.push_back(std::format(R"({{"name":"{}","translation":{},"children":{}}})", skeleton[joint].Name, Floats({&skeleton[joint].Offset, 1u}), children));
     }
     return std::format(R"("nodes":{::s},"skins":[{{"joints":{}}}])", nodes, joints);
-}
-// File format: one joint per line, as name, parent and offset.
-std::vector<Joint> ReadSkeleton(const std::filesystem::path &file) {
-    std::istringstream lines{File::ReadAsString(file).value_or("")};
-    std::vector<Joint> skeleton;
-    for (Joint joint; lines >> joint.Name >> joint.Parent >> joint.Offset[0] >> joint.Offset[1] >> joint.Offset[2]; skeleton.push_back(joint)) {
-        if (joint.Parent >= int32_t(skeleton.size())) return {};
-    }
-    return skeleton;
-}
-bool Failed(const char *what, const char *error) {
-    std::println(stderr, "{}: {}", what, error);
-    return false;
 }
 } // namespace
 
@@ -108,7 +93,7 @@ bool WriteMotion(std::string_view prompt, float seconds, uint64_t seed, std::spa
     if (!library || skeleton.empty() || prompt.empty()) return false;
     char error[512]{};
     // Without keys, to fail before the model runs
-    if (!Retarget(skeleton, {}, {}, parents, rest)) return Failed("The motion model cannot animate the armature", "its bones do not have a human's layout");
+    if (!Retarget(skeleton, {}, {}, parents, rest)) return false;
     // Load the model per motion: 0.07 s, and it holds memory only while a motion runs.
     const std::unique_ptr<void, void (*)(void *)> model{library->LoadModel((folder / "motion.gguf").c_str(), (folder / "text.gguf").c_str(), nullptr, nullptr, error, sizeof error), library->FreeModel};
     if (!model) return Failed("The motion model does not load", error);
@@ -116,7 +101,7 @@ bool WriteMotion(std::string_view prompt, float seconds, uint64_t seed, std::spa
     const MotionGeneration generation{
         .Size = sizeof(MotionGeneration),
         .Seed = seed,
-        .Frames = uint32_t(std::lround(std::clamp(seconds, MinMotionSeconds, MaxMotionSeconds) * MotionRate)),
+        .Frames = uint32_t(std::lround(std::clamp(seconds, MinTextMotionSeconds, MaxTextMotionSeconds) * MotionRate)),
         .Steps = 100u,
         .TextWeight = 2.f,
         .ConstraintWeight = 2.f,
@@ -126,9 +111,6 @@ bool WriteMotion(std::string_view prompt, float seconds, uint64_t seed, std::spa
     const auto keys = size_t(std::max(library->Frames(generated.get()), 0)), joints = skeleton.size();
     if (library->Joints(generated.get()) != int(joints) || keys < 2u) return false;
     // The library returns rotations as x, y, z, w, by key then joint.
-    const auto motion = Retarget(skeleton, {reinterpret_cast<const quat *>(library->Rotations(generated.get())), keys * joints}, {reinterpret_cast<const vec3 *>(library->RootPositions(generated.get())), keys}, parents, rest);
-    if (!motion) return false;
-    const uint32_t counts[]{uint32_t(motion->Bones.size()), uint32_t(keys)};
-    return WriteRuns(file, std::array{std::as_bytes(std::span<const uint32_t>{counts}), std::as_bytes(std::span{motion->Bones}), std::as_bytes(std::span{motion->Rotations}), std::as_bytes(std::span{motion->Positions})});
+    return Retarget(skeleton, {reinterpret_cast<const quat *>(library->Rotations(generated.get())), keys * joints}, {reinterpret_cast<const vec3 *>(library->RootPositions(generated.get())), keys}, parents, rest, file);
 }
 } // namespace ml

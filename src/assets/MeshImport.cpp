@@ -1,10 +1,12 @@
 #include "assets/MeshImport.h"
 #include "File.h"
+#include "Parallel.h"
 #include "mesh/MeshCreate.h"
 #include "mesh/Splats.h"
 
 #include <format>
 #include <fstream>
+#include <map>
 #include <tiny_obj_loader.h>
 #include <tinyply.h>
 
@@ -176,39 +178,64 @@ vec3 ComputeAverageVertexColor(tinyply::PlyData &colors) {
     }
 }
 
+// The properties of a trained capture in the order of its file, in which the color coefficients above degree zero precede the opacity.
+constexpr std::array<std::string_view, 14> SplatColumns{"x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"};
+constexpr uint32_t SplatOpacity{6};
 // Read the vertices as splats if they have the properties of a trained capture.
 // It stores opacity before its sigmoid, scales as logarithms and rotations with their real part first.
 std::optional<MeshDataWithMaterials> ReadSplatPly(const std::filesystem::path &path, const tinyply::PlyFile &ply, size_t first_byte) {
     const auto elements = ply.get_elements();
     if (elements.empty() || elements[0].name != "vertex") return {};
-    std::unordered_map<std::string_view, size_t> offsets;
+    struct Property {
+        size_t Offset;
+        tinyply::Type Type;
+    };
+    std::map<std::string_view, Property> properties;
     size_t stride = 0;
     bool floats = true;
     for (const auto &property : elements[0].properties) {
-        offsets.emplace(property.name, stride);
+        properties.try_emplace(property.name, stride, property.propertyType);
         stride += tinyply::PropertyTable[property.propertyType].stride;
-        floats &= property.propertyType == tinyply::Type::FLOAT32 && !property.isList;
+        floats &= !property.isList;
     }
-    constexpr uint32_t Rotation{3}, Scale{7}, Opacity{10}, Color{11}, Rest{14};
-    constexpr std::array<std::string_view, Rest> Required{"x", "y", "z", "rot_0", "rot_1", "rot_2", "rot_3", "scale_0", "scale_1", "scale_2", "opacity", "f_dc_0", "f_dc_1", "f_dc_2"};
-    if (!std::ranges::all_of(Required, [&](auto name) { return offsets.contains(name); })) return {};
+    constexpr uint32_t Color{3}, Opacity{SplatOpacity}, Scale{7}, Rotation{10}, Rest{SplatColumns.size()};
+    if (!std::ranges::all_of(SplatColumns, [&](auto name) { return properties.contains(name); })) return {};
+    std::vector<size_t> columns;
+    const auto take = [&](std::string_view name) {
+        const auto found = properties.find(name);
+        if (found == properties.end()) return false;
+        columns.push_back(found->second.Offset);
+        floats &= found->second.Type == tinyply::Type::FLOAT32;
+        properties.erase(found);
+        return true;
+    };
+    for (const auto name : SplatColumns) take(name);
+    for (uint32_t k = 0; take(std::format("f_rest_{}", k)); ++k);
     if (!floats || !ply.is_binary_file() || ply.is_big_endian()) throw std::runtime_error{"Splats need little-endian binary 32-bit float properties."};
     const auto mapped = File::Map(path);
     if (!mapped) throw std::runtime_error{mapped.error()};
     const auto count = elements[0].size;
     if (count > (mapped->Bytes.size() - first_byte) / stride) throw std::runtime_error{"The file ends before its last splat."};
 
-    auto columns = Required | std::views::transform([&](auto name) { return offsets.at(name); }) | std::ranges::to<std::vector>();
-    for (uint32_t k = 0; offsets.contains(std::format("f_rest_{}", k)); ++k) columns.push_back(offsets.at(std::format("f_rest_{}", k)));
     // Each color channel stores its harmonics above degree zero together.
     const auto rest = uint32_t(columns.size() - Rest) / 3u;
     if (columns.size() != Rest + 3u * rest || !std::ranges::contains(std::array{0u, 3u, 8u, 15u}, rest)) throw std::runtime_error{std::format("The splats have {} color coefficients above degree zero.", columns.size() - Rest)};
-    const auto read = [&, bytes = mapped->Bytes.data() + first_byte](uint32_t splat, uint32_t column) {
-        float value;
-        std::memcpy(&value, bytes + splat * stride + columns[column], sizeof(value));
+    const auto word = [&, bytes = mapped->Bytes.data() + first_byte](size_t splat, size_t offset) {
+        uint32_t value;
+        std::memcpy(&value, bytes + splat * stride + offset, sizeof(value));
         return value;
     };
+    const auto read = [&](uint32_t splat, uint32_t column) { return std::bit_cast<float>(word(splat, columns[column])); };
     const auto read3 = [&](uint32_t splat, uint32_t first, uint32_t step = 1u) { return vec3{read(splat, first), read(splat, first + step), read(splat, first + 2u * step)}; };
+    // A trained capture stores zeros as normals.
+    for (const auto *normal : {"nx", "ny", "nz"}) properties.erase(normal);
+    std::vector<CustomAttribute> others;
+    for (const auto &[name, property] : properties) {
+        const bool is_float = property.Type == tinyply::Type::FLOAT32;
+        if ((!is_float && property.Type != tinyply::Type::INT32) || name.size() >= sizeof(AttributeName)) continue;
+        auto &words = others.emplace_back(AttributeNameOf(name), is_float ? AttributeType::Float : AttributeType::Int, std::vector<uint32_t>(count)).Words;
+        ParallelEach(count, [&](size_t i) { words[i] = word(i, property.Offset); });
+    }
     auto cloud = SplatCloud({
         .Count = uint32_t(count),
         .HarmonicCount = 1u + rest,
@@ -221,6 +248,7 @@ std::optional<MeshDataWithMaterials> ReadSplatPly(const std::filesystem::path &p
         .Harmonics = [&](uint32_t i, std::span<vec3> values) {
             values[0] = read3(i, Color);
             for (uint32_t k = 0; k < rest; ++k) values[k + 1u] = read3(i, Rest + k, rest); },
+        .Attributes = std::move(others),
     });
     if (cloud.Data.Positions.empty() && count) throw std::runtime_error{"The splats have no finite values."};
     return MeshDataWithMaterials{.Mesh = std::move(cloud.Data), .Attrs = std::move(cloud.Attrs)};
@@ -303,6 +331,60 @@ MeshDataWithMaterials ReadPly(const std::filesystem::path &path) {
 }
 
 } // namespace
+
+bool WriteSplatPly(const std::filesystem::path &path, const SplatSource &source, std::string_view element, std::span<const std::byte> rows) {
+    if (source.Flags & SplatLinear) return false;
+    const auto rest = std::max(source.HarmonicCount, 1u) - 1u;
+    auto header = std::format("ply\nformat binary_little_endian 1.0\nelement vertex {}\n", source.Count);
+    size_t width = 0;
+    const auto property = [&](std::string_view name, std::string_view type = "float") {
+        header += std::format("property {} {}\n", type, name);
+        ++width;
+    };
+    for (const auto name : std::span{SplatColumns}.first(SplatOpacity)) property(name);
+    for (uint32_t k = 0; k < 3u * rest; ++k) property(std::format("f_rest_{}", k));
+    for (const auto name : std::span{SplatColumns}.subspan(SplatOpacity)) property(name);
+    for (const auto &a : source.Attributes) {
+        std::string name{NameView(a.Name)};
+        std::ranges::replace_if(name, [](unsigned char c) { return std::isspace(c); }, '_');
+        const auto components = AttributeComponents(a.Type);
+        const auto *type = a.Type == AttributeType::Int || a.Type == AttributeType::Bool ? "int" : "float";
+        for (uint32_t c = 0; c < components; ++c) property(components > 1u ? std::format("{}_{}", name, c) : name, type);
+    }
+    header += std::format("{}end_header\n", element);
+    // Keep the logarithm of zero finite.
+    const auto log = [](float v) { return std::log(std::max(v, std::numeric_limits<float>::min())); };
+    const auto write = [&](size_t splat, uint32_t *out) {
+        const auto i = uint32_t(splat);
+        const auto put = [&](auto... values) { ((*out++ = std::bit_cast<uint32_t>(float(values))), ...); };
+        const auto p = source.Position(i), scale = source.Scale ? source.Scale(i) : vec3{1.f};
+        const auto q = source.Rotation ? source.Rotation(i) : quat{};
+        const float opacity = source.Opacity ? source.Opacity(i) : 1.f;
+        std::array<vec3, MaxHarmonics> harmonics{};
+        if (source.HarmonicCount) source.Harmonics(i, std::span{harmonics}.first(source.HarmonicCount));
+        put(p.x, p.y, p.z, harmonics[0].x, harmonics[0].y, harmonics[0].z);
+        for (uint32_t channel = 0; channel < 3u; ++channel) {
+            for (uint32_t k = 1; k <= rest; ++k) put(harmonics[k][channel]);
+        }
+        put(log(opacity) - log(1.f - opacity), log(scale.x), log(scale.y), log(scale.z), q.w, q.x, q.y, q.z);
+        for (const auto &a : source.Attributes) {
+            const auto components = AttributeComponents(a.Type);
+            out = std::copy_n(a.Words.begin() + splat * components, components, out);
+        }
+    };
+    constexpr size_t Block{size_t{1} << 17u};
+    std::vector<uint32_t> words(std::min<size_t>(source.Count, Block) * width);
+    return File::WriteAtomic(path, [&](std::ostream &out) {
+               out << header;
+               for (size_t first = 0; first < source.Count; first += Block) {
+                   const auto count = std::min(Block, source.Count - first);
+                   ParallelEach(count, [&](size_t i) { write(first + i, &words[i * width]); });
+                   out.write(reinterpret_cast<const char *>(words.data()), std::streamsize(count * width * sizeof(uint32_t)));
+               }
+               return bool(out.write(reinterpret_cast<const char *>(rows.data()), std::streamsize(rows.size())));
+           })
+        .has_value();
+}
 
 std::expected<MeshDataWithMaterials, std::string> ReadMeshFile(const std::filesystem::path &path) {
     auto ext = path.extension().string();

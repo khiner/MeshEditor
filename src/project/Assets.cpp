@@ -6,6 +6,9 @@
 
 #include "state/Registry.h"
 
+#include <cstdio>
+#include <sys/clonefile.h>
+
 namespace project {
 namespace fs = std::filesystem;
 
@@ -27,16 +30,28 @@ fs::path Assets::Reference(const fs::path &path) const {
     return ec || Paths::Repo().empty() || relative.empty() || *relative.begin() == ".." ? path : relative;
 }
 
-std::expected<fs::path, std::string> Assets::Store(std::string_view name, std::span<const std::byte> bytes) { // NOLINT(readability-make-member-function-const)
-    const auto hash = store::HashBytes(bytes);
-    auto reference = fs::path{"asset:"} / store::Hex(hash) / fs::path{name}.filename();
-    const auto path = Resolve(reference);
+namespace {
+std::expected<fs::path, std::string> StoreAsset(const Assets &assets, const fs::path &name, const store::Hash128 &hash, auto &&write) {
+    auto reference = fs::path{"asset:"} / store::Hex(hash) / name.filename();
+    const auto path = assets.Resolve(reference);
     std::error_code ec;
     if (fs::is_regular_file(path, ec)) return reference;
     fs::create_directories(path.parent_path(), ec);
     if (ec) return std::unexpected{"Cannot create asset directory: " + ec.message()};
-    if (const auto written = File::WriteAtomic(path, bytes); !written) return std::unexpected{written.error()};
-    return reference;
+    return write(path).transform([&] { return reference; });
+}
+} // namespace
+
+std::expected<fs::path, std::string> Assets::Store(std::string_view name, std::span<const std::byte> bytes, const std::optional<store::Hash128> &hash) { // NOLINT(readability-make-member-function-const)
+    return StoreAsset(*this, name, hash ? *hash : store::HashBytes(bytes), [&](const fs::path &path) { return File::WriteAtomic(path, bytes); });
+}
+std::expected<fs::path, std::string> Assets::Clone(const fs::path &file, const store::Hash128 &hash) { // NOLINT(readability-make-member-function-const)
+    return StoreAsset(*this, file, hash, [&](const fs::path &path) -> std::expected<void, std::string> {
+        if (clonefile(file.c_str(), path.c_str(), 0)) return std::unexpected{std::string{}};
+        // The file cache holds a file just written, but not its clone, so keep the written one as the asset.
+        renamex_np(file.c_str(), path.c_str(), RENAME_SWAP);
+        return {};
+    });
 }
 
 fs::path ResolveAsset(const state::Registry &r, const fs::path &path) {

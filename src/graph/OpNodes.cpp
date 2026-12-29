@@ -703,7 +703,7 @@ ImageValue DocumentImage(const state::Registry &r, const OpImage &source) {
     const auto &read = source.Read;
     if (const auto it = store.TileAddresses.find({read.ImageEntity, read.Srgb}); it != store.TileAddresses.end()) return {{it->second}, 0u, 0u, 4u};
     auto *texture = TextureOf(store, read);
-    return texture ? ImageValue{ImageTextureOf(texture), uint32_t(texture->width()), uint32_t(texture->height()), 4u} : NoImage;
+    return texture ? ImageValue{ImageTextureOf(texture), uint32_t(texture->width()), uint32_t(texture->height()), 4u, store.Textures[store.Index.at(read.ImageEntity)].FieldOfView} : NoImage;
 }
 ops::Node ImageLookup(mx::Type type, uint32_t image) {
     return {

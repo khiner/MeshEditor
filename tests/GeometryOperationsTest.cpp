@@ -1,8 +1,10 @@
 #include "GeometryFixture.h"
 #include "ManifoldChecks.h"
 #include "RunSuites.h"
+#include "TestPaths.h"
 #include "TopologyCases.h"
 #include "TransformMath.h"
+#include "assets/MeshImport.h"
 #include "gpu/SphericalHarmonics.h"
 #include "mesh/MeshClone.h"
 #include "mesh/Neighborhood.h"
@@ -367,6 +369,30 @@ MeshData Grid(uint32_t side, std::string_view squares) {
         if (squares[i] != ' ') grid.AddFace(plane.Face(i));
     return grid;
 }
+
+// Every seventh scale has a zero.
+SplatSource RandomSplats(uint32_t count, uint32_t harmonic_count, std::mt19937 &random) {
+    std::normal_distribution<float> normal;
+    const auto vector = [&] { return vec3{normal(random), normal(random), normal(random)}; };
+    std::vector<vec3> positions(count), scales(count), harmonics(count * harmonic_count);
+    std::vector<quat> rotations(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+        positions[i] = vector();
+        rotations[i] = {normal(random), normal(random), normal(random), normal(random)};
+        const auto size = vector();
+        scales[i] = {std::exp(size.x), std::exp(size.y), i % 7u ? std::exp(size.z) : 0.f};
+    }
+    for (auto &v : harmonics) v = vector();
+    const auto read_from = [](auto values) { return [values = std::move(values)](uint32_t i) { return values[i]; }; };
+    return {
+        .Count = count,
+        .HarmonicCount = harmonic_count,
+        .Position = read_from(std::move(positions)),
+        .Rotation = read_from(std::move(rotations)),
+        .Scale = read_from(std::move(scales)),
+        .Harmonics = [values = std::move(harmonics)](uint32_t i, std::span<vec3> read) { std::copy_n(&values[i * read.size()], read.size(), read.begin()); },
+    };
+}
 } // namespace
 
 void RegisterManifoldOracleTests();
@@ -575,16 +601,7 @@ void RegisterGeometryOperationsTests() {
         const auto unit = [&] { return Normalize(vec3{normal(random), normal(random), normal(random)}); };
         const auto turn = [&] { return AngleAxis(3.f * normal(random), unit()); };
         constexpr uint32_t Count = 300u;
-        const auto create = [&] {
-            return f.Create(SplatCloud({
-                .Count = Count,
-                .HarmonicCount = MaxHarmonics,
-                .Position = [&](uint32_t) { return vec3{normal(random), normal(random), normal(random)}; },
-                .Rotation = [&](uint32_t) { return quat{normal(random), normal(random), normal(random), normal(random)}; },
-                .Scale = [&](uint32_t i) { return vec3{std::exp(normal(random)), std::exp(normal(random)), i % 7u ? std::exp(normal(random)) : 0.f}; },
-                .Harmonics = [&](uint32_t, std::span<vec3> values) { for (auto &v : values) v = {normal(random), normal(random), normal(random)}; },
-            }));
-        };
+        const auto create = [&] { return f.Create(SplatCloud(RandomSplats(Count, MaxHarmonics, random))); };
         struct Splat {
             mat3 Covariance;
             std::array<vec3, MaxHarmonics> Harmonics;
@@ -644,6 +661,44 @@ void RegisterGeometryOperationsTests() {
         for (uint32_t c = 0u; c <= transforms.size(); ++c) {
             const auto t = c ? transforms[c - 1u] : Transform{};
             for (uint32_t i = 0u; i < Count; ++i) check(splat(source, i), splat(id, c * bound + i), linear(t, t.S), linear(t, signs(t.S)));
+        }
+    };
+    "a written splat cloud reads back with its harmonics of any degree and its other attributes"_test = [] {
+        std::mt19937 random{7u};
+        std::normal_distribution<float> normal;
+        const TestDir dir{"mesheditor-splat-write"};
+        constexpr uint32_t Count = 300u;
+        for (const uint32_t harmonic_count : {1u, 4u, 9u, 16u}) {
+            auto source = RandomSplats(Count, harmonic_count, random);
+            source.Opacity = [](uint32_t i) { return i % 5u ? float(i) / Count : float(i % 2u); };
+            std::vector<uint32_t> parts(2u * Count);
+            for (auto &part : parts) part = std::bit_cast<uint32_t>(normal(random));
+            source.Attributes = {{AttributeNameOf("view"), AttributeType::Int, std::views::iota(0u, Count) | std::ranges::to<std::vector>()}, {AttributeNameOf("two parts"), AttributeType::Vec2, parts}};
+            const auto file = dir.Path / "splats.ply";
+            expect(fatal(WriteSplatPly(file, source)));
+            const auto read = ReadMeshFile(file);
+            expect(fatal(read.has_value() && read->Mesh.Positions.size() == Count));
+            const auto value = [&]<class T>(std::string_view name, uint32_t i, T) {
+                const auto found = std::ranges::find(read->Attrs.Custom, name, [](const auto &a) { return NameView(a.Name); });
+                expect(fatal(found != read->Attrs.Custom.end() && found->Type == AttributeTypeOf<T>)) << name;
+                T result;
+                std::memcpy(&result, &found->Words[i * sizeof(T) / sizeof(uint32_t)], sizeof(T));
+                return result;
+            };
+            expect(read->Attrs.Custom.size() == 6u + harmonic_count);
+            for (uint32_t i = 0u; i < Count; ++i) {
+                const auto splat = uint32_t(value("view", i, int32_t{}));
+                std::vector<vec3> harmonics(harmonic_count);
+                source.Harmonics(splat, harmonics);
+                expect(read->Mesh.Positions[i] == source.Position(splat));
+                expect(Length(value(ScaleName, i, vec3{}) - source.Scale(splat)) <= 1e-6f * Length(source.Scale(splat)));
+                expect(std::abs(value(OpacityName, i, float{}) - source.Opacity(splat)) <= 1e-6f);
+                expect(std::abs(Dot(std::bit_cast<quat>(value(RotationName, i, vec4{})), Normalize(source.Rotation(splat)))) >= 1.f - 1e-6f);
+                for (uint32_t k = 0u; k < harmonic_count; ++k) expect(value(HarmonicName(k), i, vec3{}) == harmonics[k]);
+                for (uint32_t c = 0u; c < 2u; ++c) expect(value(c ? "two_parts_1" : "two_parts_0", i, float{}) == std::bit_cast<float>(parts[2u * splat + c]));
+            }
+            source.Flags = SplatLinear;
+            expect(!WriteSplatPly(file, source));
         }
     };
     "appending in place gives the same record as joining into a new one"_test = [] {

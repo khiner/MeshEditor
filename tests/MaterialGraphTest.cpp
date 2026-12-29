@@ -13,7 +13,7 @@ namespace {
 using namespace graph;
 using action::nodes::AddMaterialGraph, action::nodes::Link;
 
-const auto Textures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/NormalTangentTest/glTF";
+const auto Textures = SampleModels / "NormalTangentTest/glTF";
 
 struct Scratch {
     TestDir Dir;
@@ -22,14 +22,12 @@ struct Scratch {
 
 // Disable overlays and anisotropic filtering to match graph and material texture filtering.
 void MaterialView(Fixture &f) {
-    f.Do(action::view::SetViewportShading{FirstViewport(f.R), ViewportShadingMode::MaterialPreview});
-    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(FirstViewport(f.R), false));
+    f.ShadeWithoutOverlays(FirstViewport(f.R), ViewportShadingMode::MaterialPreview);
     f.Do(action::UpdateOf<&AnisotropicFilter::Value>(state::Document, AnisotropicFilterLevel::Off));
 }
 state::Entity ActiveMaterial(Fixture &f) {
     MaterialView(f);
-    f.Do(action::object::AddMaterial{0u});
-    return NewestMaterial(f);
+    return f.Created<Material>(action::object::AddMaterial{0u});
 }
 state::Entity MaterialCube(Fixture &f, PrimitiveParameters shape = primitive::Cube{}, vec3 position = {}) {
     f.Add(action::object::AddMeshPrimitive{std::move(shape), std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = {.P = position}})});
@@ -48,11 +46,7 @@ state::Entity Constant(GraphFixture &f, state::Entity material, const std::vecto
     SetConstant(f, constant, "value", value);
     return constant;
 }
-state::Entity AddImage(Fixture &f, const std::filesystem::path &path) {
-    f.Do(action::object::AddImage{path});
-    return FindActiveNode(f.R);
-}
-uint32_t ImageSlot(Fixture &f, const std::filesystem::path &path) { return f.R.get<const ::Image>(AddImage(f, path)).Slot; }
+uint32_t ImageSlot(Fixture &f, const std::filesystem::path &path) { return f.R.get<const ::Image>(f.AddImage(path)).Slot; }
 // Sample the image at the first UV set.
 state::Entity Image(GraphFixture &f, state::Entity material, ImageRead read, mx::Type type) {
     const auto node = f.Append(material, "image");
@@ -246,7 +240,7 @@ GraphEquivalence TextureRow(std::string name, const TextureCase &c, bool ray) {
             return Built{material, {}}; },
         .Graphed = [c, cube](GraphFixture &f) {
             const auto material = cube(f);
-            const ImageRead read{AddImage(f, Textures / c.File), c.Color};
+            const ImageRead read{f.AddImage(Textures / c.File), c.Color};
             f.Do(AddMaterialGraph{material});
             LinkInput(f, material, c.Graph(f, material, read), c.Input);
             return Built{material, {}}; },
@@ -309,7 +303,7 @@ std::vector<GraphEquivalence> GraphEquivalences() {
             const auto material = ActiveMaterial(f);
             if (blend) Blend(f, material);
             f.Do(AddMaterialGraph{material});
-            const auto texture = Image(f, material, {AddImage(f, Textures / "NormalTangentTest_BaseColor.png"), true}, mx::Type::Color3);
+            const auto texture = Image(f, material, {f.AddImage(Textures / "NormalTangentTest_BaseColor.png"), true}, mx::Type::Color3);
             if (named) {
                 const auto coordinates = f.Append(material, "geompropvalue", {Text("geomprop", "st4"), Literal("default", vec2{})});
                 f.Do(Link{material, coordinates, f.Out(coordinates), texture, f.OpSocket(texture, "texcoord")});
@@ -379,8 +373,7 @@ std::vector<GraphEquivalence> GraphEquivalences() {
             const auto scene = [domain, mode](GraphFixture &f) {
                 const auto built = Build(f, TintCube(domain));
                 MaterialView(f);
-                f.Do(action::object::AddMaterial{0u, built.Mesh});
-                const auto material = NewestMaterial(f);
+                const auto material = f.Created<Material>(action::object::AddMaterial{0u, built.Mesh});
                 if (mode == "blended") Blend(f, material);
                 f.Do(AddMaterialGraph{material});
                 return std::pair{built, material};
@@ -530,12 +523,11 @@ std::optional<state::Entity> LoadMaterialX(GraphFixture &f, const std::filesyste
 // Use a hidden bottle copy to test shared materials with unique UVs for each point on both meshes.
 state::Entity MaterialBottles(Fixture &f) {
     MaterialView(f);
-    f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/WaterBottle/glTF/WaterBottle.gltf"});
+    f.Do(action::io::LoadGltf{SampleModels / "WaterBottle/glTF/WaterBottle.gltf"});
     const auto mesh = *f.R.view<const EvaluatedMesh>().begin();
     const auto object = *std::ranges::find_if(f.R.view<const ObjectGeometry>(), [&](state::Entity e) { return f.R.get<const ObjectGeometry>(e).Entity == mesh; });
     f.Do(action::UpdateOf<&Transform::S>(object, vec3{8.f}));
-    f.Do(action::object::AddMaterial{0u, mesh});
-    const auto material = NewestMaterial(f);
+    const auto material = f.Created<Material>(action::object::AddMaterial{0u, mesh});
     f.Do(action::selection::Select{object});
     f.Do(action::object::Duplicate{});
     f.Do(action::object::SetVisible{false});
@@ -561,8 +553,8 @@ std::vector<ExportCase> ExportCases() {
                              SetValue(f, m, c.Field, c.Other); }, .Graph = [c](GraphFixture &f, state::Entity m) { LinkInput(f, m, Constant(f, m, c.Value), c.Input); }, .Setup = c.Setup, .Gltf = !SurfaceInputName(c.Input, SurfaceModel::Gltf).empty()});
     }
     const auto textures = [](Fixture &f, state::Entity) {
-        AddImage(f, Textures / "NormalTangentTest_BaseColor.png");
-        AddImage(f, Textures / "NormalTangentTest_Normal.png");
+        f.AddImage(Textures / "NormalTangentTest_BaseColor.png");
+        f.AddImage(Textures / "NormalTangentTest_Normal.png");
     };
     cases.push_back({.Name = "vector displacement", .Graph = [](GraphFixture &f, state::Entity m) {
                          LinkInput(f, m, f.Append(m, "constant", {Literal("value", vec3{.001f, 0, .005f})}), PbrInput::Displacement);
@@ -596,12 +588,7 @@ std::vector<ExportCase> ExportCases() {
             .Scene = [domain](GraphFixture &f) {
                 const auto material = MaterialBottles(f);
                 for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) {
-                    const auto source = f.Node(mesh, 0u);
-                    const auto add = PositionColor(f, mesh);
-                    const auto store = f.Append(mesh, KindOf<StoreNamedAttribute>, {Named("tint"), Set<&StoreNamedAttribute::Domain>(domain)});
-                    f.Do(Link{mesh, source, f.Out(source), store, 0u});
-                    f.Do(Link{mesh, add, f.Out(add), store, 1u});
-                    f.Do(action::nodes::SetDisplay{mesh, store});
+                    f.AppendShown(mesh, KindOf<StoreNamedAttribute>, {Named("tint"), Set<&StoreNamedAttribute::Domain>(domain), From(1u, PositionColor(f, mesh))});
                 }
                 return material; },
         });
@@ -616,7 +603,7 @@ std::vector<ExportCase> ExportCases() {
             return ActiveMaterial(f); },
     });
     // Check repacking of scalar textures from separate images or alternate channels.
-    const auto materials = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/materials";
+    const auto materials = Fixtures / "usd/materials";
     const auto read = [](Fixture &f, state::Entity m, uint16_t field, uint32_t slot, ColorChannel channel) {
         SetField(f, m, uint16_t(field + offsetof(TextureChannel, Texture) + offsetof(TextureInfo, Slot)), slot);
         SetField(f, m, uint16_t(field + offsetof(TextureChannel, Channel)), channel);
@@ -704,14 +691,13 @@ void OpImages(GraphFixture &f, GraphFixture &h) {
     boost::ut::test("material op images") = [&f, &h] {
         const Scratch scratch{f, "op-images"};
         const auto m = MaterialCube(f);
-        const auto color = AddImage(f, Textures / "NormalTangentTest_BaseColor.png"), other = AddImage(f, Textures / "NormalTangentTest_Normal.png");
+        const auto color = f.AddImage(Textures / "NormalTangentTest_BaseColor.png"), other = f.AddImage(Textures / "NormalTangentTest_Normal.png");
         f.Do(AddMaterialGraph{m});
         const auto plain = f.Image();
         LinkInput(f, m, Image(f, m, {color, true}, mx::Type::Color3), PbrInput::BaseColor);
         const auto direct = f.Image();
         expect(direct != plain);
-        const auto source = f.Append(m, "documentimage");
-        f.Do(OpInputOf(source, "in", ImageRead{color, true}));
+        const auto source = f.Append(m, "documentimage", {From("in", ImageRead{color, true})});
         const auto blur = f.Append(m, "blur", {From("in", source), Literal("size", 0.f)});
         ShowImage(f, m, blur, f.Out(blur));
         // Both ops pass the document's image through.
@@ -747,7 +733,7 @@ void OpImages(GraphFixture &f, GraphFixture &h) {
     boost::ut::test("material op keyed image") = [&f] {
         const Scratch scratch{f, "op-keyed-image"};
         const auto m = MaterialCube(f);
-        const auto color = AddImage(f, Textures / "NormalTangentTest_BaseColor.png"), other = AddImage(f, Textures / "NormalTangentTest_Normal.png");
+        const auto color = f.AddImage(Textures / "NormalTangentTest_BaseColor.png"), other = f.AddImage(Textures / "NormalTangentTest_Normal.png");
         f.Do(AddMaterialGraph{m});
         const auto blur = f.Append(m, "blur", {Literal("size", .1f)});
         ShowImage(f, m, blur, f.Out(blur));
@@ -826,8 +812,7 @@ void MaterialPreviews(GraphFixture &f) {
         expect(FirstStronger(PreviewImage(f, material)));
         const auto built = Build(f, TintCube(AttributeDomain::Vertex));
         MaterialView(f);
-        f.Do(action::object::AddMaterial{0u, built.Mesh});
-        const auto graphed = NewestMaterial(f);
+        const auto graphed = f.Created<Material>(action::object::AddMaterial{0u, built.Mesh});
         f.Do(AddMaterialGraph{graphed});
         const auto read = f.Append(graphed, "geompropvalue", {Literal("default", vec3{.1f, .2f, .9f}), Text("geomprop", "tint")});
         LinkInput(f, graphed, read, PbrInput::BaseColor);
@@ -892,9 +877,8 @@ void ValuePreviews(GraphFixture &f) {
 // Check MaterialX examples and fixture materials for diagnostics, texture resolution and active lobes in raster and ray-traced views.
 // Require identical documents and images after reimport.
 void MaterialXDocuments(GraphFixture &f, GraphFixture &h) {
-    const auto examples = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "lib/materialx/resources/Materials/Examples";
-    const auto usd_fixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
-    std::vector<std::filesystem::path> documents{usd_fixtures / "materials.usda", usd_fixtures / "mtlx_reference.mtlx"};
+    const auto examples = SourceDir / "lib/materialx/resources/Materials/Examples";
+    std::vector<std::filesystem::path> documents{Fixtures / "usd/materials.usda", Fixtures / "usd/mtlx_reference.mtlx"};
     for (const auto *shader : {"StandardSurface", "OpenPbr", "GltfPbr", "UsdPreviewSurface"}) {
         for (const auto &entry : std::filesystem::directory_iterator{examples / shader})
             if (entry.path().extension() == ".mtlx") documents.push_back(entry.path());
@@ -1167,7 +1151,7 @@ void TestMaterialGraphs() {
             const auto m = MaterialCube(f);
             f.Do(AddMaterialGraph{m});
             const auto blur = f.Append(m, "blur", {Literal("size", size)});
-            f.Do(OpInputOf(blur, "in", ImageRead{AddImage(f, Textures / "NormalTangentTest_BaseColor.png"), true}));
+            f.Do(OpInputOf(blur, "in", ImageRead{f.AddImage(Textures / "NormalTangentTest_BaseColor.png"), true}));
             ShowImage(f, m, blur, f.Out(blur));
             expect(exported(f, scratch.Dir.Path / "baked.gltf") <= 4) << size;
             // The live image holds 32-bit floats, and a loaded one 16-bit floats.
@@ -1314,7 +1298,7 @@ void TestMaterialGraphs() {
     MaterialXDocuments(f, h);
     boost::ut::test("material UDIM and USD preview tiles") = [&] {
         const Scratch scratch{f, "tiles"};
-        const auto usd = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
+        const auto usd = Fixtures / "usd";
         expect(LoadReporting(f, usd / "ray_features.usda").empty());
         const auto tiles = [](Fixture &scene) {
             const auto sets = scene.R.view<const Udim>();

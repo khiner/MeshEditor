@@ -4,21 +4,15 @@
 #include "ml/Scene.h"
 #include "numeric/VectorMath.h"
 
+#include <future>
 #include <ranges>
 
 namespace ml {
 namespace {
-using numeric::dvec3;
+using numeric::dvec3, numeric::vec2;
 
 // The padding token of the image and music models, from MeshEditorML's models/flux2-klein-4b/export.py and models/ace-step-15/export.py
 constexpr int64_t PadToken{151643};
-
-// The array reads `texels` in place, so they must outlive it.
-mx::array ShownImage(std::span<const float> texels, Extent2D grid) {
-    const int height = int(grid.Height), width = int(grid.Width), views = int(texels.size() / (4u * size_t(width) * height));
-    const auto linear = mx::clip(mx::slice(View(texels, {views, height, width, 4}), {0, 0, 0, 0}, {views, height, width, 3}), mx::array{0.f}, mx::array{1.f});
-    return mx::where(linear <= mx::array{.0031308f}, linear * mx::array{12.92f}, mx::array{1.055f} * mx::power(linear, mx::array{1.f / 2.4f}) - mx::array{.055f});
-}
 
 // At z 0 of the view plane, whose diagonal is 2
 dvec3 OnViewPlane(Extent2D grid, uint32_t row, uint32_t column) {
@@ -79,35 +73,53 @@ FittedCamera FitCamera(std::span<const float> points, Extent2D grid, std::option
     }
     return best;
 }
-std::optional<FittedCamera> MeasuredPoints(std::span<const float> texels, Extent2D grid, std::optional<double> focal, std::span<float> points) {
-    return Run([&] -> std::optional<FittedCamera> {
+// Return the vertical field of view of an image of width over height `aspect`: `fov`, or a fitted one if that is zero.
+std::optional<float> MeasuredPoints(std::span<const float> texels, Extent2D grid, float fov, float aspect, std::span<float> points) {
+    return Run([&] -> std::optional<float> {
+        const double half_height = grid.Height / std::hypot(double(grid.Width), double(grid.Height));
+        const auto known = fov > 0.f ? std::optional{half_height / std::tan(.5 * double(fov))} : std::nullopt;
         // Output 1 is the points with their mask, and output 2 the scale to metres.
         const auto arrays = Evaluated(FunctionOf("image2normal.mlx")({ShownImage(texels, grid)}));
         const auto located = Floats(arrays.at(1), points.size());
         const std::span model{located.data<float>(), located.size()};
-        const auto camera = FitCamera(model, grid, focal);
+        const auto camera = FitCamera(model, grid, known);
+        // The model's points have the grid's aspect, to which the image was stretched.
+        const double focal_across = camera.Focal * (float(grid.Width) / float(grid.Height) / aspect);
         const double metres = Floats(arrays.at(2), 1u).item<float>();
         for (size_t at = 0u; at < points.size(); at += 4u) {
             const double depth = metres * (double(model[at + 2u]) + camera.Shift);
             const auto on = OnViewPlane(grid, uint32_t(at / 4u / grid.Width), uint32_t(at / 4u % grid.Width));
             // The model's y points down and its z away from the viewer.
-            points[at] = float(depth * on.x / camera.Focal);
+            points[at] = float(depth * on.x / focal_across);
             points[at + 1u] = float(-depth * on.y / camera.Focal);
             points[at + 2u] = float(-depth);
             points[at + 3u] = depth > 0.0 ? model[at + 3u] : 0.f;
         }
-        return camera;
+        return known ? fov : float(2.0 * std::atan(half_height / camera.Focal));
     });
 }
 // The depth model's confidence is at least 1.
 mx::array Sureness(const mx::array &confidence) { return mx::array{1.f} - mx::reciprocal(confidence); }
+// The inputs of a function of several images. The array reads `given` in place.
+std::vector<mx::array> ViewsOf(std::span<const float> pictures, Extent2D grid, std::span<const ImageCamera> given) {
+    std::vector<mx::array> inputs{ShownImage(pictures, grid)};
+    if (!given.empty()) inputs.push_back(View(std::span{reinterpret_cast<const float *>(given.data()), given.size() * SceneCameraFloats}, {int(given.size()), int(SceneCameraFloats)}));
+    return inputs;
+}
+// SceneDepth's estimate from the first outputs of a function of several images
+bool CopiedScene(const std::vector<mx::array> &outputs, uint32_t views, std::span<float> estimate) {
+    const auto cameras = estimate.last(views * size_t(SceneCameraFloats));
+    const size_t count = (estimate.size() - cameras.size()) / 2u;
+    return Copied(outputs[0], estimate.first(count)) && Copied(Sureness(outputs.at(1)), estimate.subspan(count, count)) && Copied(outputs.at(2), cameras);
+}
 } // namespace
 
-bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2D grid, std::span<float> estimate) {
-    if (node == "image2points") return MeasuredPoints(texels, grid, {}, estimate).has_value();
+bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2D grid, float fov, float aspect, std::span<float> estimate) {
+    if (node == "image2points") return MeasuredPoints(texels, grid, fov, aspect, estimate).has_value();
     if (node == "image2metricdepth") {
         std::vector<float> scene(SceneEstimateFloats(grid, 1u));
-        const bool made = SceneDepth(texels, grid, 1u, {}, true, scene);
+        const ImageCamera camera{.Fov = FieldsOfView(fov, aspect)};
+        const bool made = SceneDepth(texels, grid, 1u, {&camera, 1u}, true, scene);
         std::ranges::copy_n(scene.begin(), ptrdiff_t(estimate.size()), estimate.begin());
         return made;
     }
@@ -122,48 +134,69 @@ bool EstimateImage(std::string_view node, std::span<const float> texels, Extent2
 }
 
 bool SceneDepth(std::span<const float> pictures, Extent2D grid, uint32_t views, std::span<const ImageCamera> given, bool metres, std::span<float> estimate) {
-    const auto count = size_t(views) * grid.Width * grid.Height;
-    const auto depth = estimate.first(count), confidence = estimate.subspan(count, count), cameras = estimate.subspan(2u * count);
     if (metres) {
-        const double half_height = double(grid.Height) / std::hypot(double(grid.Width), double(grid.Height));
+        const auto count = size_t(grid.Width) * grid.Height;
         std::vector<float> points(count * 4u);
-        const auto fitted = MeasuredPoints(pictures, grid, !given.empty() && given[0].Fov.x > 0.f ? std::optional{half_height / std::tan(.5 * double(given[0].Fov.x))} : std::nullopt, points);
+        const float aspect = float(grid.Width) / float(grid.Height);
+        const auto fov = given.empty() ? vec2{} : given[0].Fov;
+        const auto fitted = MeasuredPoints(pictures, grid, fov.x, aspect, points);
         if (!fitted) return false;
         for (size_t texel = 0u; texel < count; ++texel) {
             const float *point = &points[4u * texel];
-            depth[texel] = point[3] > .5f ? -point[2] : 0.f;
-            confidence[texel] = depth[texel] > 0.f ? point[3] : 0.f;
+            estimate[texel] = point[3] > .5f ? -point[2] : 0.f;
+            estimate[count + texel] = estimate[texel] > 0.f ? point[3] : 0.f;
         }
-        const auto fov = float(2.0 * std::atan(half_height / fitted->Focal));
-        const ImageCamera camera{.Fov = {fov, FovAcross(fov, float(grid.Width) / float(grid.Height))}};
-        std::memcpy(cameras.data(), &camera, sizeof camera);
+        const ImageCamera camera{.Fov = fov.x > 0.f ? fov : FieldsOfView(*fitted, aspect)};
+        std::memcpy(&estimate[2u * count], &camera, sizeof camera);
         return true;
     }
-    return Run([&] {
-        std::vector<mx::array> inputs{ShownImage(pictures, grid)};
-        if (!given.empty()) inputs.push_back(View(std::span{reinterpret_cast<const float *>(given.data()), views * size_t(SceneCameraFloats)}, {int(views), int(SceneCameraFloats)}));
-        const auto arrays = FunctionOf("image2depth.mlx")(inputs);
-        return Copied(arrays[0], depth) && Copied(Sureness(arrays.at(1)), confidence) && Copied(arrays.at(2), cameras);
-    },
-               CacheBytes, false);
+    return Run([&] { return CopiedScene(FunctionOf("image2depth.mlx")(ViewsOf(pictures, grid, given)), views, estimate); }, CacheBytes, false);
 }
 
-std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::byte> picture) {
-    // From MeshEditorML's models/flux2-klein-4b/export.py
-    constexpr int TextTokens{512}, NoiseChannels{128}, Side{int(TextImageSide)}, NoiseSide{Side / 16};
-    const auto tokens = Tokens(node, prompt);
-    if (tokens.empty()) return {};
+std::optional<SplatEstimate> SplatDepth(std::span<const float> pictures, Extent2D grid, uint32_t views, std::span<const ImageCamera> given) {
     return Run([&] {
-        auto inputs = TokenRows(tokens, {1, TextTokens}, PadToken);
-        // Match the Python pipeline's noise for the seed.
-        inputs.push_back(mx::astype(mx::random::normal({1, NoiseChannels, NoiseSide, NoiseSide}, mx::float32, mx::random::key(uint64_t(seed))), mx::bfloat16));
-        if (!picture.empty()) inputs.push_back(mx::expand_dims(mx::transpose(ByteImage(picture, TextImageSide), {2, 0, 1}), 0) * mx::array{2.f} - mx::array{1.f});
-        std::vector<float> drawn(size_t(Side) * Side * 3u);
-        Copied(mx::astype(FunctionOf(std::string{node} + ".mlx")(inputs)[0], mx::float32), drawn);
+        std::optional<SplatEstimate> estimate;
+        {
+            const auto arrays = Evaluated(FunctionOf("images2splats.mlx")(ViewsOf(pictures, grid, given)));
+            estimate.emplace(std::vector<float>(SceneEstimateFloats(grid, views)), Values<_Float16>(arrays.at(3), mx::float16));
+            CopiedScene(arrays, views, estimate->Scene);
+        }
         mx::clear_cache();
-        std::vector<std::byte> bytes(drawn.size() / 3u * 4u, std::byte{255});
-        for (size_t i = 0u; i < drawn.size(); ++i) bytes[i / 3u * 4u + i % 3u] = std::byte{ChannelByte(drawn[i], false)};
-        return bytes;
+        return estimate;
+    },
+               // Most of the memory worth reusing is the outputs of the views, which grow with the pictures.
+               std::min<size_t>(MediumCacheBytes, 48u * pictures.size_bytes()));
+}
+
+std::vector<std::byte> TextImage(std::string_view node, std::string_view prompt, int32_t seed, std::span<const std::vector<std::byte>> pictures, std::span<const std::byte> depth, Extent2D extent) {
+    // From MeshEditorML's models/flux2-klein-4b/export.py
+    constexpr int TextTokens{512}, Channels{128}, Steps{4};
+    const int width = int(extent.Width), height = int(extent.Height);
+    // The first call reads the vocabulary, while the GPU encodes the pictures.
+    auto read = std::async(std::launch::async, [&] { return Tokens(node, depth.empty() ? std::string{prompt} : std::format("Match the depth map in image 1.\n\n{}", prompt)); });
+    return Run([&] -> std::vector<std::byte> {
+        // The inputs' shapes select a part of the model.
+        const auto name = std::format("{}.mlx", node);
+        // A new seed reads the same prompt and up to four pictures, and a new prompt the same pictures.
+        const auto encoded = [&](std::span<const std::byte> image, mx::Shape shape) { return Recalled(name, {mx::array{reinterpret_cast<const uint8_t *>(image.data()), std::move(shape), mx::uint8}}); };
+        std::vector<mx::array> seen;
+        for (const auto &picture : pictures) seen.push_back(encoded(picture, {height, width, 4}));
+        if (!seen.empty()) seen = {mx::stack(seen)};
+        if (!depth.empty()) seen = {encoded(depth, {height, width})};
+        const auto tokens = read.get();
+        if (tokens.empty()) return {};
+        const auto text = Recalled(name, TokenRows(tokens, {1, TextTokens}, PadToken));
+        // Match the Python pipeline's noise for the seed.
+        auto latents = mx::astype(mx::transpose(mx::random::normal({Channels, height / 16, width / 16}, mx::float32, mx::random::key(uint64_t(seed))), {1, 2, 0}), mx::bfloat16);
+        for (int step = 0; step < Steps; ++step) {
+            std::vector<mx::array> inputs{latents, text, mx::array(step)};
+            inputs.append_range(seen);
+            latents = FunctionOf(name)(inputs)[0];
+            mx::async_eval(latents);
+        }
+        const auto drawn = Evaluated(mx::contiguous(FunctionOf(name)({latents})[0]));
+        mx::clear_cache();
+        return std::vector<std::byte>{drawn.data<std::byte>(), drawn.data<std::byte>() + drawn.nbytes()};
     },
                MediumCacheBytes);
 }

@@ -28,9 +28,9 @@ inline GpuArray<float, MaxHarmonics> HarmonicsAt(float x, float y, float z) {
 // Rotate the function of direction that `coefficients` weigh.
 // `inverse(x, y, z)` returns the direction that the rotation moves to its argument.
 // The 24 directions integrate every product of two harmonics exactly.
-template<class Color, class Inverse>
-inline GpuArray<Color, MaxHarmonics> RotateHarmonics(GpuArray<Color, MaxHarmonics> coefficients, uint32_t count, Inverse inverse) {
-    GpuArray<Color, MaxHarmonics> rotated{};
+template<class Color, size_t Size, class Inverse>
+inline GpuArray<Color, Size> RotateHarmonics(GpuArray<Color, Size> coefficients, uint32_t count, Inverse inverse) {
+    GpuArray<Color, Size> rotated{};
     rotated[0] = coefficients[0];
     const GpuArray<float, 3> parts{{0.8662468181078206f, 0.42251865376111153f, 0.2666354015167047f}};
     for (uint32_t i = 0u; i < 24u; ++i) {

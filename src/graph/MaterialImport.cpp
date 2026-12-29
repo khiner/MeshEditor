@@ -1053,6 +1053,21 @@ std::expected<std::filesystem::path, std::string> SequencePattern(const std::fil
     }
     return path.parent_path() / (name + extension);
 }
+std::vector<int> SequenceFrames(const std::filesystem::path &pattern) {
+    std::vector<int> frames;
+    const auto name = pattern.filename().string();
+    const auto offset = name.find('{');
+    if (offset == std::string::npos) return frames;
+    std::error_code error;
+    for (const auto &entry : std::filesystem::directory_iterator(pattern.parent_path(), error)) {
+        const auto file = entry.path().filename().string();
+        if (file.size() <= offset) continue;
+        int n;
+        if (std::from_chars(file.data() + offset, file.data() + file.size(), n).ec == std::errc{} && n >= 0 && FrameFile(name, n) == file) frames.push_back(n);
+    }
+    std::ranges::sort(frames);
+    return frames;
+}
 std::expected<state::Entity, std::string> LinkUdim(state::Registry &r, const std::filesystem::path &path, state::Entity set) {
     auto name = path.filename().string();
     if (!SubstituteTile(name).empty()) {

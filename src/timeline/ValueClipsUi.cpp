@@ -79,19 +79,8 @@ void Discover(ui::Context::ClipSource &draft) {
     draft.Sequence = false;
     const auto pattern = graph::SequencePattern(draft.File, false);
     if (!pattern) return;
-    const auto name = pattern->filename().string();
-    const auto offset = name.find('{');
-    if (offset == std::string::npos) return;
-    std::error_code error;
-    auto &numbers = draft.Frames;
-    for (const auto &entry : std::filesystem::directory_iterator(pattern->parent_path(), error)) {
-        auto file = entry.path().filename().string();
-        if (file.size() <= offset) continue;
-        int n;
-        if (std::from_chars(file.data() + offset, file.data() + file.size(), n).ec == std::errc{} && n >= 0 && FrameFile(name, n) == file) numbers.push_back(n);
-    }
+    auto &numbers = draft.Frames = graph::SequenceFrames(*pattern);
     if (numbers.size() < 2) return;
-    std::ranges::sort(numbers);
     draft.First = numbers.front();
     draft.Last = numbers.back();
     draft.Stride = 0;

@@ -102,7 +102,6 @@ const boost::ut::suite Programs = [] {
         const auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         mtl::Context ctx;
         const TestDir dir{"MeshEditorProgramTest"};
-        std::filesystem::create_directories(dir.Path);
         std::ofstream{dir.Path / "Drivers.metal"} << DriverSource;
         const auto archive = dir.Path / "Drivers.mtl4a";
         const auto compute = [](mtl::LibraryCache &cache, const NS::Array *functions = nullptr) {

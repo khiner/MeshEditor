@@ -3,6 +3,7 @@
 
 #include "render/ViewportSubmission.h"
 
+#include "Camera.h"
 #include "Panel.h"
 #include "Paths.h"
 #include "Profile.h"
@@ -24,6 +25,7 @@
 #include "physics/PhysicsSystem.h"
 #include "project/Project.h"
 #include "render/GpuSceneState.h"
+#include "render/Image.h"
 #include "render/MaterialPatterns.h"
 #include "render/RenderStores.h"
 #include "render/SceneUpdates.h"
@@ -85,6 +87,50 @@ state::Entity FindActiveViewport(const state::Registry &r) {
     if (live && Displayed(r, active->Viewport)) return active->Viewport;
     const auto displayed = LowestViewport(r, [&](state::Entity viewport) { return Displayed(r, viewport); });
     return displayed != state::Null ? displayed : FirstViewport(r);
+}
+
+std::pair<uvec2, mtl::Extent2D> GetCaptureRegion(const state::Registry &r, state::Entity viewport) {
+    const auto full = r.get<const Viewport>(viewport).Targets.Screen->FinalColorImage.Extent;
+    const auto output = OutputOf(r, viewport);
+    if (output.Fields.Camera == state::Null || output.Exact) return {{0, 0}, full};
+
+    const auto cam_aspect = AspectRatio(LookThroughLens(r, viewport, output));
+    const auto ratio = LookThroughFrameRatio(cam_aspect, float(full.Width) / float(full.Height));
+    // yuv420p requires even width and height.
+    // An aperture ratio rounded down by one ulp must not remove a column from both sides.
+    const auto w = uint32_t(std::nextafter(float(full.Height) * cam_aspect * ratio, INFINITY)) & ~1u;
+    const auto h = uint32_t(float(full.Height) * ratio) & ~1u;
+    return {{(full.Width - w) / 2, (full.Height - h) / 2}, {w, h}};
+}
+
+namespace {
+// The bytes of an image of the captured region, four per pixel
+std::expected<ViewportImageRgba8, std::string> ReadbackRegion(state::Registry &r, state::Entity viewport, mtl::Texture RenderTargets::ScreenT::*image) {
+    const auto &targets = r.get<const Viewport>(viewport).Targets;
+    if (!targets.Screen) return std::unexpected{"render resources not ready"};
+    const auto [offset, extent] = GetCaptureRegion(r, viewport);
+    if (extent.Width == 0 || extent.Height == 0) return std::unexpected{"viewport extent is zero"};
+    return ViewportImageRgba8{ReadbackImageRgba8(r.Resources.get<const mtl::Context>(), (*targets.Screen).*image, offset.x, offset.y, extent), extent.Width, extent.Height};
+}
+} // namespace
+
+std::expected<ViewportImageRgba8, std::string> ReadbackViewportImage(state::Registry &r, state::Entity viewport) {
+    auto image = ReadbackRegion(r, viewport, &RenderTargets::ScreenT::FinalColorImage);
+    if (!image) return image;
+    // Swap red and blue for BGRA Format::Color.
+    for (size_t i = 0; i < image->Pixels.size(); i += 4) std::swap(image->Pixels[i], image->Pixels[i + 2]);
+    return image;
+}
+
+std::expected<ViewportDepthMap, std::string> ReadbackViewportDepth(state::Registry &r, state::Entity viewport) {
+    // The depth buffer's values are linear in the inverse of the distance, or in the negated distance of a parallel view, and zero where it is clear.
+    const auto image = ReadbackRegion(r, viewport, &RenderTargets::ScreenT::VisibilityDepth);
+    if (!image) return std::unexpected{image.error()};
+    ViewportDepthMap map{std::vector<float>(image->Pixels.size() / sizeof(float)), {image->Width, image->Height}};
+    std::memcpy(map.Nearness.data(), image->Pixels.data(), image->Pixels.size());
+    if (std::ranges::none_of(map.Nearness, [](float depth) { return depth > 0.f; })) return std::unexpected{"the view shows no surface"};
+    NormalizeNearness(map.Nearness);
+    return map;
 }
 
 state::Entity SceneOf(const state::Registry &r, state::Entity viewport) {

@@ -2,6 +2,7 @@
 
 #include "AudioOutputConfig.h"
 #include "AudioSystem.h"
+#include "CFOwned.h"
 #include "CoreAudioTypes.h"
 
 #include <CoreAudio/HostTime.h>
@@ -45,13 +46,8 @@ std::vector<T> GetPropertyVector(AudioObjectID object, const AudioObjectProperty
 }
 
 std::string DeviceName(AudioDeviceID device) {
-    const auto *name = GetProperty<CFStringRef>(device, DeviceNameAddress, "reading the device name");
-    const auto capacity = CFStringGetMaximumSizeForEncoding(CFStringGetLength(name), kCFStringEncodingUTF8) + 1;
-    std::string result(size_t(capacity), '\0');
-    if (!CFStringGetCString(name, result.data(), capacity, kCFStringEncodingUTF8)) result.clear();
-    else result.resize(result.find('\0'));
-    CFRelease(name);
-    return result;
+    const CFOwned<CFStringRef> name{GetProperty<CFStringRef>(device, DeviceNameAddress, "reading the device name")};
+    return Utf8(name.get());
 }
 
 bool HasOutput(AudioDeviceID device) {

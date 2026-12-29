@@ -2,8 +2,7 @@
 #include "ml/Models.h"
 
 #include "File.h"
-
-#include <CoreFoundation/CoreFoundation.h>
+#include "ml/Text.h"
 
 #include <atomic>
 #include <charconv>
@@ -54,14 +53,10 @@ const auto &Loaded() {
 // File format: the size of a double-array trie of the byte sequences to replace, the trie, and the replacements, each ended by a zero byte. The longest sequence applies.
 std::string Normalized(std::string_view prompt) {
     static const auto table = File::ReadAsString(FileOf("text2musicstream", ".charsmap")).value_or({});
-    const auto lower = CFStringCreateMutable(nullptr, 0);
-    CFStringAppendCString(lower, std::string{prompt}.c_str(), kCFStringEncodingUTF8); // Leaves it empty if the prompt is not UTF-8
-    CFStringLowercase(lower, nullptr);
-    std::string given(size_t(CFStringGetMaximumSizeForEncoding(CFStringGetLength(lower), kCFStringEncodingUTF8)) + 1u, '\0');
-    const bool converted = CFStringGetCString(lower, given.data(), CFIndex(given.size()), kCFStringEncodingUTF8);
-    CFRelease(lower);
-    if (!converted) return {};
-    given.resize(std::strlen(given.data()));
+    const auto lower = StringOf(prompt);
+    if (!lower) return {};
+    CFStringLowercase(lower.get(), nullptr);
+    const auto given = Utf8(lower.get());
 
     const auto word = [](size_t index) {
         uint32_t value{};
@@ -102,7 +97,7 @@ std::vector<int32_t> PromptTokens(std::string_view prompt) {
     static const size_t longest = std::ranges::max(pieces | std::views::transform([](const auto &piece) { return piece.first.size(); }));
     static const float unknown = std::ranges::min(pieces | std::views::transform([](const auto &piece) { return piece.second.Score; })) - 10.f;
     const auto text = Normalized(prompt);
-    const auto starts = [&](size_t at) { return at == text.size() || (uint8_t(text[at]) & 0xC0u) != 0x80u; };
+    const auto starts = [&](size_t at) { return at == text.size() || !Continues(text[at]); };
     struct Split {
         double Score{-INFINITY};
         size_t Start{};
@@ -152,8 +147,9 @@ std::vector<float> PieceStyle(std::span<const float> samples) {
 }
 std::vector<int32_t> TokensOf(std::span<const float> style) {
     return RunStyle([&] {
-        const auto tokens = Evaluated(mx::contiguous(Call("style", {View(style, {int(style.size())})})[0]));
-        return std::vector(tokens.data<int32_t>(), tokens.data<int32_t>() + StyleTokens);
+        auto tokens = Values<int32_t>(Call("style", {View(style, {int(style.size())})})[0]);
+        tokens.resize(StyleTokens);
+        return tokens;
     });
 }
 

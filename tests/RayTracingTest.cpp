@@ -9,8 +9,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr mtl::Extent2D Preview{512, 320};
-const fs::path Source{MESHEDITOR_SOURCE_DIR};
-const auto References = Source / "tests/fixtures/ray-tracing/reference";
+const auto References = Fixtures / "ray-tracing/reference";
 
 enum class FixtureScene { Studio,
                           Vase,
@@ -78,16 +77,15 @@ state::Entity Node(const Fixture &f, uint32_t index) {
 }
 
 void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent) {
-    if (fs::path{path}.extension() == ".usda") f.Do(action::io::Load{Source / path});
-    else f.Do(action::io::LoadGltf{Source / path});
+    if (fs::path{path}.extension() == ".usda") f.Do(action::io::Load{SourceDir / path});
+    else f.Do(action::io::LoadGltf{SourceDir / path});
     const auto viewport = FirstViewport(f.R);
     f.R.replace<ViewportPanel>(viewport, ViewportPanel{.Extent = {extent.Width, extent.Height}});
     for (const auto [entity, node] : f.R.view<const GltfNode>().each())
         if (node.CameraName == "Camera") f.Do(action::view::SetLookThroughCamera{viewport, entity});
     for (const auto [entity, name] : f.R.view<const Name>().each())
         if (name.Value == "Camera" && f.R.all_of<CameraOptics>(entity) && !f.R.all_of<GltfNode>(entity)) f.Do(action::view::SetLookThroughCamera{viewport, entity});
-    f.Do(action::view::SetViewportShading{viewport, scene == FixtureScene::Vase || scene == FixtureScene::Studio || scene == FixtureScene::NormalTangent ? ViewportShadingMode::MaterialPreview : ViewportShadingMode::Rendered});
-    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
+    f.ShadeWithoutOverlays(viewport, scene == FixtureScene::Vase || scene == FixtureScene::Studio || scene == FixtureScene::NormalTangent ? ViewportShadingMode::MaterialPreview : ViewportShadingMode::Rendered);
     f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
     if (scene == FixtureScene::MeshLight) {
         f.Do(action::UpdateOf<&RenderedLighting::Value, &PBRViewportLighting::EnvIntensity>(viewport, 0.f));
@@ -443,8 +441,7 @@ void TestRayTracing() {
         f.R.replace<ViewportPanel>(second, ViewportPanel{.Extent = {Preview.Width, Preview.Height}});
         for (const auto [entity, name] : f.R.view<const Name>().each())
             if (name.Value == "Camera" && f.R.all_of<CameraOptics>(entity)) f.Do(action::view::SetLookThroughCamera{second, entity});
-        f.Do(action::view::SetViewportShading{second, ViewportShadingMode::Rendered});
-        f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(second, false));
+        f.ShadeWithoutOverlays(second, ViewportShadingMode::Rendered);
         f.Do(action::UpdateOf<&RenderedLighting::Value, &PBRViewportLighting::WorldOpacity>(second, f.R.get<const RenderedLighting>(first).Value.WorldOpacity));
         const auto images = [&] {
             f.P->Settle();
@@ -468,8 +465,7 @@ void TestRayTracing() {
         f.Do(action::selection::Select{cube});
         f.Do(action::view::SetInteractionMode{InteractionMode::Edit});
         f.Do(action::selection::SelectAll{});
-        f.Stage(action::view::TransformElements{{.P = {0, .5f, 0}}});
-        f.CommitGesture();
+        f.Gesture(action::view::TransformElements{{.P = {0, .5f, 0}}});
         f.Do(action::view::SetInteractionMode{InteractionMode::Object});
         const auto after = images();
         boost::ut::expect(after[0] == after[1]);
