@@ -31,12 +31,12 @@
 #include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
 #include "ui/ChoiceCombo.h"
+#include "ui/Context.h"
 #include "ui/CtrlShortcut.h"
 #include "ui/DashedLine.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceTheme.h"
 #include "ui/InterfaceUi.h"
-#include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/ScreenSpace.h"
@@ -50,6 +50,7 @@
 #include "gizmo/OrientationGizmo.h"
 
 using numeric::Min;
+using ui::BoxSelectDrag, ui::MeshOperatorDrag;
 
 using namespace ImGui;
 using EyeAction = action::scene::SetViewportVisibility;
@@ -85,10 +86,10 @@ std::optional<std::pair<vec2, vec2>> ComputeBoxSelect(vec2 start, vec2 end, rect
     return std::pair{local_min / logical_size, local_max / logical_size};
 }
 
-void WrapMousePos(const ImRect &wrap_rect, vec2 &accumulated_wrap_mouse_delta) {
+void WrapMousePos(const ImRect &wrap_rect, ui::PointerInput &frame) {
     const auto &g = *GImGui;
     // Require two interior frames before another cursor wrap in case the OS fails to move the pointer.
-    static uint32_t wrap_guard[2]{};
+    auto &wrap_guard = frame.WrapGuard;
     ImVec2 mouse_delta{0, 0};
     for (uint32_t axis = 0; axis < 2; ++axis) {
         if (g.IO.MousePos[axis] >= wrap_rect.Max[axis] || g.IO.MousePos[axis] <= wrap_rect.Min[axis]) {
@@ -101,25 +102,19 @@ void WrapMousePos(const ImRect &wrap_rect, vec2 &accumulated_wrap_mouse_delta) {
         }
     }
     if (mouse_delta != ImVec2{0, 0}) {
-        accumulated_wrap_mouse_delta -= ToVec2(mouse_delta);
+        frame.AccumulatedWrapMouseDelta -= ToVec2(mouse_delta);
         TeleportMousePos(g.IO.MousePos + mouse_delta);
     }
 }
 
-bool IsSingleClicked(ImGuiMouseButton button) {
-    static bool EscapePressed = false;
-    if (IsMouseClicked(button)) EscapePressed = false;
-    if (IsKeyPressed(ImGuiKey_Escape, false)) EscapePressed = true;
-    if (IsMouseReleased(button)) {
-        const bool was_escape_pressed = EscapePressed;
-        EscapePressed = false;
-        if (was_escape_pressed) return false;
-    }
-    return IsMouseReleased(button) && !IsMouseDragPastThreshold(button);
+bool IsSingleClicked(ui::PointerInput &frame) {
+    if (IsMouseClicked(ImGuiMouseButton_Left)) frame.EscapePressed = false;
+    if (IsKeyPressed(ImGuiKey_Escape, false)) frame.EscapePressed = true;
+    return IsMouseReleased(ImGuiMouseButton_Left) && !std::exchange(frame.EscapePressed, false) && !IsMouseDragPastThreshold(ImGuiMouseButton_Left);
 }
 
-void EmitViewNav(const state::Registry &r, auto &&nav) {
-    if (r.Resources.get<const FrameState>().BoxDrag) return;
+void EmitViewNav(auto &&nav) {
+    if (ui::Context::Current().Pointer.BoxDrag) return;
     action::Emit(std::forward<decltype(nav)>(nav));
 }
 
@@ -140,7 +135,7 @@ vec2 ToRenderPx(const state::Registry &r, vec2 screen_px) {
     return (screen_px - image.pos) * vec2{float(extent.x), float(extent.y)} / Max(image.size, vec2{1});
 }
 
-void BeginMeshDrag(state::Registry &r, FrameState &frame, MeshOperatorDrag::Op op) {
+void BeginMeshDrag(state::Registry &r, ui::PointerInput &frame, MeshOperatorDrag::Op op) {
     const auto viewport_rect = ViewportImageRect(r, FindActiveViewport(r));
     const auto camera = DisplayCamera(r, FindActiveViewport(r));
     const auto vp = camera.Projection(viewport_rect.size.x / viewport_rect.size.y) * camera.View();
@@ -170,7 +165,7 @@ uint32_t CutVertex(const state::Registry &r, const MeshOperatorDrag &drag) {
     });
     return found;
 }
-void BeginLoopSlide(state::Registry &r, FrameState &frame, ElementHit hit) {
+void BeginLoopSlide(state::Registry &r, ui::PointerInput &frame, ElementHit hit) {
     const auto &primaries = r.get<const EditPrimaries>(state::Document).All;
     const auto primary = primaries.find(hit.MeshEntity);
     if (primary == primaries.end()) return;
@@ -194,7 +189,7 @@ void BeginLoopSlide(state::Registry &r, FrameState &frame, ElementHit hit) {
     frame.MeshDrag = MeshOperatorDrag{.Value = MeshOperatorDrag::Op::LoopSlide, .StartPx = ToVec2(GetMousePos()), .RailPx = rail, .Positive = to - from, .Center = .5f * (from + to), .MeshEntity = hit.MeshEntity, .Staged = 0.f};
 }
 
-void UpdateMeshDrag(state::Registry &r, FrameState &frame) {
+void UpdateMeshDrag(state::Registry &r, ui::PointerInput &frame) {
     using Op = MeshOperatorDrag::Op;
     auto &drag = *frame.MeshDrag;
     const auto mouse = ToVec2(GetMousePos());
@@ -469,7 +464,7 @@ const graph::OperationHandle *ActiveOperation(const state::Registry &r) {
     return node && object && object->Entity == node->Graph && VisibleInViewport(r, handle->Object) && graph::CookedOf<graph::NodeHandle>(r, OccurrenceOf(*handle)) ? handle : nullptr;
 }
 
-bool DrawOperationHandle(state::Registry &r, FrameState &frame, const ViewCamera &camera, rect viewport_rect) {
+bool DrawOperationHandle(state::Registry &r, ui::PointerInput &frame, const ViewCamera &camera, rect viewport_rect) {
     using H = graph::HandleParameter;
     const auto *handle = ActiveOperation(r);
     if (!handle) {
@@ -513,9 +508,9 @@ bool DrawOperationHandle(state::Registry &r, FrameState &frame, const ViewCamera
             value.P = (p.AlongNormals ? support.Normal : p.Offset) * p.OffsetScale;
             center = TransformPoint(world, support.Center + value.P);
         }
-        auto &gizmo = r.edit<GizmoInteraction>(state::Document);
+        auto &gizmo = frame.Gizmo;
         const bool was_using = gizmo.IsUsing();
-        if (!was_using || !frame.OperationStart || frame.OperationStart->Node != node) frame.OperationStart = FrameState::OperationDrag{node, value};
+        if (!was_using || !frame.OperationStart || frame.OperationStart->Node != node) frame.OperationStart = ui::PointerInput::OperationDrag{node, value};
         const auto &settings = r.get<const TransformGizmoState>(state::Document);
         auto config = settings.Config;
         config.Type = handle->Parameter == H::Transform ? TransformGizmo::Type::Universal : TransformGizmo::Type::Translate;
@@ -564,17 +559,16 @@ TransformGizmo::Type EffectiveGizmoType(const state::Registry &r) {
 }
 } // namespace
 
-void Interact(state::Registry &r, FrameState &frame) {
+void Interact(state::Registry &r, ui::PointerInput &frame) {
     if (IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
         frame.PreciseWheelDelta = {0, 0};
         frame.Magnification = 0.f;
         return;
     }
 
-    static ImVec2 PrevClickPos{-FLT_MAX, -FLT_MAX}, CurrentClickPos{-FLT_MAX, -FLT_MAX};
     if (GetIO().MouseClicked[0]) {
-        PrevClickPos = CurrentClickPos;
-        CurrentClickPos = GetIO().MouseClickedPos[0];
+        frame.PreviousClick = frame.CurrentClick;
+        frame.CurrentClick = GetIO().MouseClickedPos[0];
     }
 
     const auto viewport = FindActiveViewport(r);
@@ -590,7 +584,7 @@ void Interact(state::Registry &r, FrameState &frame) {
     const auto active_entity = FindActiveEntity(r);
     const auto &flags = r.get<const SelectionFlags>(state::Document);
     constexpr auto VKey = ImGuiInputFlags_RouteGlobal;
-    const bool nodes_hovered = r.Resources.get<const PanelsState>().Nodes.Hovered;
+    const bool nodes_hovered = ui::Context::Current().Nodes.Hovered;
     const auto key = [&](ImGuiKeyChord chord, ImGuiInputFlags route = VKey) { return !nodes_hovered && Shortcut(chord, route); };
     const auto ctrl_key = [&](ImGuiKeyChord chord, ImGuiInputFlags route = VKey) { return !nodes_hovered && CtrlShortcut(chord, route); };
     const bool selection_task = r.all_of<graph::SelectionEditing>(state::Document);
@@ -611,7 +605,7 @@ void Interact(state::Registry &r, FrameState &frame) {
         if (IsMouseDown(ImGuiMouseButton_Left)) SetKeyOwner(ImGuiKey_MouseLeft, GetID("EditSelection"), ImGuiInputFlags_LockUntilRelease);
         return;
     }
-    if (!r.get<const GizmoInteraction>(state::Document).IsUsing()) {
+    if (!frame.Gizmo.IsUsing()) {
         if (interaction_mode == InteractionMode::Edit) {
             if (key(ImGuiKey_1)) action::Emit(action::view::SetEditMode{Element::Vertex});
             else if (key(ImGuiKey_2)) action::Emit(action::view::SetEditMode{Element::Edge});
@@ -622,7 +616,7 @@ void Interact(state::Registry &r, FrameState &frame) {
     }
     if (selection_task) {
         if (key(ImGuiMod_Alt | ImGuiKey_Z)) action::Emit(action::view::ToggleXRay{viewport});
-    } else if (r.get<const GizmoInteraction>(state::Document).IsUsing()) {
+    } else if (frame.Gizmo.IsUsing()) {
         latch_transform();
     } else {
         if (interaction_mode != InteractionMode::Edit) {
@@ -730,7 +724,7 @@ void Interact(state::Registry &r, FrameState &frame) {
             action::Emit(action::object::AddLight{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Select = MeshObjectCreateInfo::SelectBehavior::Exclusive})});
         }
         const bool selected = !flags.Visible.empty();
-        const bool objectMode = interaction_mode == InteractionMode::Object && !GetIO().WantTextInput && !frame.BoxDrag && !selection_task && !r.get<const GizmoInteraction>(state::Document).IsUsing();
+        const bool objectMode = interaction_mode == InteractionMode::Object && !GetIO().WantTextInput && !frame.BoxDrag && !selection_task && !frame.Gizmo.IsUsing();
         const bool objectSelection = objectMode && (HasSelectedIn(r) || HasSelectedPlacements(r));
         if (objectSelection && key(ImGuiKey_M)) RequestCollectionPicker(r);
         else if (objectMode && key(ImGuiMod_Alt | ImGuiKey_H)) action::Emit(EyeAction{EyeAction::RevealObjects});
@@ -752,10 +746,10 @@ void Interact(state::Registry &r, FrameState &frame) {
         }
     }
 
-    const bool active_transform = r.get<const GizmoInteraction>(state::Document).IsUsing();
+    const bool active_transform = frame.Gizmo.IsUsing();
     if (active_transform) {
         SetMouseCursor(ImGuiMouseCursor_ResizeAll);
-        WrapMousePos(GetCurrentWindowRead()->InnerClipRect, frame.AccumulatedWrapMouseDelta);
+        WrapMousePos(GetCurrentWindowRead()->InnerClipRect, frame);
     } else {
         frame.AccumulatedWrapMouseDelta = {0, 0};
     }
@@ -765,13 +759,13 @@ void Interact(state::Registry &r, FrameState &frame) {
 
     const auto &io = GetIO();
     if (const vec2 wheel = std::exchange(frame.PreciseWheelDelta, vec2{0}); wheel != vec2{0, 0}) {
-        if (io.KeyCtrl || io.KeySuper) EmitViewNav(r, action::view::ZoomViewCamera{.Viewport = viewport, .Factor = std::pow(WheelZoomStep, -wheel.y)});
-        else EmitViewNav(r, action::view::OrbitViewCamera{.Viewport = viewport, .DeltaRad = wheel * WheelOrbitRadPerUnit});
+        if (io.KeyCtrl || io.KeySuper) EmitViewNav(action::view::ZoomViewCamera{.Viewport = viewport, .Factor = std::pow(WheelZoomStep, -wheel.y)});
+        else EmitViewNav(action::view::OrbitViewCamera{.Viewport = viewport, .DeltaRad = wheel * WheelOrbitRadPerUnit});
     }
     if (const float magnification = std::exchange(frame.Magnification, 0.f); magnification != 0.f) {
-        EmitViewNav(r, action::view::ZoomViewCamera{.Viewport = viewport, .Factor = 1.f / (1.f + magnification)});
+        EmitViewNav(action::view::ZoomViewCamera{.Viewport = viewport, .Factor = 1.f / (1.f + magnification)});
     }
-    if (OrientationGizmo::IsActive() || frame.OverlayControlsHovered) return;
+    if (frame.Orientation.IsActive() || frame.OverlayControlsHovered) return;
 
     const auto render_extent = RenderExtentPx(r, viewport);
     // Camera advancement follows input and action execution.
@@ -836,7 +830,7 @@ void Interact(state::Registry &r, FrameState &frame) {
         return;
     }
     if (interaction_mode == InteractionMode::Edit && !active_is_armature && !selection_task && IsMouseClicked(ImGuiMouseButton_Right)) OpenPopup("##MeshContext");
-    if (!IsSingleClicked(ImGuiMouseButton_Left)) return;
+    if (!IsSingleClicked(frame)) return;
     if (interaction_mode == InteractionMode::Edit && edit_mode == Element::None && !active_is_armature) return;
 
     if (interaction_mode == InteractionMode::Edit && !active_is_armature) {
@@ -844,14 +838,14 @@ void Interact(state::Registry &r, FrameState &frame) {
         action::Emit(action::selection::ApplyEditElementClick{toggle, RunEditElementPick(r, viewport, edit_mode, pick_px)});
     } else if (interaction_mode == InteractionMode::Object || bone_mode) {
         const bool shift = IsKeyDown(ImGuiMod_Shift);
-        action::Emit(action::selection::Pick{shift, PickObject(r, viewport, pick_px, ImLengthSqr(CurrentClickPos - PrevClickPos) <= 16)});
+        action::Emit(action::selection::Pick{shift, PickObject(r, viewport, pick_px, ImLengthSqr(frame.CurrentClick - frame.PreviousClick) <= 16)});
     }
 }
 
-void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewport, bool active) {
+void InteractOverlay(state::Registry &r, ui::PointerInput &frame, state::Entity viewport, bool active) {
     const auto &icons = r.Resources.get<const ViewportIcons>();
     const auto viewport_rect = ViewportImageRect(r, viewport);
-    const bool active_transform = r.get<const GizmoInteraction>(state::Document).IsUsing();
+    const bool active_transform = frame.Gizmo.IsUsing();
     static constexpr float OrientationGizmoSize{84};
     const auto &interface_theme = r.get<const InterfaceTheme>(state::Document);
     const float rounding = interface_theme.IconButtonRounding;
@@ -1294,27 +1288,28 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     {
         const vec2 pos{header_max.x - OrientationGizmoSize - overlay_corner_gap, below_header};
         const auto axes = colors::MakeAxes(r.get<const ViewportTheme>(state::Document).AxisColors);
+        const auto layout = OrientationGizmo::LayoutOf(pos, OrientationGizmoSize, camera);
         if (active) {
-            const auto interaction = OrientationGizmo::Interact(pos, OrientationGizmoSize, camera, !active_transform && !any_popup_open);
-            const auto &ctx = OrientationGizmo::Ctx;
-            OrientationGizmo::Render(ctx.View, axes, ctx.Hovered || ctx.DragEndPos, ctx.HoveredAxis);
+            auto &ctx = frame.Orientation;
+            const auto interaction = OrientationGizmo::Interact(ctx, layout, !active_transform && !any_popup_open);
+            OrientationGizmo::Render(layout, axes, ctx.Hovered || ctx.DragEndPos, ctx.HoveredAxis);
             if (interaction) {
                 std::visit(
                     overloaded{
-                        [&](OrientationGizmo::RotateBy rot) { EmitViewNav(r, action::view::OrbitViewCamera{viewport, rot.Delta}); },
-                        [&](OrientationGizmo::AlignTo a) { EmitViewNav(r, action::view::SetViewCameraTargetDirection{viewport, a.Direction}); },
+                        [&](OrientationGizmo::RotateBy rot) { EmitViewNav(action::view::OrbitViewCamera{viewport, rot.Delta}); },
+                        [&](OrientationGizmo::AlignTo a) { EmitViewNav(action::view::SetViewCameraTargetDirection{viewport, a.Direction}); },
                     },
                     *interaction
                 );
             }
         } else {
-            OrientationGizmo::Render(OrientationGizmo::LayoutOf(pos, OrientationGizmoSize, camera), axes);
+            OrientationGizmo::Render(layout, axes);
         }
     }
     if (!active) return;
     const auto mode_scope = ScopeOf(r);
 
-    r.edit<GizmoInteraction>(state::Document).RenderTransform.reset();
+    frame.Gizmo.RenderTransform.reset();
     if (!task && !DrawOperationHandle(r, frame, camera, viewport_rect) && r.get<const SelectionFlags>(state::Document).HasTransformTarget) {
         const auto gizmo_active_entity = mode_scope.Bone ? FindActiveBone(r) : FindActiveEntity(r);
         const auto active_scale = VisibleInViewport(r, gizmo_active_entity) ? AxisScale(*WorldTransformOf(r, gizmo_active_entity)) : vec3{1};
@@ -1327,7 +1322,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         const auto &gizmo_state = r.get<const TransformGizmoState>(state::Document);
         auto gizmo_config = gizmo_state.Config;
         gizmo_config.Type = EffectiveGizmoType(r);
-        auto &gizmo = r.edit<GizmoInteraction>(state::Document);
+        auto &gizmo = frame.Gizmo;
         const auto gizmo_transform = GizmoTransform{{.P = pivot.P, .R = pivot.R, .S = active_scale}, gizmo_state.Mode};
         const auto *start_screen = r.try_get<const StartScreenTransform>(state::Document);
         const bool was_using = gizmo.IsUsing();
@@ -1355,18 +1350,15 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         gizmo.RenderTransform = gizmo_transform;
         if (interact_result) gizmo.RenderTransform->P = interact_result->Start.P + interact_result->Delta.P;
     }
-
-    // Consume the operator Apply flag directly in the overlay.
-    r.remove<StartScreenTransform>(state::Document);
 }
 
-void DrawOverlay(state::Registry &r, FrameState &frame, state::Entity viewport, bool active) {
+void DrawOverlay(state::Registry &r, ui::PointerInput &frame, state::Entity viewport, bool active) {
     const auto viewport_rect = ViewportImageRect(r, viewport);
     const auto camera = DisplayCamera(r, viewport);
 
     {
         const auto axes = colors::MakeAxes(r.get<const ViewportTheme>(state::Document).AxisColors);
-        const auto &gizmo = r.get<const GizmoInteraction>(state::Document);
+        const auto &gizmo = frame.Gizmo;
         const auto type = EffectiveGizmoType(r);
         if (active) {
             TransformGizmo::Render(gizmo, type, camera, viewport_rect, axes);

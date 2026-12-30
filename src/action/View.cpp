@@ -11,10 +11,14 @@
 #include "animation/Evaluate.h"
 #include "animation/Keying.h"
 #include "armature/ArmatureComponents.h"
+#include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
+#include "graph/NodeEditor.h"
 #include "graph/NodeTheme.h"
 #include "scene/Entity.h"
+#include "scene/Instance.h"
 #include "scene/SceneGraph.h"
+#include "selection/Selection.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionState.h"
 #include "timeline/Timeline.h"
@@ -84,15 +88,106 @@ void PatchCameraStopped(state::Registry &r, state::Entity viewport, auto &&fn) {
 }
 } // namespace
 
+namespace graph {
+NodeTarget ChildGraph(const state::Registry &r, state::Entity item) {
+    if (item == state::Document || !r.valid(item)) return {};
+    if (r.all_of<SubgraphNode, GraphNode>(item)) return {item, state::Null, true};
+    if (const auto *instance = r.try_get<const Instance>(item)) return {instance->Primary().Subgraph};
+    if (r.any_of<GraphNodes, Scene, ArmatureObject, SubgraphItems>(item)) return {item};
+    if (const auto mesh = GetMeshEntity(r, item); r.all_of<GeometryGraph>(mesh)) return {mesh, item};
+    return {};
+}
+
+state::Entity EditorGraph(const state::Registry &r, const NodesPanel &panel) {
+    const auto graph = PageGraph(panel.Canvas);
+    if (graph == state::Document || r.valid(graph)) return graph;
+    if (graph != state::Null) {
+        for (const auto &location : panel.Canvas.Locations | std::views::reverse) {
+            if (location.Graph == state::Document || r.valid(location.Graph)) return location.Graph;
+        }
+    }
+    return FrameScene(r);
+}
+
+void EnterGraph(NodesPanel &panel, state::Entity graph, state::Entity object, std::vector<state::Entity> path) {
+    auto &canvas = panel.Canvas;
+    auto at = std::ranges::find(canvas.Locations, PageGraph(canvas), &GraphCanvas::Graph);
+    if (at != canvas.Locations.end()) canvas.Locations.erase(at);
+    canvas.Locations.push_back({PageGraph(canvas), canvas.Offset, canvas.Zoom});
+    canvas.Root = graph;
+    canvas.Object = object;
+    canvas.Path = std::move(path);
+    canvas.Inspected = state::Null;
+    at = std::ranges::find(canvas.Locations, PageGraph(canvas), &GraphCanvas::Graph);
+    canvas.Offset = at == canvas.Locations.end() ? vec2{} : at->Offset;
+    canvas.Zoom = at == canvas.Locations.end() ? 1.f : at->Zoom;
+    ++panel.Navigation;
+}
+} // namespace graph
+
 namespace action::view {
+void NavigateCanvas::Apply(vec2 &offset, float &zoom) const {
+    offset += Pan;
+    const auto next = std::clamp(zoom * Scale, .25f, 3.f);
+    if (next != zoom) offset = Anchor - ((Anchor - offset) / zoom) * next;
+    zoom = next;
+    offset = {std::min(offset.x, 0.f), std::min(offset.y, 0.f)};
+}
+
+static void OpenGraph(const state::Registry &r, NodesPanel &panel, EnterGraph request) {
+    using namespace graph;
+    const auto item = request.Target;
+    if (item != state::Null && !r.valid(item)) return;
+    const auto &canvas = panel.Canvas;
+    switch (request.Via) {
+        case EnterGraph::Direct: return graph::EnterGraph(panel, item);
+        case EnterGraph::Node: {
+            const auto target = ChildGraph(r, item);
+            if (target.Graph == state::Null) return;
+            if (!target.Nested) return graph::EnterGraph(panel, target.Graph, target.Object);
+            auto path = canvas.Path;
+            path.push_back(item);
+            return graph::EnterGraph(panel, canvas.Path.empty() ? GraphOf(r, item) : canvas.Root, canvas.Object, std::move(path));
+        }
+        case EnterGraph::Breadcrumb: {
+            const auto root = canvas.Path.empty() ? EditorGraph(r, panel) : canvas.Root;
+            const auto at = std::ranges::find(canvas.Path, item);
+            if (at == canvas.Path.end() && item != root) return;
+            const auto end = at == canvas.Path.end() ? canvas.Path.begin() : at + 1;
+            return graph::EnterGraph(panel, root, r.all_of<Subgraph>(root) ? state::Null : canvas.Object, {canvas.Path.begin(), end});
+        }
+        case EnterGraph::Reveal:
+            if (const auto owner = ItemGraph(r, item); EditorGraph(r, panel) != owner) graph::EnterGraph(panel, owner, r.all_of<BoneIndex>(item) ? FindArmatureObject(r, item) : state::Null);
+            return;
+    }
+}
+
 void Apply(state::Registry &r, const Action &action) {
     std::visit(
         overloaded{
-            [&](const SetNodeSearch &a) {
-                auto &panel = r.Resources.get<PanelsState>().Nodes;
-                panel.Search = a.Text;
-                panel.SearchHighlight = a.Choice;
+            [&](const SetPanelVisible &a) {
+                for (auto *panel : AllPanels(r.Resources.get<PanelsState>()))
+                    if (panel->Name == a.Name) panel->Visible = a.Visible;
             },
+            [&](SetViewportOpen a) { PatchView<ViewportPanel>(r, a.Viewport, [&](auto &panel) { panel.Open = a.Open; }); },
+            [&](StopCameraMotion) {
+                for (const auto [viewport, camera] : r.view<const ViewCameraState>().each())
+                    if (camera.Active.IsAnimating()) r.patch<ViewCameraState>(viewport, [](auto &state) { state.Active.StopMoving(); });
+            },
+            [&](EnterGraph a) { OpenGraph(r, r.Resources.get<PanelsState>().Nodes, a); },
+            [&](EnterAudioGraph) {
+                if (const auto graph = graph::AudioGraphOf(r); graph != state::Null) graph::EnterGraph(r.Resources.get<PanelsState>().Nodes, graph);
+            },
+            [&](NavigateCanvas a) {
+                auto &canvas = r.Resources.get<PanelsState>().Nodes.Canvas;
+                a.Apply(canvas.Offset, canvas.Zoom);
+            },
+            [&](InspectNode a) { r.Resources.get<PanelsState>().Nodes.Canvas.Inspected = a.Node; },
+            [&](MarkReportsRead a) {
+                auto &reports = r.Resources.get<Reports>();
+                reports.Read = std::clamp(a.Through, reports.Read, reports.Log.size());
+            },
+            [&](RecompileShaders) { r.Resources.get<FrameState>().RecompileShaders = true; },
             [&](const SetPropertySearch &a) { r.Resources.get<PanelsState>().Nodes.PropertySearch = a.Text; },
             [&](const PinObject &a) {
                 if (a.Object == state::Null || r.all_of<ObjectKind>(a.Object)) r.edit<WorkspaceFocus>(state::Document).PinnedObject = a.Object;

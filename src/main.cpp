@@ -21,7 +21,6 @@
 #include "audio/ScenePlayback.h"
 #include "editor/AudioIntegration.h"
 #include "editor/Engine.h"
-#include "gizmo/GizmoInteraction.h"
 #include "gltf/GltfScene.h"
 #include "graph/Cook.h"
 #include "graph/ModelResults.h"
@@ -49,11 +48,13 @@
 #include "selection/SelectionState.h"
 #include "timeline/TimelineTheme.h"
 #include "timeline/TimelineUi.h"
+#include "ui/Context.h"
 #include "ui/CtrlShortcut.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceTheme.h"
 #include "ui/InterfaceUi.h"
 #include "ui/MacBackend.h"
+#include "ui/PanelUi.h"
 #include "ui/ReportsUi.h"
 #include "usd/SceneExport.h"
 #include "usd/SceneImport.h"
@@ -310,12 +311,34 @@ fs::path NewWorkingDirectory() {
     return std::exchange(directory.Path, {});
 }
 
+// Document identities can be reused in another project. Keep only the layout and
+// panel visibility unless the incoming workspace supplies its own settings.
+bool SwitchProject(state::Registry &r, auto load, const fs::path &workspaceFile = {}) {
+    auto &panels = r.Resources.get<PanelsState>();
+    auto previous = std::exchange(panels, {});
+    if (!load()) {
+        panels = std::move(previous);
+        return false;
+    }
+    SetPanelVisibility(panels, GetPanelVisibility(previous));
+    panels.LayoutLoaded = previous.LayoutLoaded;
+    // The last submitted frame may still sample the old node preview.
+    panels.Nodes.NodeImage = std::move(previous.Nodes.NodeImage);
+    if (GetCurrentContext()) {
+        ClearActiveID();
+        ui::Context::Current() = {};
+    }
+    const auto stored = workspaceFile.empty() ? workspace::Deserialize(Session(r).RestoredWorkspace) : workspace::Load(workspaceFile);
+    if (stored) workspace::Apply(r, panels, *stored);
+    ++RestoreGeneration;
+    return true;
+}
+
 bool NewScene(state::Registry &r, bool empty) {
     if (!SaveWorkspace(r)) return false;
     const auto dir = NewWorkingDirectory();
-    if (dir.empty() || !Session(r).New(dir, empty)) return false;
+    if (dir.empty() || !SwitchProject(r, [&] { return Session(r).New(dir, empty); })) return false;
     Paths::SetProject(dir);
-    ++RestoreGeneration;
     return true;
 }
 
@@ -329,14 +352,10 @@ bool OpenProjectDir(state::Registry &r, const fs::path &working_dir, const fs::p
     WaitForRender(r);
     const auto old_dir = Paths::Project(); // NOLINT(performance-unnecessary-copy-initialization) SetProject replaces the referenced path.
     Paths::SetProject(working_dir);
-    if (!session.Open(working_dir, saved)) {
-        Paths::SetProject(old_dir);
-        return false;
-    }
-    ++RestoreGeneration;
-    const auto stored = saved.empty() ? workspace::Load(working_dir / workspace::FileName) : workspace::Deserialize(session.RestoredWorkspace);
-    if (stored) workspace::Apply(r, r.Resources.get<PanelsState>(), *stored);
-    return true;
+    const auto workspaceFile = saved.empty() ? working_dir / workspace::FileName : fs::path{};
+    if (SwitchProject(r, [&] { return session.Open(working_dir, saved); }, workspaceFile)) return true;
+    Paths::SetProject(old_dir);
+    return false;
 }
 
 void FailOpen(state::Registry &r, const fs::path &path) {
@@ -375,35 +394,48 @@ bool OpenProjectFile(state::Registry &r, const fs::path &path) {
     return true;
 }
 
-void OpenFile(state::Registry &r, const fs::path &path) {
+using project::Command, project::HistoryStep;
+
+bool IsProjectPath(const fs::path &path) {
     std::error_code ec;
-    if (const auto ext = path.extension(); fs::is_directory(path, ec) || ext == ProjectExt || ext == ActionsExt) OpenProjectFile(r, path);
-    else action::Emit(action::io::Load{.Path = path});
+    const auto ext = path.extension();
+    return fs::is_directory(path, ec) || ext == ProjectExt || ext == ActionsExt;
 }
 
-void SaveProjectFile(state::Registry &r, const fs::path &archive_path) {
-    const auto form = archive_path.extension() == ActionsExt ? project::ArchiveForm::Actions : project::ArchiveForm::Project;
-    if (SaveWorkspace(r) && Session(r).SaveArchive(archive_path, form, CachedWorkspaceBytes)) return;
-    action::FailDocument(r, std::format("Failed to save project '{}'. The file is unchanged.", archive_path.string()));
-}
-
-void SaveProjectAs(state::Registry &r) {
+void RequestSave(state::Registry &r, Command::Kind kind) {
     const auto &saved = Session(r).SavedPath;
+    if (kind == Command::Save && !saved.empty()) return Session(r).Request(kind);
     FileDialog::ShowSave(nullptr, saved.empty() ? fs::path{"Untitled"} : saved.parent_path(), [&r](const fs::path &directory) {
-        if (SaveWorkspace(r) && Session(r).SaveAs(directory, CachedWorkspaceBytes)) Paths::SetProject(Session(r).History.Dir);
-        else action::FailDocument(r, std::format("Failed to save project '{}'. The open project is unchanged.", directory.string()));
+        Session(r).Request(Command::SaveAs, directory);
     });
 }
 
-void SaveProject(state::Registry &r) {
-    if (Session(r).SavedPath.empty()) SaveProjectAs(r);
-    else SaveProjectFile(r, Session(r).SavedPath);
-}
-
-void RevertSavedProject(state::Registry &r) {
-    if (!Session(r).RevertSaved()) return;
-    if (const auto stored = workspace::Deserialize(Session(r).RestoredWorkspace)) workspace::Apply(r, r.Resources.get<PanelsState>(), *stored);
-    ++RestoreGeneration;
+void ApplyProjectCommand(state::Registry &r, const Command &command, bool &validation_requested) {
+    auto &session = Session(r);
+    const auto &path = command.Path;
+    switch (command.Operation) {
+        case Command::New:
+        case Command::NewEmpty: NewScene(r, command.Operation == Command::NewEmpty); break;
+        case Command::Open: OpenProjectFile(r, path); break;
+        case Command::Restore:
+            if (!OpenProjectDir(r, path)) FailOpen(r, path);
+            break;
+        case Command::Save: {
+            const auto &saved = session.SavedPath;
+            const auto form = saved.extension() == ActionsExt ? project::ArchiveForm::Actions : project::ArchiveForm::Project;
+            if (!SaveWorkspace(r) || !session.SaveArchive(saved, form, CachedWorkspaceBytes)) action::FailDocument(r, std::format("Failed to save project '{}'. The file is unchanged.", saved.string()));
+            break;
+        }
+        case Command::SaveAs:
+            if (SaveWorkspace(r) && session.SaveAs(path, CachedWorkspaceBytes)) Paths::SetProject(session.History.Dir);
+            else action::FailDocument(r, std::format("Failed to save project '{}'. The open project is unchanged.", path.string()));
+            break;
+        case Command::Revert: SwitchProject(r, [&] { return session.RevertSaved(); }); break;
+        case Command::ClearHistory:
+            if (SaveWorkspace(r)) session.ClearHistory();
+            break;
+        case Command::ValidateHistory: validation_requested = true; break;
+    }
 }
 
 void BuildDefaultDockLayout(const PanelsState &panels, ImGuiID dockspace_id) {
@@ -422,9 +454,10 @@ void BuildDefaultDockLayout(const PanelsState &panels, ImGuiID dockspace_id) {
     DockBuilderGetNode(extra_node_id)->SelectedTabId = ImHashStr(panels.History.Name);
 }
 
-void RenderDebugPanel(state::Registry &r, const mtl::Context &ctx, CA::MetalLayer *layer, PanelsState &panels, const ImGuiIO &io) {
-    if (!panels.Debug.Visible) return;
-    if (Begin(panels.Debug.Name, &panels.Debug.Visible)) {
+void RenderDebugPanel(state::Registry &r, CA::MetalLayer *layer, const PanelsState &panels) {
+    ui::DrawPanel(panels.Debug, [&] {
+        const auto &io = GetIO();
+        const auto &ctx = r.Resources.get<const mtl::Context>();
         if (BeginTabBar("Debug")) {
             if (BeginTabItem("ImGui")) {
                 Text("Dear ImGui %s (%d)", IMGUI_VERSION, IMGUI_VERSION_NUM);
@@ -452,8 +485,7 @@ void RenderDebugPanel(state::Registry &r, const mtl::Context &ctx, CA::MetalLaye
                 EndTabItem();
             }
             if (BeginTabItem("Engine")) {
-                // Update engine-only flags outside Apply because replay excludes them.
-                if (Button("Recompile shaders")) r.Resources.get<FrameState>().RecompileShaders = true;
+                if (Button("Recompile shaders")) action::Post(action::view::RecompileShaders{});
                 SeparatorText("Buffer memory");
                 TextUnformatted(DebugBufferHeapUsage(r).c_str());
                 EndTabItem();
@@ -464,32 +496,23 @@ void RenderDebugPanel(state::Registry &r, const mtl::Context &ctx, CA::MetalLaye
             }
             EndTabBar();
         }
-    }
-    End();
+    });
 }
 
-void DrawStylePanel(state::Registry &r, Panel &panel) {
-    if (!panel.Visible) return;
-    if (Begin(panel.Name, &panel.Visible) && BeginTabBar("Style")) {
-        if (BeginTabItem("Viewport")) {
-            DrawViewportStyle(r);
+void DrawStylePanel(state::Registry &r, const Panel &panel) {
+    ui::DrawPanel(panel, [&] {
+        if (!BeginTabBar("Style")) return;
+        const auto tab = [&](const char *name, auto draw) {
+            if (!BeginTabItem(name)) return;
+            draw(r);
             EndTabItem();
-        }
-        if (BeginTabItem("Nodes")) {
-            graph::DrawNodeStyle(r);
-            EndTabItem();
-        }
-        if (BeginTabItem("Timeline")) {
-            DrawTimelineStyle(r);
-            EndTabItem();
-        }
-        if (BeginTabItem("Interface")) {
-            ui::DrawInterfaceStyle(r);
-            EndTabItem();
-        }
+        };
+        tab("Viewport", DrawViewportStyle);
+        tab("Nodes", graph::DrawNodeStyle);
+        tab("Timeline", DrawTimelineStyle);
+        tab("Interface", ui::DrawInterfaceStyle);
         EndTabBar();
-    }
-    End();
+    });
 }
 
 // Append the unit to the shortest representation, omitting decimals for whole numbers.
@@ -513,8 +536,7 @@ void DrawFieldTypeLine(const char *type, const FieldSpec *spec) {
 // Draw last to report the current frame's hovered item.
 void DrawInfoPanel(state::Registry &r, Panel &panel) {
     const auto info = std::exchange(ui::Hovered, {});
-    if (!panel.Visible) return;
-    if (Begin(panel.Name, &panel.Visible)) {
+    ui::DrawPanel(panel, [&] {
         if (!info.Label) {
             TextDisabled("Hover a field for its description.");
         } else {
@@ -528,8 +550,7 @@ void DrawInfoPanel(state::Registry &r, Panel &panel) {
                 Text("%s%s", info.Key->KeyAtFrame ? "Keyed on this frame" : "Animated", info.Key->Changed ? ", changed since the key" : "");
             }
         }
-    }
-    End();
+    });
 }
 
 // Keep the ImGui ID stable across viewport renames.
@@ -539,8 +560,8 @@ std::string ViewportPanelName(const state::Registry &r, state::Entity viewport) 
 
 // Activate the hovered viewport only when gestures, buttons and popups are idle.
 void FollowHoveredViewport(const state::Registry &r) {
-    const auto &frame = r.Resources.get<const FrameState>();
-    if (frame.MeshDrag || frame.BoxDrag || r.get<const GizmoInteraction>(state::Document).IsUsing()) return;
+    const auto &frame = ui::Context::Current().Pointer;
+    if (frame.MeshDrag || frame.BoxDrag || frame.Gizmo.IsUsing()) return;
     if (IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return;
     const auto &io = GetIO();
     for (int button = 0; button < ImGuiMouseButton_COUNT; ++button) {
@@ -558,109 +579,6 @@ struct OpenPanel {
     uvec2 Extent;
 };
 
-struct EditorPanelsFrame {
-    std::vector<OpenPanel> Viewports; // In entity index order.
-};
-
-void DrawPanel(const char *name, auto &&draw) {
-    const profile::CpuScope scope{name};
-    draw();
-}
-constexpr const char *ViewportPanels{"Viewports"};
-
-EditorPanelsFrame BeginEditorPanels(
-    state::Registry &r, const mtl::Context &ctx, CA::MetalLayer *layer,
-    PanelsState &panels, const ImGuiIO &io, ImGuiID dockspace_id, bool interactive
-) {
-    DrawPanel(panels.Debug.Name, [&] { RenderDebugPanel(r, ctx, layer, panels, io); });
-    DrawPanel(panels.History.Name, [&] {
-        if (project::DrawHistoryPanel(Session(r), panels.History, interactive) && SaveWorkspace(r)) Session(r).ClearHistory();
-    });
-    DrawPanel(panels.Style.Name, [&] { DrawStylePanel(r, panels.Style); });
-    DrawPanel(panels.ImGuiDemo.Name, [&] {
-        if (panels.ImGuiDemo.Visible) ShowDemoWindow(&panels.ImGuiDemo.Visible);
-    });
-    DrawPanel(panels.ImSpinnerDemo.Name, [&] {
-        if (!panels.ImSpinnerDemo.Visible) return;
-        if (Begin(panels.ImSpinnerDemo.Name, &panels.ImSpinnerDemo.Visible)) ImSpinner::demoSpinners();
-        End();
-    });
-    DrawPanel(panels.ImPlotDemo.Name, [&] {
-        if (panels.ImPlotDemo.Visible) ImPlot::ShowDemoWindow(&panels.ImPlotDemo.Visible);
-    });
-    DrawPanel(panels.SceneControls.Name, [&] {
-        if (!panels.SceneControls.Visible) return;
-        if (Begin(panels.SceneControls.Name, &panels.SceneControls.Visible)) RenderControls(r);
-        End();
-    });
-
-    CollectionPicker(r);
-    bool scrubbing = false;
-    DrawPanel(panels.Timeline.Name, [&] {
-        if (!panels.Timeline.Visible) return;
-        if (Begin(panels.Timeline.Name, &panels.Timeline.Visible, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-            const auto &keyframes = r.get<const SelectedKeyframes>(state::Document).Frames;
-            RenderTimeline(
-                r.get<const TimelineRange>(state::Document), r.get<const TimelinePlayback>(state::Document),
-                r.get<const TimelineView>(state::Document), r, r.get<const Animations>(state::Document),
-                keyframes, r.Resources.get<const ViewportIcons>().Timeline, r.get<const InterfaceTheme>(state::Document), r.get<const TimelineTheme>(state::Document), scrubbing, interactive
-            );
-        }
-        End();
-    });
-    DrawPanel(panels.Nodes.Name, [&] { graph::DrawNodesPanel(r, panels.Nodes, interactive); });
-    DrawPanel(panels.Properties.Name, [&] { graph::DrawPropertiesPanel(r, panels.Nodes, panels.Properties, interactive); });
-    if (interactive) r.Resources.get<FrameState>().Scrubbing = scrubbing;
-
-    if (interactive) FollowHoveredViewport(r);
-    auto &frame_state = r.Resources.get<FrameState>();
-    const auto viewports = r.view<const Viewport>();
-    const auto active = FindActiveViewport(r);
-    const bool closable = viewports.size() > 1;
-    EditorPanelsFrame frame;
-    for (const auto viewport : viewports) DrawPanel(ViewportPanels, [&] {
-        // Skip rendering for hidden dock tabs.
-        r.edit<Viewport>(viewport).Shown = false;
-        if (!r.get<const ViewportPanel>(viewport).Open) return;
-        const auto name = ViewportPanelName(r, viewport);
-        // Dock new panels beside the active viewport or in the central dock node if it has no panel yet.
-        if (const auto id = ImHashStr(name.c_str()); !FindWindowByID(id) && !FindWindowSettingsByID(id)) {
-            const auto *beside = viewport == active ? nullptr : FindWindowByName(ViewportPanelName(r, active).c_str());
-            const auto *central = DockBuilderGetCentralNode(dockspace_id);
-            SetNextWindowDockID(beside ? beside->DockId : central ? central->ID :
-                                                                    0);
-        }
-        PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
-        bool open = true;
-        if (Begin(name.c_str(), closable ? &open : nullptr)) {
-            r.edit<Viewport>(viewport).Shown = true;
-            if (interactive && viewport == active) Interact(r, frame_state);
-            auto &draw_list = *GetWindowDrawList();
-            draw_list.ChannelsSplit(3);
-            draw_list.ChannelsSetCurrent(2);
-            InteractOverlay(r, frame_state, viewport, viewport == active);
-            if (frame.Viewports.empty()) DrawModalJobsOverlay(r);
-            const auto content_region = GetContentRegionAvail();
-            frame.Viewports.push_back({viewport, {uint32_t(std::max(content_region.x, 0.f)), uint32_t(std::max(content_region.y, 0.f))}});
-        }
-        End();
-        PopStyleVar();
-        if (!open) action::Emit(action::view::RemoveViewport{viewport});
-    });
-    return frame;
-}
-
-// Insert submitted viewport images beneath existing panel overlays.
-void DisplayViewportPanels(state::Registry &r, const EditorPanelsFrame &frame) {
-    const auto active = FindActiveViewport(r);
-    for (const auto &panel : frame.Viewports) DrawPanel(ViewportPanels, [&] {
-        if (!r.all_of<Viewport>(panel.Entity)) return;
-        Begin(ViewportPanelName(r, panel.Entity).c_str());
-        DisplayViewport(r, panel.Entity, panel.Entity == active);
-        GetWindowDrawList()->ChannelsMerge();
-        End();
-    });
-}
 
 #ifdef DEBUG_BUILD
 
@@ -723,20 +641,19 @@ void RenderAppImage(const mtl::Context &ctx, mtl::ImGuiRenderer &ui, ImDrawData 
 
 // Share the live font atlas and renderer with the offscreen context.
 struct ValidationUi {
+    ui::Context Inputs;
     ImGuiContext *LiveImGui{ImGui::GetCurrentContext()}, *Gui{};
     ImPlotContext *LiveImPlot{ImPlot::GetCurrentContext()}, *Plot{};
 
     ValidationUi() {
         auto *fonts = LiveImGui ? GetIO().Fonts : nullptr;
         const auto font_scale = LiveImGui ? GetIO().FontGlobalScale : 1.f;
-        Gui = ImGui::CreateContext(fonts);
-        ImGui::SetCurrentContext(Gui);
+        Gui = ui::CreateContext(Inputs, fonts);
         Plot = ImPlot::CreateContext(); // NOLINT(cppcoreguidelines-prefer-member-initializer) Created under the current ImGui context.
         ImPlot::SetCurrentContext(Plot);
         auto &io = GetIO();
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
         io.BackendFlags |= mtl::ImGuiRenderer::BackendFlags;
-        io.IniFilename = nullptr;
         io.FontGlobalScale = font_scale;
         ui::StyleColors();
     }
@@ -759,16 +676,16 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
     if (BeginMainMenuBar()) {
         if (BeginMenu("File")) {
             if (BeginMenu("New")) {
-                if (MenuItem("Default")) NewScene(r, /*empty=*/false);
-                if (MenuItem("Empty")) NewScene(r, /*empty=*/true);
+                if (MenuItem("Default")) Session(r).Request(Command::New);
+                if (MenuItem("Empty")) Session(r).Request(Command::NewEmpty);
                 EndMenu();
             }
             if (MenuItem("Open")) {
-                FileDialog::ShowOpen("project;actions", [&](const fs::path &path) { OpenFile(r, path); }, /*directories=*/true);
+                FileDialog::ShowOpen("project;actions", [&r](const fs::path &path) { Session(r).Request(Command::Open, path); }, /*directories=*/true);
             }
-            if (MenuItem("Save", "Cmd+S")) SaveProject(r);
-            if (MenuItem("Save as...", "Cmd+Shift+S")) SaveProjectAs(r);
-            if (MenuItem("Revert to Saved", nullptr, false, !Session(r).SavedPath.empty())) RevertSavedProject(r);
+            if (MenuItem("Save", "Cmd+S")) RequestSave(r, Command::Save);
+            if (MenuItem("Save as...", "Cmd+Shift+S")) RequestSave(r, Command::SaveAs);
+            if (MenuItem("Revert to Saved", nullptr, false, !Session(r).SavedPath.empty())) Session(r).Request(Command::Revert);
             if (BeginMenu("Restore")) {
                 const auto sessions = project::ListRestoreSessions();
                 for (const auto &session : sessions) {
@@ -776,7 +693,7 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
                     char date[32];
                     std::strftime(date, sizeof date, "%Y-%m-%d %H:%M:%S", std::localtime(&t));
                     const auto label = std::format("{} ({})", date, session.Path.filename().string());
-                    if (MenuItem(label.c_str()) && !OpenProjectDir(r, session.Path)) FailOpen(r, session.Path);
+                    if (MenuItem(label.c_str())) Session(r).Request(Command::Restore, session.Path);
                 }
                 EndMenu();
             }
@@ -837,9 +754,9 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
             if (trees) {
                 render_submenu("Examples", trees->Examples);
                 render_submenu("Benchmarks", trees->Benchmarks);
-                static std::set<std::string> sample_assets_filter;
                 if (!trees->SampleAssets.Files.empty() || !trees->SampleAssets.Children.empty()) {
                     if (BeginMenu("glTF Samples")) {
+                        auto &sample_assets_filter = ui::Context::Current().SampleAssetsFilter;
                         if (BeginMenu("Filter extensions")) {
                             PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
                             for (const auto &ext : trees->SampleAssetsExtensions) {
@@ -852,7 +769,7 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
                             PopItemFlag();
                             EndMenu();
                         }
-                        render_tree(trees->SampleAssets, [](const Sample &f) { return all_of(sample_assets_filter, [&](const auto &e) { return f.Extensions.contains(e); }); });
+                        render_tree(trees->SampleAssets, [&](const Sample &f) { return all_of(sample_assets_filter, [&](const auto &e) { return f.Extensions.contains(e); }); });
                         EndMenu();
                     }
                 }
@@ -882,18 +799,18 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
             EndMenu();
         }
         if (BeginMenu("Edit")) {
-            const auto &history = Session(r).History;
-            const auto undo_target = history.UndoTarget(), redo_target = history.RedoTarget();
-            if (MenuItem("Undo", "Cmd+Z", false, undo_target.has_value())) Session(r).RequestNavigate(*undo_target);
-            if (MenuItem("Redo", "Cmd+Shift+Z", false, redo_target.has_value())) Session(r).RequestNavigate(*redo_target);
+            auto &session = Session(r);
+            if (MenuItem("Undo", "Cmd+Z", false, session.CanStep(HistoryStep::Undo))) session.Request(HistoryStep::Undo);
+            if (MenuItem("Redo", "Cmd+Shift+Z", false, session.CanStep(HistoryStep::Redo))) session.Request(HistoryStep::Redo);
             EndMenu();
         }
         if (BeginMenu("Panels")) {
-            for (auto *panel : AllPanels(panels)) MenuItem(panel->Name, nullptr, &panel->Visible);
+            for (const auto *panel : AllPanels(panels))
+                if (MenuItem(panel->Name, nullptr, panel->Visible)) action::Post(action::view::SetPanelVisible{panel->Name, !panel->Visible});
             Separator();
             for (const auto viewport : r.view<const Viewport>()) {
                 if (bool open = r.get<const ViewportPanel>(viewport).Open; MenuItem(ViewportPanelName(r, viewport).c_str(), nullptr, &open)) {
-                    r.patch<ViewportPanel>(viewport, [open](ViewportPanel &panel) { panel.Open = open; });
+                    action::Post(action::view::SetViewportOpen{viewport, open});
                 }
             }
             if (MenuItem("New Viewport")) action::Emit(action::view::AddViewport{});
@@ -907,27 +824,95 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
     }
 }
 
-EditorPanelsFrame BeginEditorFrame(state::Registry &r, const mtl::Context &ctx, CA::MetalLayer *layer, PanelsState &panels, const ImGuiIO &io, bool interactive) {
+void HandleEditorShortcuts(state::Registry &r) {
+    if (GetIO().WantTextInput) return;
+    auto &session = Session(r);
+    constexpr auto repeat = ImGuiInputFlags_RouteGlobal | ImGuiInputFlags_Repeat;
+    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiKey_Z, repeat)) session.Request(HistoryStep::Undo);
+    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z, repeat)) session.Request(HistoryStep::Redo);
+    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) RequestSave(r, Command::Save);
+    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) RequestSave(r, Command::SaveAs);
+    HandleTimelineShortcuts(r.get<const TimelinePlayback>(state::Document));
+}
+
+constexpr const char *ViewportPanels{"Viewports"};
+
+// Return visible viewports in entity index order.
+std::vector<OpenPanel> BeginEditorFrame(state::Registry &r, CA::MetalLayer *layer, bool interactive) {
+    auto &panels = r.Resources.get<PanelsState>();
     const auto dockspace_id = DockSpaceOverViewport(0, nullptr, ImGuiDockNodeFlags_PassthruCentralNode | ImGuiDockNodeFlags_AutoHideTabBar);
     if (!panels.LayoutLoaded) {
         BuildDefaultDockLayout(panels, dockspace_id);
         panels.LayoutLoaded = true;
     }
     DrawMainMenuBar(r, panels);
-    if (interactive) {
-        project::HandleHistoryShortcuts(Session(r));
-        if (!GetIO().WantTextInput) {
-            if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) SaveProject(r);
-            if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) SaveProjectAs(r);
+    if (interactive) HandleEditorShortcuts(r);
+    RenderDebugPanel(r, layer, panels);
+    project::DrawHistoryPanel(Session(r), panels.History, interactive);
+    DrawStylePanel(r, panels.Style);
+    ui::DrawPanel(panels.ImGuiDemo, ImGui::ShowDemoWindow);
+    ui::DrawPanel(panels.ImSpinnerDemo, [] { ImSpinner::demoSpinners(); });
+    ui::DrawPanel(panels.ImPlotDemo, ImPlot::ShowDemoWindow);
+    ui::DrawPanel(panels.SceneControls, [&] { RenderControls(r); });
+    CollectionPicker(r);
+    bool scrubbing = false;
+    ui::DrawPanel(panels.Timeline, [&] { RenderTimeline(r, scrubbing, interactive); }, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    graph::DrawNodesPanel(r, panels.Nodes, interactive);
+    graph::DrawPropertiesPanel(r, panels.Nodes, panels.Properties, interactive);
+    if (interactive) r.Resources.get<FrameState>().Scrubbing = scrubbing;
+
+    if (interactive) FollowHoveredViewport(r);
+    auto &frame_state = ui::Context::Current().Pointer;
+    const auto viewports = r.view<const Viewport>();
+    const auto active = FindActiveViewport(r);
+    const bool closable = viewports.size() > 1;
+    std::vector<OpenPanel> open_panels;
+    for (const auto viewport : viewports) {
+        const profile::CpuScope scope{ViewportPanels};
+        // Skip rendering for hidden dock tabs.
+        r.edit<Viewport>(viewport).Shown = false;
+        if (!r.get<const ViewportPanel>(viewport).Open) continue;
+        const auto name = ViewportPanelName(r, viewport);
+        // Dock new panels beside the active viewport or in the central dock node if it has no panel yet.
+        if (const auto id = ImHashStr(name.c_str()); !FindWindowByID(id) && !FindWindowSettingsByID(id)) {
+            const auto *beside = viewport == active ? nullptr : FindWindowByName(ViewportPanelName(r, active).c_str());
+            const auto *central = DockBuilderGetCentralNode(dockspace_id);
+            SetNextWindowDockID(beside ? beside->DockId : central ? central->ID :
+                                                                    0);
         }
-        if (auto action = HandleTimelineShortcuts(r.get<const TimelinePlayback>(state::Document))) std::visit([](auto leaf) { action::Emit(leaf); }, std::move(*action));
+        PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+        bool open = true;
+        if (Begin(name.c_str(), closable ? &open : nullptr)) {
+            r.edit<Viewport>(viewport).Shown = true;
+            if (interactive && viewport == active) Interact(r, frame_state);
+            auto &draw_list = *GetWindowDrawList();
+            draw_list.ChannelsSplit(3);
+            draw_list.ChannelsSetCurrent(2);
+            InteractOverlay(r, frame_state, viewport, viewport == active);
+            if (open_panels.empty()) DrawModalJobsOverlay(r);
+            const auto content_region = GetContentRegionAvail();
+            open_panels.push_back({viewport, {uint32_t(std::max(content_region.x, 0.f)), uint32_t(std::max(content_region.y, 0.f))}});
+        }
+        End();
+        PopStyleVar();
+        if (!open) action::Emit(action::view::RemoveViewport{viewport});
     }
-    return BeginEditorPanels(r, ctx, layer, panels, io, dockspace_id, interactive);
+    return open_panels;
 }
 
-void EndEditorFrame(state::Registry &r, PanelsState &panels, const EditorPanelsFrame &frame) {
-    DisplayViewportPanels(r, frame);
-    DrawPanel(panels.Info.Name, [&] { DrawInfoPanel(r, panels.Info); });
+// Insert submitted viewport images beneath existing panel overlays.
+void EndEditorFrame(state::Registry &r, std::span<const OpenPanel> open_panels) {
+    const auto active = FindActiveViewport(r);
+    for (const auto &panel : open_panels) {
+        const profile::CpuScope scope{ViewportPanels};
+        if (!r.all_of<Viewport>(panel.Entity)) continue;
+        Begin(ViewportPanelName(r, panel.Entity).c_str());
+        DisplayViewport(r, panel.Entity, panel.Entity == active);
+        GetWindowDrawList()->ChannelsMerge();
+        End();
+    }
+    auto &panels = r.Resources.get<PanelsState>();
+    DrawInfoPanel(r, panels.Info);
     Render();
     workspace::ApplyPending(panels);
 }
@@ -973,6 +958,9 @@ struct ValidationInputs {
     fs::path WorkingDir;
 
     workspace::State Workspace;
+    PanelsState::CurveView Curve;
+    PanelsState::ClipView Clips;
+    std::optional<uint32_t> CollapsedHistoryNode;
     action::Reports Reports;
     AudioOutputConfig AudioOutput;
     AudioDeviceInfo Device;
@@ -991,9 +979,7 @@ struct ValidationInputs {
 ImDrawData *RenderValidationApp(
     state::Registry &r, const ValidationInputs &inputs
 ) {
-    const auto &ctx = r.Resources.get<const mtl::Context>();
     auto &io = GetIO();
-    auto &panels = r.Resources.get<PanelsState>();
     io.MousePos = {-FLT_MAX, -FLT_MAX};
     const auto render_frame = [&](bool restore_hover = false) {
         io.DisplaySize = inputs.DisplaySize;
@@ -1009,7 +995,7 @@ ImDrawData *RenderValidationApp(
             GImGui->NavHighlightItemUnderNav = inputs.NavHighlightItemUnderNav;
         }
 
-        EndEditorFrame(r, panels, BeginEditorFrame(r, ctx, inputs.Layer, panels, io, /*interactive=*/false));
+        EndEditorFrame(r, BeginEditorFrame(r, inputs.Layer, /*interactive=*/false));
     };
 
     render_frame(); // Instantiate the panels referenced by the restored dock layout.
@@ -1069,7 +1055,11 @@ ValidationResult RestoreForValidation(
         std::abort();
     }
     timings.RestoreMs = ElapsedMs(begin);
-    workspace::Apply(restored, restored.Resources.get<PanelsState>(), inputs.Workspace);
+    auto &panels = restored.Resources.get<PanelsState>();
+    workspace::Apply(restored, panels, inputs.Workspace);
+    panels.Curve = inputs.Curve;
+    panels.Clips = inputs.Clips;
+    engine.Ui->Inputs.CollapsedHistoryNode = inputs.CollapsedHistoryNode;
     restored.Resources.get<action::Reports>() = inputs.Reports;
     restored.Resources.get<AudioOutputConfig>() = inputs.AudioOutput;
     restored.Resources.get<AudioDeviceInfo>() = inputs.Device;
@@ -1181,9 +1171,15 @@ void ValidateRoundTrip(
     }
 
     const auto live_state = Session(r).History.MaterializeLive();
+    const auto &panels = r.Resources.get<const PanelsState>();
+    const auto &curve = panels.Curve;
+    const auto &context = ui::Context::Current();
     const ValidationInputs inputs{
         .WorkingDir = Paths::Project(),
         .Workspace = CaptureWorkspace(r),
+        .Curve = {curve.Owner, curve.Target, curve.Selected, curve.Bottom, curve.Top, curve.Start, curve.Duration},
+        .Clips = panels.Clips,
+        .CollapsedHistoryNode = context.CollapsedHistoryNode,
         .Reports = r.Resources.get<const action::Reports>(),
         .AudioOutput = r.Resources.get<const AudioOutputConfig>(),
         .Device = r.Resources.get<const AudioDeviceInfo>(),
@@ -1498,8 +1494,7 @@ SceneStatus ReportActionErrors(state::Registry &r) {
 SceneStatus SeedScene(state::Registry &r, const CaptureRequest &capture, const char *initial_file, bool empty) {
     const fs::path path = initial_file ? initial_file : "";
     bool loaded;
-    std::error_code ec;
-    if (fs::is_directory(path, ec) || path.extension() == ProjectExt || path.extension() == ActionsExt) loaded = OpenProjectFile(r, path);
+    if (IsProjectPath(path)) loaded = OpenProjectFile(r, path);
     else {
         loaded = NewScene(r, initial_file || empty);
         if (loaded && initial_file) {
@@ -1797,12 +1792,12 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
     layer->setDisplaySyncEnabled(interactive);
 
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    ui::Context inputs;
+    ui::CreateContext(inputs);
     ImPlot::CreateContext();
 
     auto &io = GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
-    io.IniFilename = nullptr;
     io.ConfigDebugIgnoreFocusLoss = true; // Keep input state across Cmd+Tab so in-flight gizmo drags survive focus loss.
     io.ConfigDragClickToInputText = true;
     // Reserve Ctrl+Tab for pose mode by disabling ImGui window cycling.
@@ -1831,6 +1826,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
     auto driver = BeginCaptureSession(r, capture, initial_file, empty, /*fixed_step=*/false);
     BenchmarkDriver benchmark{r, capture};
 
+    bool validation_requested = false;
 #ifdef DEBUG_BUILD
     std::unique_ptr<ValidationSession> validation_session;
     std::optional<uint64_t> previous_ui_hash;
@@ -1840,8 +1836,8 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 #endif
     bool done{driver.SeedStatus != SceneStatus::Ok};
     uint8_t startup_frames_remaining{2};
-    uint64_t last_frame{};
-    auto &panels = r.Resources.get<PanelsState>();
+    // Project commands after presentation can release viewport textures in this same frame.
+    auto &last_frame = r.Resources.get<ViewportConsumerFence>().Value;
     int bench_ticks{0};
     while (!done) {
         const auto frame_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1850,14 +1846,18 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
             profile::ClearStats();
         }
         const profile::CpuScope frame_scope{"Frame"};
-        r.Resources.get<ViewportConsumerFence>().Value = last_frame;
         const auto events = window.PollEvents();
         r.Resources.get<AudioSamples>().PressTime = events.PressTime;
+        for (const auto &path : events.DroppedFiles) {
+            if (IsProjectPath(path)) ApplyProjectCommand(r, {Command::Open, path}, validation_requested);
+            else action::Emit(action::io::Load{.Path = path});
+        }
         auto &frame_state = r.Resources.get<FrameState>();
-        frame_state.PreciseWheelDelta = vec2{events.ScrollX, events.ScrollY};
-        frame_state.PreciseScrolling = events.PreciseScrolling;
-        frame_state.Magnification = events.Magnification;
-        for (const auto &path : events.DroppedFiles) OpenFile(r, path);
+        auto &pointer = inputs.Pointer;
+        pointer.Sync(frame_state.InteractionRevision);
+        pointer.PreciseWheelDelta = vec2{events.ScrollX, events.ScrollY};
+        pointer.PreciseScrolling = events.PreciseScrolling;
+        pointer.Magnification = events.Magnification;
         done = events.Quit;
         if (driver.DurationElapsed(r.get<const Viewport>(FirstViewport(r)))) done = true;
 
@@ -1875,16 +1875,18 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
         NewFrame();
         if (IsMouseClicked(ImGuiMouseButton_Left)) {
             for (const auto [viewport, camera] : r.view<const ViewCameraState>().each()) {
-                if (camera.Active.IsAnimating()) r.edit<ViewCameraState>(viewport).Active.StopMoving();
+                if (camera.Active.IsAnimating()) {
+                    action::Post(action::view::StopCameraMotion{});
+                    break;
+                }
             }
         }
 
-        const auto editor_frame = BeginEditorFrame(r, ctx, layer, panels, io, /*interactive=*/true);
-        // Resolve viewports after panels can load a new workspace.
+        const auto open_panels = BeginEditorFrame(r, layer, /*interactive=*/true);
         // Capture and benchmarks use the first viewport.
         const auto first_viewport = FirstViewport(r);
-        const auto first_panel = std::ranges::find(editor_frame.Viewports, first_viewport, &OpenPanel::Entity);
-        const auto new_logical_extent = first_panel != editor_frame.Viewports.end() ? first_panel->Extent : uvec2{};
+        const auto first_panel = std::ranges::find(open_panels, first_viewport, &OpenPanel::Entity);
+        const auto new_logical_extent = first_panel != open_panels.end() ? first_panel->Extent : uvec2{};
         const bool viewport_settled = new_logical_extent != uvec2{} && new_logical_extent == r.get<const ViewportPanel>(first_viewport).Extent;
         if (capture.BenchFrames > 0 && viewport_settled) {
             benchmark.Apply(r, first_viewport, RenderExtentPx(r, first_viewport));
@@ -1892,25 +1894,27 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
         }
         // Give interaction gestures priority in the frame buffer.
         driver.EmitFrameActions(r, first_viewport, viewport_settled, new_logical_extent);
-        if (frame_state.BoxDrag) {
+        if (pointer.BoxDrag) {
             const auto active = FindActiveViewport(r);
-            const auto panel = std::ranges::find(editor_frame.Viewports, active, &OpenPanel::Entity);
-            if (panel == editor_frame.Viewports.end() || panel->Extent != r.get<const ViewportPanel>(active).Extent || frame_state.DisplayFramebufferScale != std::bit_cast<vec2>(io.DisplayFramebufferScale)) {
+            const auto panel = std::ranges::find(open_panels, active, &OpenPanel::Entity);
+            if (panel == open_panels.end() || panel->Extent != r.get<const ViewportPanel>(active).Extent || frame_state.DisplayFramebufferScale != std::bit_cast<vec2>(io.DisplayFramebufferScale)) {
                 action::Commit();
-                frame_state.BoxDrag.reset();
+                pointer.BoxDrag.reset();
             }
         }
         // Actions can invalidate all viewport references by adding or removing viewports.
-        Session(r).Frame();
+        const auto command = Session(r).Frame();
+        pointer.Sync(frame_state.InteractionRevision);
+        frame_state.GizmoActive = pointer.Gizmo.IsUsing();
         ReportActionErrors(r);
-        if (!frame_state.BoxDrag) {
+        if (!pointer.BoxDrag) {
             for (const auto [viewport, camera] : r.view<const ViewCameraState>().each()) {
                 if (camera.Active.IsAnimating()) r.patch<ViewCameraState>(viewport, [](ViewCameraState &state) { state.Active.Tick(); });
             }
         }
         // Finish actions against the displayed raster mapping before replacing it.
         frame_state.DisplayFramebufferScale = std::bit_cast<vec2>(io.DisplayFramebufferScale);
-        for (const auto &panel : editor_frame.Viewports) {
+        for (const auto &panel : open_panels) {
             if (r.all_of<ViewportPanel>(panel.Entity) && panel.Extent != uvec2{} && panel.Extent != r.get<const ViewportPanel>(panel.Entity).Extent) {
                 r.patch<ViewportPanel>(panel.Entity, [&](ViewportPanel &open) { open.Extent = panel.Extent; });
             }
@@ -1919,9 +1923,8 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
         // Submit updates and rendering before WaitForRender synchronizes image sampling.
         // Before resizing, wait for the previous UI frame to finish sampling the viewport.
         SubmitViewports(r);
-        r.Resources.get<ViewportConsumerFence>().Value = 0u;
         ui::DrawDocumentErrors(r);
-        EndEditorFrame(r, panels, editor_frame);
+        EndEditorFrame(r, open_panels);
         mac_backend.HonorMouseWarp();
         auto *draw_data = GetDrawData();
         const bool ui_gesture_settled = UiGestureSettled(ui_focus);
@@ -1933,9 +1936,9 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 #ifdef DEBUG_BUILD
             const auto scene_revision = std::pair{Session(r).Revision, RestoreGeneration};
 #ifdef VALIDATE_ACTIONS
-            const bool validate = panels.History.ValidateRequested || scene_revision != validated_revision;
+            const bool validate = validation_requested || scene_revision != validated_revision;
 #else
-            const bool validate = panels.History.ValidateRequested;
+            const bool validate = validation_requested;
 #endif
             // Require two identical live UI frames to match the stability criterion for the restored UI.
             const auto ui_hash = validate && !ui_has_staged && ui_revision == scene_revision ? std::optional{DrawDataHash(draw_data)} : std::nullopt;
@@ -1964,7 +1967,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 #ifdef DEBUG_BUILD
             if (validation_ready && presented_frame && GetFrameCount() > 1 && viewport_settled && ViewportImageReady(r.get<const Viewport>(FirstViewport(r)))) {
                 ValidateRoundTrip(r, layer, draw_data, validation_session, *ui, presented_frame);
-                panels.History.ValidateRequested = false;
+                validation_requested = false;
 #ifdef VALIDATE_ACTIONS
                 validated_revision = scene_revision;
 #endif
@@ -1972,6 +1975,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 #endif
         }
 
+        if (command) ApplyProjectCommand(r, *command, validation_requested);
         static auto next_workspace_save = SteadyClock::now();
         if (ui_gesture_settled && (io.WantSaveIniSettings || SteadyClock::now() >= next_workspace_save)) {
             SaveWorkspace(r, /*force=*/false);

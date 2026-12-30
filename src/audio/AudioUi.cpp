@@ -3,7 +3,6 @@
 #include "animation/Keying.h"
 #include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
-#include "graph/NodeEditor.h"
 #include "timeline/Timeline.h"
 
 #include "FileDialog.h"
@@ -23,10 +22,10 @@
 #include "scene/Entity.h"
 #include "selection/SelectionComponents.h"
 #include "ui/ChoiceCombo.h"
+#include "ui/Context.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceTheme.h"
 #include "ui/InterfaceUi.h"
-#include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/ViewportIcons.h"
 
@@ -46,11 +45,7 @@ using namespace ImGui;
 namespace {
 constexpr ImVec2 ChartSize{-1, 160};
 
-enum class WaveHit { None,
-                     Start,
-                     End,
-                     Move,
-                     Select };
+using WaveHit = ui::Context::WaveDrag::Hit;
 
 WaveHit TrimWave(ClipRange &trim, uint64_t total, uint64_t at, float start, float end) {
     const bool active = IsItemActive(), released = IsItemDeactivated() && IsMouseReleased(ImGuiMouseButton_Left);
@@ -65,11 +60,7 @@ WaveHit TrimWave(ClipRange &trim, uint64_t total, uint64_t at, float start, floa
     else if (!io.KeyShift && (trim.First || trim.End.value_or(total) < total) && io.MousePos.x >= start && io.MousePos.x < end) hit = WaveHit::Move;
 
     // ImGui has one active item. Hold only the grab origin and stage the edited range each frame.
-    static struct {
-        ClipRange Range;
-        uint64_t Frame;
-        WaveHit Handle;
-    } grab;
+    auto &grab = ui::Context::Current().Wave;
     if (IsItemActivated()) grab = {trim, at, hit};
     if (active || released) hit = grab.Handle;
     if (hit == WaveHit::Move) SetMouseCursor(active ? ImGuiMouseCursor_ResizeAll : ImGuiMouseCursor_Hand);
@@ -102,7 +93,7 @@ WaveHit TrimWave(ClipRange &trim, uint64_t total, uint64_t at, float start, floa
 }
 
 // Draw only the visible columns. Keep the source extrema independent of trim and transport.
-void WaveEditor(state::Registry &r, const ClipView &view, ClipRange &trim, std::optional<uint64_t> marker) {
+void WaveEditor(const ClipView &view, ClipRange &trim, std::optional<uint64_t> marker) {
     const auto &media = *view.Media;
     const auto base = view.Range.First, total = view.Range.Size();
     auto selected = trim.Within(total);
@@ -124,7 +115,7 @@ void WaveEditor(state::Registry &r, const ClipView &view, ClipRange &trim, std::
     const bool hover = IsItemHovered(), active = IsItemActive();
     if (!IsItemVisible() && !active && !IsItemDeactivated()) return;
     if (hover && !active) {
-        auto &frame = r.Resources.get<FrameState>();
+        auto &frame = ui::Context::Current().Pointer;
         const float pinch = std::exchange(frame.Magnification, 0.f);
         const float wheel = io.KeyCtrl ? io.MouseWheel : 0;
         if (pinch || wheel) {
@@ -271,12 +262,11 @@ void EditRange(ClipRange &range, const ClipView &view) {
     ui::Describe("Duration", "Selection length in seconds. Set to zero to follow the end of the file.");
 }
 
-void EditRegion(state::Registry &r, SoundVoice voice, ClipRange &range, const LiveSound *live = nullptr) {
-    auto &audio = r.Resources.get<AudioSamples>();
-    auto &view = voice.Clip;
+void EditRegion(const state::Registry &r, action::audio::SetPreview target, ClipView view, ClipRange &range, const LiveSound *live = nullptr) {
+    const auto &audio = r.Resources.get<const AudioSamples>();
     const auto *preview = audio.Live->Preview.get();
     const bool playing = preview && !preview->Finished.load();
-    const bool current = playing && preview->Voice.Entity == voice.Entity && preview->Voice.Vertex == voice.Vertex;
+    const bool current = playing && preview->Voice.Entity == target.Entity && preview->Voice.Vertex == target.Vertex;
     if (current) live = preview;
     std::optional<uint64_t> marker;
     if (view && live && !live->Finished.load() && live->Voice.Clip.Media == view.Media) {
@@ -292,20 +282,18 @@ void EditRegion(state::Registry &r, SoundVoice voice, ClipRange &range, const Li
         ui::Describe(label, help);
         return clicked;
     };
-    const bool node = r.all_of<graph::Clip>(voice.Entity);
+    const auto *node = r.try_get<const graph::Clip>(target.Entity);
     const float h = GetFrameHeight(), width = GetContentRegionAvail().x;
     const float rounding = r.get<const InterfaceTheme>(state::Document).IconButtonRounding;
     ui::BeginIconButtonGroup(ImGuiAxis_X, {h, h}, node ? 4 : 2, rounding);
     const bool play = button("Play selection", "Preview the selected range without scene spatialization.", &TimelineIcons::Play, current, bool(view));
     const bool stop = button("Stop preview", "Stop the current preview.", &TimelineIcons::Stop, false, playing);
     if (node) {
-        if (button("Loop", "Repeat the selection in both the audio graph and the preview.", &TimelineIcons::Loop, voice.Loop)) {
-            voice.Loop = !voice.Loop;
-            action::Emit(action::UpdateOf<&graph::Clip::Loop>(voice.Entity, voice.Loop));
+        if (button("Loop", "Repeat the selection in both the audio graph and the preview.", &TimelineIcons::Loop, node->Loop)) {
+            action::Emit(action::UpdateOf<&graph::Clip::Loop>(target.Entity, !node->Loop));
         }
         if (button("Retrigger", "Restart the clip in the audio graph, including downstream effects.", &TimelineIcons::JumpStart, false, bool(view))) {
-            ++audio.Retriggers[voice.Entity];
-            graph::InvalidateAudioGraph(r);
+            action::Post(action::audio::Retrigger{target.Entity});
         }
     }
     ui::EndIconButtonGroup();
@@ -326,32 +314,25 @@ void EditRegion(state::Registry &r, SoundVoice voice, ClipRange &range, const Li
         ui::BeginIconButtonGroup(ImGuiAxis_X, {h, h}, 1, rounding);
         if (button("Reset trim", "Select the entire source.", &TimelineIcons::ResetTrim, false, range != ClipRange{})) range = {};
         ui::EndIconButtonGroup();
-        WaveEditor(r, view, range, marker);
+        WaveEditor(view, range, marker);
         EditRange(range, view);
         view.Range = view.Range.Slice(range);
         if (!view) TextDisabled("Empty selection");
     } else TextDisabled("%s", audio.Waiting ? "Loading recording…" : "Missing or empty recording");
 
-    if (stop || (current && (!view || preview->Voice.Clip.Media != view.Media))) audio.Preview();
-    else if (play) audio.Preview(voice);
-    else if (current) {
-        const auto &old = preview->Voice;
-        if (old.Loop != voice.Loop || old.Spatial != voice.Spatial || old.Clip.Range != view.Range || old.Clip.Level != view.Level) {
-            const auto at = old.Clip.Range.First + preview->Frame.load();
-            audio.Preview(voice, at >= view.Range.First && at < *view.Range.End ? at - view.Range.First : 0);
-        }
-    }
+    if (stop) action::Post(action::audio::SetPreview{});
+    else if (play) action::Post(target);
     if (view) {
         view.Prefetch();
         PlotMagnitudeSpectrum(view);
     }
 }
 
-void EditSample(state::Registry &r, SampleClip &clip, SoundVoice voice, const LiveSound *live = nullptr) {
+void EditSample(const state::Registry &r, SampleClip &clip, action::audio::SetPreview target, const LiveSound *live = nullptr) {
     if (!clip.File.empty()) TextWrapped("%s", clip.File.filename().c_str());
-    voice.Clip = r.Resources.get<AudioSamples>().Source(clip);
-    voice.Clip.Level *= clip.Level;
-    EditRegion(r, voice, clip.Range, live);
+    auto view = r.Resources.get<const AudioSamples>().Source(clip);
+    view.Level *= clip.Level;
+    EditRegion(r, target, std::move(view), clip.Range, live);
 }
 
 void PlotModeData(std::span<const float> data, const char *label, const char *units) {
@@ -424,8 +405,7 @@ void DrawVertexSamples(state::Registry &r, state::Entity e, const VertexSamples 
     };
 
     // Keep the drag targets separate if their values pass through another group's values.
-    static ImGuiID editing{};
-    static std::vector<uint32_t> targets;
+    auto &[editing, targets] = ui::Context::Current().Samples;
     if (editing != GetActiveID()) {
         editing = 0;
         targets.clear();
@@ -464,7 +444,7 @@ void DrawVertexSamples(state::Registry &r, state::Entity e, const VertexSamples 
     }
 
     for (const auto &vertices : groups) {
-        const auto &mix = *r.Resources.get<AudioSamples>().Live;
+        const auto &mix = *r.Resources.get<const AudioSamples>().Live;
         const auto vertex = vertices.front();
         const auto &current = samples->Clips.at(vertex);
         auto clip = current;
@@ -512,15 +492,12 @@ bool ImpulseJoystick(vec2 &pos) {
 }
 } // namespace
 
-std::string ChooseClip(const state::Registry &r, SampleClip &clip, bool required) {
+bool ChooseClip(const state::Registry &r, SampleClip &clip, bool required) {
     const auto &audio = r.Resources.get<const AudioSamples>();
     if (audio.Outputs.empty() && clip.Node == state::Null) return {};
     const auto name = [&](graph::ClipOutput output) -> std::string {
         if (output.Node == state::Null) return clip.File.empty() ? "Choose clip…" : "File";
-        if (!audio.Outputs.contains({output.Node, output.Socket})) return "Missing clip";
-        auto title = graph::NodeTitle(r, output.Node);
-        if (const auto *label = graph::SocketOf(r, output.Node, output.Socket).Name) title += std::format(": {}", label);
-        return title;
+        return graph::ClipOutputName(r, output);
     };
     const auto pick = [&](graph::ClipOutput output) { clip = {.Node = output.Node, .Socket = output.Socket}; };
     if (required && !audio.Outputs.contains({clip.Node, clip.Socket})) {
@@ -529,22 +506,17 @@ std::string ChooseClip(const state::Registry &r, SampleClip &clip, bool required
         pick(clips.front());
     }
     ui::ChoiceCombo(required ? "Clip" : "Clip output", graph::ClipOutput{clip.Node, clip.Socket}, [&] { return graph::ClipOutputs(r); }, name, pick);
-    if (required) return name({clip.Node, clip.Socket});
+    if (required) return true;
     const auto &output = audio.Output(clip.Node, clip.Socket);
     if (!output.File.empty() && !output.Stem && Button("Unlink and keep selection")) clip = audio.Flatten(clip);
     return {};
 }
 
 void DrawClipEditor(state::Registry &r, state::Entity node) {
-    auto &audio = r.Resources.get<AudioSamples>();
-    const auto link = graph::InputOf(r, node, graph::ParameterSocket<&graph::Clip::File>);
-    const auto &input = audio.Output(link.FromNode, link.FromSocket);
-    auto view = input.File.empty() ? audio.Source(audio.Output(node, graph::InputCountOf(r, node))) : audio.Resolve(input);
     const auto &clip = r.get<const graph::Clip>(node);
     auto range = clip.Range;
     ui::ScopedID nodeID{node};
-    view.Level *= clip.Level;
-    EditRegion(r, {.Clip = view, .Entity = node, .Spatial = false, .Loop = clip.Loop}, range);
+    EditRegion(r, {node}, graph::ClipSource(r, node), range);
     ui::Gesture(range != clip.Range, [&] { return action::audio::EditClipRange{node, range}; });
 }
 
@@ -569,7 +541,7 @@ void DrawEmitterEditor(state::Registry &r, state::Entity e) {
     auto value = sound ? *sound : AudioEmitter{.Start = start};
     if (ui::PropertyMatches("Audio clip")) ChooseClip(r, value.Clip);
     if (sound) {
-        if (ui::PropertyMatches("Sample waveform region preview play")) EditSample(r, value.Clip, {.Entity = e, .Spatial = value.Spatial, .Loop = value.Loops()});
+        if (ui::PropertyMatches("Sample waveform region preview play")) EditSample(r, value.Clip, {e});
         int mode = int(value.Mode);
         if (ui::PropertyRow row{"Playback"}; row && Combo(row.Label, &mode, "Once\0Once to end frame\0Loop\0Loop to end frame\0Loop from stage start\0")) value.Mode = SoundMode(mode);
         const auto edit_time = [&](const char *label, double &time) {
@@ -652,7 +624,7 @@ void DrawModalModel(state::Registry &r, state::Entity e, state::Entity mesh, con
         BeginDisabled(solving || missing);
         if (Button(label)) {
             if (!modes) action::Emit(action::audio::EnsureModalSettings{e});
-            LaunchModalSolve(r, e, settings, material);
+            action::Post(action::audio::StartModalSolve{e});
         }
         EndDisabled();
     }
@@ -836,7 +808,7 @@ void DrawModalJobsOverlay(state::Registry &r) {
             SameLine(0.f, GetStyle().ItemSpacing.x * 3.f);
             const bool cancelled = job->Work.Cancelled();
             if (cancelled) BeginDisabled();
-            if (Button("Cancel")) job->Work.RequestCancel();
+            if (Button("Cancel")) action::Post(action::audio::CancelModalSolve{job->Entity});
             if (cancelled) EndDisabled();
             EndGroup();
             const float progress = monitor.Progress.load(std::memory_order_relaxed);

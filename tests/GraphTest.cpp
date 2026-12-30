@@ -11,6 +11,7 @@
 #include "audio/AudioGraphRender.h"
 #include "audio/AudioSystem.h"
 #include "audio/ModalModes.h"
+#include "audio/ScenePlayback.h"
 #include "audio/WavWriter.h"
 #include "editor/AudioIntegration.h"
 #include "editor/AudioJobs.h"
@@ -982,7 +983,11 @@ void ViewportSelection(GraphFixture &f) {
                     action::Emit(action::nodes::EditSelection{node, f.Object(mesh), r.get<const GeometryGraph>(mesh).DisplayPath});
                     f.P->Frame();
                     action::Emit(action::selection::DeselectAll{});
-                    f.P->Frame();
+                    for (const auto pin : {f.Object(mesh), state::Null}) {
+                        action::Post(action::view::PinObject{pin});
+                        f.P->Frame();
+                        expect(f.P->HasStaged() && r.get<const WorkspaceFocus>(state::Document).PinnedObject == pin);
+                    }
                     f.Do(action::nodes::FinishSelection{});
                 }
                 const auto before = f.Shaped(mesh);
@@ -2716,11 +2721,11 @@ void MotionBlurKeepsPendingWork(GraphFixture &f) {
     r.Resources.get<FrameState>().Capturing = true;
     RequestFrame(r, viewport);
     f.P->Settle();
+    f.Do(action::audio::StartModalSolve{cube});
     std::filesystem::path posted;
     const auto result = f.P->History.Dir / "stored.txt";
     expect(File::WriteAtomic(result, std::as_bytes(std::span{"result"})).has_value());
     r.Resources.get<ModelResults>().Requests.push_back({result, {}, {viewport}, [](const state::Registry &) { return true; }, [&](std::filesystem::path asset) { posted = std::move(asset); }});
-    LaunchModalSolve(r, cube, r.get<const ModalSolveSettings>(cube), r.get<const AcousticMaterial>(cube));
     f.Render();
     r.Resources.get<FrameState>().Capturing = false;
     expect(r.get<const Viewport>(viewport).RecordedPhase == RenderPhase::BlurAccumulate);
@@ -3469,6 +3474,18 @@ void AudioPage(GraphFixture &f) {
     playback(note.size(), 1.f, true);
     f.Do(action::audio::EditClipRange{file, {0, kept}});
     f.Do(UpdateOf<&Clip::Level>(file, .5f));
+    playback(kept, .5f, true);
+    const auto &audio = f.R.Resources.get<const AudioSamples>();
+    const auto before = f.P->History.Present;
+    action::Post(action::audio::SetPreview{file});
+    f.P->Frame();
+    expect(fatal(bool(audio.Live->Preview)));
+    const auto &voice = audio.Live->Preview->Voice;
+    expect(voice.Loop && voice.Clip.Range.Size() == kept && voice.Clip.Level == .5f);
+    action::Post(action::audio::SetPreview{});
+    action::Post(action::audio::Retrigger{file});
+    f.P->Frame();
+    expect(!audio.Live->Preview && f.P->History.Present == before);
     playback(kept, .5f, true);
     // A reader inherits duration, multiplies levels and controls its own looping.
     const auto reader = f.Append(graph, KindOf<Clip>, {Set<&Clip::Level>(2.f)});

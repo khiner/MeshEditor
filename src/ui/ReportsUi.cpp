@@ -1,5 +1,6 @@
 #include "ui/ReportsUi.h"
 #include "action/Errors.h"
+#include "action/View.h"
 #include "state/Registry.h"
 #include "ui/StatusColors.h"
 
@@ -21,7 +22,7 @@ constexpr const char *ListId{"##Reports"};
 
 // Return hover state for the newest unread report within width, excluding modal document errors.
 // Click to mark all reports read and open the list.
-bool DrawLine(action::Reports &reports, ImVec2 lower_left, float width) {
+bool DrawLine(const action::Reports &reports, ImVec2 lower_left, float width) {
     const auto unread = std::span{reports.Log}.subspan(reports.Read) | std::views::reverse;
     const auto found = std::ranges::find_if(unread, [](const auto &report) { return report.Severity != action::Severity::DocumentError; });
     if (found == unread.end() || width <= 0) return false;
@@ -40,7 +41,7 @@ bool DrawLine(action::Reports &reports, ImVec2 lower_left, float width) {
     const auto cursor = GetCursorScreenPos();
     SetCursorScreenPos(min);
     if (InvisibleButton("##ReportLine", size)) {
-        reports.Read = reports.Log.size();
+        action::Post(action::view::MarkReportsRead{reports.Log.size()});
         OpenPopup(ListId);
     }
     const bool hovered = IsItemHovered();
@@ -66,14 +67,14 @@ void DrawList(const action::Reports &reports, ImVec2 lower_left, ImVec2 extent) 
 
 namespace ui {
 bool DrawReportLine(state::Registry &r, ImVec2 lower_left, ImVec2 extent) {
-    auto &reports = r.Resources.get<action::Reports>();
+    const auto &reports = r.Resources.get<const action::Reports>();
     const bool hovered = DrawLine(reports, lower_left, extent.x);
     DrawList(reports, lower_left, extent);
     return hovered;
 }
 
 void DrawDocumentErrors(state::Registry &r) {
-    auto &reports = r.Resources.get<action::Reports>();
+    const auto &reports = r.Resources.get<const action::Reports>();
     const auto unread = std::span{reports.Log}.subspan(reports.Read);
     const bool shows = std::ranges::contains(unread, action::Severity::DocumentError, &action::Report::Severity);
     constexpr const char *Id{"##DocumentErrors"};
@@ -88,7 +89,7 @@ void DrawDocumentErrors(state::Registry &r) {
     const bool dismissed = Button("OK");
     SetItemDefaultFocus();
     if (dismissed || !shows) {
-        reports.Read = reports.Log.size();
+        action::Post(action::view::MarkReportsRead{reports.Log.size()});
         CloseCurrentPopup();
     }
     EndPopup();

@@ -458,6 +458,12 @@ void Apply(state::Registry &r, const Action &action) {
                 if (ParentCycle(r, a.Entity, a.Parent)) return Fail(r, "Loop in parents");
                 if (SetParentKeepWorld(r, std::array{a.Entity}, a.Parent, r.view<const BodyPoseCache>() | std::ranges::to<std::vector>())) return Fail(r, "Cannot preserve world transform under a collapsed parent");
             },
+            [&](RequestRig) { graph::RequestRig(r, FindActiveEntity(r)); },
+            [&](RequestSkin) {
+                const auto armature = FindActiveEntity(r);
+                if (armature != state::Null)
+                    for (const auto object : SelectedIn(r)) graph::RequestRig(r, object, armature);
+            },
             [&](const ApplyRig &a) {
                 if (!graph::TakesRig(r, a.Object)) return Fail(r, "Rigging takes a mesh object that has no armature");
                 const auto rig = gltf::ReadRig(project::ResolveAsset(r, a.Path));

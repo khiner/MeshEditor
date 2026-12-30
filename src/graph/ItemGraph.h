@@ -128,6 +128,8 @@ state::Entity GraphRoot(const state::Registry &, state::Entity graph);
 std::vector<state::Entity> GraphItems(const state::Registry &, state::Entity graph);
 // Include geometry nodes and the subgraph's own boundary.
 bool ShowsItem(const state::Registry &, state::Entity graph, state::Entity);
+// The page that displays the item, following scene subgraphs from their root.
+state::Entity ItemGraph(const state::Registry &, state::Entity target);
 // The immediate child representing an item, or the item itself if it is outside this graph.
 state::Entity GraphRepresentative(const state::Registry &, state::Entity graph, state::Entity item);
 std::optional<numeric::uvec2> GraphPosition(const state::Registry &, state::Entity graph, state::Entity, bool output = false);

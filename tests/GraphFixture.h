@@ -9,6 +9,7 @@
 #include "mesh/MeshClone.h"
 #include "mesh/Primitives.h"
 #include "render/ViewportSubmission.h"
+#include "ui/Context.h"
 #include "viewport/ViewportIcons.h"
 #include <imgui.h>
 
@@ -17,13 +18,12 @@ using OpLiteral = std::variant<float, int32_t, bool, vec2, vec3, vec4, Matrix33>
 struct GraphFixture;
 
 struct PanelContext {
-    ImGuiContext *Context{ImGui::CreateContext()};
+    ui::Context Inputs;
+    ImGuiContext *Context{ui::CreateContext(Inputs)};
     NodesPanel Nodes{{"Nodes"}};
     Panel Properties{"Properties"};
     PanelContext() {
-        ImGui::SetCurrentContext(Context);
         auto &io = ImGui::GetIO();
-        io.IniFilename = nullptr;
         io.DisplaySize = {1400, 900};
         io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
         io.Fonts->Build();

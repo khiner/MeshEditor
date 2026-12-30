@@ -6,10 +6,12 @@
 #include "graph/ItemGraph.h"
 #include "graph/NodeEditor.h"
 #include "scene/Entity.h"
+#include "selection/SelectionState.h"
 #include "viewport/ViewportIcons.h"
 
 #include "timeline/TimelineTheme.h"
 #include "ui/ChoiceCombo.h"
+#include "ui/Context.h"
 #include "ui/CtrlShortcut.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceTheme.h"
@@ -25,7 +27,7 @@ using namespace ImGui;
 double ui::SnapFrame(double frame) { return GetIO().KeyShift ? frame : std::round(frame); }
 
 namespace {
-void DrawAnimationTargets(const state::Registry &r, PanelsState &panels, uint32_t animation, float width, bool interactive) {
+void DrawAnimationTargets(const state::Registry &r, uint32_t animation, float width, bool interactive) {
     struct Row {
         state::Entity Owner;
         const AnimationChannel *Channel;
@@ -41,7 +43,7 @@ void DrawAnimationTargets(const state::Registry &r, PanelsState &panels, uint32_
     Spacing();
     const auto visible = std::min<size_t>(rows.size(), 16);
     if (rows.size() > visible) {
-        auto &filter = panels.TargetFilter;
+        auto &filter = ui::Context::Current().TargetFilter;
         if (IsWindowAppearing()) filter.clear();
         SetNextItemWidth(width);
         if (InputTextWithHint("##filter", "Filter targets or channels", &filter, ImGuiInputTextFlags_EscapeClearsAll)) SetNextWindowScroll({0, 0});
@@ -84,7 +86,7 @@ void DrawAnimationTargets(const state::Registry &r, PanelsState &panels, uint32_
         cell(name);
         if (owner != state::Document) {
             if (Selectable("##target", owner == active, ImGuiSelectableFlags_SpanAllColumns, {0, GetTextLineHeight()}) && interactive) {
-                graph::Reveal(r, panels.Nodes, owner);
+                graph::Reveal(r, owner);
                 CloseCurrentPopup();
             }
             if (IsItemHovered()) {
@@ -115,7 +117,7 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
         return EditCurve{std::make_unique<CurveEdit>(view.Owner, view.Target, index, knot, settings)};
     };
     if (Button("Close curve")) {
-        view = {};
+        action::Post(action::timeline::ShowEditor{});
         return false;
     }
     SameLine();
@@ -138,10 +140,7 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
     auto knot = view.Knots[view.Selected];
     auto options = usd::Settings(curve);
     bool changed = false, config = false;
-    if (Button("Fit")) {
-        view.Top = view.Bottom = 0;
-        view.Samples.clear();
-    }
+    if (Button("Fit")) action::Post(action::timeline::FitEditor{});
     SameLine();
     if (Button("Insert") && interactive) action::Emit(InsertKey{{view.Owner, view.Target}});
     ui::Describe("Insert", "Add a key at the playhead, following the current curve where possible.");
@@ -253,7 +252,8 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
         line = true;
     }
     const bool click = IsItemClicked();
-    if (click) view.Handle = 0;
+    auto &held = ui::Context::Current().CurveHandle;
+    if (click) held = 0;
     auto hit = [&](ImVec2 p) { return click && std::hypot(mouse.x - p.x, mouse.y - p.y) < 7; };
     auto handle = [&](usd::Tangent &h, int sign) {
         const double base = sign < 0 && knot.Jump ? knot.Left : knot.Value;
@@ -261,8 +261,8 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
         const auto pos = xy(knot.Time + sign * width, base + sign * width * h.Slope);
         dl->AddLine(xy(knot.Time, base), pos, GetColorU32(ImGuiCol_TextDisabled));
         dl->AddCircleFilled(pos, 3, color);
-        if (hit(pos)) view.Handle = sign;
-        if (IsItemActive() && IsMouseDragging(0) && view.Handle == sign) {
+        if (hit(pos)) held = sign;
+        if (IsItemActive() && IsMouseDragging(0) && held == sign) {
             h.Algorithm = 1;
             if (!options.Type) h.Width = std::max(0., sign * (t - knot.Time));
             if (std::abs(t - knot.Time) > 1e-10) h.Slope = (v - base) / (t - knot.Time);
@@ -275,16 +275,16 @@ bool DrawCurve(state::Registry &r, double fps, double frame, bool interactive) {
         const auto p = xy(ch->Times[i], view.Knots[i].Value);
         dl->AddCircleFilled(p, 4, i == view.Selected ? color : GetColorU32(ImGuiCol_Text));
         if (hit(p)) {
-            view.Handle = 2;
-            view.Selected = i;
+            held = 2;
+            action::Post(action::timeline::SelectPoint{i});
         }
     }
     dl->PopClipRect();
-    if (IsItemActive() && IsMouseDragging(0) && view.Handle == 2 && view.Selected < ch->Times.size()) {
+    if (IsItemActive() && IsMouseDragging(0) && held == 2 && view.Selected < ch->Times.size()) {
         knot.Value = v;
         knot.Time = ui::SnapFrame(t * fps) / fps;
         changed = true;
-    } else if (click && !view.Handle && interactive) {
+    } else if (click && !held && interactive) {
         action::Emit(action::timeline::SetFrame{ui::SnapFrame(1 + t * fps)});
     }
     if (changed) {
@@ -307,30 +307,35 @@ int ComputeMajorStep(float pixels_per_frame, float min_label_spacing) {
 }
 } // namespace
 
-std::optional<action::timeline::Action> HandleTimelineShortcuts(const TimelinePlayback &playback) {
+void HandleTimelineShortcuts(const TimelinePlayback &playback) {
     const auto &io = GetIO();
-    if (io.WantTextInput || io.NavVisible) return {};
-    if (playback.Playing && Shortcut(ImGuiKey_Escape, ImGuiInputFlags_RouteGlobal)) return action::timeline::CancelPlay{};
+    if (io.NavVisible) return;
+    if (playback.Playing && Shortcut(ImGuiKey_Escape, ImGuiInputFlags_RouteGlobal)) return action::Emit(action::timeline::CancelPlay{});
     constexpr auto flags = ImGuiInputFlags_RouteGlobal | ImGuiInputFlags_Repeat;
-    if (Shortcut(ImGuiKey_LeftArrow, flags)) return action::timeline::OffsetFrame{-1};
-    if (Shortcut(ImGuiKey_RightArrow, flags)) return action::timeline::OffsetFrame{1};
-    if (Shortcut(ImGuiMod_Shift | ImGuiKey_LeftArrow, flags)) return action::timeline::JumpToStart{};
-    if (Shortcut(ImGuiMod_Shift | ImGuiKey_RightArrow, flags)) return action::timeline::JumpToEnd{};
-    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiKey_LeftArrow, flags)) return action::timeline::JumpTime{.Backward = true};
-    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiKey_RightArrow, flags)) return action::timeline::JumpTime{.Backward = false};
-    if (Shortcut(ImGuiKey_UpArrow, flags)) return action::timeline::JumpKeyframe{.Next = false};
-    if (Shortcut(ImGuiKey_DownArrow, flags)) return action::timeline::JumpKeyframe{.Next = true};
-    return {};
+    if (Shortcut(ImGuiKey_LeftArrow, flags)) return action::Emit(action::timeline::OffsetFrame{-1});
+    if (Shortcut(ImGuiKey_RightArrow, flags)) return action::Emit(action::timeline::OffsetFrame{1});
+    if (Shortcut(ImGuiMod_Shift | ImGuiKey_LeftArrow, flags)) return action::Emit(action::timeline::JumpToStart{});
+    if (Shortcut(ImGuiMod_Shift | ImGuiKey_RightArrow, flags)) return action::Emit(action::timeline::JumpToEnd{});
+    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiKey_LeftArrow, flags)) return action::Emit(action::timeline::JumpTime{.Backward = true});
+    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiKey_RightArrow, flags)) return action::Emit(action::timeline::JumpTime{.Backward = false});
+    if (Shortcut(ImGuiKey_UpArrow, flags)) return action::Emit(action::timeline::JumpKeyframe{.Next = false});
+    if (Shortcut(ImGuiKey_DownArrow, flags)) return action::Emit(action::timeline::JumpKeyframe{.Next = true});
 }
 
-void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback, const TimelineView &view, state::Registry &r, const Animations &animations, std::span<const double> keyframes, const TimelineIcons &icons, const InterfaceTheme &interface_theme, const TimelineTheme &theme, bool &scrubbing, bool interactive) {
-    const float rounding = interface_theme.IconButtonRounding;
+void RenderTimeline(state::Registry &r, bool &scrubbing, bool interactive) {
+    const auto &range = r.get<const TimelineRange>(state::Document);
+    const auto &playback = r.get<const TimelinePlayback>(state::Document);
+    const auto &view = r.get<const TimelineView>(state::Document);
+    const auto &animations = r.get<const Animations>(state::Document);
+    const auto &keyframes = r.get<const SelectedKeyframes>(state::Document).Frames;
+    const auto &icons = r.Resources.get<const ViewportIcons>().Timeline;
+    const auto rounding = r.get<const InterfaceTheme>(state::Document).IconButtonRounding;
+    const auto &theme = r.get<const TimelineTheme>(state::Document);
     const auto &colors = theme.Colors;
     const float ruler_h = theme.Sizes.RulerHeight;
     const auto emit = [&](auto leaf) {
         if (interactive) action::Emit(std::move(leaf));
     };
-    scrubbing = false;
 
     const float w = GetContentRegionAvail().x;
     const float h = GetFrameHeight();
@@ -386,7 +391,7 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
             auto name = animations.Names[animations.Active];
             SetNextItemWidth(width - CalcTextSize("Name").x - GetStyle().ItemInnerSpacing.x);
             ui::Gesture(InputText("Name", &name, ImGuiInputTextFlags_AutoSelectAll) && interactive, [&] { return action::animation::RenameAnimation{animations.Active, name}; });
-            if (auto *panels = r.Resources.find<PanelsState>()) DrawAnimationTargets(r, *panels, animations.Active, width, interactive);
+            DrawAnimationTargets(r, animations.Active, width, interactive);
             EndPopup();
         }
         SameLine(0, GetStyle().ItemInnerSpacing.x);
@@ -493,13 +498,7 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
         if (IsItemDeactivated()) action::Commit();
     }
     if (IsItemHovered() || IsItemActive()) {
-        if (io.MouseWheel != 0.0f) {
-            const float new_ppf = TimelineView::Zoom(view.PixelsPerFrame * std::pow(1.1f, io.MouseWheel));
-            emit(action::timeline::SetView{new_ppf, float(mouse_frame - (io.MousePos.x - center) / new_ppf)});
-        }
-        if (io.MouseWheelH != 0.0f) {
-            emit(action::timeline::SetView{view.PixelsPerFrame, view.ViewCenterFrame - io.MouseWheelH * 20.0f / view.PixelsPerFrame});
-        }
+        if (io.MouseWheel || io.MouseWheelH) emit(action::timeline::ScrollView{io.MouseWheelH * 20.f, io.MouseWheel, io.MouseWheel ? io.MousePos.x - center : 0.f});
     }
 }
 

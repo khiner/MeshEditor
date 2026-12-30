@@ -3,6 +3,7 @@
 #include "ProcessEvents.h"
 #include "animation/AnimationData.h"
 #include "graph/AudioGraphs.h"
+#include "graph/Graph.h"
 #include "project/Assets.h"
 #include "timeline/Timeline.h"
 #include "viewport/ViewCameraOps.h"
@@ -341,8 +342,6 @@ bool IsSolving(const state::Registry &r, state::Entity e) {
     return std::ranges::any_of(r.Resources.get<const ModalSolveJobs>().Jobs, [e](const auto &job) { return job->Entity == e; });
 }
 
-namespace {
-
 // Discard pending results even if the worker finishes before its next cancellation checkpoint.
 void CancelModalSolves(state::Registry &r, state::Entity e) {
     for (const auto &job : r.Resources.get<ModalSolveJobs>().Jobs) {
@@ -350,6 +349,7 @@ void CancelModalSolves(state::Registry &r, state::Entity e) {
     }
 }
 
+namespace {
 // Compare masses at the baked scale of the previous solve.
 AcousticMaterialProperties EffectiveModalMaterial(AcousticMaterialProperties props, const ModalEigenSummary &summary, double solve_mass, const PhysicsMotion *motion) {
     if (!motion || !IsAuthoritativeDynamicBody(*motion) || solve_mass <= 0 || summary.SolvedMaterial.Density <= 0 || props.Density <= 0) return props;
@@ -594,7 +594,6 @@ void LaunchModalSolve(state::Registry &r, state::Entity e, const ModalSolveSetti
         monitor.Stage.store(fastfem::SolveStage::Complete, std::memory_order_relaxed);
         return {ModalModelData{std::move(result->Modes), result->Mass, std::move(result->Tetrahedra), std::move(result->Summary)}, {inputs.OperatorHash, std::move(result->Basis)}};
     };
-    // This write tracks a transient job outside Apply.
     r.Resources.get<ModalSolveJobs>().Jobs.push_back(std::make_shared<ModalSolveJob>(e, Job<ModalGenerationResult, fastfem::SolveMonitor>{GetName(r, e), std::move(work)}));
 }
 
@@ -973,10 +972,47 @@ void UpdateAudioContacts(state::Registry &r, ModalAudio &modal, AudioSamples &au
 }
 } // namespace
 
+namespace {
+SoundVoice PreviewVoice(const state::Registry &r, state::Entity entity, uint32_t vertex) {
+    if (!r.valid(entity)) return {};
+    const auto &audio = r.Resources.get<const AudioSamples>();
+    if (vertex != UINT32_MAX) {
+        if (const auto *samples = r.try_get<const VertexSamples>(entity))
+            if (const auto it = samples->Clips.find(vertex); it != samples->Clips.end()) return {audio.Resolve(it->second), entity, vertex};
+    } else if (const auto *clip = r.try_get<const graph::Clip>(entity)) {
+        auto source = graph::ClipSource(r, entity);
+        source.Range = source.Range.Slice(clip->Range);
+        return {.Clip = std::move(source), .Entity = entity, .Spatial = false, .Loop = clip->Loop};
+    } else if (const auto *sound = r.try_get<const AudioEmitter>(entity)) {
+        return {.Clip = audio.Resolve(sound->Clip), .Entity = entity, .Spatial = sound->Spatial, .Loop = sound->Loops()};
+    }
+    return {};
+}
+
+// Preserve the playhead across live range, level and loop edits.
+void RefreshPreview(const state::Registry &r, AudioSamples &audio) {
+    const auto *preview = audio.Live->Preview.get();
+    if (!preview || preview->Finished.load()) return;
+    const auto &old = preview->Voice;
+    auto voice = PreviewVoice(r, old.Entity, old.Vertex);
+    const auto &view = voice.Clip;
+    if (!view || view.Media != old.Clip.Media) return audio.Preview();
+    if (old.Loop == voice.Loop && old.Spatial == voice.Spatial && old.Clip.Range == view.Range && old.Clip.Level == view.Level) return;
+    const auto at = old.Clip.Range.First + preview->Frame.load();
+    const auto offset = at >= view.Range.First && at < *view.Range.End ? at - view.Range.First : 0;
+    audio.Preview(std::move(voice), offset);
+}
+} // namespace
+
+void SetAudioPreview(state::Registry &r, state::Entity entity, uint32_t vertex) {
+    r.Resources.get<AudioSamples>().Preview(PreviewVoice(r, entity, vertex));
+}
+
 void UpdateSceneAudio(state::Registry &r, EventPass pass) {
     auto *modal = r.Resources.find<ModalAudio>();
     if (!modal) return;
     auto &audio = r.Resources.get<AudioSamples>();
+    RefreshPreview(r, audio);
     const auto &range = r.get<const TimelineRange>(state::Document);
     const auto &play = r.get<const TimelinePlayback>(state::Document);
     const auto animation = r.get<const Animations>(state::Document).Active;

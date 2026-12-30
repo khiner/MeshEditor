@@ -13,9 +13,9 @@
 #include "animation/MorphWeights.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
-#include "audio/AudioSamples.h"
 #include "audio/AudioUi.h"
 #include "audio/ModalModes.h"
+#include "audio/ScenePlayback.h"
 #include "gltf/GltfScene.h"
 #include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
@@ -36,6 +36,7 @@
 #include "selection/SelectionState.h"
 #include "timeline/TimelineUi.h"
 #include "ui/ChoiceCombo.h"
+#include "ui/Context.h"
 #include "ui/GoTo.h"
 #include "ui/InterfaceUi.h"
 #include "ui/ItemList.h"
@@ -323,10 +324,11 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
         EndMenu();
         return selected;
     };
-    const auto add_set = [&](const char *title, const char *first_label, const char *terms, auto &&create) {
+    auto &drafts = ui::Context::Current();
+    const auto add_set = [&](ui::Context::VariantSetDraft &draft, const char *title, const char *first_label, const char *terms, auto &&create) {
         ui::PropertyGroup group{title, terms};
         if (!group) return;
-        static std::string set, first;
+        auto &[set, first] = draft;
         if (ui::PropertyRow row{"Set name"}) InputText(row.Label, &set);
         if (ui::PropertyRow row{first_label}) InputText(row.Label, &first);
         const bool taken = std::ranges::contains(sets, set, &usd::ObjectVariantSet::Name);
@@ -356,7 +358,7 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
                 const auto edit = [&](const std::string &variant, const std::string &rename = {}, const std::string &replacement = {}) {
                     action::Emit(action::scene::EditVariant{owner, std::make_unique<action::scene::VariantEdit>(set.Prim, set.Name, variant, rename, replacement)});
                 };
-                static std::string name, added;
+                auto &[name, added] = drafts.Variant;
                 if (IsWindowAppearing()) {
                     name = set.Selection;
                     added.clear();
@@ -414,7 +416,7 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
     }
     if (instance) {
         const bool current = instance->Sets.empty();
-        add_set("Add scene set", current ? "Current branch" : "First branch", current ? "Set name name current branch" : "Set name first branch place from subgraph", [&](const auto &set, const auto &first) {
+        add_set(drafts.SceneSet, "Add scene set", current ? "Current branch" : "First branch", current ? "Set name name current branch" : "Set name first branch place from subgraph", [&](const auto &set, const auto &first) {
             if (current && !Button("Name current branch")) return false;
             const auto source = current ? instance->Base.Subgraph : subgraph("Place from subgraph");
             if (source != state::Null) define(set, first, source);
@@ -428,7 +430,7 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
     if (ui::PropertyGroup group{"Base bindings", ""}) {
         RenderBindings(r, owner, "", data ? &data->Base : nullptr);
     }
-    add_set("Add material set", "First variant", "Set name first variant create material set", [&](const auto &set, const auto &first) {
+    add_set(drafts.MaterialSet, "Add material set", "First variant", "Set name first variant create material set", [&](const auto &set, const auto &first) {
         if (!Button("Create material set")) return false;
         define(set, first);
         return true;
@@ -608,8 +610,7 @@ void RenderBlendShapes(const state::Registry &r, state::Entity object, state::En
     const auto buttons = [&](const ShapeLayer &l, uint32_t parent) {
         SameLine();
         if (ui::BeginEditPopup(r, "Edit shape", "Edit this shape on the shared control mesh, or change its name.")) {
-            static std::string name;
-            static float w;
+            auto &[name, w] = ui::Context::Current().Shape;
             if (IsWindowAppearing()) {
                 name = l.Name;
                 w = l.Weight;
@@ -681,7 +682,7 @@ void RenderBlendShapes(const state::Registry &r, state::Entity object, state::En
     ui::Describe("Add shape", "Add a neutral target to the shared mesh. Use its pencil to edit vertices on the cage.");
 }
 
-void RenderEntityControls(state::Registry &r, state::Entity active_entity, NodesPanel &panel) {
+void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
     // Edit the active object or the whole selection with Alt in the viewport scene.
     const bool explicit_target = r.get<const WorkspaceFocus>(state::Document).PinnedObject != state::Null || FindActiveEntity(r) != active_entity;
     const auto active_bone_entity = explicit_target ? state::Null : FindActiveBone(r);
@@ -934,7 +935,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity, Nodes
                 fields.DrawEach<&L::ShadowColor, &L::ShadowDistance, &L::Falloff, &L::FalloffGamma>();
             }
     }
-    if (r.all_of<Instance>(active_entity) && ui::PropertySection("Instance", true)) graph::DrawInstance(r, panel, active_entity);
+    if (r.all_of<Instance>(active_entity) && ui::PropertySection("Instance", true)) graph::DrawInstance(r, active_entity);
     const auto *kind = r.try_get<const ObjectKind>(active_entity);
     const bool empty = !kind || kind->Value == ObjectType::Empty;
     const bool sound = empty && r.all_of<AudioEmitter>(active_entity);
@@ -1151,7 +1152,6 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity, Nodes
             }
         }
     }
-
 }
 
 void DrawObjectMenu(state::Registry &r) {
@@ -1187,21 +1187,17 @@ void DrawObjectMenu(state::Registry &r) {
     if (ml::ModelNodesBuilt) {
         Separator();
         const auto active = FindActiveEntity(r);
-        if (item("Rig", graph::CanRig(r, active))) graph::RequestRig(r, active);
+        if (item("Rig", graph::CanRig(r, active))) action::Post(action::object::RequestRig{});
         ui::Describe("Rig", "Add an armature that a model makes for the active mesh's shape, in about half a minute, and bind the mesh to it. The armature is added as its own history step.");
-        const auto bound = SelectedIn(r) | std::views::filter([&](state::Entity e) { return graph::CanSkin(r, e, active); }) | std::ranges::to<std::vector>();
-        if (item("Skin to Armature", !bound.empty())) {
-            for (const auto e : bound) graph::RequestRig(r, e, active);
-        }
+        const auto selectedObjects = SelectedIn(r);
+        if (item("Skin to Armature", std::ranges::any_of(selectedObjects, [&](state::Entity e) { return graph::CanSkin(r, e, active); }))) action::Post(action::object::RequestSkin{});
         ui::Describe("Skin to Armature", "Bind each selected mesh to the active armature with vertex weights from a model. The bones stay in place, the mesh becomes the armature's child, and its graph gains a Skin node, as its own history step once the model ends.");
         if (item("Texture from Image...", graph::CanPaint(r, active))) {
             FileDialog::ShowOpen(ImageFileExtensions, [active](const std::filesystem::path &path) { action::Emit(action::object::PaintFromImage{active, path}); });
         }
         ui::Describe("Texture from Image...", "Add a Mesh to Texture node to the active mesh's graph, which gives the mesh a material with base color, metallic and roughness textures painted from an image of the object. A mesh without texture coordinates gets an Unwrap node first. A model computes the textures in a few seconds, and the material is added as its own history step once it ends.");
         if (BeginMenu("Animate", graph::CanAnimate(r, active))) {
-            static std::string prompt;
-            static float seconds{4.f};
-            static int seed{};
+            auto &[prompt, seconds, seed] = ui::Context::Current().Motion;
             SetNextItemWidth(GetFontSize() * 20.f);
             InputTextWithHint("##MotionPrompt", "A person walks forward and waves", &prompt);
             SetNextItemWidth(GetFontSize() * 8.f);
@@ -1209,29 +1205,33 @@ void DrawObjectMenu(state::Registry &r) {
             SetNextItemWidth(GetFontSize() * 8.f);
             InputInt("Seed", &seed);
             BeginDisabled(prompt.empty());
-            if (Button("Generate") && graph::RequestMotion(r, active, prompt, seconds, uint32_t(std::max(seed, 0)))) CloseCurrentPopup();
+            if (Button("Generate")) {
+                action::Post(action::animation::RequestMotion{prompt, seconds, uint32_t(std::max(seed, 0))});
+                CloseCurrentPopup();
+            }
             EndDisabled();
             EndMenu();
         }
         ui::Describe("Animate", "Animate the active object's armature from a description of a human motion, with a model. The animation is added as its own history step once the model ends. The armature's bones need a human's layout: a trunk, two arms and two legs.");
-        const auto faces = graph::FacesIn(r, SelectedIn(r));
-        if (BeginMenu("Animate Face", ml::Installed("speech2face") && !faces.empty())) {
-            static ml::FaceStyle style;
-            static SampleClip clip;
+        if (BeginMenu("Animate Face", ml::Installed("speech2face") && !graph::FacesIn(r, selectedObjects).empty())) {
+            auto &[style, clip] = ui::Context::Current().Face;
             bool changed = false;
             PushItemWidth(GetFontSize() * 12.f);
             ui::DrawFields<ml::FaceStyle>(ui::ValueEdit{style, changed});
-            if (const auto name = ChooseClip(r, clip, true); !name.empty()) {
+            if (ChooseClip(r, clip, true)) {
                 ui::Describe("Clip", "A clip of the audio graph, such as the output of a Text to Speech node.");
-                const auto sound = graph::HeardSoundOf(r, graph::ClipOutput{clip.Node, clip.Socket});
-                BeginDisabled(sound.Identity.empty());
-                if (Button("Generate from Clip") && graph::RequestFace(r, faces, sound, style, name)) CloseCurrentPopup();
+                const bool missing = r.Resources.get<const AudioSamples>().Output(clip.Node, clip.Socket).File.empty();
+                BeginDisabled(missing);
+                if (Button("Generate from Clip")) {
+                    action::Post(action::animation::RequestFace{style, {clip.Node, clip.Socket}});
+                    CloseCurrentPopup();
+                }
                 EndDisabled();
-                if (sound.Identity.empty()) TextDisabled("The clip is empty, or its model has not ended.");
+                if (missing) TextDisabled("The clip is empty, or its model has not ended.");
             }
             if (Button("Generate from File...")) {
-                FileDialog::ShowOpen(AudioFileExtensions, [&r, faces, style = style](const std::filesystem::path &path) {
-                    if (!graph::RequestFace(r, faces, graph::HeardSoundOf(r, path), style, path.stem().string())) action::Fail(r, "The face animation did not start. The file may be empty or unreadable, or the objects may have changed.");
+                FileDialog::ShowOpen(AudioFileExtensions, [&r, epoch = r.Epoch, style = style](const std::filesystem::path &path) {
+                    if (epoch == r.Epoch) action::Post(action::animation::RequestFaceFile{style, path});
                 });
                 CloseCurrentPopup();
             }

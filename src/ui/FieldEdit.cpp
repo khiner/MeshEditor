@@ -2,6 +2,7 @@
 #include "Panel.h"
 #include "action/Animation.h"
 #include "action/Dispatch.h"
+#include "action/Timeline.h"
 #include "selection/SelectionState.h"
 #include "ui/CtrlShortcut.h"
 #include <imgui_internal.h>
@@ -198,12 +199,7 @@ void KeyDecorator(const state::Registry &r, state::Entity entity, const ChannelT
     if (!d.HasChannel) Describe("Keyframe", "Insert a keyframe and start animating this property.");
     else if (curve) Describe("Keyframe", d.KeyAtFrame ? "Delete the current keyframe. Right-click to edit the curve in the timeline." : "Insert a keyframe. Right-click to edit the curve in the timeline.");
     else Describe("Keyframe", d.KeyAtFrame ? "Delete the current keyframe." : "Insert a keyframe at the current frame.");
-    if (curve && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-        auto &panels = const_cast<state::Registry &>(r).Resources.get<PanelsState>();
-        panels.Clips = {};
-        panels.Curve = {entity, target};
-        panels.Timeline.Visible = true;
-    }
+    if (curve && ImGui::IsItemClicked(ImGuiMouseButton_Right)) action::Post(action::timeline::ShowEditor{entity, target});
     if (clicked && interactive) {
         const action::animation::KeyScope keys{!sheet && entity == FindActiveEntity(r) ? action::Target{action::OnActive{}} : action::Target{entity}, target};
         if (d.KeyAtFrame) action::Emit(action::animation::DeleteKey{keys});

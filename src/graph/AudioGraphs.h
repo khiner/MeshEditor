@@ -9,6 +9,7 @@
 
 enum class EventPass;
 struct SampleClip;
+struct ClipView;
 
 namespace graph {
 state::Entity AudioGraphOf(const state::Registry &);
@@ -28,6 +29,8 @@ struct ClipOutput {
     uint16_t Socket{};
     bool operator==(const ClipOutput &) const = default;
 };
+std::string ClipOutputName(const state::Registry &, ClipOutput);
+ClipView ClipSource(const state::Registry &, state::Entity node);
 std::vector<ClipOutput> ClipOutputs(const state::Registry &);
 struct HeardSound {
     std::string Identity; // Empty without a sound

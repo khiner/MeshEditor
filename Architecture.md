@@ -79,12 +79,19 @@
 
 ## Actions, history and replay
 
-- UI and event code emit actions whose `Apply` handlers mutate the document.
+- UI and event code emit actions for user-initiated changes to user-visible registry state.
+  Make these changes in the action's `Apply` handler, including workspace changes that create no undo step.
+  Handle new, open, save, revert and history commands at a project frame boundary.
   Allow direct writes in Derived or reactive systems, engine or GPU write-back and background-worker continuations.
+- Keep unsubmitted form input, popup searches and unfinished pointer gestures with their ImGui context, outside the registry and saved workspace.
+  Emit an action when the user applies the edit.
+  Controls that update the document or workspace live emit actions as the value changes.
 - Run work longer than a frame on a worker from a copy of its inputs.
   A posted action writes its result to Persistent state as a project asset in its own history step.
   Start such work only from a command or a cook after a committed step, and cancel pending requests on restore.
-- Store intent in each action payload.
+- Store only the user's intent in each action payload.
+  Resolve selections, compute dependent values and prepare worker inputs in the handler.
+  Include input that cannot be reconstructed at execution, such as the pointer anchor for a zoom.
   Each recorded action references the workspace page version captured before execution.
   Execute against the document and captured workspace.
   Preserve the live workspace during document navigation.

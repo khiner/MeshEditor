@@ -8,6 +8,7 @@
 #include "render/Pipelines.h"
 #include "render/Textures.h"
 #include "state/Registry.h"
+#include "ui/Context.h"
 #include "ui/ReportsUi.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
@@ -50,7 +51,7 @@ void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
     }
 
     dl.ChannelsSetCurrent(1);
-    auto &frame = r.Resources.get<FrameState>();
+    auto &frame = ui::Context::Current().Pointer;
     DrawOverlay(r, frame, viewport, active);
     const auto &live = r.get<const Viewport>(viewport);
     // Status and report lines stack upward from the lower left corner.

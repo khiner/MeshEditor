@@ -6,7 +6,6 @@
 #include "action/Errors.h"
 #include "armature/ArmatureComponents.h"
 #include "editor/AudioIntegration.h"
-#include "gizmo/GizmoInteraction.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
@@ -101,7 +100,8 @@ void Project::TrackStores() {
             if (!Returning) {
                 CancelModalSolves(R);
                 DropRequests(R.Resources.get<graph::ModelResults>());
-                DiscardPostedSteps();
+                // Restaging or cancelling a preview can coincide with a workspace click.
+                DiscardPostedSteps(HasStaged());
                 if (!GestureBase) ClearInteraction();
             }
             ReleasePlaybackBase(*this);
@@ -297,10 +297,9 @@ void Project::Settle(EventPass pass) {
 }
 void Project::ClearInteraction() {
     R.clear<StartLocal, StartBone, StartPivot, StartScreenTransform, PendingTransform, action::DragFieldStart, AdditiveBoxSelectBaseline, PendingViewSetup>();
-    if (auto *gizmo = R.try_edit<GizmoInteraction>(state::Document)) *gizmo = {};
     auto &frame = R.Resources.get<FrameState>();
-    frame.BoxDrag.reset();
-    frame.OperationStart.reset();
+    frame.GizmoActive = false;
+    ++frame.InteractionRevision;
 }
 void Project::ClearDocument() {
     WaitForRender(R);

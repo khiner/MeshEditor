@@ -25,7 +25,7 @@ template<typename A> void Emit(A action, Phase phase = Phase::Record) {
 template<typename... As> void Emit(Phase phase, As... actions) {
     if (Begin(phase)) (AddToGesture(std::move(actions)), ...);
 }
-// Queue one history step for Project::ApplySteps or the next frame end without an open gesture.
+// Queue one independent action. Frame applies workspace changes during gestures and defers posted edits until commit.
 template<typename A> void Post(A action) { Append(Destination::Step, std::move(action)); }
 void Commit();
 // Restore the gesture's initial state.

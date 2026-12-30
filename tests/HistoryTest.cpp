@@ -1308,11 +1308,15 @@ void TestHistory() {
             expect(f.R.get<const EditMode>(state::Document).Value == Element::Edge);
             expect(GetMesh(f.R, cube).VertexCount() == 12u);
             if (phase == action::Phase::Stage) {
+                action::Post(action::view::PinObject{cube});
                 emit(2);
+                expect(f.R.get<const WorkspaceFocus>(state::Document).PinnedObject == cube);
                 expect(GetMesh(f.R, cube).VertexCount() == 16u);
                 expect(f.P->History.Nodes.size() == nodes);
                 action::Cancel();
+                action::Post(action::view::PinObject{state::Null});
                 f.P->Frame();
+                expect(f.R.get<const WorkspaceFocus>(state::Document).PinnedObject == state::Null);
                 expect(f.P->History.MaterializeLive() == before);
                 emit(1);
                 action::Commit();

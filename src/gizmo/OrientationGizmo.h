@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "gizmo/GizmoInteraction.h"
 #include "ui/AxisColors.h"
 
 namespace OrientationGizmo {
@@ -20,15 +21,6 @@ struct Layout {
     bool Aligned[6];
 };
 
-struct Context {
-    std::optional<vec2> MouseDownPos;
-    std::optional<vec2> DragEndPos;
-    bool Hovered;
-    std::optional<size_t> HoveredAxis;
-    Layout View; // The layout of the last Interact.
-};
-static Context Ctx;
-
 Layout LayoutOf(vec2 pos, float size, const ViewCamera &camera) {
     Layout layout{.Center = pos + vec2{size, size} * 0.5f, .Size = size};
     const auto cam_basis = Transpose(camera.Basis());
@@ -43,9 +35,6 @@ Layout LayoutOf(vec2 pos, float size, const ViewCamera &camera) {
     return layout;
 }
 
-bool IsActive() { return Ctx.Hovered || Ctx.MouseDownPos || Ctx.DragEndPos; }
-bool IsUsing() { return Ctx.MouseDownPos.has_value() || Ctx.DragEndPos.has_value(); }
-
 struct RotateBy {
     vec2 Delta;
 };
@@ -54,23 +43,22 @@ struct AlignTo {
 };
 using Interaction = std::variant<RotateBy, AlignTo>;
 
-std::optional<Interaction> Interact(vec2 pos, float size, const ViewCamera &camera, bool interactive = true) {
+std::optional<Interaction> Interact(Context &ctx, const Layout &view, bool interactive = true) {
     const auto mouse_pos = std::bit_cast<vec2>(ImGui::GetMousePos());
-    Ctx.View = LayoutOf(pos, size, camera);
-    const auto &view = Ctx.View;
+    const auto size = view.Size;
     const auto center = view.Center;
-    Ctx.HoveredAxis = std::nullopt;
+    ctx.HoveredAxis = std::nullopt;
 
     if (!interactive) {
-        Ctx.Hovered = false;
-        Ctx.MouseDownPos = std::nullopt;
-        Ctx.DragEndPos = std::nullopt;
+        ctx.Hovered = false;
+        ctx.MouseDownPos = std::nullopt;
+        ctx.DragEndPos = std::nullopt;
     }
     const auto hover_r = size * HoverCircleRad;
-    Ctx.Hovered = interactive && Dot(mouse_pos - center, mouse_pos - center) <= hover_r * hover_r;
+    ctx.Hovered = interactive && Dot(mouse_pos - center, mouse_pos - center) <= hover_r * hover_r;
 
-    if (interactive && Ctx.Hovered && !Ctx.DragEndPos) {
-        Ctx.HoveredAxis = std::ranges::min(view.SortedIndices, {}, [&](size_t i) {
+    if (interactive && ctx.Hovered && !ctx.DragEndPos) {
+        ctx.HoveredAxis = std::ranges::min(view.SortedIndices, {}, [&](size_t i) {
             const auto mouse_delta = mouse_pos - (center + view.AxisScreen[i]);
             return Dot(mouse_delta, mouse_delta) + view.AxisCam[i].z;
         });
@@ -78,29 +66,29 @@ std::optional<Interaction> Interact(vec2 pos, float size, const ViewCamera &came
 
     if (!interactive) return std::nullopt;
 
-    if (Ctx.Hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        Ctx.MouseDownPos = mouse_pos;
-    } else if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && Ctx.MouseDownPos) {
-        if (!Ctx.DragEndPos) {
+    if (ctx.Hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        ctx.MouseDownPos = mouse_pos;
+    } else if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && ctx.MouseDownPos) {
+        if (!ctx.DragEndPos) {
             // Start dragging while the pointer remains inside the hovered axis circle.
             const auto click_threshold = 0.5f * size * CircleRad;
-            if (const auto mouse_delta = mouse_pos - *Ctx.MouseDownPos;
+            if (const auto mouse_delta = mouse_pos - *ctx.MouseDownPos;
                 Dot(mouse_delta, mouse_delta) > click_threshold * click_threshold) {
-                Ctx.DragEndPos = mouse_pos;
+                ctx.DragEndPos = mouse_pos;
             }
         } else {
-            const auto drag_delta = mouse_pos - *Ctx.DragEndPos;
-            Ctx.DragEndPos = mouse_pos;
+            const auto drag_delta = mouse_pos - *ctx.DragEndPos;
+            ctx.DragEndPos = mouse_pos;
             return Interaction{RotateBy{drag_delta * 0.02f}};
         }
     } else if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
         std::optional<Interaction> out;
-        if (auto hovered_i = Ctx.HoveredAxis; !Ctx.DragEndPos && hovered_i) {
+        if (auto hovered_i = ctx.HoveredAxis; !ctx.DragEndPos && hovered_i) {
             if (view.Aligned[*hovered_i]) hovered_i = (*hovered_i + 3) % 6;
             out = Interaction{AlignTo{SignedAxis(I3, *hovered_i)}};
         }
-        Ctx.MouseDownPos = std::nullopt;
-        Ctx.DragEndPos = std::nullopt;
+        ctx.MouseDownPos = std::nullopt;
+        ctx.DragEndPos = std::nullopt;
         return out;
     }
     return {};

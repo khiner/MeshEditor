@@ -21,6 +21,7 @@
 #include "selection/SelectionState.h"
 #include "timeline/Timeline.h"
 #include "ui/ChoiceCombo.h"
+#include "ui/Context.h"
 #include "ui/CtrlShortcut.h"
 #include "ui/GoTo.h"
 #include "ui/InterfaceUi.h"
@@ -35,12 +36,25 @@ using namespace ImGui;
 using action::scene::AssignCollection, action::scene::CollectionRoute, action::scene::CheckAssignment;
 using state::Entity, state::Null;
 using Edit = action::scene::EditCollection;
-using action::scene::Browse, action::scene::BrowserText;
+using action::scene::Browse;
 using EyeAction = action::scene::SetViewportVisibility;
 using TextEdit = action::scene::CollectionText;
 
 namespace {
 using Browser = CollectionBrowser;
+
+ui::CollectionDraft &Draft(const state::Registry &r) {
+    auto &d = ui::Context::Current().Collections;
+    const auto scene = FrameScene(r);
+    if (d.Scene != scene || d.Epoch != r.Epoch) d = {.Scene = scene, .Epoch = r.Epoch};
+    return d;
+}
+
+CollectionQuery QueryPattern(const state::Registry &r, CollectionKey key, Collection draft, std::string_view pattern) {
+    if (auto error = SetCollectionPattern(r, key, pattern, draft); !error.empty()) return {.Error = std::move(error)};
+    if (CircularCollection(r, key, draft)) return {.Error = "This reference creates a cycle."};
+    return ResolveCollection(r, key, Null, {}, &draft);
+}
 
 // The Info panel reads the last hovered description after all panels have drawn.
 void CollectionInfo(std::string title, std::string help, std::string path = {}) {
@@ -56,7 +70,7 @@ const auto &View(const state::Registry &r) { return r.get<const CollectionView>(
 
 void Index(const state::Registry &r, Browser &b) {
     b.Inspect = Null;
-    b.ClearDraft();
+    Draft(r).Expression.ClearPreview();
     b.IncludeOtherScenes.reset();
     b.Roots.clear();
     b.Order.clear();
@@ -133,8 +147,9 @@ Browser &State(const state::Registry &r) {
     if (std::exchange(b.SelectionRevision, changes.SelectionRevision) != changes.SelectionRevision || changed) {
         b.Selection.reset();
         b.SummaryObject = Null;
-        if (b.Picker) b.Picker->Eligibility.clear();
-        if (changed || b.FromTree) b.DragValid = false;
+        auto &draft = Draft(r);
+        if (draft.Picker) draft.Picker->Eligibility.clear();
+        if (changed || draft.FromTree) draft.DragValid = false;
     }
     if (changed) Index(r, b);
     return b;
@@ -154,10 +169,7 @@ const std::vector<Entity> &Matches(const state::Registry &r, CollectionKey key, 
 }
 
 void Reveal(state::Registry &r, Entity id, bool rules = false) {
-    auto &b = State(r);
-    const auto it = b.Entries.find(id);
-    if (it == b.Entries.end()) return;
-    action::Post(Browse{.Operation = Browse::Reveal, .Target = id, .Enabled = !it->second.Listed, .ShowRules = rules});
+    if (State(r).Entries.contains(id)) action::Post(Browse{.Operation = Browse::Reveal, .Target = id, .ShowRules = rules});
 }
 void ShowObject(state::Registry &r, Entity e, CollectionRole role = CollectionRole::Named) {
     const auto [owner, placement] = SelectionOwner(r, e);
@@ -186,7 +198,7 @@ Browser::Membership MembershipOf(const state::Registry &r, const Browser::Entry 
     return {entry.Id, targets.size() == 1 ? kind : std::format("{} of {} · {}", count, targets.size(), kind), entry.Simple && direct == count};
 }
 
-void PickerRequest(AssignCollection pick) { action::Emit(action::scene::OpenCollectionPicker{std::move(pick)}); }
+void PickerRequest(const state::Registry &r, AssignCollection pick) { Draft(r).Picker.emplace(std::move(pick)); }
 
 void Popup(const char *label, bool open, auto &&draw) {
     if (open) OpenPopup(label);
@@ -201,7 +213,7 @@ static AssignCollection ObjectAssignment(const state::Registry &r, Entity e) {
     return {.Route = CollectionRoute(r, e)};
 }
 
-void RequestCollectionPicker(const state::Registry &r, Entity single) { PickerRequest(ObjectAssignment(r, single)); }
+void RequestCollectionPicker(const state::Registry &r, Entity single) { PickerRequest(r, ObjectAssignment(r, single)); }
 
 static Entity DraggedItem() {
     const auto *p = GetDragDropPayload();
@@ -213,14 +225,15 @@ static void DragSource(const state::Registry &r, Entity e, bool fromTree = false
     if (!BeginDragDropSource(ImGuiDragDropFlags_SourceNoPreviewTooltip)) return;
     if (DraggedItem() == Null) {
         auto &b = State(r);
-        b.DragValid = true;
-        b.FromTree = fromTree;
-        if (fromTree) b.Drag = ObjectAssignment(r, e);
-        else if (r.all_of<SceneCollection>(e)) b.Drag = {.Link = e};
-        else b.Drag = {.Route = CollectionRoute(r, e)};
-        b.DragCount = fromTree && b.Drag.Route.empty() ? b.SelectedObjects(r).size() : 1;
-        if (b.Drag.Link != Null) b.DragLabel = "Include set " + CollectionLabel(r, {e});
-        else b.DragLabel = b.DragCount > 1 ? std::format("{} objects", b.DragCount) : GetName(r, e);
+        auto &draft = Draft(r);
+        draft.DragValid = true;
+        draft.FromTree = fromTree;
+        if (fromTree) draft.Drag = ObjectAssignment(r, e);
+        else if (r.all_of<SceneCollection>(e)) draft.Drag = {.Link = e};
+        else draft.Drag = {.Route = CollectionRoute(r, e)};
+        draft.DragCount = fromTree && draft.Drag.Route.empty() ? b.SelectedObjects(r).size() : 1;
+        if (draft.Drag.Link != Null) draft.DragLabel = "Include set " + CollectionLabel(r, {e});
+        else draft.DragLabel = draft.DragCount > 1 ? std::format("{} objects", draft.DragCount) : GetName(r, e);
     }
     SetDragDropPayload("CollectionItem", &e, sizeof(e));
     EndDragDropSource();
@@ -391,12 +404,12 @@ void CollectionSummary(state::Registry &r, Entity e, bool single) {
     const float h = GetFrameHeight(), width = GetContentRegionAvail().x;
     const float rowWidth = std::max(1.f, width - h - GetStyle().ItemSpacing.x);
     const auto *add = "Add to Collection...";
-    if (Button(rowWidth < CalcTextSize(add).x + 2 * GetStyle().FramePadding.x ? "Add..." : add, {rowWidth, h})) PickerRequest(selected ? AssignCollection{} : AssignCollection{.Route = CollectionRoute(r, e)});
+    if (Button(rowWidth < CalcTextSize(add).x + 2 * GetStyle().FramePadding.x ? "Add..." : add, {rowWidth, h})) PickerRequest(r, selected ? AssignCollection{} : AssignCollection{.Route = CollectionRoute(r, e)});
     ui::Describe("Add to Collection", "Choose a collection or type a new name. Press M in the viewport to open the same picker.");
     SameLine();
     if (IconButton("##newCollection", icons.NewCollection)) {
         action::Emit(TextEdit{{}, {}, TextEdit::FromSelection, selected ? Null : e});
-        action::Post(Browse{Browse::Rename});
+        Draft(r).RenameRequested = true;
     }
     ui::Describe("New collection", "Add to a new collection and edit its name in the Scene panel.");
 
@@ -469,18 +482,18 @@ void Uses(state::Registry &r, Entity id, bool navigate = false, std::string *inf
 void Drop(state::Registry &r, CollectionKey key, std::optional<bool> rule = {}) {
     const auto id = key.Owner;
     if (!BeginDragDropTarget()) return;
-    auto &b = State(r);
-    if (const auto source = DraggedItem(); source != Null && (!rule || b.FromTree)) {
-        b.DragTarget = true;
-        auto a = b.Drag;
+    auto &draft = Draft(r);
+    if (const auto source = DraggedItem(); source != Null && (!rule || draft.FromTree)) {
+        draft.DragTarget = true;
+        auto a = draft.Drag;
         a.To = id;
         std::string error;
-        if (!b.DragValid || !r.valid(source)) error = "Scene or selection changed. Drag again.";
+        if (!draft.DragValid || !r.valid(source)) error = "Scene or selection changed. Drag again.";
         else if (!rule) error = CheckAssignment(r, a);
         const auto verb = !rule ? "Add" : *rule ? "Include" :
                                                   "Exclude";
-        auto help = !error.empty() ? error : a.Link != Null ? b.DragLabel :
-                                                              std::format("{} {} object{}", verb, b.DragCount, b.DragCount == 1 ? "" : "s");
+        auto help = !error.empty() ? error : a.Link != Null ? draft.DragLabel :
+                                                              std::format("{} {} object{}", verb, draft.DragCount, draft.DragCount == 1 ? "" : "s");
         if (error.empty() && key.Role == CollectionRole::Named) Uses(r, id, false, &help);
         CollectionInfo(CollectionLabel(r, key), std::move(help), CollectionPath(r, key));
         if (error.empty() && AcceptDragDropPayload("CollectionItem")) {
@@ -492,14 +505,14 @@ void Drop(state::Registry &r, CollectionKey key, std::optional<bool> rule = {}) 
 }
 } // namespace
 
-static void AssignmentMenu(state::Registry &r, Browser &b, Browser::Assignment &menu) {
-    const auto &pick = menu.Target;
+static void AssignmentMenu(state::Registry &r, Browser &b, ui::CollectionDraft::Assignment &menu) {
+    auto &pick = menu.Target;
     const auto single = pick.Route.empty() ? Null : CollectionObject(r, {pick.Route});
     const auto objects = pick.Route.empty() ? std::span{b.SelectedObjects(r)} : std::span{&single, 1};
     if (objects.empty()) {
         TextUnformatted("Collections target the entire point instancer.");
         for (auto e : SelectedInstancers(r))
-            if (Button(("Use all placements of " + GetName(r, e)).c_str())) PickerRequest({.Route = {e}});
+            if (Button(("Use all placements of " + GetName(r, e)).c_str())) menu.Target.Route = {e};
         if (Button("Cancel")) CloseCurrentPopup();
         return;
     }
@@ -517,8 +530,10 @@ static void AssignmentMenu(state::Registry &r, Browser &b, Browser::Assignment &
     if (std::exchange(menu.Focus, false)) SetKeyboardFocusHere();
     const float width = std::min(GetFontSize() * 26, GetIO().DisplaySize.x - 40);
     SetNextItemWidth(width);
-    ui::PickerSearch search{"Find a collection or type a new name", menu.Filter, menu.Choice};
-    auto to = search.Edited || search.Previous != search.Choice ? Null : pick.To;
+    auto &search = menu.Search;
+    search.Input("Find a collection or type a new name");
+    auto &to = pick.To;
+    if (search.Changed) to = Null;
     const auto query = action::scene::TrimCollectionName(search.Text);
     std::vector<Entity> choices;
     for (auto *entry : b.Order)
@@ -566,7 +581,7 @@ static void AssignmentMenu(state::Registry &r, Browser &b, Browser::Assignment &
         to = Null;
         if (id == Null) {
             action::Emit(TextEdit{{}, std::string{query}, TextEdit::FromSelection, pick.Route.empty() ? Null : pick.Route.front()});
-            if (query.empty()) action::Post(Browse{Browse::Rename});
+            if (query.empty()) Draft(r).RenameRequested = true;
         } else if (!error(id).empty()) {
             Reveal(r, id, true);
         } else if (move && (b.Users[{id}].Count() || b.Users[{pick.From}].Count())) to = id;
@@ -578,20 +593,19 @@ static void AssignmentMenu(state::Registry &r, Browser &b, Browser::Assignment &
         Uses(r, pick.From);
         Uses(r, to);
         if (Button(("Confirm move to " + Definition(r, to).Label()).c_str())) {
-            action::Emit(assignment(to));
+            action::Emit(pick);
             CloseCurrentPopup();
         }
     }
-    if (search.Text != menu.Filter || search.Choice != menu.Choice || to != pick.To)
-        action::Post(action::scene::FilterCollectionPicker{std::move(search.Text), search.Choice, to});
 }
 
 void CollectionPicker(state::Registry &r) {
-    const auto &browser = r.Resources.get<const SceneChanges>().Browser;
-    if (!browser || browser->Scene != FrameScene(r) || !browser->Picker) return;
-    auto &menu = *browser->Picker;
-    Popup("Assign collection", std::exchange(menu.Open, false), [&] { AssignmentMenu(r, State(r), menu); });
-    if (!IsPopupOpen("Assign collection")) browser->Picker.reset();
+    auto &picker = Draft(r).Picker;
+    Popup("Assign collection", picker && std::exchange(picker->Open, false), [&] {
+        if (!picker) return CloseCurrentPopup();
+        AssignmentMenu(r, State(r), *picker);
+    });
+    if (picker && !IsPopupOpen("Assign collection")) picker.reset();
 }
 
 const CollectionKey *PendingCollectionControl(const state::Registry &r) {
@@ -623,6 +637,7 @@ static void MemberCommands(CollectionKey key) {
 
 void CollectionEditor(state::Registry &r, CollectionKey key) {
     auto &b = State(r);
+    auto &draft = Draft(r).Expression;
     if (b.Pending == key) {
         SetScrollHereY();
         b.Pending = {};
@@ -652,7 +667,8 @@ void CollectionEditor(state::Registry &r, CollectionKey key) {
                 else {
                     auto path = entry.Path;
                     path.replace(path.find(".collection:"), 12, ":");
-                    action::Emit(BrowserText{BrowserText::Pattern, b.Pattern + (b.Pattern.empty() ? "%" : " + %") + path});
+                    draft.Pattern += (draft.Pattern.empty() ? "%" : " + %") + path;
+                    draft.ClearPreview();
                 }
             }
             if (IsItemHovered()) CollectionInfo(entry.Label, "Use this collection in the rule.", entry.Path);
@@ -688,29 +704,32 @@ void CollectionEditor(state::Registry &r, CollectionKey key) {
     ui::Describe("Mode", "Automatic uses list rules when present. Included sets supply their list rules. Pattern references read their expressions.");
     if (expression || !data.Expression.empty()) TextWrapped("%s", CollectionExpression(r, key, data).c_str());
     Popup("Expression", Button("Edit expression"), [&] {
-        const bool opening = IsWindowAppearing();
+        if (IsWindowAppearing()) draft = {.Key = key, .Pattern = CollectionExpression(r, key, data)};
+        if (draft.Key != key) return CloseCurrentPopup();
         SetNextItemWidth(GetFontSize() * 26);
-        auto pattern = opening ? CollectionExpression(r, key, data) : b.Pattern;
-        const bool enter = InputText("##pattern", &pattern, ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool enter = InputText("##pattern", &draft.Pattern, ImGuiInputTextFlags_EnterReturnsTrue);
+        if (IsItemEdited()) draft.ClearPreview();
         TextDisabled("USD pattern, e.g. /World//Window*");
         picker("Insert reference");
         TextDisabled("Applying selects expression mode and retains list rules.");
         const bool preview = Button("Preview");
         SameLine();
         if (enter || preview || Button("Apply")) {
-            if (preview || !action::scene::QueryPattern(r, key, pattern).Error.empty()) {
-                action::Emit(BrowserText{.Input = BrowserText::Pattern, .Text = std::move(pattern), .Preview = key});
-            } else {
-                action::Emit(TextEdit{key, std::move(pattern), TextEdit::Expression});
-                CloseCurrentPopup();
+            auto query = QueryPattern(r, key, data, draft.Pattern);
+            draft.Error = std::move(query.Error);
+            if (draft.Error.empty()) {
+                if (preview) draft.Matches = query.Members(r, b.Scene);
+                else {
+                    action::Emit(TextEdit{key, draft.Pattern, TextEdit::Expression});
+                    CloseCurrentPopup();
+                }
             }
-        } else if (opening || pattern != b.Pattern) action::Post(BrowserText{BrowserText::Pattern, std::move(pattern)});
+        }
         SameLine();
         if (Button("Cancel")) CloseCurrentPopup();
-        if (opening) return;
-        if (!b.DraftError.empty()) TextWrapped("%s", b.DraftError.c_str());
-        else if (b.Draft) {
-            const auto &hits = *b.Draft;
+        if (!draft.Error.empty()) TextWrapped("%s", draft.Error.c_str());
+        else if (draft.Matches) {
+            const auto &hits = *draft.Matches;
             Text("%zu preview matches", hits.size());
             if (BeginChild("preview", {0, GetTextLineHeightWithSpacing() * 5}))
                 ui::ClippedRows(hits, [&](Entity e, int) { TextUnformatted(usd::PrimPathOf(r, e).c_str()); });
@@ -841,17 +860,12 @@ static void CollectionBindings(const state::Registry &r, state::Entity set, cons
 }
 
 namespace {
-uint64_t Branch(uint64_t parent, Entity id) {
-    return (parent ^ uint64_t(state::Integral(id))) * 1099511628211ull;
-}
-
-void BuildRows(state::Registry &r, Browser &b, const OutlinerRows &tree) {
+void BuildRows(state::Registry &r, Browser &b, const OutlinerRows &tree, bool reveal) {
     auto &view = View(r);
     const auto focusPath = b.FocusRow ? b.SpanAt(*b.FocusRow).Path : 0;
     b.Rows.clear();
     b.Count = 0;
     b.FocusRow.reset();
-    b.Editing.reset();
     b.Rebuild = false;
     // Collection disclosure only rearranges spans. Keep already ordered branches until their inputs change.
     if (std::exchange(b.TreeRevision, tree.Revision) != tree.Revision) b.Branches.clear();
@@ -896,20 +910,13 @@ void BuildRows(state::Registry &r, Browser &b, const OutlinerRows &tree) {
             if (entry->Nested && !entry->Parent) b.Roots.push_back(entry);
     }
     std::vector<uint64_t> opening;
-    if (std::exchange(b.Reveal, false) && b.Entries.contains(view.Focus)) {
-        b.ScrollToFocus = true;
-        std::vector<Entity> path;
-        for (auto *entry = &b.Entries.at(view.Focus); entry; entry = entry->Parent) path.push_back(entry->Id);
-        uint64_t prefix = 0;
-        for (auto id : path | std::views::reverse) {
-            prefix = Branch(prefix, id);
-            if (!view.Open.contains(prefix)) opening.push_back(prefix);
-        }
-    }
-    if (!opening.empty()) action::Post(action::scene::ExpandCollections{opening});
+    if (reveal) b.ForEachBranchTo(view.Focus, [&](uint64_t prefix) {
+        if (!view.Open.contains(prefix)) opening.push_back(prefix);
+    });
+    if (!opening.empty()) action::Post(Browse{Browse::ExpandTo, view.Focus});
     const auto visit = [&](this auto &&self, Browser::Entry &entry, Entity owner, uint64_t prefix, int depth) -> void {
         const auto id = entry.Id;
-        const auto path = Branch(prefix, id);
+        const auto path = Browser::Branch(prefix, id);
         if (view.Focus == id && (!b.FocusRow || path == focusPath)) b.FocusRow = b.Count;
         b.Rows.push_back({id, owner, path, b.Count++, depth, {}, entry.Visiting});
         if (entry.Visiting || (!view.Open.contains(path) && !std::ranges::contains(opening, path))) return;
@@ -944,6 +951,7 @@ struct CollectionPanel {
     const CollectionView &view;
     const ViewportFilters &filters;
     const OutlinerRows &tree;
+    ui::CollectionDraft &draft;
     const OutlinerIcons &icons = r.Resources.get<const ViewportIcons>().Outliner;
     Entity revealObject{Null};
 
@@ -973,7 +981,7 @@ struct CollectionPanel {
         SetNextItemWidth(-GetFrameHeight() - GetStyle().ItemSpacing.x);
         // Keep the focus outline inside the fixed-height tree row.
         PushStyleColor(ImGuiCol_NavCursor, 0u);
-        auto text = b.Name;
+        auto &text = draft.Name;
         const bool enter = InputText("##rename", &text, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
         PopStyleColor();
         RenderNavCursor({GetItemRectMin(), GetItemRectMax()}, GetItemID(), ImGuiNavRenderCursorFlags_Compact);
@@ -983,11 +991,10 @@ struct CollectionPanel {
                 action::Emit(TextEdit{{id}, std::string{name}, TextEdit::Rename});
                 if (!MatchesSearch(name, tree.Search)) {
                     Reveal(r, id);
-                } else b.ScrollToFocus = true;
+                } else draft.ScrollToFocus = true;
             }
-            b.Editing.reset();
-        } else if (text != b.Name) action::Post(BrowserText{BrowserText::Name, std::move(text)});
-        else if (!IsItemActive()) SetKeyboardFocusHere(-1);
+            draft.Editing.reset();
+        } else if (!IsItemActive()) SetKeyboardFocusHere(-1);
     }
 
     static float Indent(int depth) {
@@ -1069,7 +1076,7 @@ struct CollectionPanel {
         if (BeginPopupContextItem()) {
             if (id != Null && MenuItem("Show in object hierarchy")) revealObject = e;
             if (addressable && MenuItem("Add to collection...")) RequestCollectionPicker(r, e);
-            if (direct && addressable && MenuItem(("Move from " + Definition(r, id).Label() + "...").c_str())) PickerRequest({.From = id, .Route = CollectionRoute(r, e)});
+            if (direct && addressable && MenuItem(("Move from " + Definition(r, id).Label() + "...").c_str())) PickerRequest(r, {.From = id, .Route = CollectionRoute(r, e)});
             if (entry && !context && MenuItem("Edit rules")) {
                 action::Emit(Browse{Browse::Rules, id});
             }
@@ -1097,9 +1104,10 @@ struct CollectionPanel {
         if (span.Cycle) detail = "Cycle";
         else if (entry.Expression) detail = "Expression   " + detail;
         else if (span.Parent != Null) detail = "Linked   " + detail;
-        const bool editing = b.Editing == span.Row;
+        const bool editing = draft.Editing == span.Row;
         const auto focus = [&](bool rename) {
-            action::Post(Browse{.Operation = Browse::Focus, .Target = id, .Enabled = rename, .Row = span.Row});
+            draft.RenameRequested = rename;
+            action::Post(Browse{.Operation = Browse::Focus, .Target = id, .Row = span.Row});
         };
         SetCursorPosX(GetCursorPosX() + indent + h);
         if (editing) {
@@ -1147,7 +1155,7 @@ struct CollectionPanel {
         const auto hint = !view.ShowObjects ? "Search collections" : !view.ShowCollections ? "Search objects" :
                                                                                              "Search scene";
         auto search = tree.Search;
-        if (InputTextWithHint("##search", hint, &search)) action::Emit(BrowserText{BrowserText::Search, std::move(search)});
+        if (InputTextWithHint("##search", hint, &search)) action::Emit(action::scene::SetOutlinerSearch{std::move(search)});
         SameLine();
         const auto pos = GetCursorScreenPos();
         const bool filtered = !view.ShowCollections || !view.ShowObjects || !tree.ShowChildren || (multiple && view.All);
@@ -1175,7 +1183,7 @@ struct CollectionPanel {
         ui::Describe("New collection", "Create an empty collection and edit its name. Press C to keep the default name. Use M to group selected objects.");
         if (create || quickCreate) {
             action::Emit(TextEdit{{}, {}, TextEdit::New});
-            if (create) action::Post(Browse{Browse::Rename});
+            if (create) draft.RenameRequested = true;
         }
     }
 
@@ -1229,10 +1237,10 @@ struct CollectionPanel {
             }
         };
         // Focusing the inline name editor must not clear object selection.
-        const auto *ms = BeginMultiSelect(b.Editing ? ImGuiMultiSelectFlags_NoAutoSelect : ImGuiMultiSelectFlags_None);
+        const auto *ms = BeginMultiSelect(draft.Editing ? ImGuiMultiSelectFlags_NoAutoSelect : ImGuiMultiSelectFlags_None);
         resolve(*ms);
         const auto anchor = position(ms->RangeSrcItem);
-        auto scroll = std::exchange(b.ScrollToFocus, false) ? b.FocusRow : std::nullopt;
+        auto scroll = std::exchange(draft.ScrollToFocus, false) ? b.FocusRow : std::nullopt;
         if (b.ScrollToObject != Null) {
             const auto it = std::ranges::find(tree.Rows, std::exchange(b.ScrollToObject, Null), &OutlinerRows::Row::Entity);
             if (it != tree.Rows.end()) scroll = int(it - tree.Rows.begin());
@@ -1245,23 +1253,27 @@ struct CollectionPanel {
             else ObjectRow(s, s.Objects[i - s.Row], i);
             if (scroll == i && !IsItemVisible()) SetScrollHereY();
         },
-                        GetFrameHeightWithSpacing(), {scroll, b.Editing, anchor});
+                        GetFrameHeightWithSpacing(), {scroll, draft.Editing, anchor});
         resolve(*EndMultiSelect());
         if (!out.Entities.empty() || out.Clear != Clear::None || out.NavToActive != Null) action::Emit(std::move(out));
         if (revealObject != Null) ShowObject(r, revealObject);
     }
 
     void Tree(bool rename) {
-        if (b.Rebuild || b.TreeRevision != tree.Revision) BuildRows(r, b, tree);
+        const bool reveal = std::exchange(b.Reveal, false) || (rename && view.Focus != Null && !b.FocusRow);
+        if (reveal || b.Rebuild || b.TreeRevision != tree.Revision) {
+            draft.Editing.reset();
+            BuildRows(r, b, tree, reveal);
+        }
+        if ((reveal || rename) && b.FocusRow) draft.ScrollToFocus = true;
         if (rename && b.FocusRow) {
-            b.ScrollToFocus = true;
-            b.Editing = b.FocusRow;
-            b.Name = Definition(r, view.Focus).Label();
+            draft.Editing = b.FocusRow;
+            draft.Name = Definition(r, view.Focus).Label();
         }
         if (BeginChild(tree.Search.empty() ? "Scene tree" : "Matches", {0, 0})) {
             PushStyleVarY(ImGuiStyleVar_ItemSpacing, 2.f);
             const bool root = view.ShowCollections && tree.Search.empty();
-            if (root && b.ScrollToFocus) SetNextItemOpen(true);
+            if (root && draft.ScrollToFocus) SetNextItemOpen(true);
             if (!root || TreeNodeEx("Scene Collection", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_NoTreePushOnOpen)) {
                 if (b.Count) Rows();
                 else TextDisabled(!tree.Search.empty() ? "No matches" : view.ShowObjects ? "No objects" :
@@ -1357,7 +1369,7 @@ struct CollectionPanel {
         EndDisabled();
         ui::Describe("Isolate", solo ? "Restore the previous collection filters." : "Show only matching objects and lights.");
         SameLine();
-        if (Button("Rename")) action::Emit(Browse{Browse::Rename});
+        if (Button("Rename")) draft.RenameRequested = true;
         SameLine();
         bool remove = false;
         Popup("Collection commands", Button("More..."), [&] {
@@ -1405,19 +1417,18 @@ void SceneBrowser(state::Registry &r) {
     if (!r.all_of<CollectionView>(scene)) return;
     auto &view = View(r);
     auto &b = State(r);
-    b.DragTarget = false;
+    auto &draft = Draft(r);
+    draft.DragTarget = false;
     if (std::exchange(b.LastFocus, view.Focus) != view.Focus) {
-        b.Editing.reset();
-        if (view.ShowCollections && view.Focus != Null) b.Reveal = b.Rebuild = true;
+        draft.Editing.reset();
+        if (view.ShowCollections && view.Focus != Null) b.Reveal = true;
     }
     ui::ScopedID sceneID{scene};
     const auto &filters = r.get<const ViewportFilters>(scene);
-    CollectionPanel panel{r, b, view, filters, r.get<const OutlinerRows>(state::Document)};
+    CollectionPanel panel{r, b, view, filters, r.get<const OutlinerRows>(state::Document), draft};
     // Creation sets the new focus when its action runs at frame end.
-    if (view.ShowCollections && !b.Editing && Shortcut(ImGuiKey_F2)) action::Emit(Browse{Browse::Rename});
-    const bool rename = std::exchange(b.RenameRequested, false);
-    const bool quickCreate = !b.Editing && Shortcut(ImGuiKey_C);
-    if (rename && view.Focus != Null && !b.FocusRow) b.Reveal = b.Rebuild = true;
+    const bool rename = std::exchange(draft.RenameRequested, false) || (view.ShowCollections && !draft.Editing && Shortcut(ImGuiKey_F2));
+    const bool quickCreate = !draft.Editing && Shortcut(ImGuiKey_C);
     const float h = GetFrameHeight();
     if (BeginChild("Browser", {0, h * view.Rows}, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         panel.Toolbar(quickCreate);
@@ -1427,7 +1438,7 @@ void SceneBrowser(state::Registry &r) {
     EndChild();
     InvisibleButton("Divider", {-1, 6});
     if (IsItemHovered() || IsItemActive()) SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-    if (IsItemActive() && GetIO().MouseDelta.y != 0) action::Emit(Browse{.Operation = Browse::Resize, .Rows = view.Rows + GetIO().MouseDelta.y / h});
+    if (IsItemActive() && GetIO().MouseDelta.y != 0) action::Emit(Browse{.Operation = Browse::Resize, .RowDelta = GetIO().MouseDelta.y / h});
     const auto lo = GetItemRectMin(), hi = GetItemRectMax();
     GetWindowDrawList()->AddLine({lo.x, lo.y + 3}, {hi.x, lo.y + 3}, GetColorU32(IsItemHovered() ? ImGuiCol_SeparatorHovered : ImGuiCol_Separator), 2);
     const auto *shown = r.try_get<const SceneBuffers>(scene);
@@ -1451,5 +1462,5 @@ void SceneBrowser(state::Registry &r) {
         if (Button("Clear filters")) action::Emit(EyeAction{EyeAction::ClearFilters});
     }
     if (view.Focus != Null && b.Entries.contains(view.Focus)) panel.Inspector(view.Focus);
-    if (!b.DragTarget && DraggedItem() != Null) CollectionInfo(b.DragLabel, "Drop on a collection to add it.");
+    if (!draft.DragTarget && DraggedItem() != Null) CollectionInfo(draft.DragLabel, "Drop on a collection to add it.");
 }

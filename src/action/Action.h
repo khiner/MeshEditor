@@ -6,6 +6,7 @@
 #error "Include the action's domain header, not action/Action.h. See the comment above this check."
 #endif
 
+#include "TypeList.h"
 #include "Variant.h"
 #include "action/Animation.h"
 #include "action/Audio.h"
@@ -42,30 +43,16 @@ template<typename L> Action MakeAction(L &&leaf) {
     return Action{std::in_place_index<D>, std::variant_alternative_t<D, Action>{std::in_place_type<Leaf>, std::forward<L>(leaf)}};
 }
 
-// Exclude actions with external side effects from replay.
-template<typename T> inline constexpr bool Recordable = true;
-template<> inline constexpr bool Recordable<io::SaveGltf> = false;
-template<> inline constexpr bool Recordable<io::SaveUsd> = false;
-template<> inline constexpr bool Recordable<io::SaveMaterialX> = false;
-template<> inline constexpr bool Recordable<scene::OpenCollectionPicker> = false;
-template<> inline constexpr bool Recordable<scene::FilterCollectionPicker> = false;
-template<> inline constexpr bool Recordable<scene::Browse> = false;
-template<> inline constexpr bool Recordable<scene::ExpandCollections> = false;
-template<> inline constexpr bool Recordable<scene::ExpandObject> = false;
-template<> inline constexpr bool Recordable<scene::BrowserText> = false;
-template<> inline constexpr bool Recordable<view::SetNodeSearch> = false;
-template<> inline constexpr bool Recordable<view::SetPropertySearch> = false;
-template<> inline constexpr bool Recordable<view::PinObject> = false;
-template<> inline constexpr bool Recordable<view::LatchTransform> = false;
-// View values belong to the workspace.
-template<typename T>
-    requires requires(const T &a) { a.Viewport; }
-inline constexpr bool Recordable<T> = false;
-// A viewport's existence and scene belong to the document.
-template<> inline constexpr bool Recordable<view::SetViewportScene> = true;
-template<> inline constexpr bool Recordable<view::RemoveViewport> = true;
-template<> inline constexpr bool Recordable<timeline::EnterPresentation> = false;
-template<> inline constexpr bool Recordable<audio::SetOutputDevice> = false;
+// Panel changes have no component events. Posted controls share the frame's event pass.
+template<typename T> inline constexpr bool PanelOnly = InTypeList<T, TypeList<view::SetPanelVisible, view::SetPropertySearch, view::EnterGraph, view::EnterAudioGraph, view::NavigateCanvas, view::InspectNode, view::MarkReportsRead, timeline::ShowEditor, timeline::SelectPoint, timeline::FitEditor>>;
+
+// A viewport's existence and scene are document edits. Its view settings are live workspace state.
+template<typename T> inline constexpr bool Live = PanelOnly<T> ||
+    (requires(const T &a) { a.Viewport; } && !InTypeList<T, TypeList<view::SetViewportScene, view::RemoveViewport>>) ||
+    InTypeList<T, TypeList<view::PinObject, view::LatchTransform, view::StopCameraMotion, view::RecompileShaders, scene::Browse, scene::ExpandObject, scene::SetOutlinerSearch, timeline::EnterPresentation, audio::SetPreview, audio::Retrigger, audio::CancelModalSolve>>;
+
+// Run exports and job requests only on committed data. Record the worker result separately.
+template<typename T> inline constexpr bool Recordable = !Live<T> && !InTypeList<T, TypeList<io::SaveGltf, io::SaveUsd, io::SaveMaterialX, audio::SetOutputDevice, audio::StartModalSolve, object::RequestRig, object::RequestSkin, animation::RequestMotion, animation::RequestFace, animation::RequestFaceFile>>;
 
 template<typename A, typename F> decltype(auto) VisitLeaf(A &&a, F &&fn) {
     return std::visit([&](auto &&domain) { return std::visit(fn, domain); }, std::forward<A>(a));

@@ -60,26 +60,23 @@ struct OpenStep {
 };
 
 namespace {
-auto Kind(const action::Action &a) {
-    return std::pair{a.index(), std::visit([](const auto &domain) { return domain.index(); }, a)};
-}
 // Continuations require the same action kind and, for updates, the same target and field.
 bool Continues(const action::Action &a, const action::Action &previous) {
-    if (Kind(a) != Kind(previous)) return false;
-    return std::visit([&](const auto &domain) {
-        using Domain = std::decay_t<decltype(domain)>;
-        return std::visit([&](const auto &action) {
-            using A = std::decay_t<decltype(action)>;
-            if constexpr (action::IsUpdate<A>) {
-                const auto &other = std::get<A>(std::get<Domain>(previous));
-                const auto *entity = std::get_if<state::Entity>(&action.Target);
-                const auto *other_entity = std::get_if<state::Entity>(&other.Target);
-                return action.Target.index() == other.Target.index() && (!entity || *entity == *other_entity) && action.ComponentType == other.ComponentType && action.Offset == other.Offset;
-            } else {
+    return std::visit([&]<typename Domain>(const Domain &domain) {
+        const auto *prior = std::get_if<Domain>(&previous);
+        if (!prior || domain.index() != prior->index()) return false;
+        if constexpr (std::same_as<Domain, action::Core>) {
+            return std::visit([&]<typename A>(const A &leaf) {
+                if constexpr (action::IsUpdate<A>) {
+                    const auto &other = std::get<A>(*prior);
+                    if (leaf.ComponentType != other.ComponentType || leaf.Offset != other.Offset || leaf.Target.index() != other.Target.index()) return false;
+                    if (const auto *entity = std::get_if<state::Entity>(&leaf.Target)) return *entity == std::get<state::Entity>(other.Target);
+                }
                 return true;
-            }
-        },
-                          domain);
+            },
+                              domain);
+        }
+        return true;
     },
                       a);
 }
@@ -161,15 +158,16 @@ void SettleRecordedFrame(Project &session, double frame, double playback_frame) 
     }
     r.edit<PlaybackFrame>(state::Document).Value = playback_frame;
 }
+void Dispatch(state::Registry &r, const action::Action &a) {
+    struct Applying {
+        state::Registry &R;
+        ~Applying() { R.Applying = false; }
+    } applying{r};
+    r.Applying = true;
+    std::visit([&](const auto &domain) { Apply(r, domain); }, a);
+}
 void Tick(Project &session, const action::Action &a, EventPass pass = EventPass::Frame) {
-    {
-        struct Applying {
-            explicit Applying(state::Registry &r) : R(r) { R.Applying = true; }
-            ~Applying() { R.Applying = false; }
-            state::Registry &R;
-        } applying{session.R};
-        std::visit([&](const auto &domain) { Apply(session.R, domain); }, a);
-    }
+    Dispatch(session.R, a);
     session.Settle(pass);
 }
 std::expected<void, std::string> RunRecorded(Project &session, store::History &source, std::span<const action::Action> actions, std::span<const uint32_t> workspaces) {
@@ -268,11 +266,11 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
         const bool keep = action::IsRecordable(a);
         auto &frame = session.R.Resources.get<FrameState>();
         frame.Scene = ActingScene(session.R);
-        ActionInputs inputs{frame.Scene, frame.DeltaTime, session.R.get<const PlaybackFrame>(state::Document).Value, session.R.get<const TimelinePlayback>(state::Document).CurrentFrame, frame.FixedFrameStep, pass, frame.DisplayFramebufferScale, staged};
-        if (staged && session.R.get<const TimelinePlayback>(state::Document).Playing)
-            if (auto *pivot = session.R.try_get<const StartPivot>(state::Document)) inputs.Pivot = *pivot;
-        // A read-only export must leave the last recorded action's workspace intact.
         if (keep) {
+            const auto &playback = session.R.get<const TimelinePlayback>(state::Document);
+            ActionInputs inputs{frame.Scene, frame.DeltaTime, session.R.get<const PlaybackFrame>(state::Document).Value, playback.CurrentFrame, frame.FixedFrameStep, pass, frame.DisplayFramebufferScale, staged};
+            if (staged && playback.Playing)
+                if (auto *pivot = session.R.try_get<const StartPivot>(state::Document)) inputs.Pivot = *pivot;
             if (session.R.all_of<ActionInputs>(state::Document)) session.R.replace_if_changed(state::Document, inputs);
             else session.R.emplace<ActionInputs>(state::Document, inputs);
         }
@@ -322,7 +320,12 @@ std::optional<uint32_t> Step(Project &session, std::span<action::Action> actions
     session.ReleaseGesture();
     return committed;
 }
-bool ApplyPosted(Project &session, EventPass pass) {
+bool LiveDuringGesture(const action::Action &a) {
+    return action::VisitLeaf(a, []<typename T>(const T &) { return action::Live<T>; });
+}
+EventPass ApplyPosted(Project &session, EventPass pass, bool gesture_open = false) {
+    if (gesture_open && std::ranges::none_of(Steps, LiveDuringGesture)) return pass;
+
     // Drop a result whose node or object changed since it was posted, or that the node holds already.
     const auto takes = [&](const action::Action &a) {
         return action::VisitLeaf(a, [&]<typename A>(const A &leaf) {
@@ -338,13 +341,18 @@ bool ApplyPosted(Project &session, EventPass pass) {
             else return true;
         });
     };
-    bool applied = false;
     for (auto &a : std::exchange(Steps, {})) {
-        if (!takes(a)) continue;
-        Step(session, std::span{&a, 1}, applied ? EventPass::Settle : pass, {}, false);
-        applied = true;
+        if (action::VisitLeaf(a, []<typename T>(const T &) { return action::PanelOnly<T>; })) {
+            session.R.Resources.get<FrameState>().Scene = ActingScene(session.R);
+            Dispatch(session.R, a);
+        } else if (gesture_open && !LiveDuringGesture(a)) Steps.push_back(std::move(a));
+        else if (takes(a)) {
+            if (gesture_open) Record(session, std::move(a), pass);
+            else Step(session, std::span{&a, 1}, pass, {}, false);
+            pass = EventPass::Settle;
+        }
     }
-    return applied;
+    return pass;
 }
 } // namespace
 
@@ -451,7 +459,10 @@ std::expected<void, std::string> RunEncoded(Project &session, store::History &so
 std::expected<bool, std::string> EditableEncoded(std::span<const std::byte> actions) {
     return Decode(actions).transform([](const auto &decoded) { return Editable(decoded); });
 }
-void DiscardPostedSteps() { Steps.clear(); }
+void DiscardPostedSteps(bool keep_live) {
+    if (keep_live) std::erase_if(Steps, std::not_fn(LiveDuringGesture));
+    else Steps.clear();
+}
 
 std::optional<uint32_t> Do(Project &session, action::Action a, std::string label) {
     WaitForRender(session.R);
@@ -590,14 +601,29 @@ void Project::CancelGesture() {
     Recorded->Draft.reset();
     ++Revision;
 }
-void Project::Frame() {
+std::optional<Command> Project::Frame() {
     auto emitted = std::exchange(Emitted, {});
     const bool commit_requested = std::exchange(CommitRequested, false), cancel_requested = std::exchange(CancelRequested, false);
     WaitForRender(R);
     R.Resources.get<FrameState>().Scene = ActingScene(R);
-    if (const auto node = std::exchange(Navigation, {})) {
-        Navigate(*node);
-        return;
+    // The displayed overlay has consumed the previous action's one-shot transform request.
+    if (R.all_of<StartScreenTransform>(state::Document)) {
+        const auto *viewport = R.try_get<const Viewport>(FindActiveViewport(R));
+        if (viewport && viewport->Shown) R.remove<StartScreenTransform>(state::Document);
+    }
+    auto request = std::exchange(Pending, {});
+    if (const auto *step = std::get_if<HistoryStep>(&request)) {
+        if (*step == HistoryStep::Undo) Undo();
+        else Redo();
+        return {};
+    }
+    if (const auto *item = std::get_if<NavigateTo>(&request)) {
+        Navigate(item->Node);
+        return {};
+    }
+    if (const auto *cap = std::get_if<SetMemoryCap>(&request)) {
+        MemoryCap = cap->Bytes;
+        History.Evict(MemoryCap);
     }
     auto pass = EventPass::Frame;
     if (std::exchange(RestageRequested, false)) {
@@ -636,11 +662,12 @@ void Project::Frame() {
         FinishGesture(true);
         if (!R.get<const TimelinePlayback>(state::Document).Playing) pass = EventPass::Settle;
     }
-    if (!HasStaged() && ApplyPosted(*this, pass)) pass = EventPass::Settle;
-    if (pass == EventPass::Frame) {
+    if (ApplyPosted(*this, pass, HasStaged()) == EventPass::Frame) {
         PinPlaybackBase(*this);
         Settle();
     }
+    if (auto *command = std::get_if<Command>(&request)) return std::move(*command);
+    return {};
 }
 bool Project::EditNode(uint32_t node) {
     const auto parent = History.Nodes[node].Parent;

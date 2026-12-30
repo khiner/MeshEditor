@@ -7,6 +7,7 @@
 #include "project/store/History.h"
 
 #include <map>
+#include <variant>
 
 namespace project {
 struct Project;
@@ -18,13 +19,36 @@ std::unique_ptr<OpenStep, void (*)(OpenStep *)> NewOpenStep();
 std::expected<void, std::string> RunEncoded(Project &, store::History &source, std::span<const std::byte> actions, std::span<const uint32_t> workspaces);
 // Return whether any action has editable parameters or report the decoding error.
 std::expected<bool, std::string> EditableEncoded(std::span<const std::byte> actions);
-void DiscardPostedSteps();
+void DiscardPostedSteps(bool keep_live = false);
 
 // Project archives include the working directory and actions archives include actions, workspace pages and assets.
 // Both include a final workspace snapshot.
 enum class ArchiveForm : uint8_t { Project,
                                    Actions };
 std::expected<void, std::string> WriteActionsArchive(const store::History &, const std::filesystem::path &path, std::span<const std::byte> workspace);
+
+// Project commands run at a frame boundary outside the document's action history.
+enum class HistoryStep : uint8_t { Undo,
+                                   Redo };
+struct NavigateTo {
+    uint32_t Node;
+};
+struct SetMemoryCap {
+    uint64_t Bytes;
+};
+struct Command {
+    enum Kind : uint8_t { New,
+                          NewEmpty,
+                          Open,
+                          Restore,
+                          Save,
+                          SaveAs,
+                          Revert,
+                          ClearHistory,
+                          ValidateHistory };
+    Kind Operation;
+    std::filesystem::path Path;
+};
 
 // Construct before engine initialization so all document entities use the versioned allocator.
 // Close history before tearing down the scene's stores.
@@ -44,8 +68,9 @@ struct Project {
     bool ClearHistory();
     bool Close();
 
-    // Apply frame requests and gestures before posted steps, deferring those steps until the gesture ends.
-    void Frame();
+    // Allow workspace changes during a gesture and defer posted edits and job starts until it ends.
+    // Return file and application commands for the host to apply after presenting the UI.
+    std::optional<Command> Frame();
     // Finish the gesture and commit each posted step separately.
     void ApplySteps();
     bool HasStaged() const { return GestureBase.has_value(); }
@@ -55,7 +80,17 @@ struct Project {
     void Undo();
     void Redo();
     bool Replay();
-    void RequestNavigate(uint32_t node) { Navigation = node; }
+    // Cancelling a history edit returns to the edited node before stepping from it.
+    bool CanStep(HistoryStep step) const {
+        if (step == HistoryStep::Undo) return Editing || History.CanUndo();
+        return Editing ? History.Nodes[*Editing].RedoChild.has_value() : History.CanRedo();
+    }
+    void Request(HistoryStep step) {
+        if (CanStep(step)) Pending = step;
+    }
+    void RequestNavigate(uint32_t node) { Pending = NavigateTo{node}; }
+    void Request(SetMemoryCap cap) { Pending = cap; }
+    void Request(Command::Kind op, std::filesystem::path path = {}) { Pending = Command{op, std::move(path)}; }
     bool Audit(std::string &why);
 
     store::History History;
@@ -77,7 +112,6 @@ struct Project {
     bool Returning{}; // Preserve solve inputs, posted steps and interaction when restoring PlaybackBase
     size_t GestureStart{};
     bool Replaced{}; // The current gesture step replaced the previous step's actions
-    std::optional<uint32_t> Navigation;
     std::optional<uint32_t> Editing; // The node the open gesture replaces on commit
 
     bool RestageRequested{false};
@@ -105,6 +139,7 @@ struct Project {
     state::Registry &R;
 
 private:
+    std::variant<std::monostate, HistoryStep, NavigateTo, SetMemoryCap, Command> Pending;
     struct LeftDocument {
         store::Snapshot Pin;
         store::Version Workspace;

@@ -15,11 +15,35 @@
 #include "render/MaterialTextureSchema.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
+#include "selection/Selection.h"
 #include "viewport/InteractionComponents.h"
 
 #include <unordered_set>
 
 namespace graph {
+state::Entity ItemGraph(const state::Registry &r, state::Entity target) {
+    if (const auto *subgraph = r.try_get<const SubgraphItems>(target)) return subgraph->ParentEntity;
+    auto graph = state::Document;
+    if (r.all_of<BoneIndex>(target)) {
+        graph = FindArmatureObject(r, target);
+    } else if (r.all_of<ObjectKind>(target)) {
+        graph = FrameScene(r);
+        if (!InScene(r, target, graph)) {
+            for (const auto scene : SortedEntities(r.view<const Scene>()))
+                if (InScene(r, target, scene)) {
+                    graph = scene;
+                    break;
+                }
+        }
+    }
+    for (;;) {
+        const auto representative = GraphRepresentative(r, graph, target);
+        if (representative == target || !r.all_of<SubgraphItems>(representative)) break;
+        graph = representative;
+    }
+    return graph;
+}
+
 state::Entity GraphRoot(const state::Registry &r, state::Entity graph) {
     while (const auto *subgraph = r.try_get<const SubgraphItems>(graph)) graph = subgraph->ParentEntity;
     return graph;

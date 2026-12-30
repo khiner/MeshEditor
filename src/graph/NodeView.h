@@ -5,6 +5,8 @@
 struct NodesPanel;
 
 namespace graph {
+inline constexpr auto KindTitles{[]<typename... Ks>(TypeList<Ks...>) { return std::array{field::TypeLabel<Ks>.c_str()...}; }(NodeKinds{})};
+
 // KindCount denotes a scene node.
 struct EditorNode {
     state::Entity Item;
@@ -82,6 +84,5 @@ NodeView ProjectItemGraph(const state::Registry &, state::Entity graph);
 const char *ItemLabel(const state::Registry &, state::Entity);
 void DrawSceneAddMenu(const state::Registry &, state::Entity graph);
 void DrawSceneNodeMenu(const state::Registry &, NodesPanel &, state::Entity);
-void DrawReferenceMenu(const state::Registry &, NodesPanel &, SceneReference);
-bool EnterNode(const state::Registry &, NodesPanel &, state::Entity);
+void DrawReferenceMenu(const state::Registry &, SceneReference);
 } // namespace graph

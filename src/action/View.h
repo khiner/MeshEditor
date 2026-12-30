@@ -135,10 +135,35 @@ struct SetStudioEnvironment {
     std::string Name;
 };
 
-struct SetNodeSearch {
-    std::string Text;
-    int Choice{};
+struct SetPanelVisible {
+    std::string Name;
+    bool Visible;
 };
+struct SetViewportOpen {
+    state::Entity Viewport;
+    bool Open;
+};
+struct StopCameraMotion {};
+struct EnterGraph {
+    state::Entity Target;
+    enum Mode : uint8_t { Direct,
+                          Node,
+                          Breadcrumb,
+                          Reveal } Via{Direct};
+};
+struct EnterAudioGraph {};
+struct NavigateCanvas {
+    numeric::vec2 Pan{}, Anchor{};
+    float Scale{1};
+    void Apply(numeric::vec2 &offset, float &zoom) const;
+};
+struct InspectNode {
+    state::Entity Node;
+};
+struct MarkReportsRead {
+    size_t Through;
+};
+struct RecompileShaders {};
 struct SetPropertySearch {
     std::string Text;
 };
@@ -161,7 +186,8 @@ using Action = std::variant<
     ResetViewCamera, ResetViewportTheme, ResetNodeTheme, ResetInterfaceTheme, ResetTimelineTheme, ResetPbrLighting, SetWorkspaceLights,
     SetViewCameraTarget, SetViewCameraLens, SetViewCameraTargetDirection,
     EditOp, MoveOp, RenameOp, RotateSelection, TransformSelection, TransformElements, SetActiveTool, LatchTransform,
-    SetStudioEnvironment, SetNodeSearch, SetPropertySearch, PinObject, FocusViewport, AddViewport, RemoveViewport>;
+    SetStudioEnvironment, SetPropertySearch, PinObject, FocusViewport, AddViewport, RemoveViewport,
+    SetPanelVisible, SetViewportOpen, StopCameraMotion, EnterGraph, EnterAudioGraph, NavigateCanvas, InspectNode, MarkReportsRead, RecompileShaders>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::view

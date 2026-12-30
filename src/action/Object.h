@@ -80,6 +80,8 @@ struct SetSelectedSharp {
     bool Sharp;
 };
 struct ParentToActive {};
+struct RequestRig {};
+struct RequestSkin {};
 struct ClearParent {
     Target Target{OnSelected{}};
 };
@@ -174,7 +176,7 @@ struct SetUdim {
 using Action = std::variant<
     Delete, Duplicate, DuplicateLinked, Instantiate, SetVisible, ShadeSelected,
     SetSelectedSharp,
-    ParentToActive, ClearParent, SetParent, ApplyRig, PaintFromImage, ApplySkin,
+    ParentToActive, ClearParent, SetParent, RequestRig, RequestSkin, ApplyRig, PaintFromImage, ApplySkin,
     AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, AddVolumeBox, ImportMesh,
     SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage, SetUdim,

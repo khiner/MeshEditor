@@ -37,24 +37,26 @@ void ClippedRows(auto &&rows, auto &&draw) {
 // Keep focus in the query while navigating clipped results with the arrow keys.
 struct PickerSearch {
     std::string Text;
-    int Choice;
-    int Previous;
-    bool Enter, Edited;
+    int Choice{};
+    bool Enter{}, Changed{};
 
-    PickerSearch(const char *hint, std::string text, int choice) : Text(std::move(text)), Choice(choice), Previous(choice) {
+    void Input(const char *hint) {
+        const int previous = Choice;
         const auto move = [](ImGuiInputTextCallbackData *data) {
             *static_cast<int *>(data->UserData) += data->EventKey == ImGuiKey_DownArrow ? 1 : -1;
             return 0;
         };
         Enter = ImGui::InputTextWithHint("##search", hint, &Text, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory, move, &Choice);
-        Edited = ImGui::IsItemEdited();
-        if (Edited) Choice = 0;
+        const bool edited = ImGui::IsItemEdited();
+        if (edited) Choice = 0;
+        Changed = edited || previous != Choice;
         ImGui::Spacing();
     }
 
     std::optional<int> Results(int count, float width, auto draw, const char *empty = nullptr) {
-        Choice = std::clamp(Choice, 0, std::max(0, count - 1));
-        const bool scroll = count && (Edited || Choice != Previous);
+        const int clamped = std::clamp(Choice, 0, std::max(0, count - 1));
+        const bool scroll = count && (Changed || Choice != clamped);
+        Choice = clamped;
         const float height = ImGui::GetFrameHeightWithSpacing();
         std::optional<int> picked;
         if (ImGui::BeginChild("##results", {width, count || empty ? height * std::clamp(count, 1, 10) : 1.f}, 0, empty ? 0 : ImGuiWindowFlags_NoScrollbar)) {

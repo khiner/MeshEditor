@@ -2,6 +2,8 @@
 
 #include "action/Core.h"
 #include "animation/AnimationData.h"
+#include "graph/AudioGraphs.h"
+#include "ml/Models.h"
 #include "usd/ClipSet.h"
 
 #include <filesystem>
@@ -82,7 +84,21 @@ struct ApplyFace {
 // Ignores case, separators and a node prefix, and takes a side's first letter: `blendShape1.eyeBlink_L`.
 std::vector<std::pair<uint32_t, uint32_t>> FaceTargets(const state::Registry &, state::Entity object);
 
-using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve, EditValueClips, ApplyMotion, ApplyFace>;
+struct RequestMotion {
+    std::string Prompt;
+    float Seconds;
+    uint32_t Seed;
+};
+struct RequestFace {
+    ml::FaceStyle Style;
+    graph::ClipOutput Clip;
+};
+struct RequestFaceFile {
+    ml::FaceStyle Style;
+    std::filesystem::path File;
+};
+
+using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape, EditCurve, EditValueClips, ApplyMotion, ApplyFace, RequestMotion, RequestFace, RequestFaceFile>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::animation

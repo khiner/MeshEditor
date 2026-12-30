@@ -13,7 +13,6 @@
 #include "audio/AudioStores.h"
 #include "audio/ContactModel.h"
 #include "audio/SurfaceContact.h"
-#include "gizmo/GizmoInteraction.h"
 #include "graph/AudioGraphs.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
@@ -746,7 +745,7 @@ void SetupDocument(state::Registry &r) {
     r.emplace_or_replace<ViewportTheme>(state::Document, Defaults::ViewportTheme);
     defaults(TypeList<graph::NodeTheme, InterfaceTheme, TimelineTheme, TransformGizmoState, AnisotropicFilter>{});
     physics::ApplySimulationSettings(r, r.emplace_or_replace<PhysicsSimulationSettings>(state::Document));
-    defaults(TypeList<AudioOutputMix, Striker, ModalSoundControls, PlaybackFrame, LastEvaluatedFrame, TimelineView, TimelineRange, TimelinePlayback, TimelineNavigation, Animations, BoxSelectState, GizmoInteraction, TransformRoots, EditPrimaries, SelectionFlags, SelectedKeyframes, OutlinerRows>{});
+    defaults(TypeList<AudioOutputMix, Striker, ModalSoundControls, PlaybackFrame, LastEvaluatedFrame, TimelineView, TimelineRange, TimelinePlayback, TimelineNavigation, Animations, BoxSelectState, TransformRoots, EditPrimaries, SelectionFlags, SelectedKeyframes, OutlinerRows>{});
     SurfaceSetupDocument(r);
 }
 

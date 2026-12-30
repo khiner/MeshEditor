@@ -154,22 +154,23 @@ void BrowseScene(state::Registry &r, const Browse &a) {
             view.Focus = b.LastFocus = a.Target;
             if (a.Row >= 0 && a.Row < b.Count) b.FocusRow = a.Row;
             else b.FocusRow.reset();
-            b.RenameRequested = a.Enabled;
             return;
         case Browse::Rules:
             view.Focus = a.Target;
             b.Rules = true;
             return;
-        case Browse::Rename: b.RenameRequested = true; return;
-        case Browse::Reveal:
+        case Browse::Reveal: {
+            const auto entry = b.Entries.find(a.Target);
+            if (entry == b.Entries.end()) return;
+            view.All |= !entry->second.Listed;
             view.ShowCollections = true;
             view.Focus = a.Target;
-            view.All |= a.Enabled;
             b.Rules = a.ShowRules;
-            b.Reveal = b.Rebuild = true;
+            b.Reveal = true;
             if (tree.Search.empty()) return;
             tree.Search.clear();
             break;
+        }
         case Browse::ShowObject:
             view.ShowCollections = false;
             view.ShowObjects = tree.ShowChildren = true;
@@ -178,6 +179,9 @@ void BrowseScene(state::Registry &r, const Browse &a) {
             b.ScrollToObject = a.Target;
             for (auto at = ParentOrNull(r, a.Target); at != Null; at = ParentOrNull(r, at)) tree.Open.insert(at);
             break;
+        case Browse::ExpandTo:
+            b.ForEachBranchTo(a.Target, [&](uint64_t path) { view.Open.insert(path); });
+            return;
         case Browse::OpenBranch:
             if (a.Enabled) view.Open.insert(a.Path);
             else view.Open.erase(a.Path);
@@ -199,7 +203,7 @@ void BrowseScene(state::Registry &r, const Browse &a) {
             return;
         case Browse::Children: tree.ShowChildren = a.Enabled; break;
         case Browse::Alphabetical: tree.Alphabetical = a.Enabled; break;
-        case Browse::Resize: view.Rows = std::clamp(a.Rows, 5.f, 60.f); return;
+        case Browse::Resize: view.Rows = std::clamp(view.Rows + a.RowDelta, 5.f, 60.f); return;
     }
     BuildOutlinerRows(r, tree);
 }
@@ -252,15 +256,6 @@ void StoreRules(state::Registry &r, CollectionKey key, Collection data) {
 }
 
 } // namespace
-
-CollectionQuery QueryPattern(const state::Registry &r, CollectionKey key, std::string_view pattern) {
-    const auto *data = DefinitionOf(r, key);
-    if (!data) return {.Error = "Missing collection"};
-    auto draft = *data;
-    if (auto error = SetCollectionPattern(r, key, pattern, draft); !error.empty()) return {.Error = std::move(error)};
-    if (CircularCollection(r, key, draft)) return {.Error = "This reference creates a cycle."};
-    return ResolveCollection(r, key, Null, {}, &draft);
-}
 
 std::string_view TrimCollectionName(std::string_view input) {
     constexpr auto spaces = " \t\r\n";
@@ -591,18 +586,7 @@ std::string CheckAssignment(const state::Registry &r, const AssignCollection &a)
 void Apply(state::Registry &r, const Action &action) {
     std::visit(
         overloaded{
-            [&](const OpenCollectionPicker &a) { CollectionBrowser::For(r).Picker.emplace(a.Target); },
-            [&](const FilterCollectionPicker &a) {
-                if (auto &m = CollectionBrowser::For(r).Picker) {
-                    m->Filter = a.Text;
-                    m->Choice = a.Choice;
-                    m->Target.To = a.To;
-                }
-            },
             [&](const Browse &a) { BrowseScene(r, a); },
-            [&](const ExpandCollections &a) {
-                if (auto *view = r.try_edit<CollectionView>(FrameScene(r))) view->Open.insert_range(a.Paths);
-            },
             [&](const ExpandObject &a) {
                 auto e = a.Owner;
                 if (a.Node != UINT32_MAX) {
@@ -617,24 +601,10 @@ void Apply(state::Registry &r, const Action &action) {
                 else tree.Open.erase(e);
                 BuildOutlinerRows(r, tree);
             },
-            [&](const BrowserText &a) {
-                if (a.Input == BrowserText::Search) {
-                    auto &tree = r.edit<OutlinerRows>(state::Document);
-                    tree.Search = a.Text;
-                    BuildOutlinerRows(r, tree);
-                    return;
-                }
-                auto &b = CollectionBrowser::For(r);
-                if (a.Input == BrowserText::Name) b.Name = a.Text;
-                else {
-                    b.Pattern = a.Text;
-                    b.ClearDraft();
-                    if (a.Preview.Owner != Null) {
-                        auto query = QueryPattern(r, a.Preview, a.Text);
-                        if (query.Error.empty()) b.Draft = query.Members(r, b.Scene);
-                        else b.DraftError = std::move(query.Error);
-                    }
-                }
+            [&](const SetOutlinerSearch &a) {
+                auto &tree = r.edit<OutlinerRows>(state::Document);
+                tree.Search = a.Text;
+                BuildOutlinerRows(r, tree);
             },
             [&](const SetViewportVisibility &a) { ChangeViewportVisibility(r, a); },
             [&](const AssignCollection &a) {

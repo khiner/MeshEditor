@@ -2,6 +2,8 @@
 
 #include "Panel.h"
 
+#include <filesystem>
+
 namespace workspace {
 inline constexpr std::string_view FileName{"workspace.state"};
 

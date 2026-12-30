@@ -20,6 +20,8 @@ struct ClipSet {
     ClipPoints Active, Times;
     std::string Manifest;
     bool InterpolateMissing{};
+    double First() const { return Times.empty() ? Active.front()[0] : std::min(Active.front()[0], Times.front()[0]); }
+    double Last() const { return Times.empty() ? Active.back()[0] : std::max(Active.back()[0], Times.back()[0]); }
     auto &Points(this auto &self, bool timing) { return timing ? self.Times : self.Active; }
     void ForEachAsset(this auto &self, auto visit) {
         for (auto &file : self.Files) visit(file);

@@ -7,6 +7,8 @@
 #include "audio/AudioQueries.h"
 #include "audio/SoundVertices.h"
 #include "editor/AudioIntegration.h"
+#include "editor/AudioJobs.h"
+#include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
 #include "mesh/Mesh.h"
 #include "render/ObjectGeometry.h"
@@ -64,6 +66,19 @@ void Apply(state::Registry &r, const Action &action) {
     };
     std::visit(
         overloaded{
+            [&](SetPreview a) { SetAudioPreview(r, a.Entity, a.Vertex); },
+            [&](Retrigger a) {
+                if (!r.all_of<graph::Clip>(a.Node)) return;
+                ++r.Resources.get<AudioSamples>().Retriggers[a.Node];
+                graph::InvalidateAudioGraph(r);
+            },
+            [&](StartModalSolve a) {
+                if (!r.valid(a.Entity)) return;
+                const auto *settings = r.try_get<const ModalSolveSettings>(a.Entity);
+                const auto *material = r.try_get<const AcousticMaterial>(a.Entity);
+                LaunchModalSolve(r, a.Entity, settings ? *settings : DefaultModalSettings(r, a.Entity), material ? *material : Default<AcousticMaterial>());
+            },
+            [&](CancelModalSolve a) { CancelModalSolves(r, a.Entity); },
             [&](const ApplyExciteImpact &a) {
                 AudioStrike hit{a.InstanceEntity, a.Node, a.Placement, a.VertexIndex};
                 const auto e = StrikeTarget(r, hit);

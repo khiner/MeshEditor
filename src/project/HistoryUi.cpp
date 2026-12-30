@@ -1,4 +1,7 @@
 #include "project/HistoryUi.h"
+#include "ui/Context.h"
+#include "ui/InterfaceUi.h"
+#include "ui/PanelUi.h"
 
 #include "action/Dispatch.h"
 #include "graph/Graph.h"
@@ -7,7 +10,6 @@
 #include "project/ProjectActions.h"
 #include "render/MaterialComponents.h"
 #include "ui/ChoiceCombo.h"
-#include "ui/CtrlShortcut.h"
 #include "ui/FieldEdit.h"
 
 #include <imgui_stdlib.h>
@@ -211,7 +213,7 @@ void DrawNodeEditor(Project &session, uint32_t node, bool interactive) {
         ui::ScopedID actionID{int(i++)};
         if (leaves > 1) SeparatorText(SpacedName(Label(recorded_action)).c_str());
         action::VisitLeaf(recorded_action, [&]<typename L>(L &leaf) {
-            if constexpr (!std::is_empty_v<L>) DrawLeaf(session.R, leaf, changed, finished);
+            if constexpr (action::Recordable<L> && !std::is_empty_v<L>) DrawLeaf(session.R, leaf, changed, finished);
         });
     }
     if (!interactive) return;
@@ -220,32 +222,19 @@ void DrawNodeEditor(Project &session, uint32_t node, bool interactive) {
 }
 } // namespace
 
-void HandleHistoryShortcuts(Project &session) {
-    if (GetIO().WantTextInput) return;
-    const auto &history = session.History;
-    const auto undo_target = history.UndoTarget();
-    const auto redo_target = history.RedoTarget();
-    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiKey_Z, ImGuiInputFlags_RouteGlobal | ImGuiInputFlags_Repeat) && undo_target) session.RequestNavigate(*undo_target);
-    if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z, ImGuiInputFlags_RouteGlobal | ImGuiInputFlags_Repeat) && redo_target) session.RequestNavigate(*redo_target);
-}
-
-bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
-    if (!panel.Visible) return false;
-    bool clear = false;
-    if (Begin(panel.Name, &panel.Visible)) {
+void DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
+    ui::DrawPanel(panel, [&] {
         auto &history = session.History;
         const auto &nodes = history.Nodes;
         const auto present = history.Present;
-        const auto undo_target = history.UndoTarget();
-        const auto redo_target = history.RedoTarget();
-        BeginDisabled(!undo_target);
-        if (Button("Undo") && interactive && undo_target) session.RequestNavigate(*undo_target);
-        EndDisabled();
-        SameLine();
-        BeginDisabled(!redo_target);
-        if (Button("Redo") && interactive && redo_target) session.RequestNavigate(*redo_target);
-        EndDisabled();
-        SameLine();
+        const auto button = [&](const char *label, HistoryStep step) {
+            BeginDisabled(!session.CanStep(step));
+            if (Button(label) && interactive) session.Request(step);
+            EndDisabled();
+            SameLine();
+        };
+        button("Undo", HistoryStep::Undo);
+        button("Redo", HistoryStep::Redo);
         if (Button("Memory...") && interactive) OpenPopup("History memory");
         if (BeginPopup("History memory")) {
             const auto stats = history.Stats();
@@ -254,17 +243,16 @@ bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
             Text("%zu states cached, %zu require disk reads", stats.HotNodes, stats.ColdNodes);
             auto cap = int(session.MemoryCap >> 20);
             if (DragInt("Copied data budget (MiB)", &cap, 1.f, 0, 4096) && interactive) {
-                session.MemoryCap = uint64_t(std::max(0, cap)) << 20;
-                history.Evict(session.MemoryCap);
+                session.Request(SetMemoryCap{uint64_t(std::max(0, cap)) << 20});
             }
             Text("The current state and up to %u recent edits stay cached.", store::History::UndoWindow);
             EndPopup();
         }
 #ifdef DEBUG_BUILD
-        if (Button("Validate history") && interactive) panel.ValidateRequested = true;
+        if (Button("Validate history") && interactive) session.Request(Command::ValidateHistory);
         SameLine();
 #endif
-        clear = Button("Clear history") && interactive;
+        if (Button("Clear history") && interactive) session.Request(Command::ClearHistory);
         ui::Describe("Clear history", "Keep the current and last saved states, and discard other undo and redo states");
         Separator();
         const auto rail_bit = [](uint32_t depth) { return uint32_t{1} << (std::min(depth, 20u) - 1); };
@@ -291,7 +279,7 @@ bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
         std::vector<uint32_t> lineage;
         for (auto node = present; node; node = nodes[*node].Parent) lineage.push_back(*node);
         std::ranges::reverse(lineage);
-        for (auto node = redo_target; node; node = nodes[*node].RedoChild) lineage.push_back(*node);
+        for (auto node = history.RedoTarget(); node; node = nodes[*node].RedoChild) lineage.push_back(*node);
         const auto active = [&](uint32_t node) { return nodes[node].Depth < lineage.size() && lineage[nodes[node].Depth] == node; };
         struct ActiveRail {
             uint32_t Bit, First, Last;
@@ -312,10 +300,8 @@ bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
         };
         // Highlight the edited node while its parent is current and use the arrow to collapse its editor.
         const auto shown = session.Editing ? session.Editing : present;
-        if (panel.EditorNode != shown) {
-            panel.EditorNode = shown;
-            panel.EditorOpen = true;
-        }
+        auto &collapsed = ui::Context::Current().CollapsedHistoryNode;
+        if (collapsed != shown) collapsed.reset();
         const auto x = GetCursorPosX();
         const auto screen_x = GetCursorScreenPos().x;
         const auto indent = [](const HistoryRow &row) { return float(std::min(row.Depth, 20u)) * 12.f; };
@@ -338,7 +324,7 @@ bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
             auto flags = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick | ImGuiTreeNodeFlags_NoTreePushOnOpen;
             if (!nodes[id].Editable) flags |= ImGuiTreeNodeFlags_Leaf;
             if (id == shown) flags |= ImGuiTreeNodeFlags_Selected;
-            SetNextItemOpen(id == shown && panel.EditorOpen);
+            SetNextItemOpen(id == shown && !collapsed);
             const auto highlight = active(id) && id != shown;
             if (highlight) PushStyleColor(ImGuiCol_Text, GetStyleColorVec4(ImGuiCol_CheckMark));
             TreeNodeEx(std::format("{}##{}", nodes[id].Label, id).c_str(), flags);
@@ -357,12 +343,8 @@ bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
             }
             draw_rails(below_rails(row) & ~row.Rails, below, max.y, bottom);
             if (!interactive) return;
-            if (IsItemToggledOpen()) {
-                if (id == shown) panel.EditorOpen = !panel.EditorOpen;
-                else session.RequestNavigate(id);
-            } else if (IsItemClicked()) {
-                session.RequestNavigate(id);
-            }
+            if (IsItemToggledOpen() && id == shown) collapsed = collapsed ? std::nullopt : shown;
+            else if (IsItemToggledOpen() || IsItemClicked()) session.RequestNavigate(id);
         };
         const auto draw_rows = [&](size_t begin, size_t end) {
             ui::VisibleRows(int(end - begin), [&](int i) { draw_row(begin + size_t(i)); }, GetFrameHeightWithSpacing());
@@ -371,7 +353,7 @@ bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
         draw_rows(0, std::min(shown_row, panel.Rows.size()));
         if (shown_row < panel.Rows.size()) {
             draw_row(shown_row);
-            if (panel.EditorOpen && nodes[*shown].Editable) {
+            if (!collapsed && nodes[*shown].Editable) {
                 const auto top = GetCursorScreenPos().y;
                 const auto editor_indent = indent(panel.Rows[shown_row]) + GetTreeNodeToLabelSpacing();
                 Indent(editor_indent);
@@ -383,8 +365,6 @@ bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
             }
             draw_rows(shown_row + 1, panel.Rows.size());
         }
-    }
-    End();
-    return clear;
+    });
 }
 } // namespace project

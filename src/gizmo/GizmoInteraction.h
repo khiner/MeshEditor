@@ -1,6 +1,5 @@
 #pragma once
 
-#include "gizmo/GizmoSchema.h"
 #include "gizmo/TransformGizmoTypes.h"
 #include "numeric/ray.h"
 
@@ -52,6 +51,15 @@ struct NumericInput {
     }
 };
 } // namespace TransformGizmo
+
+namespace OrientationGizmo {
+struct Context {
+    std::optional<vec2> MouseDownPos, DragEndPos;
+    bool Hovered{};
+    std::optional<size_t> HoveredAxis;
+    bool IsActive() const { return Hovered || MouseDownPos || DragEndPos; }
+};
+} // namespace OrientationGizmo
 
 struct GizmoInteraction {
     std::optional<TransformGizmo::Interaction> Current;

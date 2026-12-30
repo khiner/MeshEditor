@@ -1,6 +1,6 @@
 #pragma once
 
-#include "action/Scene.h"
+#include "scene/Collections.h"
 #include "scene/Entity.h"
 #include "scene/SceneChanges.h"
 #include "selection/SelectionState.h"
@@ -43,36 +43,35 @@ struct CollectionBrowser {
     std::map<Entity, Entry> Entries; // Owns all entry pointers until the next Index().
     std::vector<Entry *> Order, Roots;
     std::map<CollectionKey, CollectionUsage> Users;
-    struct Assignment {
-        action::scene::AssignCollection Target;
-        std::map<Entity, std::string> Eligibility;
-        std::string Filter;
-        int Choice{};
-        bool Open{true}, Focus{true};
-    };
-    std::optional<Assignment> Picker;
     Entity Inspect{Null};
     std::vector<std::string> Paths;
     std::map<CollectionKey, CollectionQuery> Properties;
-    std::string Name, Pattern, DraftError;
     std::vector<Span> Rows;
     int Count{};
+    static uint64_t Branch(uint64_t parent, Entity id) {
+        return (parent ^ uint64_t(state::Integral(id))) * 1099511628211ull;
+    }
+    void ForEachBranchTo(Entity target, auto visit) const {
+        const auto at = Entries.find(target);
+        if (at == Entries.end()) return;
+        std::vector<Entity> path;
+        for (auto *entry = &at->second; entry; entry = entry->Parent) path.push_back(entry->Id);
+        uint64_t prefix = 0;
+        for (auto id : path | std::views::reverse) visit(prefix = Branch(prefix, id));
+    }
     const Span &SpanAt(int row) const { return *std::prev(std::ranges::upper_bound(Rows, row, {}, &Span::Row)); }
     Entity StatsFor{Null};
     uint64_t DisplayRevision{}, SelectionRevision{};
     size_t Owners{}, Visible{}, Selected{};
     bool Rebuild{true}, Rules{};
-    std::optional<int> FocusRow, Editing; // A linked collection can appear under multiple parents.
-    bool Reveal{}, ScrollToFocus{}, RenameRequested{};
+    std::optional<int> FocusRow; // A linked collection can appear under multiple parents.
+    bool Reveal{};
     CollectionKey Pending;
-    action::scene::AssignCollection Drag;
-    size_t DragCount{};
     std::optional<std::vector<Entity>> Selection;
     const std::vector<Entity> &SelectedObjects(const state::Registry &r) {
         if (!Selection) Selection = SelectedIn(r);
         return *Selection;
     }
-    std::string DragLabel;
     Entity SummaryObject{Null};
     bool SummarySelected{};
     struct Membership {
@@ -82,10 +81,4 @@ struct CollectionBrowser {
     };
     std::vector<Membership> Summary;
     float DetailWidth{};
-    bool DragTarget{}, FromTree{}, DragValid{};
-    std::optional<std::vector<Entity>> Draft;
-    void ClearDraft() {
-        Draft.reset();
-        DraftError.clear();
-    }
 };

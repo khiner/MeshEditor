@@ -34,6 +34,7 @@ struct SolveInputs {
 };
 
 bool IsSolving(const state::Registry &, state::Entity);
+void CancelModalSolves(state::Registry &, state::Entity);
 void LaunchModalSolve(state::Registry &, state::Entity, const ModalSolveSettings &, const AcousticMaterial &);
 SolveInputs BuildSolveInputs(const state::Registry &, state::Entity, state::Entity mesh_entity, const ModalSolveSettings &);
 bool ModalModelStale(const state::Registry &, state::Entity, const SolveInputs &, const AcousticMaterial &);

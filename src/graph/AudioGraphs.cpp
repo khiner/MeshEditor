@@ -9,6 +9,7 @@
 #include "audio/WavWriter.h"
 #include "graph/GeometryCache.h"
 #include "graph/ModelResults.h"
+#include "graph/NodeView.h"
 #include "project/Assets.h"
 #include "state/Registry.h"
 
@@ -241,6 +242,14 @@ bool AudioNodeClipExists(const state::Registry &r, state::Entity node) {
     return !r.Resources.get<const AudioSamples>().Output(node, InputCountOf(r, node)).File.empty();
 }
 
+std::string ClipOutputName(const state::Registry &r, ClipOutput output) {
+    if (!r.Resources.get<const AudioSamples>().Outputs.contains({output.Node, output.Socket})) return "Missing clip";
+    const auto kind = r.get<const GraphNode>(output.Node).Kind;
+    std::string title = kind == KindOf<SubgraphNode> ? SubgraphNodeName(r, output.Node) : KindTitles[kind];
+    if (const auto *label = SocketOf(r, output.Node, output.Socket).Name) title += std::format(": {}", label);
+    return title;
+}
+
 std::vector<ClipOutput> ClipOutputs(const state::Registry &r) {
     const auto graph = AudioGraphOf(r);
     if (graph == state::Null) return {};
@@ -265,6 +274,15 @@ HeardSound HeardSoundOf(state::Registry &r, ClipOutput output) {
     return HeardOf(r, r.Resources.get<const AudioSamples>().Output(output.Node, output.Socket));
 }
 HeardSound HeardSoundOf(state::Registry &r, fs::path file) { return HeardOf(r, {std::move(file)}); }
+
+ClipView ClipSource(const state::Registry &r, state::Entity node) {
+    const auto &audio = r.Resources.get<const AudioSamples>();
+    const auto link = InputOf(r, node, ParameterSocket<&Clip::File>);
+    const auto &input = audio.Output(link.FromNode, link.FromSocket);
+    auto view = input.File.empty() ? audio.Source(audio.Output(node, InputCountOf(r, node))) : audio.Resolve(input);
+    view.Level *= r.get<const Clip>(node).Level;
+    return view;
+}
 
 state::Entity AudioGraphOf(const state::Registry &r) {
     const auto graphs = r.view<const AudioGraph>();

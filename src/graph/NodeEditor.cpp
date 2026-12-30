@@ -28,8 +28,10 @@
 #include "selection/SelectionState.h"
 #include "timeline/TimelineUi.h"
 #include "ui/ChoiceCombo.h"
+#include "ui/Context.h"
 #include "ui/InterfaceUi.h"
 #include "ui/MaterialEdit.h"
+#include "ui/PanelUi.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
 #include "viewport/ViewportConsumerFence.h"
@@ -43,10 +45,10 @@ namespace graph {
 using namespace ImGui;
 using numeric::uvec2;
 using numeric::vec2;
+using ui::NodeDrag;
 
 namespace {
 constexpr float WireStraightening{3.5f};
-constexpr float MinZoom{.25f}, MaxZoom{3.f};
 constexpr float TrackpadPoints{10.f}; // Trackpad points per scroll unit
 constexpr float ZoomStep{1.1f}, TrackpadStepPoints{100.f}; // One wheel notch or 100 trackpad points per step.
 
@@ -56,7 +58,6 @@ using C = NodeThemeColors;
 constexpr vec4 C::*GroupColors[]{&C::SourcesTitle, &C::OperatorsTitle, &C::CombineTitle, &C::AttributesTitle, &C::MathTitle, &C::GeneratorsTitle, &C::InstancesTitle, &C::VolumesTitle, &C::AudioTitle};
 // Only built-in subgraphs are in Materials, and a subgraph's node has the color of its own kind.
 static_assert(std::size(GroupColors) == size_t(KindGroup::Materials) && !std::ranges::contains(KindSpecs, KindGroup::Materials, &KindSpec::Group));
-constexpr auto KindTitles{[]<typename... Ks>(TypeList<Ks...>) { return std::array{field::TypeLabel<Ks>.c_str()...}; }(NodeKinds{})};
 static_assert(!std::ranges::contains(KindSpecs, nullptr, &KindSpec::Help), "Every node kind needs a Help sentence.");
 
 constexpr const char *FaultTexts[]{
@@ -1279,7 +1280,7 @@ action::nodes::AssignReference AssignOf(const NodeView &view, uint32_t a_node, u
 }
 // Disconnect and reconnect in one undo step.
 // Dropping on the same multi-input socket can reorder links.
-void Connect(const state::Registry &r, NodesPanel &panel, const NodeView &view, uint32_t node, uint16_t socket, uint16_t index = UINT16_MAX) {
+void Connect(const state::Registry &r, ui::NodeInput &panel, const NodeView &view, uint32_t node, uint16_t socket, uint16_t index = UINT16_MAX) {
     const bool detached = panel.DetachNode != NoNode;
     const auto left_node = panel.DetachNode;
     const auto left_slot = panel.DetachSlot;
@@ -1303,7 +1304,7 @@ void Disconnect(const state::Registry &r, const NodeView &view, uint32_t node, u
     else if (const auto *reference = std::get_if<SceneReference>(&BindingOf(view, node, slot)); reference && ReferenceAccepts(r, *reference, state::Null)) action::Emit(action::nodes::AssignReference{*reference, state::Null});
 }
 // Connect the sole compatible socket or return true if several targets opened the picker.
-bool DropOnNode(const state::Registry &r, NodesPanel &panel, const PageScreen &graph, uint32_t node, bool tray) {
+bool DropOnNode(const state::Registry &r, ui::NodeInput &panel, const PageScreen &graph, uint32_t node, bool tray) {
     const auto sockets = LinkingSockets(r, graph, panel.DragNode, panel.DragSocket, node, tray);
     if (sockets.size() == 1u) Connect(r, panel, graph.Page.View, node, sockets.front());
     if (sockets.size() <= 1u) return false;
@@ -1314,7 +1315,7 @@ bool DropOnNode(const state::Registry &r, NodesPanel &panel, const PageScreen &g
 }
 
 // Begin dragging above the `after` count with the active node at the given cell.
-void Grab(NodesPanel &panel, uint32_t after, uvec2 start) {
+void Grab(ui::NodeInput &panel, uint32_t after, uvec2 start) {
     panel.Drag = NodeDrag::Grab;
     panel.DragNode = NoNode;
     panel.GrabAfter = after;
@@ -1497,7 +1498,7 @@ void DropOnPorts(const PageScreen &graph, uint32_t held, const Dock &dock) {
     }
 }
 
-void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, const std::vector<uint32_t> &selected, const Hit &hit, const std::optional<Insert> &insert, const Dock &dock) {
+void Interact(const state::Registry &r, NodesPanel &nodesPanel, ui::NodeInput &panel, PageScreen &graph, const std::vector<uint32_t> &selected, const Hit &hit, const std::optional<Insert> &insert, const Dock &dock) {
     const auto &io = GetIO();
     const auto &view = graph.Page.View;
     const auto &nodes = view.Nodes;
@@ -1580,7 +1581,9 @@ void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, co
                     panel.DragSocket = hit.Socket;
                 }
             } else if (hit.Type == HitType::Node || hit.Type == HitType::Parameters) {
-                if (IsMouseDoubleClicked(ImGuiMouseButton_Left) && nodes[hit.Node].Item != view.Graph && EnterNode(r, panel, nodes[hit.Node].Item)) {
+                const auto item = nodes[hit.Node].Item;
+                if (IsMouseDoubleClicked(ImGuiMouseButton_Left) && item != view.Graph && ChildGraph(r, item).Graph != state::Null) {
+                    action::Post(action::view::EnterGraph{item, action::view::EnterGraph::Node});
                     return;
                 }
                 const bool is_selected = Selected(r, view, hit.Node), active = hit.Node == active_node;
@@ -1623,7 +1626,7 @@ void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, co
             else if (!r.all_of<BoneIndex>(items.front())) {
                 // Report failure to delete an in-use subgraph in a separate step.
                 std::vector<state::Entity> deleted, used;
-                for (const auto item : items) (item != state::Document && r.all_of<Subgraph, GraphNodes>(item) && SubgraphUsed(UsesOf(r, panel), item) ? used : deleted).push_back(item);
+                for (const auto item : items) (item != state::Document && r.all_of<Subgraph, GraphNodes>(item) && SubgraphUsed(UsesOf(r, nodesPanel), item) ? used : deleted).push_back(item);
                 if (!deleted.empty()) action::Emit(action::nodes::DeleteItems{std::move(deleted)});
                 for (const auto subgraph : used) action::Post(action::nodes::DeleteSubgraph{subgraph});
             }
@@ -1769,15 +1772,15 @@ std::vector<const AddEntry *> SearchEntries(std::span<const AddEntry *const> ent
     return found;
 }
 
-ui::PickerSearch SearchField(const NodesPanel &panel) {
-    const bool reset = IsWindowAppearing();
-    if (reset) SetKeyboardFocusHere();
+ui::PickerSearch &SearchField() {
+    auto &search = ui::Context::Current().NodeSearch;
+    if (IsWindowAppearing()) {
+        search = {};
+        SetKeyboardFocusHere();
+    }
     SetNextItemWidth(GetFontSize() * 14.f);
-    return {"Search", reset ? "" : panel.Search, reset ? 0 : panel.SearchHighlight};
-}
-void StoreSearch(const NodesPanel &panel, ui::PickerSearch &search) {
-    if (search.Text != panel.Search || search.Choice != panel.SearchHighlight)
-        action::Post(action::view::SetNodeSearch{std::move(search.Text), search.Choice});
+    search.Input("Search");
+    return search;
 }
 
 // Use port IDs for subgraphs and socket indices otherwise.
@@ -1868,26 +1871,22 @@ const AddEntry *DrawEntryMenus(std::span<const AddEntry *const> entries) {
     }
     return picked;
 }
-const AddEntry *DrawEntryChoice(std::span<const AddEntry *const> entries, NodesPanel &panel) {
-    auto search = SearchField(panel);
-    if (search.Text.empty()) {
-        StoreSearch(panel, search);
-        return DrawEntryMenus(entries);
-    }
+const AddEntry *DrawEntryChoice(std::span<const AddEntry *const> entries) {
+    auto &search = SearchField();
+    if (search.Text.empty()) return DrawEntryMenus(entries);
     const auto found = SearchEntries(entries, search.Text);
     const auto picked = DrawResults(search, int(found.size()), GetFontSize() * 22.f, [&](int i) { return std::pair{found[i]->Groups.c_str(), found[i]->Title.c_str()}; });
-    StoreSearch(panel, search);
     return picked ? found[size_t(*picked)] : nullptr;
 }
 
-void DrawAddMenu(const state::Registry &r, NodesPanel &panel, const NodeView &view, bool interactive) {
+void DrawAddMenu(const state::Registry &r, ui::NodeInput &panel, const NodeView &view, bool interactive) {
     if (!BeginPopup("##AddNode")) return;
     const auto graph = view.Graph;
     const auto count = uint32_t(view.Nodes.size());
     std::vector<AddEntry> own;
     const auto entries = AddableEntries(r, graph, own);
     if (panel.Linking && panel.DragNode < count) {
-        auto search = SearchField(panel);
+        auto &search = SearchField();
         const bool only_ops = TakesOnlyOps(r, graph), audio = r.all_of<AudioGraph>(graph);
         const auto held = NodeSockets(view, panel.DragNode)[panel.DragSocket];
         std::vector<LinkingEntry> own_sockets;
@@ -1901,7 +1900,6 @@ void DrawAddMenu(const state::Registry &r, NodesPanel &panel, const NodeView &vi
         float width = GetFontSize() * 14.f;
         for (const auto *socket : sockets) width = std::max(width, CalcTextSize(socket->Label.c_str()).x + GetFontSize() * 2.f);
         const auto picked = DrawResults(search, int(sockets.size()), width, [&](int i) { return std::pair{sockets[i]->Groups.c_str(), sockets[i]->SocketName}; });
-        StoreSearch(panel, search);
         if (picked && interactive) {
             const auto &socket = *sockets[*picked];
             action::Emit(action::nodes::AddNode{graph, socket.Node}, action::Phase::Stage);
@@ -1911,7 +1909,7 @@ void DrawAddMenu(const state::Registry &r, NodesPanel &panel, const NodeView &vi
             panel.LinkingAdd = held.Direction == SocketDirection::Out ? action::nodes::Link{graph, item, held_id, state::Null, socket.Socket} : action::nodes::Link{graph, state::Null, socket.Socket, item, held_id};
             panel.LinkingActive = ActiveNodeOf(r, graph);
         }
-    } else if (const auto *picked = DrawEntryChoice(entries, panel); picked && interactive) {
+    } else if (const auto *picked = DrawEntryChoice(entries); picked && interactive) {
         action::Emit(action::nodes::AddNode{graph, picked->Node});
         Grab(panel, count, panel.AddAt);
     }
@@ -1919,7 +1917,7 @@ void DrawAddMenu(const state::Registry &r, NodesPanel &panel, const NodeView &vi
     EndPopup();
 }
 
-void DrawPortPicker(const state::Registry &r, NodesPanel &panel, const PageScreen &graph, bool interactive) {
+void DrawPortPicker(const state::Registry &r, ui::NodeInput &panel, const PageScreen &graph, bool interactive) {
     if (panel.PickNode == NoNode) return;
     const auto &view = graph.Page.View;
     if (!BeginPopup("##PickPort")) {
@@ -1940,7 +1938,7 @@ void DrawPortPicker(const state::Registry &r, NodesPanel &panel, const PageScree
     EndPopup();
 }
 
-void RecordHover(const state::Registry &r, const NodesPanel &panel, const NodePage &page, const Hit &hit) {
+void RecordHover(const state::Registry &r, const ui::NodeInput &panel, const NodePage &page, const Hit &hit) {
     if (hit.Type == HitType::None) return;
     const auto &view = page.View;
     const auto &node = view.Nodes[hit.Node];
@@ -1987,7 +1985,9 @@ void RecordHover(const state::Registry &r, const NodesPanel &panel, const NodePa
     }
 }
 
-void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, const NodeTheme &theme, NodePage &page, bool interactive) {
+void DrawCanvas(const state::Registry &r, NodesPanel &nodesPanel, const NodeTheme &theme, NodePage &page, bool interactive) {
+    auto &frame = ui::Context::Current().Pointer;
+    auto &panel = ui::Context::Current().Nodes;
     const auto &io = GetIO();
     const auto &view = page.View;
     const auto &nodes = view.Nodes;
@@ -2003,27 +2003,27 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
     const auto mouse = io.MousePos;
     panel.Hovered = IsItemHovered() || (IsItemActive() && ImRect{origin, end}.Contains(mouse));
     SetItemKeyOwner(ImGuiKey_MouseWheelY);
-    auto &canvas = panel.Canvas;
+    const auto &saved = nodesPanel.Canvas;
+    GraphCanvas canvas{.Offset = saved.Offset, .Zoom = saved.Zoom};
+    action::view::NavigateCanvas navigation;
     if (interactive) {
         if (panel.Hovered) {
             const auto wheel = std::exchange(frame.PreciseWheelDelta, vec2{0});
             const auto magnification = std::exchange(frame.Magnification, 0.f);
             const bool pan = frame.PreciseScrolling && !io.KeyCtrl && !io.KeySuper;
-            if (pan) canvas.Offset = vec2{Im(canvas.Offset) + Im(wheel) * TrackpadPoints};
+            if (pan) navigation.Pan = wheel * TrackpadPoints;
             const float steps = pan ? 0.f : wheel.y * (frame.PreciseScrolling ? TrackpadPoints / TrackpadStepPoints : 1.f);
-            if (const auto zoom = std::clamp(canvas.Zoom * std::pow(ZoomStep, steps) * (1.f + magnification), MinZoom, MaxZoom); zoom != canvas.Zoom) {
-                const auto at = (mouse - origin - Im(canvas.Offset)) / canvas.Zoom;
-                canvas.Offset = vec2{mouse - origin - at * zoom};
-                canvas.Zoom = zoom;
-            }
+            navigation.Scale = std::pow(ZoomStep, steps) * (1.f + magnification);
+            if (navigation.Scale != 1.f) navigation.Anchor = vec2{mouse - origin};
         }
         if (panel.Drag == NodeDrag::None && panel.Hovered && IsMouseClicked(ImGuiMouseButton_Middle)) panel.Drag = NodeDrag::Pan;
         if (panel.Drag == NodeDrag::Pan) {
-            if (IsMouseDown(ImGuiMouseButton_Middle)) canvas.Offset = vec2{Im(canvas.Offset) + io.MouseDelta};
+            if (IsMouseDown(ImGuiMouseButton_Middle)) navigation.Pan += vec2{io.MouseDelta};
             else panel.Drag = NodeDrag::None;
         }
     }
-    canvas.Offset = {std::min(canvas.Offset.x, 0.f), std::min(canvas.Offset.y, 0.f)};
+    navigation.Apply(canvas.Offset, canvas.Zoom);
+    if (interactive && (canvas.Offset != saved.Offset || canvas.Zoom != saved.Zoom)) action::Post(navigation);
     const float cell = CellOf(theme);
     const float margin = CanvasMargin * cell * canvas.Zoom;
     const bool restyled = page.Theme != theme.Sizes || page.Cell != cell || page.Font != GetFontSize();
@@ -2066,20 +2066,20 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
     if (panel.Drag == NodeDrag::None || wiring) RecordHover(r, panel, page, hit);
     // Limit selection on read-only built-in pages to panel inspection.
     const bool editable = &AuthoredOf(r, view) == &r;
-    const auto inspected = editable ? NoNode : NodeOf(view, panel.Canvas.Inspected);
+    const auto inspected = editable ? NoNode : NodeOf(view, nodesPanel.Canvas.Inspected);
     const auto selected = [&] {
         if (editable) return SelectedNodes(r, view);
         std::vector<uint32_t> nodes_of;
         for (uint32_t n = 0u; n < nodes.size(); ++n)
-            if (panel.Canvas.Inspected != state::Null && nodes[n].Item == panel.Canvas.Inspected) nodes_of.push_back(n);
+            if (nodesPanel.Canvas.Inspected != state::Null && nodes[n].Item == nodesPanel.Canvas.Inspected) nodes_of.push_back(n);
         return nodes_of;
     }();
     const bool holding = (panel.Drag == NodeDrag::Move && panel.Moved) || (panel.Drag == NodeDrag::Grab && panel.DragNode != NoNode);
     const bool holds_one = holding && selected == std::vector{panel.DragNode};
     const auto dock = holds_one && panel.Hovered ? DockOf(r, graph, panel.DragNode, mouse) : Dock{};
     const auto insert = holds_one && dock.Links.empty() ? InsertTarget(graph, panel.DragNode) : std::nullopt;
-    if (interactive && editable) Interact(r, panel, graph, selected, hit, insert, dock);
-    if (interactive && !editable && panel.Hovered && IsMouseClicked(ImGuiMouseButton_Left)) panel.Canvas.Inspected = hit.Type == HitType::Node || hit.Type == HitType::Parameters ? nodes[hit.Node].Item : state::Null;
+    if (interactive && editable) Interact(r, nodesPanel, panel, graph, selected, hit, insert, dock);
+    if (interactive && !editable && panel.Hovered && IsMouseClicked(ImGuiMouseButton_Left)) action::Post(action::view::InspectNode{hit.Type == HitType::Node || hit.Type == HitType::Parameters ? nodes[hit.Node].Item : state::Null});
     const bool stays_open = graph.Expanded != NoNode && (TrayRect(graph, graph.Expanded).Contains(mouse) || (wiring && panel.DragNode == graph.Expanded) || panel.PickNode == graph.Expanded);
     if (hit.Type == HitType::Parameters) panel.Expanded = hit.Node;
     else if (!stays_open) panel.Expanded = NoNode;
@@ -2231,9 +2231,9 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         }
         if (BeginPopup("##NodeMenu")) {
             if (panel.ContextNode < nodes.size()) {
-                if (panel.ContextSocket == UINT16_MAX) DrawSceneNodeMenu(r, panel, nodes[panel.ContextNode].Item);
+                if (panel.ContextSocket == UINT16_MAX) DrawSceneNodeMenu(r, nodesPanel, nodes[panel.ContextNode].Item);
                 else if (panel.ContextSocket < NodeSockets(view, panel.ContextNode).size()) {
-                    if (const auto *reference = std::get_if<SceneReference>(&BindingOf(view, panel.ContextNode, panel.ContextSocket))) DrawReferenceMenu(r, panel, *reference);
+                    if (const auto *reference = std::get_if<SceneReference>(&BindingOf(view, panel.ContextNode, panel.ContextSocket))) DrawReferenceMenu(r, *reference);
                 }
             }
             EndPopup();
@@ -2267,17 +2267,11 @@ bool ObjectChoice(const state::Registry &r, const char *label, state::Entity &va
 }
 
 // Commit the active text field on edit completion.
-void TextField(NodesPanel &panel, const char *label, std::string_view text, auto &&emit) {
-    const auto id = GetID(label);
-    if (panel.NameEditId != id) {
-        panel.NameEdit = {};
-        text.copy(panel.NameEdit.data(), panel.NameEdit.size() - 1u);
-    }
-    InputText(label, panel.NameEdit.data(), panel.NameEdit.size());
-    if (IsItemActive()) panel.NameEditId = id;
-    if (!IsItemDeactivated()) return;
-    panel.NameEditId = 0;
-    if (IsItemDeactivatedAfterEdit()) emit(std::string{panel.NameEdit.data()});
+void TextField(const char *label, std::string_view text, auto &&emit) {
+    std::string edited{text};
+    PushItemFlag(ImGuiItemFlags_LiveEditOnInputText, false);
+    if (InputText(label, &edited)) emit(std::move(edited));
+    PopItemFlag();
 }
 
 template<auto M, auto... Nested>
@@ -2295,7 +2289,6 @@ concept LeafParameter = std::same_as<F, AttributeName> || std::same_as<F, state:
 template<typename K, auto... Prefix>
 struct ParameterEdit : ui::FieldWidgets<Prefix...> {
     state::Registry &R;
-    NodesPanel &Panel;
     state::Entity Node;
     const K &Value;
     const std::vector<Socket> &Linked;
@@ -2303,7 +2296,7 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
     const char *Status;
 
     template<auto... More>
-    ParameterEdit<K, Prefix..., More...> Sub() const { return {{}, R, Panel, Node, Value, Linked, Interactive, nullptr}; }
+    ParameterEdit<K, Prefix..., More...> Sub() const { return {{}, R, Node, Value, Linked, Interactive, nullptr}; }
 
     template<auto... Ms>
     auto Read() const { return field::Get<Prefix..., Ms...>(Value); }
@@ -2365,7 +2358,7 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
             Status = reads_link ? "Linked" : nullptr;
             BeginDisabled(reads_link);
             if constexpr (!std::same_as<F, std::filesystem::path>) {
-                TextField(Panel, label, reads_link ? std::string_view{} : std::string_view{field::Get<M>(Value).data()}, [&](std::string edited) {
+                TextField(label, reads_link ? std::string_view{} : std::string_view{field::Get<M>(Value).data()}, [&](std::string edited) {
                     if (Interactive) action::Emit(action::nodes::SetTextParameter{Node, uint8_t(field::IndexOf<M>), std::move(edited)});
                 });
             } else {
@@ -2598,7 +2591,7 @@ void DrawKeyedInput(const state::Registry &r, state::Entity e, ChannelTarget tar
     });
 }
 
-void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, uint32_t node, bool interactive) {
+void DrawOp(const state::Registry &r, const NodeView &view, uint32_t node, bool interactive) {
     using namespace action::nodes;
     const auto &lib = mx::Libraries();
     const auto entity = view.Nodes[node].Item;
@@ -2615,7 +2608,7 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
     const auto set_input = [&](std::string_view input, OpInputValue value) { return SetOpInput{entity, std::string{input}, std::make_unique<OpInputValue>(std::move(value))}; };
     if (BeginCombo("Node", entry.Title.c_str(), ImGuiComboFlags_HeightLarge)) {
         std::vector<AddEntry> none;
-        if (const auto *picked = DrawEntryChoice(AddableEntries(r, state::Null, none), panel); picked && interactive) action::Emit(ChangeOp{entity, std::get<action::nodes::OpNode>(picked->Node).Node});
+        if (const auto *picked = DrawEntryChoice(AddableEntries(r, state::Null, none)); picked && interactive) action::Emit(ChangeOp{entity, std::get<action::nodes::OpNode>(picked->Node).Node});
         if (IsKeyPressed(ImGuiKey_Escape)) CloseCurrentPopup();
         EndCombo();
     }
@@ -2724,7 +2717,7 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
         const auto set = [&](std::string edited) {
             if (interactive) action::Emit(set_input(name, std::move(edited)));
         };
-        if (port.EnumNames.empty()) TextField(panel, label, text, set);
+        if (port.EnumNames.empty()) TextField(label, text, set);
         else ui::ChoiceCombo(label, text, port.EnumNames, std::identity{}, set);
         if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str()};
         ui::KeyDecorator(r, source.FromNode, target, key, interactive, {});
@@ -2815,7 +2808,7 @@ void DrawSubgraphNode(state::Registry &r, NodesPanel &panel, const NodePage &pag
             const auto key = animation::QueryChannel(r, {use, target}, animation::CurrentSeconds(r));
             {
                 const ui::KeyTint tint{key};
-                TextField(panel, "Text", text, [&](std::string edited) {
+                TextField("Text", text, [&](std::string edited) {
                     if (interactive) action::Emit(SetPortText{use, port.Id, std::move(edited)});
                 });
             }
@@ -2878,7 +2871,7 @@ void DrawNodeImages(state::Registry &r, NodesPanel &panel, const NodePage &page,
         ImGui::Image(ImTextureRef{mtl::ImGuiTextureId(images[output].Shown)}, {width, width * float(images[output].Height) / float(images[output].Width)});
     }
 }
-void DrawCache(state::Registry &r, NodesPanel &panel, state::Entity active, state::Entity mesh, bool interactive) {
+void DrawCache(state::Registry &r, state::Entity active, state::Entity mesh, bool interactive) {
     using Change = action::nodes::CacheChange;
     using Op = Change::Operation;
     const auto node = CacheController(r, active);
@@ -2886,7 +2879,7 @@ void DrawCache(state::Registry &r, NodesPanel &panel, state::Entity active, stat
     const auto send = [&](Change change) {
         if (interactive) action::Emit(action::nodes::EditCache{node, std::make_unique<Change>(std::move(change))});
     };
-    auto &draft = panel.CacheDraft;
+    auto &draft = ui::Context::Current().Cache;
     if (link) {
         TextWrapped("%s", link->File.c_str());
         TextUnformatted(link->Prim.c_str());
@@ -3031,10 +3024,10 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     }
     VisitKind(kind, [&]<typename K> {
         if constexpr (std::same_as<K, GeometryCache>) {
-            if (editable) DrawCache(r, panel, active, page.Mesh, interactive);
+            if (editable) DrawCache(r, active, page.Mesh, interactive);
         } else if constexpr (std::same_as<K, SubdivisionSurface>) {
             const auto &p = a.get<const K>(active);
-            ParameterEdit<K> edit{{}, r, panel, active, p, linked, interactive && editable, nullptr};
+            ParameterEdit<K> edit{{}, r, active, p, linked, interactive && editable, nullptr};
             edit.template Draw<&K::Scheme>();
             const auto levels = [&]<auto M>(const char *fallback) {
                 const auto label = field::ChainLabel<M>.c_str();
@@ -3071,7 +3064,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
             if (p.Parent && !p.Remove) Text("Threshold %.6g", p.Weight);
             TextDisabled("Manage shapes in Blend Shapes");
         } else if constexpr (std::same_as<K, TransformElements> || std::same_as<K, SetPosition>) {
-            ParameterEdit<K> edit{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr};
+            ParameterEdit<K> edit{{}, r, active, a.get<const K>(active), linked, interactive && editable, nullptr};
             if (const auto *record = TryRecordOf(r, page.Mesh); record && (!record->Shapes.empty() || edit.Value.Shape)) {
                 const auto *layer = FindLayer(record->Shapes, edit.Value.Shape);
                 if (BeginCombo("Destination", layer ? layer->Name.c_str() : edit.Value.Shape ? "Missing shape" :
@@ -3099,7 +3092,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
                 }
             }
         } else if constexpr (std::same_as<K, Clip>) {
-            ParameterEdit<K> edit{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr};
+            ParameterEdit<K> edit{{}, r, active, a.get<const K>(active), linked, interactive && editable, nullptr};
             const float width = GetContentRegionAvail().x;
             const bool compact = width >= GetFontSize() * 26;
             const float labels = CalcTextSize("File").x + CalcTextSize("Level").x + 2 * GetStyle().ItemInnerSpacing.x;
@@ -3113,9 +3106,9 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
             edit.template Draw<&K::Level>();
             if (editable) DrawClipEditor(r, active);
             else edit.template Draw<&K::Loop>();
-        } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
+        } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, active, a.get<const K>(active), linked, interactive && editable, nullptr});
     });
-    if (kind == KindOf<Op>) DrawOp(a, panel, view, node, interactive && editable);
+    if (kind == KindOf<Op>) DrawOp(a, view, node, interactive && editable);
     if (editable && (kind == KindOf<TextToText> || kind == KindOf<SpeechToText>)) DrawNodeText(AudioNodeText(r, active), kind == KindOf<TextToText> ? "The answer appears once the node has a prompt or a context, and its model ends." : "The words appear once the node has a file or a clip, and its model ends.");
     if (editable && (kind == KindOf<TextToSpeech> || kind == KindOf<TextToMusic> || kind == KindOf<TextToSoundEffect> || kind == KindOf<SeparateStems>)) {
         SeparatorText(kind == KindOf<SeparateStems> ? "Stems" : "Clip");
@@ -3142,7 +3135,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
         const auto *definition = kind == KindOf<Op> ? DefinitionOf(r.get<const Op>(active).Node) : nullptr;
         const bool whole = definition && !(definition->Sockets[definition->Inputs].Types & NumericTypes);
         DrawMaterialPreview(r, page.Root, whole ? NodePath{} : path);
-        if (kind == KindOf<Surface>) DrawSurfaceInputs(r, panel, page.Root);
+        if (kind == KindOf<Surface>) DrawSurfaceInputs(r, page.Root);
     }
     DrawInlineSelection(r, page, node, interactive);
     EndDisabled();
@@ -3160,12 +3153,11 @@ void SettleCanvas(const state::Registry &r, NodesPanel &panel) {
     if (kept == canvas.Path.size()) return;
     canvas.Path.resize(kept);
     canvas.Inspected = state::Null;
-    panel.Drag = NodeDrag::None;
-    panel.Expanded = UINT32_MAX;
+    ++panel.Navigation;
 }
 } // namespace
 
-void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity material) {
+void DrawSurfaceInputs(state::Registry &r, state::Entity material) {
     auto edit = ui::MaterialEdit{r, material};
     const auto model = edit.Read<&PBRMaterial::Model>();
     const auto surface = r.all_of<MaterialGraph>(material) ? SurfaceNodeOf(r, material) : state::Null;
@@ -3198,7 +3190,7 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
     const auto draw_source = [&](const char *label, PbrInput input, state::Entity from) {
         ui::InlineLabel(label);
         if (Button(NodeTitle(r, from).c_str())) {
-            EnterGraph(panel, material);
+            action::Post(action::view::EnterGraph{material});
             action::Emit(action::nodes::SelectItems{material, from, {from}});
         }
         ui::Describe("Source", "Select the node that supplies this input.");
@@ -3303,7 +3295,7 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
     else {
         if (Button("Add volume")) {
             action::Emit(action::nodes::AddMaterialVolume{material});
-            EnterGraph(panel, material);
+            action::Post(action::view::EnterGraph{material});
         }
         ui::Describe("Volume", volume_help);
     }
@@ -3405,22 +3397,22 @@ void DrawNodesPanel(state::Registry &r, NodesPanel &panel, bool interactive) {
         panel.Epoch = r.Epoch;
         panel.UsersRevision = UINT64_MAX;
         panel.UsesRevision = UINT64_MAX;
-        panel.Drag = NodeDrag::None;
-        panel.LinkingAdd.reset();
+        ++panel.Navigation;
     }
     SettleCanvas(r, panel);
     FollowActiveNode(r, panel);
-    if (interactive && panel.LinkingAdd) {
-        auto link = *std::exchange(panel.LinkingAdd, std::nullopt);
-        if (const auto added = ActiveNodeOf(r, link.Graph); added != panel.LinkingActive) {
+    auto &input = ui::Context::Current().Nodes;
+    if (input.Navigation != panel.Navigation) input = {.Navigation = panel.Navigation};
+    if (interactive && input.LinkingAdd) {
+        auto link = *std::exchange(input.LinkingAdd, std::nullopt);
+        if (const auto added = ActiveNodeOf(r, link.Graph); added != input.LinkingActive) {
             (link.FromNode == state::Null ? link.FromNode : link.ToNode) = added;
             action::Emit(std::move(link), action::Phase::Stage);
         }
         action::Commit();
     }
-    panel.Hovered = false;
-    if (!panel.Visible) return;
-    if (Begin(panel.Name, &panel.Visible)) {
+    input.Hovered = false;
+    ui::DrawPanel(panel, [&] {
         DrawGraphNavigation(r, panel);
         auto &page = PageOf(r, panel);
         const auto &view = page.View;
@@ -3444,10 +3436,9 @@ void DrawNodesPanel(state::Registry &r, NodesPanel &panel, bool interactive) {
         PushStyleVar(ImGuiStyleVar_WindowPadding, {0.f, 0.f});
         BeginChild("Canvas", {0.f, 0.f}, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoMove);
         PopStyleVar();
-        DrawCanvas(r, r.Resources.get<FrameState>(), panel, r.get<const NodeTheme>(state::Document), page, interactive);
+        DrawCanvas(r, panel, r.get<const NodeTheme>(state::Document), page, interactive);
         EndChild();
-    }
-    End();
+    });
 }
 
 CanvasGeometry DrawnGeometry(const state::Registry &r, const NodesPanel &panel) {

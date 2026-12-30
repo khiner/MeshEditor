@@ -12,6 +12,7 @@ void ReconcileOutputDevice(state::Registry &, AudioDeviceResource &);
 void ApplyCompletedModalSolves(state::Registry &, EventPass);
 // Retune scaled objects and refresh listener gains after world-transform updates.
 void UpdateModalPlacement(state::Registry &);
+void SetAudioPreview(state::Registry &, state::Entity, uint32_t vertex);
 void UpdateSceneAudio(state::Registry &, EventPass);
 state::Entity StrikeTarget(const state::Registry &, const AudioStrike &);
 struct SceneStrike {

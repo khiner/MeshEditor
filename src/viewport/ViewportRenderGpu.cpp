@@ -14,7 +14,6 @@
 #include "animation/MorphWeights.h"
 #include "armature/ArmatureComponents.h"
 #include "audio/SoundVertices.h"
-#include "gizmo/GizmoInteraction.h"
 #include "gpu/AreaShadowBounds.h"
 #include "gpu/BoundsReducePushConstants.h"
 #include "gpu/DepthPyramidReducePushConstants.h"
@@ -72,6 +71,7 @@
 #include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
 #include "timeline/Timeline.h"
+#include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/SplatRender.h"
 #include "viewport/ViewCameraOps.h"
@@ -2342,7 +2342,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 active_object_id = ObjectId(active_entity);
             }
             encode::SetPushConstants(encoder, SilhouetteEdgeColorPushConstants{
-                                                  r.get<const GizmoInteraction>(state::Document).IsUsing() && interaction_mode == InteractionMode::Object,
+                                                  r.Resources.get<const FrameState>().GizmoActive && interaction_mode == InteractionMode::Object,
                                                   samplers.Silhouette,
                                                   active_object_id,
                                                   overlays_through ? InvalidSlot : samplers.SceneDepth,

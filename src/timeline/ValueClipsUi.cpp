@@ -7,6 +7,7 @@
 #include "project/Assets.h"
 #include "scene/Entity.h"
 #include "ui/ChoiceCombo.h"
+#include "ui/Context.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceUi.h"
 #include "usd/Kept.h"
@@ -55,9 +56,9 @@ struct Editor {
         if (end) action::Emit(action::Phase::Record, std::move(*Pending), action::timeline::SetEndFrame{*end});
         else action::Emit(std::move(*Pending));
     }
-    void Point(View &view, ClipPoint value) {
+    void Point(const View &view, ClipPoint value) {
         auto &points = Set().Points(view.Timing);
-        auto &i = view.Index;
+        auto i = view.Index;
         // Equal times keep their order at a jump.
         while (i && points[i - 1][0] > value[0]) {
             points[i] = points[i - 1];
@@ -68,10 +69,11 @@ struct Editor {
             ++i;
         }
         points[i] = value;
+        if (i != view.Index) action::Post(action::timeline::SelectPoint{i, view.Timing});
     }
 };
 
-void Discover(PanelsState::ClipSource &draft) {
+void Discover(ui::Context::ClipSource &draft) {
     draft.Pattern.clear();
     draft.Frames.clear();
     draft.Sequence = false;
@@ -98,8 +100,8 @@ void Discover(PanelsState::ClipSource &draft) {
     draft.Sequence = true;
 }
 
-void AddSet(PanelsState &panels, Editor &editor, double fps) {
-    auto &d = panels.ClipDraft;
+void AddSet(Editor &editor, double fps) {
+    auto &d = ui::Context::Current().ClipDraft;
     if (Button("Add clip set")) {
         d = {.Name = editor.Binding.Sets.empty() ? "default" : std::format("set{}", editor.Binding.Sets.size() + 1)};
         OpenPopup("Add clips");
@@ -150,10 +152,10 @@ void AddSet(PanelsState &panels, Editor &editor, double fps) {
     EndPopup();
 }
 
-void SetProperties(state::Registry &r, PanelsState &panels, Editor &editor, double fps, bool interactive) {
+void SetProperties(state::Registry &r, const PanelsState &panels, Editor &editor, double fps, bool interactive) {
     const auto owner = editor.Owner;
     const auto &b = editor.Binding;
-    auto &view = panels.Clips;
+    const auto &view = panels.Clips;
     auto &storage = *GetStateStorage();
     const auto id = GetID("Set");
     const auto index = std::min(view.Owner == owner ? view.Set : size_t(storage.GetInt(id)), b.Sets.size() - 1);
@@ -161,7 +163,7 @@ void SetProperties(state::Registry &r, PanelsState &panels, Editor &editor, doub
     const auto &s = b.Sets[index];
     const auto select = [&](size_t i) {
         storage.SetInt(id, int(i));
-        if (view.Owner == owner) view = {.Owner = owner, .Set = i, .Fit = true};
+        if (view.Owner == owner) action::Post(action::timeline::ShowEditor{owner, i});
     };
     if (PropertyRow row{"Set", PropertyRow::WithButton, "Clip set edit clip set"}) {
         ChoiceCombo(row.Label, index, std::views::iota(size_t{}, b.Sets.size()), [&](size_t i) -> const auto & { return b.Sets[i].Name; }, select);
@@ -197,11 +199,7 @@ void SetProperties(state::Registry &r, PanelsState &panels, Editor &editor, doub
     };
     if (PropertyMatches("Edit in Timeline reload source time mapping")) {
         ImGui::TextWrapped("%s   ·   Source %.9g", label(active).c_str(), Mapped(s.Times, t));
-        if (Button("Edit in Timeline")) {
-            panels.Timeline.Visible = true;
-            panels.Curve = {};
-            view = {.Owner = owner, .Set = index, .Fit = true};
-        }
+        if (Button("Edit in Timeline")) action::Post(action::timeline::ShowEditor{owner, index});
         Describe("Edit in Timeline", "Edit file switches above the source time curve. Scrub with the ruler.");
         SameLine();
         if (Button("Reload")) editor.Pending.emplace(owner, b.Sets, true);
@@ -277,13 +275,13 @@ void Trim(ClipSet &s, double a, double b) {
 void ValueClipProperties(state::Registry &r, state::Entity owner, bool interactive) {
     if (PropertySection("Value Clips")) {
         ui::ScopedID ownerID{int(owner)};
-        auto &panels = r.Resources.get<PanelsState>();
+        const auto &panels = r.Resources.get<const PanelsState>();
         const auto fps = r.get<const TimelineRange>(state::Document).Fps;
         const auto *b = r.try_get<const ValueClips>(owner);
         const ValueClips empty{.Rate = fps};
         Editor editor{owner, b ? *b : empty};
         if (b) SetProperties(r, panels, editor, fps, interactive);
-        if (PropertyMatches("Add clip set")) AddSet(panels, editor, fps);
+        if (PropertyMatches("Add clip set")) AddSet(editor, fps);
         editor.Submit(interactive);
     }
 }
@@ -293,7 +291,7 @@ const ValueClips *ClipToolbar(state::Registry &r, const TimelineRange &range, do
     if (!panels || !r.valid(panels->Clips.Owner)) return nullptr;
     auto &view = panels->Clips;
     const auto *b = r.try_get<const ValueClips>(view.Owner);
-    if (!b) return nullptr;
+    if (!b || b->Sets.empty()) return nullptr;
     view.Set = std::min(view.Set, b->Sets.size() - 1);
     const auto &set = b->Sets[view.Set];
     Editor editor{view.Owner, *b, view.Set};
@@ -303,23 +301,24 @@ const ValueClips *ClipToolbar(state::Registry &r, const TimelineRange &range, do
     view.Index = std::min(view.Index, points.size() - 1);
     const auto fps = range.Fps, t = b->Time(frame, fps);
     const auto start = b->Time(range.StartFrame, fps), end = b->Time(range.EndFrame, fps);
-    const double first = std::min(set.Active.front()[0], set.Times.empty() ? start : set.Times.front()[0]);
-    const double last = std::max(set.Active.back()[0], set.Times.empty() ? end : set.Times.back()[0]);
-    if (view.Fit && interactive) {
-        const double left = std::min(start, first), right = std::max(end, last);
-        action::Emit(action::timeline::SetView{TimelineView::Zoom(float((GetWindowWidth() - 60) / std::max(1., b->Frame(right, fps) - b->Frame(left, fps)))), float(b->Frame(std::midpoint(left, right), fps))});
+    const double first = set.Times.empty() ? std::min(set.First(), start) : set.First();
+    const double last = set.Times.empty() ? std::max(set.Last(), end) : set.Last();
+    if (view.Fit && interactive && action::Begin(action::Phase::Record)) {
+        action::AddToGesture(action::timeline::FrameClips{view.Owner, uint32_t(view.Set), GetWindowWidth() - 60});
         view.Fit = false;
     }
     if (Button("X##close_clips")) {
-        view = {};
+        action::Post(action::timeline::ShowEditor{});
         return nullptr;
     }
     Describe("Close value clips", "Return to the keyframe summary.");
     SameLine();
-    if (Button(std::format("{} / {}##clip", GetName(r, view.Owner), set.Name).c_str())) view.Fit = true;
+    if (Button(std::format("{} / {}##clip", GetName(r, view.Owner), set.Name).c_str())) action::Post(action::timeline::FitEditor{});
     Describe("Frame clips", "Fit the timeline view around the clip and playback range.");
     SameLine();
-    auto v = view.Drag.value_or(points[view.Index]);
+    auto &gesture = ui::Context::Current().Clips;
+    if (gesture.Owner != view.Owner || gesture.Epoch != r.Epoch || gesture.Set != view.Set) gesture = {view.Owner, r.Epoch, view.Set};
+    auto v = gesture.Point.value_or(points[view.Index]);
     auto number = [&](const char *label, double &value) {
         SetNextItemWidth(GetFontSize() * 5);
         return InputDouble(label, &value, 0, 0, "%.9g", ImGuiInputTextFlags_EnterReturnsTrue);
@@ -348,12 +347,9 @@ const ValueClips *ClipToolbar(state::Registry &r, const TimelineRange &range, do
         if (!interactive) return;
         auto &v = editor.Set().Points(timing);
         if (timing && v.empty() && start < end) v = {{start, start}, {end, end}};
-        view.Timing = timing;
-        view.Index = Put(v, t, timing ? Mapped(v, t) : v[ClipIndex(v, t)][1]);
-        if (jump) {
-            ++view.Index;
-            v.insert(v.begin() + view.Index, {t, v.front()[1]});
-        }
+        auto index = Put(v, t, timing ? Mapped(v, t) : v[ClipIndex(v, t)][1]);
+        if (jump) v.insert(v.begin() + ++index, {t, v.front()[1]});
+        action::Post(action::timeline::SelectPoint{index, timing});
     };
     SameLine();
     if (Button("Split")) split(view.Timing);
@@ -407,7 +403,7 @@ const ValueClips *ClipToolbar(state::Registry &r, const TimelineRange &range, do
             }
             const double extended = std::ceil(b->Frame(s.Times.back()[0], fps) - 1e-8);
             if (last == end && extended <= INT_MAX) extend = int(extended);
-            view.Fit = true;
+            action::Post(action::timeline::FitEditor{});
         }
         Describe("Repeat", "Start another pass one frame later. Extend playback if the clip ends at the end of the range.");
         if (MenuItem("Fit to range", nullptr, false, last > first && end > start)) {
@@ -415,7 +411,7 @@ const ValueClips *ClipToolbar(state::Registry &r, const TimelineRange &range, do
             Trim(s, first, last);
             for (auto *v : {&s.Active, &s.Times})
                 for (auto &p : *v) p[0] = std::lerp(start, end, (p[0] - first) / (last - first));
-            view.Fit = true;
+            action::Post(action::timeline::FitEditor{});
         }
         Describe("Fit to range", "Stretch file switches and timing together to fill the playback range.");
         EndPopup();
@@ -430,7 +426,9 @@ const ValueClips *ClipToolbar(state::Registry &r, const TimelineRange &range, do
 }
 
 void ClipRows(state::Registry &r, const ValueClips &b, double fps, const TimelineView &timeline, ImVec2 min, ImVec2 max, bool interactive) {
-    auto &v = r.Resources.get<PanelsState>().Clips;
+    auto &gesture = ui::Context::Current().Clips;
+    auto &drag = gesture.Point;
+    auto v = r.Resources.get<const PanelsState>().Clips;
     if (max.y <= min.y) return;
     const auto &set = b.Sets[v.Set];
     const auto mouse = GetIO().MousePos;
@@ -440,12 +438,12 @@ void ClipRows(state::Registry &r, const ValueClips &b, double fps, const Timelin
     const float center = std::midpoint(min.x, max.x);
     const auto x = [&](double t) { return timeline.X(b.Frame(t, fps), center); };
     const auto time = [&](float px) { return b.Time(timeline.Frame(px, center), fps); };
-    if (!v.Drag && !set.Times.empty()) {
+    if (!drag && !set.Times.empty()) {
         const auto [low, high] = std::ranges::minmax(set.Times | std::views::elements<1>);
-        v.Low = low == high ? low - 1 : low;
-        v.High = low == high ? high + 1 : high;
+        gesture.Low = low == high ? low - 1 : low;
+        gesture.High = low == high ? high + 1 : high;
     }
-    const auto y = [&](double value) { return bottom - height * float((value - v.Low) / (v.High - v.Low)); };
+    const auto y = [&](double value) { return bottom - height * float((value - gesture.Low) / (gesture.High - gesture.Low)); };
     const bool hovered = IsItemHovered() && mouse.y >= min.y;
     const bool timing = mouse.y > min.y + h;
     const auto &p = set.Points(timing);
@@ -464,32 +462,33 @@ void ClipRows(state::Registry &r, const ValueClips &b, double fps, const Timelin
         if (distance < 9) SetMouseCursor(timing ? ImGuiMouseCursor_ResizeAll : ImGuiMouseCursor_ResizeEW);
         Describe(timing ? "Source time" : "File switch", timing ? "Select a segment or drag its diamond. Shift allows fractional frames. Escape cancels the drag." : "Drag a divider to move the switch. Select a strip to change its file.");
         if (interactive && IsMouseClicked(0)) {
+            action::Post(action::timeline::SelectPoint{index, timing});
             v.Timing = timing;
             v.Index = index;
-            if (distance < 9) v.Drag = p[index];
+            if (distance < 9) drag = p[index];
         }
     }
-    if (v.Drag) {
+    if (drag) {
         const auto &dest = set.Points(v.Timing);
-        if (IsKeyPressed(ImGuiKey_Escape) || v.Index >= dest.size() || !interactive) v.Drag.reset();
+        if (IsKeyPressed(ImGuiKey_Escape) || v.Index >= dest.size() || !interactive) drag.reset();
         else {
             const auto delta = GetMouseDragDelta(0);
             const auto &start = dest[v.Index];
-            if (!delta.x && !delta.y) v.Drag = start;
+            if (!delta.x && !delta.y) drag = start;
             else {
                 const double frame = b.Frame(start[0], fps) + delta.x / timeline.PixelsPerFrame;
                 auto at = b.Time(SnapFrame(frame), fps);
-                if (v.Timing) (*v.Drag)[1] = start[1] - delta.y * (v.High - v.Low) / height;
+                if (v.Timing) (*drag)[1] = start[1] - delta.y * (gesture.High - gesture.Low) / height;
                 if (v.Index) at = std::max(at, dest[v.Index - 1][0]);
                 if (v.Index + 1 < dest.size()) at = std::min(at, dest[v.Index + 1][0]);
                 // A switch needs its own frame. Two timing points may coincide to create a jump.
                 const size_t gap = v.Timing ? 2 : 1;
-                if ((v.Index < gap || dest[v.Index - gap][0] < at) && (v.Index + gap >= dest.size() || at < dest[v.Index + gap][0])) (*v.Drag)[0] = at;
+                if ((v.Index < gap || dest[v.Index - gap][0] < at) && (v.Index + gap >= dest.size() || at < dest[v.Index + gap][0])) (*drag)[0] = at;
             }
         }
     }
     draw->PushClipRect(min, max, true);
-    const auto point = [&](bool row, size_t i) { return v.Drag && row == v.Timing && i == v.Index ? *v.Drag : set.Points(row)[i]; };
+    const auto point = [&](bool row, size_t i) { return drag && row == v.Timing && i == v.Index ? *drag : set.Points(row)[i]; };
     const auto text = GetColorU32(ImGuiCol_Text);
     for (size_t i = ClipIndex(set.Active, time(min.x - 10)); i < set.Active.size(); ++i) {
         const auto a = point(false, i);
@@ -525,13 +524,13 @@ void ClipRows(state::Registry &r, const ValueClips &b, double fps, const Timelin
     }
     draw->PopClipRect();
     // The edit is applied after this frame, so draw the preview through mouse-up.
-    if (v.Drag && !IsMouseDown(0)) {
-        if (*v.Drag != set.Points(v.Timing)[v.Index]) {
+    if (drag && !IsMouseDown(0)) {
+        if (*drag != set.Points(v.Timing)[v.Index]) {
             Editor editor{v.Owner, b, v.Set};
-            editor.Point(v, *v.Drag);
+            editor.Point(v, *drag);
             editor.Submit(interactive);
         }
-        v.Drag.reset();
+        drag.reset();
     }
 }
 } // namespace ui

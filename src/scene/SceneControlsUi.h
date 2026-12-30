@@ -16,8 +16,7 @@ void DrawLightMenu(std::unique_ptr<ObjectCreateInfo>);
 void DrawLightColorSpace(state::Entity, const std::string &);
 
 // Alt applies active object edits to the viewport selection.
-struct NodesPanel;
-void RenderEntityControls(state::Registry &, state::Entity object, NodesPanel &);
+void RenderEntityControls(state::Registry &, state::Entity object);
 void DrawObjectMenu(state::Registry &);
 void RenderControls(state::Registry &);
 void RenderDocumentControls(state::Registry &);

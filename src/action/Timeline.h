@@ -1,6 +1,7 @@
 #pragma once
 
 #include "action/Emit.h"
+#include "animation/AnimationData.h"
 #include "timeline/Timeline.h"
 
 namespace action::timeline {
@@ -36,11 +37,27 @@ struct JumpTime {
 struct JumpKeyframe {
     bool Next;
 };
-struct SetView {
-    float PixelsPerFrame, ViewCenterFrame;
+struct ScrollView {
+    float PanPx, ZoomSteps, AnchorPx;
+};
+struct FrameClips {
+    state::Entity Owner;
+    uint32_t Set;
+    float Width;
 };
 
-using Action = std::variant<TogglePlay, CancelPlay, SetFrame, SetStartFrame, SetEndFrame, JumpToStart, JumpToEnd, OffsetFrame, JumpTime, JumpKeyframe, SetView, EnterPresentation>;
+// A null owner closes the editor and shows the keyframe summary.
+struct ShowEditor {
+    state::Entity Owner{state::Null};
+    std::variant<size_t, ChannelTarget> Target;
+};
+struct SelectPoint {
+    size_t Index;
+    bool Timing{};
+};
+struct FitEditor {};
+
+using Action = std::variant<TogglePlay, CancelPlay, SetFrame, SetStartFrame, SetEndFrame, JumpToStart, JumpToEnd, OffsetFrame, JumpTime, JumpKeyframe, ScrollView, EnterPresentation, ShowEditor, SelectPoint, FitEditor, FrameClips>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::timeline

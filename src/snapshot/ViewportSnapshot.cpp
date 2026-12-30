@@ -1,5 +1,4 @@
 #include "action/Core.h"
-#include "gizmo/GizmoInteraction.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionState.h"
 #include "snapshot/SnapshotRegistration.h"
@@ -31,7 +30,7 @@ void RegisterViewport(Tables &tables) {
         TypeList<
             Viewport, AdditiveBoxSelectBaseline, ExciteSelectionBaseline,
             PendingBoxSelect, PendingViewSetup, BoxSelectState,
-            GizmoInteraction, PendingTransform, StartPivot, StartScreenTransform, StartLocal, StartBone, action::DragFieldStart,
+            PendingTransform, StartPivot, StartScreenTransform, StartLocal, StartBone, action::DragFieldStart,
             TransformRoots, EditPrimaries, SelectionFlags, SelectedKeyframes, OutlinerRows>{}
     );
 }

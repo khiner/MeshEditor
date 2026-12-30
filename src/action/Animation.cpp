@@ -3,7 +3,9 @@
 #include "action/Nodes.h"
 #include "animation/MorphWeights.h"
 #include "gltf/GltfScene.h"
+#include "graph/AudioGraphs.h"
 #include "graph/Graph.h"
+#include "graph/ModelResults.h"
 #include "mesh/MeshStore.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
@@ -188,6 +190,9 @@ std::vector<std::pair<uint32_t, uint32_t>> FaceTargets(const state::Registry &r,
 }
 
 void Apply(state::Registry &r, const Action &action) {
+    const auto face = [&](const ml::FaceStyle &style, const auto &source, std::string name) {
+        if (!graph::RequestFace(r, SelectedIn(r), graph::HeardSoundOf(r, source), style, std::move(name))) Fail(r, "The face animation did not start. The sound may be empty or unreadable, or the objects may have changed.");
+    };
     std::visit(
         overloaded{
             [&](const InsertKey &a) { ::animation::InsertKeys(r, Targets(r, a.Keys), ::animation::CurrentSeconds(r)); },
@@ -260,6 +265,11 @@ void Apply(state::Registry &r, const Action &action) {
                 ::animation::EndTimelineAt(r, ::animation::LastKeySeconds(r, a.Index));
                 JumpToStartFrame(r);
             },
+            [&](const RequestMotion &a) {
+                if (!graph::RequestMotion(r, FindActiveEntity(r), a.Prompt, a.Seconds, a.Seed)) Fail(r, "The motion could not start. Check the armature and prompt.");
+            },
+            [&](const RequestFace &a) { face(a.Style, a.Clip, graph::ClipOutputName(r, a.Clip)); },
+            [&](const RequestFaceFile &a) { face(a.Style, a.File, a.File.stem().string()); },
             [&](const ApplyMotion &a) {
                 const auto *object = r.valid(a.Armature) ? r.try_get<const ArmatureObject>(a.Armature) : nullptr;
                 const auto *armature = object ? r.try_get<const Armature>(object->Entity) : nullptr;

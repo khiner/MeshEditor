@@ -1,4 +1,5 @@
 #include "action/Timeline.h"
+#include "Panel.h"
 #include "Variant.h"
 #include "animation/Keying.h"
 #include "audio/ScenePlayback.h"
@@ -7,7 +8,10 @@
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionState.h"
+#include "usd/Kept.h"
 #include "viewport/ViewportEvents.h"
+
+#include <numeric>
 
 namespace action::timeline {
 namespace {
@@ -97,7 +101,47 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto target = a.Next ? first_past(keys, [&](double frame) { return frame > current; }) : first_past(std::views::reverse(keys), [&](double frame) { return frame < current; });
                 if (target) set_frame(*target);
             },
-            [&](const SetView &a) { r.replace<TimelineView>(state::Document, TimelineView{a.PixelsPerFrame, a.ViewCenterFrame}); },
+            [&](const ShowEditor &a) {
+                if (a.Owner != state::Null && !r.valid(a.Owner)) return;
+                auto &panels = r.Resources.get<PanelsState>();
+                panels.Curve = {};
+                panels.Clips = {};
+                if (a.Owner == state::Null) return;
+                panels.Timeline.Visible = true;
+                if (const auto *curve = std::get_if<ChannelTarget>(&a.Target)) panels.Curve = {a.Owner, *curve};
+                else panels.Clips = {.Owner = a.Owner, .Set = std::get<size_t>(a.Target), .Fit = true};
+            },
+            [&](SelectPoint a) {
+                auto &panels = r.Resources.get<PanelsState>();
+                if (panels.Curve.Owner != state::Null) panels.Curve.Selected = a.Index;
+                else {
+                    panels.Clips.Timing = a.Timing;
+                    panels.Clips.Index = a.Index;
+                }
+            },
+            [&](FitEditor) {
+                auto &panels = r.Resources.get<PanelsState>();
+                if (panels.Curve.Owner != state::Null) {
+                    panels.Curve.Top = panels.Curve.Bottom = 0;
+                    panels.Curve.Samples.clear();
+                } else panels.Clips.Fit = true;
+            },
+            [&](ScrollView a) {
+                auto view = r.get<const TimelineView>(state::Document);
+                const auto at = view.Frame(a.AnchorPx - a.PanPx, 0);
+                view.PixelsPerFrame = TimelineView::Zoom(view.PixelsPerFrame * std::pow(1.1f, a.ZoomSteps));
+                view.ViewCenterFrame = float(at - a.AnchorPx / view.PixelsPerFrame);
+                r.replace<TimelineView>(state::Document, view);
+            },
+            [&](FrameClips a) {
+                const auto *clips = r.try_get<const usd::ValueClips>(a.Owner);
+                if (!clips || a.Set >= clips->Sets.size()) return;
+                const auto &set = clips->Sets[a.Set];
+                const auto &range = r.get<const TimelineRange>(state::Document);
+                const auto left = std::min<double>(range.StartFrame, clips->Frame(set.First(), range.Fps));
+                const auto right = std::max<double>(range.EndFrame, clips->Frame(set.Last(), range.Fps));
+                r.replace<TimelineView>(state::Document, TimelineView{TimelineView::Zoom(float(a.Width / std::max(1., right - left))), float(std::midpoint(left, right))});
+            },
         },
         action
     );

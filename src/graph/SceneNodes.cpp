@@ -21,6 +21,7 @@
 #include "ui/CtrlShortcut.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceUi.h"
+#include "ui/PanelUi.h"
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportIcons.h"
 
@@ -30,32 +31,8 @@
 namespace graph {
 using namespace ImGui;
 
-state::Entity EditorGraph(const state::Registry &r, const NodesPanel &panel) {
-    const auto graph = PageGraph(panel.Canvas);
-    if (graph == state::Document || r.valid(graph)) return graph;
-    if (graph != state::Null) {
-        for (const auto &location : panel.Canvas.Locations | std::views::reverse) {
-            if (location.Graph == state::Document || r.valid(location.Graph)) return location.Graph;
-        }
-    }
-    return FrameScene(r);
-}
-
-void EnterGraph(NodesPanel &panel, state::Entity graph, state::Entity object, std::vector<state::Entity> path) {
-    auto &canvas = panel.Canvas;
-    auto at = std::ranges::find(canvas.Locations, PageGraph(canvas), &GraphCanvas::Graph);
-    if (at != canvas.Locations.end()) canvas.Locations.erase(at);
-    canvas.Locations.push_back({PageGraph(canvas), canvas.Offset, canvas.Zoom});
-    canvas.Root = graph;
-    canvas.Object = object;
-    canvas.Path = std::move(path);
-    canvas.Inspected = state::Null;
-    at = std::ranges::find(canvas.Locations, PageGraph(canvas), &GraphCanvas::Graph);
-    canvas.Offset = at == canvas.Locations.end() ? vec2{} : at->Offset;
-    canvas.Zoom = at == canvas.Locations.end() ? 1.f : at->Zoom;
-    panel.Drag = NodeDrag::None;
-    panel.Expanded = UINT32_MAX;
-    panel.LinkingAdd.reset();
+static void OpenGraph(state::Entity graph) {
+    action::Post(action::view::EnterGraph{graph});
 }
 
 void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
@@ -63,39 +40,34 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
     const auto &subgraphs = panel.Canvas.Path;
     const bool holds_items = r.all_of<SubgraphItems>(graph);
     const auto root = subgraphs.empty() ? graph : panel.Canvas.Root;
-    if (Button("Document")) EnterGraph(panel, state::Document);
+    if (Button("Document")) OpenGraph(state::Document);
     SameLine();
     const auto audio = AudioGraphOf(r);
     if (Button("Audio")) {
         if (audio == state::Null) action::Emit(action::nodes::AddAudioGraph{});
-        panel.EnteringAudio = true;
+        action::Post(action::view::EnterAudioGraph{});
     }
     ui::Describe("Audio", "Show the document's audio graph, which plays generators and files through effects.");
-    if (panel.EnteringAudio && audio != state::Null) {
-        panel.EnteringAudio = false;
-        EnterGraph(panel, audio);
-    }
     // User subgraphs, materials and the audio graph follow the document page.
     if (!r.any_of<MaterialGraph, AudioGraph>(root) && !r.all_of<Subgraph, GraphNodes>(root)) {
         SameLine();
-        if (Button(SceneLabel(r, FrameScene(r)).c_str())) EnterGraph(panel, state::Null);
+        if (Button(SceneLabel(r, FrameScene(r)).c_str())) OpenGraph(state::Null);
     }
     if (holds_items || !subgraphs.empty() || r.all_of<GraphNodes>(graph) || r.all_of<ArmatureObject>(graph)) {
         const auto owner = holds_items ? GraphRoot(r, graph) : root;
         const auto object = holds_items || r.all_of<Subgraph>(owner) ? state::Null : panel.Canvas.Object;
-        const auto button = [&](state::Entity e, std::string label, state::Entity entered, std::vector<state::Entity> path) {
+        const auto button = [&](state::Entity e, std::string label) {
             SameLine();
             ui::ScopedID userID{e};
-            if (Button(label.c_str())) EnterGraph(panel, entered, object, std::move(path));
+            if (Button(label.c_str())) action::Post(action::view::EnterGraph{e, holds_items ? action::view::EnterGraph::Direct : action::view::EnterGraph::Breadcrumb});
         };
         if (!holds_items || (owner != state::Document && owner != FrameScene(r))) button(owner, r.all_of<AudioGraph>(owner) ? std::string{"Audio graph"} : r.all_of<MaterialGraph>(owner) ? ItemName(r, owner) :
-                                                                                                                                                                                            GetName(r, object != state::Null ? object : owner),
-                                                                                         owner, {});
-        for (size_t i = 0; i < subgraphs.size(); ++i) button(subgraphs[i], SubgraphNodeName(r, subgraphs[i]), owner, {subgraphs.begin(), subgraphs.begin() + i + 1});
+                                                                                                                                                                                            GetName(r, object != state::Null ? object : owner));
+        for (auto node : subgraphs) button(node, SubgraphNodeName(r, node));
         if (holds_items) {
             std::vector<state::Entity> path;
             for (auto e = graph; e != owner && e != state::Null; e = r.get<const SubgraphItems>(e).ParentEntity) path.push_back(e);
-            for (const auto e : path | std::views::reverse) button(e, GetName(r, e), e, {});
+            for (const auto e : path | std::views::reverse) button(e, GetName(r, e));
         }
     }
 }
@@ -183,35 +155,10 @@ const char *ItemLabel(const state::Registry &r, state::Entity entity) {
     return "Object";
 }
 
-namespace {
-state::Entity ItemGraph(const state::Registry &r, state::Entity target) {
-    if (const auto *subgraph = r.try_get<const SubgraphItems>(target)) return subgraph->ParentEntity;
-    auto graph = state::Document;
-    if (r.all_of<BoneIndex>(target)) {
-        graph = FindArmatureObject(r, target);
-    } else if (r.all_of<ObjectKind>(target)) {
-        graph = FrameScene(r);
-        if (!InScene(r, target, graph)) {
-            for (const auto scene : SortedEntities(r.view<const Scene>()))
-                if (InScene(r, target, scene)) {
-                    graph = scene;
-                    break;
-                }
-        }
-    }
-    for (;;) {
-        const auto representative = GraphRepresentative(r, graph, target);
-        if (representative == target || !r.all_of<SubgraphItems>(representative)) break;
-        graph = representative;
-    }
-    return graph;
-}
-} // namespace
-
-void Reveal(const state::Registry &r, NodesPanel &panel, state::Entity target) {
-    if (r.all_of<GeometryGraph>(target)) return EnterGraph(panel, target);
+void Reveal(const state::Registry &r, state::Entity target) {
+    if (r.all_of<GeometryGraph>(target)) return OpenGraph(target);
     const bool bone = r.all_of<BoneIndex>(target);
-    if (const auto graph = ItemGraph(r, target); EditorGraph(r, panel) != graph) EnterGraph(panel, graph, bone ? FindArmatureObject(r, target) : state::Null);
+    action::Post(action::view::EnterGraph{target, action::view::EnterGraph::Reveal});
     if (bone) action::Emit(action::selection::SelectBone{target});
     else action::Emit(action::selection::Select{target});
 }
@@ -315,7 +262,7 @@ void DrawUsers(const state::Registry &r, NodesPanel &panel, state::Entity item) 
     if (panel.Users.empty()) TextDisabled("Nothing");
     for (uint32_t i = 0; i < panel.Users.size(); ++i) {
         ui::ScopedID itemID{int(i)};
-        if (Button(ItemName(r, panel.Users[i].Owner).c_str())) Reveal(r, panel, panel.Users[i].Owner);
+        if (Button(ItemName(r, panel.Users[i].Owner).c_str())) Reveal(r, panel.Users[i].Owner);
         SameLine();
         TextUnformatted(ReferenceLabel(r, panel.Users[i]).c_str());
     }
@@ -325,18 +272,18 @@ void DrawUsers(const state::Registry &r, NodesPanel &panel, state::Entity item) 
 
 // Display the subgraph item's field when the instance lacks a corresponding placed entity.
 // Edits always set the instance override.
-void DrawInstance(state::Registry &r, NodesPanel &panel, state::Entity instance) {
+void DrawInstance(state::Registry &r, state::Entity instance) {
     const auto &held = r.get<const Instance>(instance);
     const auto subgraph = held.Primary().Subgraph;
     if (ui::PropertyMatches("Reveal subgraph make unique expand all levels")) {
         TextWrapped("Instance of %s", GetName(r, subgraph).c_str());
         for (const auto &set : held.Sets | std::views::drop(1)) {
             ui::ScopedID setID{set.Name.c_str()};
-            if (Button("Reveal")) Reveal(r, panel, set.Selected().Subgraph);
+            if (Button("Reveal")) Reveal(r, set.Selected().Subgraph);
             SameLine();
             Text("%s / %s", set.Name.c_str(), set.Selection.c_str());
         }
-        if (Button("Reveal subgraph")) Reveal(r, panel, subgraph);
+        if (Button("Reveal subgraph")) Reveal(r, subgraph);
         SameLine();
         if (Button("Make unique")) action::Emit(action::nodes::MakeUnique{instance});
         ui::Describe("Make unique", "Make objects of this instance's own from what it places, as the items of a new subgraph, which edits then change alone.");
@@ -363,12 +310,12 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         RenderDocumentControls(r);
     } else if (r.all_of<Material>(entity)) {
         if (r.all_of<MaterialGraph>(entity)) {
-            if (Button("Open graph")) EnterGraph(panel, entity);
+            if (Button("Open graph")) OpenGraph(entity);
             ui::Describe("Open graph", "Show the material's node graph in the node editor.");
         } else {
             if (Button("Add node graph")) {
                 action::Emit(action::nodes::AddMaterialGraph{entity});
-                EnterGraph(panel, entity);
+                OpenGraph(entity);
             }
             ui::Describe("Add node graph", "Compute the material's inputs with a node graph. Link a socket to override its value below.");
         }
@@ -378,7 +325,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         }
         ui::Describe("Export MaterialX", "Write the material, its textures and its node graph as a MaterialX document.");
         DrawMaterialPreview(r, entity, {});
-        DrawSurfaceInputs(r, panel, entity);
+        DrawSurfaceInputs(r, entity);
         DrawUsers(r, panel, entity);
     } else if (r.all_of<Udim>(entity)) {
         TextWrapped("%s", ImageFile(r, entity).c_str());
@@ -394,7 +341,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         if (IsSceneSubgraph(r, entity)) DrawUsers(r, panel, entity);
     } else if (r.all_of<Subgraph>(entity)) {
         TextWrapped("%s", UsesText(UseCount(UsesOf(r, panel), entity)).c_str());
-        if (Button("Open")) EnterGraph(panel, entity);
+        if (Button("Open")) OpenGraph(entity);
         ui::Describe("Open", "Show the subgraph in the node editor.");
         SameLine();
         BeginDisabled(SubgraphUsed(UsesOf(r, panel), entity));
@@ -417,13 +364,13 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
             ui::Edit{r, entity}.DrawEach<&ImageLight::Intensity, &ImageLight::Tint>();
         }
     } else {
-        RenderEntityControls(r, entity, panel);
+        RenderEntityControls(r, entity);
     }
 }
 } // namespace
 
 namespace {
-void DrawActivePlacement(const state::Registry &r, NodesPanel &nodes) {
+void DrawActivePlacement(const state::Registry &r) {
     for (const auto [object, selection] : r.view<const PlacementSelection>().each()) {
         const auto *placements = PlacementsOf(r, object);
         if (selection.Active == InvalidOffset || !placements || selection.Active >= placements->Transforms.size()) continue;
@@ -438,16 +385,15 @@ void DrawActivePlacement(const state::Registry &r, NodesPanel &nodes) {
         if (Button("Select object")) action::Emit(action::selection::Select{object});
         if (subgraph) {
             SameLine();
-            if (Button("Open subgraph")) EnterGraph(nodes, placements->Subgraph);
+            if (Button("Open subgraph")) OpenGraph(placements->Subgraph);
         }
         return;
     }
 }
 
-void DrawObjectProperties(state::Registry &r, NodesPanel &nodes, state::Entity e) {
+void DrawObjectProperties(state::Registry &r, const NodesPanel &nodes, state::Entity e, bool pinned) {
     auto search = nodes.PropertySearch;
     const float h = GetFrameHeight();
-    const bool pinned = r.get<const WorkspaceFocus>(state::Document).PinnedObject != state::Null;
     if (CtrlShortcut(ImGuiMod_Ctrl | ImGuiKey_F)) SetKeyboardFocusHere();
     SetNextItemWidth(-h - GetStyle().ItemSpacing.x);
     InputTextWithHint("##PropertySearch", "Search properties", &search, ImGuiInputTextFlags_EscapeClearsAll);
@@ -456,7 +402,7 @@ void DrawObjectProperties(state::Registry &r, NodesPanel &nodes, state::Entity e
     SameLine();
     const auto pos = GetCursorScreenPos();
     if (!pinned) PushStyleColor(ImGuiCol_Button, ImVec4{});
-    if (Button("##Pin", {h, h})) action::Emit(action::view::PinObject{pinned ? state::Null : e});
+    if (Button("##Pin", {h, h})) action::Post(action::view::PinObject{pinned ? state::Null : e});
     if (!pinned) PopStyleColor();
     r.Resources.get<const ViewportIcons>().Outliner.Pin.DrawIcon({pos.x + .5f * h, pos.y + .5f * h}, h * ui::IconScale, GetColorU32(ImGuiCol_Text, pinned ? 1.f : .65f));
     ui::Describe("Pin object", pinned ? "Follow the active selection again." : "Keep editing this object when selection changes. Changes apply only to this object.");
@@ -464,21 +410,20 @@ void DrawObjectProperties(state::Registry &r, NodesPanel &nodes, state::Entity e
     ObjectIdentity(r, e, ItemName(r, e));
     PopID();
     ui::PropertySheet sheet{search};
-    RenderEntityControls(r, e, nodes);
+    RenderEntityControls(r, e);
 }
 } // namespace
 
 void DrawPropertiesPanel(state::Registry &r, NodesPanel &nodes, Panel &panel, bool interactive) {
     // Release unused image references after the last frame completes.
     if (auto &shown = nodes.NodeImage; !shown.Hold.empty() && shown.Frame + 1 < GetFrameCount()) HoldShownImage(r, shown, {});
-    const auto pin = r.get<const WorkspaceFocus>(state::Document).PinnedObject;
-    const bool pinned = pin != state::Null && r.valid(pin) && r.all_of<ObjectKind>(pin);
-    if (!panel.Visible) return;
-    if (Begin(panel.Name, &panel.Visible)) {
+    ui::DrawPanel(panel, [&] {
+        const auto pin = r.get<const WorkspaceFocus>(state::Document).PinnedObject;
+        const bool pinned = pin != state::Null && r.valid(pin) && r.all_of<ObjectKind>(pin);
         const auto geometry = pinned ? state::Null : DrawNodeParameters(r, nodes, interactive);
         if (const auto active = pinned ? pin : FindActiveNode(r); active != state::Null && (geometry == state::Null || GetMeshEntity(r, active) == geometry)) {
             if (r.all_of<ObjectKind>(active) && !r.all_of<SubElementOf>(active) && !state::IsDerived(active)) {
-                DrawObjectProperties(r, nodes, active);
+                DrawObjectProperties(r, nodes, active, pinned);
             } else {
                 auto name = r.all_of<Scene>(active) ? SceneLabel(r, active) : ItemName(r, active);
                 SeparatorText(name.c_str());
@@ -487,10 +432,9 @@ void DrawPropertiesPanel(state::Registry &r, NodesPanel &nodes, Panel &panel, bo
                 DrawNodeProperties(r, nodes, active);
             }
         } else if (active == state::Null) {
-            DrawActivePlacement(r, nodes);
+            DrawActivePlacement(r);
         }
-    }
-    End();
+    });
 }
 NodeView ProjectItemGraph(const state::Registry &r, state::Entity graph) {
     NodeView view{.Graph = graph, .InputFirst = {0}, .SocketFirst = {0}};
@@ -616,28 +560,12 @@ void DrawSceneAddMenu(const state::Registry &r, state::Entity graph) {
     }
 }
 
-bool EnterNode(const state::Registry &r, NodesPanel &panel, state::Entity item) {
-    if (item == state::Document) return false;
-    if (r.all_of<SubgraphNode, GraphNode>(item)) {
-        auto path = panel.Canvas.Path;
-        path.push_back(item);
-        EnterGraph(panel, panel.Canvas.Path.empty() ? GraphOf(r, item) : panel.Canvas.Root, panel.Canvas.Object, std::move(path));
-    } else if (const auto *instance = r.try_get<const Instance>(item)) {
-        EnterGraph(panel, instance->Primary().Subgraph, state::Null);
-    } else if (r.all_of<GraphNodes>(item) || r.any_of<Scene, ArmatureObject, SubgraphItems>(item)) {
-        EnterGraph(panel, item, state::Null);
-    } else if (const auto mesh = GetMeshEntity(r, item); r.all_of<GeometryGraph>(mesh)) {
-        EnterGraph(panel, mesh, item);
-    } else return false;
-    return true;
-}
-
 void DrawSceneNodeMenu(const state::Registry &r, NodesPanel &panel, state::Entity entity) {
     const auto graph = EditorGraph(r, panel);
     auto selection = GraphItems(r, graph);
     std::erase_if(selection, [&](auto e) { return !r.any_of<Selected, BoneSelection>(e); });
     if (entity != state::Document && r.all_of<SubgraphItems>(entity)) {
-        if (MenuItem("Enter")) EnterGraph(panel, entity);
+        if (MenuItem("Enter")) OpenGraph(entity);
         const bool can_move = !selection.empty() && !std::ranges::contains(selection, entity);
         if (MenuItem("Move selected into subgraph", nullptr, false, can_move)) action::Emit(action::nodes::MoveItems{graph, entity, selection});
         if (MenuItem("Expand")) action::Emit(action::nodes::Expand{entity});
@@ -645,9 +573,9 @@ void DrawSceneNodeMenu(const state::Registry &r, NodesPanel &panel, state::Entit
         if (MenuItem("Instance", nullptr, false, IsSceneSubgraph(r, entity))) action::Emit(action::object::Instantiate{entity});
     }
     if (const auto *instance = entity != state::Document ? r.try_get<const Instance>(entity) : nullptr) {
-        if (MenuItem("Enter")) EnterGraph(panel, instance->Primary().Subgraph);
+        if (MenuItem("Enter")) action::Post(action::view::EnterGraph{entity, action::view::EnterGraph::Node});
         for (const auto &set : instance->Sets | std::views::drop(1))
-            if (MenuItem(("Enter " + set.Name).c_str())) EnterGraph(panel, set.Selected().Subgraph);
+            if (MenuItem(("Enter " + set.Name).c_str())) OpenGraph(set.Selected().Subgraph);
         if (MenuItem("Make unique")) action::Emit(action::nodes::MakeUnique{entity});
         if (MenuItem("Expand")) action::Emit(action::nodes::Expand{entity});
         if (MenuItem("Expand all levels")) action::Emit(action::nodes::Expand{entity, true});
@@ -675,7 +603,7 @@ void DrawReferenceCombo(const state::Registry &r, SceneReference reference, cons
     ui::ChoiceCombo(label, current, choices, name, [&](state::Entity e) { action::Emit(action::nodes::AssignReference{reference, e}); });
 }
 
-void DrawReferenceMenu(const state::Registry &r, NodesPanel &panel, SceneReference reference) {
+void DrawReferenceMenu(const state::Registry &r, SceneReference reference) {
     const auto value = ReferenceValue(r, reference);
     if (BeginMenu("Assign")) {
         ui::ClippedRows(ReferenceCandidates(r, reference), [&](state::Entity item, int) {
@@ -685,6 +613,6 @@ void DrawReferenceMenu(const state::Registry &r, NodesPanel &panel, SceneReferen
     }
     const bool geometry = reference.Kind == ReferenceKind::Geometry;
     if (MenuItem(geometry ? "Make unique" : "Clear", nullptr, false, geometry ? GeometryUsers(r, reference.Owner).size() > 1 : value != state::Null)) action::Emit(action::nodes::AssignReference{reference, state::Null});
-    if (value != state::Null && MenuItem(("Go to " + ItemName(r, value)).c_str())) Reveal(r, panel, value);
+    if (value != state::Null && MenuItem(("Go to " + ItemName(r, value)).c_str())) Reveal(r, value);
 }
 } // namespace graph

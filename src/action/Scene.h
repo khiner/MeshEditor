@@ -49,21 +49,13 @@ struct AssignCollection {
 };
 std::string CheckAssignment(const state::Registry &, const AssignCollection &);
 std::string_view TrimCollectionName(std::string_view);
-struct OpenCollectionPicker {
-    AssignCollection Target;
-};
-struct FilterCollectionPicker {
-    std::string Text;
-    int Choice;
-    state::Entity To;
-};
 struct Browse {
     enum Op : uint8_t { Focus,
                         Reveal,
                         Rules,
-                        Rename,
                         ShowObject,
                         OpenBranch,
+                        ExpandTo,
                         Collections,
                         Objects,
                         Children,
@@ -73,26 +65,18 @@ struct Browse {
     state::Entity Target{state::Null};
     bool Enabled{};
     uint64_t Path{};
-    float Rows{};
+    float RowDelta{};
     int Row{};
     CollectionRole Role{};
     bool ShowRules{};
-};
-struct ExpandCollections {
-    std::vector<uint64_t> Paths;
 };
 struct ExpandObject {
     state::Entity Owner;
     bool Open;
     uint32_t Node{UINT32_MAX}, Placement{};
 };
-CollectionQuery QueryPattern(const state::Registry &, CollectionKey, std::string_view);
-struct BrowserText {
-    enum Field : uint8_t { Search,
-                           Name,
-                           Pattern } Input;
+struct SetOutlinerSearch {
     std::string Text;
-    CollectionKey Preview{};
 };
 struct EditCollection {
     CollectionKey Key;
@@ -190,7 +174,7 @@ struct BindVariantMaterial {
     std::optional<state::Entity> Material;
 };
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, Browse, ExpandCollections, ExpandObject, BrowserText, EditCollection, CollectionText, EditSiteBinding, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant, AssignCollection, OpenCollectionPicker, FilterCollectionPicker, SetViewportVisibility>;
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, Browse, ExpandObject, SetOutlinerSearch, EditCollection, CollectionText, EditSiteBinding, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant, AssignCollection, SetViewportVisibility>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

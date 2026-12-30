@@ -33,6 +33,19 @@ struct ApplyModalModel {
     state::Entity SoundEntity;
     std::filesystem::path Path;
 };
+struct SetPreview {
+    state::Entity Entity{state::Null}; // Null stops playback.
+    uint32_t Vertex{UINT32_MAX};
+};
+struct Retrigger {
+    state::Entity Node;
+};
+struct StartModalSolve {
+    state::Entity Entity;
+};
+struct CancelModalSolve {
+    state::Entity Entity;
+};
 struct EditClipRange {
     state::Entity Entity;
     ClipRange Range;
@@ -102,7 +115,7 @@ using Action = std::variant<
     PatchFields<ModalSolveSettings, std::optional<float>>, PatchFields<ModalSolveSettings, dvec3>,
     PatchFields<ModalSolveSettings, std::vector<dvec3>>,
     PatchFields<ModalSolveSettings, fastfem::Discretization>, PatchFields<ModalSolveSettings, fastfem::TetRefinement>,
-    PatchFields<AcousticMaterial, double>, PatchFields<ContactSurface, float>>;
+    PatchFields<AcousticMaterial, double>, PatchFields<ContactSurface, float>, SetPreview, Retrigger, StartModalSolve, CancelModalSolve>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::audio
