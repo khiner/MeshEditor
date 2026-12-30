@@ -293,6 +293,12 @@ std::vector<std::string> Targets(Relationship rel) {
     Native(rel).GetTargets(&paths);
     return Strings(paths);
 }
+bool HasTargets(Relationship rel) { return Native(rel).HasAuthoredTargets(); }
+std::vector<std::string> ForwardedTargets(Relationship rel) {
+    SdfPathVector paths;
+    Native(rel).GetForwardedTargets(&paths);
+    return Strings(paths);
+}
 std::optional<std::string> FieldTarget(Relationship rel) {
     SdfPathVector paths;
     return Native(rel).GetForwardedTargets(&paths) && paths.size() == 1 && paths.front().IsPrimPath() ? std::optional{paths.front().GetString()} : std::nullopt;

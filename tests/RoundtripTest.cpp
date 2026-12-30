@@ -987,6 +987,10 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Regis
     for (const auto &[path, e] : paths_a) {
         if (const auto found = paths_b.find(path); found != paths_b.end()) c.Match(e, found->second);
     }
+    std::map<std::string, state::Entity> outputs;
+    for (auto [e, out] : b.view<const OutputDefinition>().each()) outputs.emplace(out.Path, e);
+    for (auto [e, out] : a.view<const OutputDefinition>().each())
+        if (auto it = outputs.find(out.Path); it != outputs.end()) c.Match(e, it->second);
     const auto materials_a = MaterialsByIndex(a), materials_b = MaterialsByIndex(b);
     for (const auto &[ea, eb] : std::views::zip(materials_a, materials_b)) c.Match(ea, eb);
     const auto &table = snapshot::SnapshotTable();
@@ -1108,6 +1112,18 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Regis
                     // Packaged sets keep their tile numbers and images but have no external pattern.
                     if (other.Pattern.empty()) set.Pattern.clear();
                     return table[id].EqualThrough(&set, &other, agrees);
+                }
+                if (name == "OutputDefinition") {
+                    // A USDZ pass points into the package. Compare the job bytes before comparing its other fields.
+                    auto output = a.get<const OutputDefinition>(ea);
+                    const auto &other = b.get<const OutputDefinition>(eb);
+                    if (output.File && other.File && output.File != other.File) {
+                        const auto source = usd::MapAsset(project::ResolveAsset(a, *output.File).string());
+                        const auto saved = usd::MapAsset(project::ResolveAsset(b, *other.File).string());
+                        if (!source || !saved || !std::ranges::equal(source->Bytes, saved->Bytes)) return false;
+                        output.File = other.File;
+                    }
+                    return table[id].EqualThrough(&output, &other, agrees);
                 }
                 if (name == "AudioEmitter") {
                     // USDZ embeds external audio. Compare its bytes and the entire playback record.

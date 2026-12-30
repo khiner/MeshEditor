@@ -83,16 +83,18 @@ struct RayClosureWeights {
     float4 Reflection, Transmission, GlassShape, Coat, DiffuseTransmission, Sheen;
     float2 CoatNormal;
     float3 LocalGlow;
+    float Holdout;
 };
 inline RayClosureWeights GlassWeights(const thread eevee_glass::Closure &cl) {
     return {float4(cl.Reflection, cl.Roughness), float4(cl.Transmission, cl.roughness(1u)), float4(EncodeRayNormal(cl.N), cl.Roughness, cl.Thickness)};
 }
 
 // Return the light of volumes along a stretch of a ray and the part of the light from its end that they pass.
-__attribute__((noinline)) VolumeLightSum CrossVolumes(const thread Scene &scene, float3 origin, float3 direction, float end, bool domes) {
+__attribute__((noinline)) VolumeLightSum CrossVolumes(const thread Scene &scene, float3 origin, float3 direction, float end, bool domes, bool primary = false) {
     constant SceneViewUBO &view = scene.View;
     const bool perspective = view.ScreenPixelScale > 0.f;
     VolumeMarchInput in{};
+    in.Primary = primary;
     in.Ray = {origin, direction, 0.f, end, perspective ? view.ScreenPixelScale * distance(float3(view.CameraPosition), origin) : -view.ScreenPixelScale, perspective ? view.ScreenPixelScale : 0.f};
     uint rng = VolumeSeed(in.Ray, view.RayFrame);
     in.Jitter = RayRandom(rng);
@@ -160,6 +162,8 @@ inline float RayBlendAlpha(const thread Scene &scene, const thread DecodedSurfac
 struct RayCameraPixel {
     uint2 Pixel;
     VisibilityShadingPushConstants Visibility;
+    // Both leave transparent pixels. Only the fraction that misses the scene sees the world.
+    float Hole, Holdout;
 };
 // Return the first pattern word for identity in the pixel fragment list or zero for missing surfaces.
 inline uint LayerPatternWord(const thread Scene &scene, const thread RayScene &rt, const thread RayCameraPixel &camera, uint4 identity, uint material) {
@@ -179,37 +183,48 @@ inline uint LayerPatternWord(const thread Scene &scene, const thread RayScene &r
 // Secondary lighting uses native shading at the Metal geometry hit.
 // Use pattern_word for first-surface inputs and data reads for deeper surfaces.
 // Read computed inputs for all camera hits including identity from the pixel fragment list.
-inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 origin, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread float *camera_hole = nullptr, uint pattern_word = 0u, const thread RayCameraPixel *camera = nullptr, uint4 identity = uint4(InvalidOffset), uint transmission_receiver = InvalidOffset, float3 emission_weight = float3(1)) {
+inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 origin, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread RayCameraPixel *camera, uint pattern_word, uint4 identity = uint4(InvalidOffset), uint transmission_receiver = InvalidOffset, float3 emission_weight = float3(1)) {
     float3 result(0), throughput = initial_media ? RayMediumAttenuation(*initial_media, initial_distance) : float3(1);
     float uncovered = 1.0f, continued_alpha = 1.0f;
     // Camera rays have the pixel's fragment list. Deeper secondary hits have no
     // pattern words, so evaluate their coverage in the intersection function.
     const bool continue_coverage = !camera && (GraphCoverage || EnableTiledAlpha);
-    if (camera_hole) *camera_hole = 0.0f;
     for (uint depth = 0u; depth < 64u; ++depth) {
         if (const float end = surface.Valid ? distance(origin, surface.V.WorldPosition) : VolumeFar; EnableVolumes && scene.View.Volumes.Count && end > 0.f) {
-            const auto crossed = CrossVolumes(scene, origin, direction, end, camera_hole || transmission_receiver != InvalidOffset);
+            const auto crossed = CrossVolumes(scene, origin, direction, end, camera || transmission_receiver != InvalidOffset, EnableMatte && camera);
+            if (EnableMatte && camera) camera->Holdout += uncovered * crossed.Holdout;
             result += throughput * crossed.Light;
             throughput *= crossed.Transmittance;
             uncovered *= dot(crossed.Transmittance, float3(1.f / 3.f));
         }
         if (!surface.Valid) {
-            if (camera_hole) *camera_hole = uncovered;
+            if (camera) camera->Hole = uncovered;
             else {
                 result += throughput * getSpecularSample(scene, direction, 0.0f).rgb;
                 if (transmission_receiver != InvalidOffset) result += throughput * DomeBackground(scene, direction, 0.f, transmission_receiver, true);
             }
             break;
         }
+        // Continuing through a coverage hole is still a camera ray. Reflections and shadow rays retain these objects.
+        const uint state = EnableMatte && camera ? scene.InstanceStates(scene.View.InstanceStateSlot)[surface.InstanceSlot] : 0u;
+        if (state & InstanceCameraHidden) {
+            origin = RayOrigin(surface.V.WorldPosition, surface.GeometricNormal, direction);
+            const RayHit next = TraceRayHit(scene, rt, origin, direction);
+            surface = next.Surface;
+            identity = next.Identity;
+            continue;
+        }
+        const bool matte = EnableMatte && (state & InstanceMatte);
         if (surface.Topology == RadiantTopology) {
-            result += throughput * surface.V.VertexColor.rgb;
+            if (matte) camera->Holdout += uncovered;
+            else result += throughput * surface.V.VertexColor.rgb;
             break;
         }
         device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
         const uint word = depth == 0u && pattern_word != 0u ? pattern_word : camera && identity.x != InvalidOffset ? LayerPatternWord(scene, rt, *camera, identity, surface.V.MaterialIndex) :
                                                                                                                      0u;
         const uint mesh_light = EnableMeshLights ? MeshLightIndex(scene, surface.InstanceSlot) : InvalidOffset;
-        if (LightOnlyAt(scene, mesh_light, surface.V.MaterialIndex)) {
+        if (!matte && LightOnlyAt(scene, mesh_light, surface.V.MaterialIndex)) {
             if (any(emission_weight > 0)) result += throughput * emission_weight * MeshRadiance(scene, mesh_light, -direction);
             break;
         }
@@ -218,8 +233,11 @@ inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene 
             if (continue_coverage && depth) coverage = m.AlphaMode == MaterialAlphaMode::Blend ? continued_alpha : 1.f;
             else coverage = saturate(RayBlendAlpha(scene, surface, m, word));
         }
-        const float3 color = ShadeCoverageLayer(scene, rt, surface, direction, footprint, coverage, camera_hole == nullptr && mesh_light == InvalidOffset, word, mesh_light != InvalidOffset ? emission_weight : float3(1));
-        result += throughput * (EnableUsdPreview ? ForegroundWeight(m, coverage) : coverage) * color;
+        if (matte) camera->Holdout += uncovered * coverage;
+        else {
+            const float3 color = ShadeCoverageLayer(scene, rt, surface, direction, footprint, coverage, !camera && mesh_light == InvalidOffset, word, mesh_light != InvalidOffset ? emission_weight : float3(1));
+            result += throughput * (EnableUsdPreview ? ForegroundWeight(m, coverage) : coverage) * color;
+        }
         if (coverage >= 1.0f) break;
         throughput *= 1.0f - coverage;
         uncovered *= 1.0f - coverage;
@@ -583,10 +601,10 @@ inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &ra
     const float3 direction = -ctx.ViewDirection();
     const float3 origin = RayOrigin(position, decoded.GeometricNormal, direction);
     const RayHit behind = TraceRayHit(scene, rays, origin, direction);
-    const RayCameraPixel camera{uint2(decoded.V.Position.xy), pc.Visibility};
-    float hole;
-    const float3 walked = scene.View.Exposure * TraceRayRadiance(scene, rays, behind.Surface, origin, direction, max(length(decoded.PositionDx), length(decoded.PositionDy)), &camera_media, distance(float3(scene.View.CameraPosition), position), &hole, 0u, &camera, behind.Identity);
-    return float4(color * foreground + walked * (1.0f - coverage), 1.0f - hole * (1.0f - coverage));
+    RayCameraPixel camera{uint2(decoded.V.Position.xy), pc.Visibility};
+    const float3 walked = scene.View.Exposure * TraceRayRadiance(scene, rays, behind.Surface, origin, direction, max(length(decoded.PositionDx), length(decoded.PositionDy)), &camera_media, distance(float3(scene.View.CameraPosition), position), &camera, 0u, behind.Identity);
+    weights.Holdout = camera.Holdout * (1.f - coverage);
+    return float4(color * foreground + walked * (1.0f - coverage), 1.0f - camera.Hole * (1.0f - coverage));
 }
 
 #define RAY_KERNEL_ARGS SCENE_ARGS, instance_acceleration_structure acceleration [[buffer(5)]], device const RayTracingInstance *instances [[buffer(6)]], BOUNDARY_PROGRAMS, RayIntersections intersections [[buffer(BufferIndex_Intersections)]], device const float *environment [[buffer(8)]], texture2d_array<float> lut [[texture(15)]]
@@ -693,6 +711,21 @@ kernel void PbrRayDirect(
         return;
     }
     const Scene scene{bindless, view, theme, workspace};
+    if (EnableMatte && (scene.InstanceStates(view.InstanceStateSlot)[decoded.InstanceSlot] & InstanceMatte) != 0u) {
+        if (EnableAlphaBlend) {
+            float4 color(0);
+            if (LayeredCoverage(scene.Materials(view.MaterialSlot)[decoded.V.MaterialIndex])) {
+                RayCameraPixel camera{pixel, pc.Visibility};
+                const RayMediumState media = RayCameraState(rays);
+                const float3 position = decoded.V.WorldPosition;
+                const float3 light = view.Exposure * TraceRayRadiance(scene, rays, decoded, position, -normalize(TowardViewer(view, position)), max(length(decoded.PositionDx), length(decoded.PositionDy)), &media, distance(float3(view.CameraPosition), position), &camera, PixelPatternWord(view, decoded.Topology, pixel));
+                color = float4(light, saturate(1.f - camera.Hole - camera.Holdout)) + camera.Hole * blended_base_image.read(pixel);
+            }
+            blended_base_image.write(color, pixel);
+        } else base_image.write(float4(0), pixel);
+        guide_image.write(float4(0, 0, -1, 0), pixel);
+        return;
+    }
     if (PreparePrimary) {
         device const PBRMaterial &material = scene.Materials(view.MaterialSlot)[decoded.V.MaterialIndex];
         if (!DeferredGlass(material) || (EnableMeshLights && LightOnly(scene, decoded.InstanceSlot, decoded.V.MaterialIndex))) {
@@ -747,6 +780,7 @@ kernel void PbrRayDirect(
             const float4 background = blended_base_image.read(pixel);
             base = float4(base.rgb + background.rgb * (1.0f - base.a), base.a + background.a * (1.0f - base.a));
         }
+        if (EnableMatte) base.a = saturate(base.a - weights.Holdout);
         if (guide.w >= 0.0f) blended_base_image.write(base, pixel);
     } else if (guide.w >= 0.0f) base_image.write(base, pixel);
     guide_image.write(guide, pixel);
@@ -784,6 +818,7 @@ kernel void PbrRaySpecial(
     texture2d<uint, access::read> visibility [[texture(0)]],
     texture2d<float, access::read> guide_image [[texture(1)]],
     texture2d<float, access::write> radiance_image [[texture(2)]],
+    texture2d<float, access::read_write> background [[texture(21), function_constant(EnableMatte)]],
     RAY_HISTORY_ARGS,
     RAY_KERNEL_ARGS,
     constant RayLightingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
@@ -795,12 +830,14 @@ kernel void PbrRaySpecial(
     const Scene scene{bindless, view, theme, workspace};
     const RayScene rays{acceleration, instances, intersections, programs, environment, lut, feedback, history_geometry, history_normal, history_material, motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures);
-    const RayCameraPixel camera{pixel, pc.Visibility};
+    RayCameraPixel camera{pixel, pc.Visibility};
     const RayMediumState media = RayCameraState(rays);
     const float3 position = decoded.V.WorldPosition;
-    float hole = 0;
-    const float3 radiance = view.Exposure * TraceRayRadiance(scene, rays, decoded, position, -normalize(TowardViewer(view, position)), max(length(decoded.PositionDx), length(decoded.PositionDy)), &media, distance(float3(view.CameraPosition), position), &hole, PixelPatternWord(view, decoded.Topology, pixel), &camera);
-    radiance_image.write(float4(radiance, 1.0f + hole), pixel);
+    const float3 radiance = view.Exposure * TraceRayRadiance(scene, rays, decoded, position, -normalize(TowardViewer(view, position)), max(length(decoded.PositionDx), length(decoded.PositionDy)), &media, distance(float3(view.CameraPosition), position), &camera, PixelPatternWord(view, decoded.Topology, pixel));
+    // RayBilateral composites the uncovered part over this pixel. Keep only the world visible through true holes.
+    const float open = EnableMatte ? camera.Hole + camera.Holdout : camera.Hole;
+    if (EnableMatte && camera.Holdout > 0.f) background.write(background.read(pixel) * (camera.Hole / open), pixel);
+    radiance_image.write(float4(radiance, 1.0f + open), pixel);
 }
 
 kernel void PbrRayGenerate(
@@ -968,7 +1005,7 @@ kernel void PbrRayShade(
                 DecodeVisibility(float2(pixel) + .5f, visibility, bindless, view, theme, workspace, pc.Visibility, ReadsTextures).InstanceSlot :
                 InvalidOffset;
             const float3 appearance = glass ? float3(1) : float3((uint3(flags) >> uint3(4, 8, 12)) & 15u) / 15.f;
-            incoming = TraceRayRadiance(scene, rays, hit, start, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? distance : INFINITY, nullptr, PatternResume ? PatternRingWord(view, listed) : 0u, nullptr, uint4(InvalidOffset), receiver, appearance);
+            incoming = TraceRayRadiance(scene, rays, hit, start, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? distance : INFINITY, nullptr, PatternResume ? PatternRingWord(view, listed) : 0u, uint4(InvalidOffset), receiver, appearance);
         }
         if (exits) incoming = ThroughGlass(scene, position.xyz, start, incoming);
         incoming *= view.Exposure;

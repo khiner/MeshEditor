@@ -957,6 +957,7 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
 }
 
 const usd::KeptPrim *KeptOf(const usd::Scene &scene, std::string_view path) {
+    if (auto it = scene.Outputs.find(std::string{path}); it != scene.Outputs.end()) return &it->second;
     for (const auto &node : scene.Nodes) {
         if (const auto found = node.Kept.Prims.find(std::string{path}); found != node.Kept.Prims.end()) return &found->second;
     }

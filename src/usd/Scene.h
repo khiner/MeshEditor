@@ -178,6 +178,7 @@ struct Scene {
     std::vector<SceneMesh> Meshes;
     std::vector<Light> Lights;
     std::map<std::string, std::vector<SiteBinding>> Bindings;
+    std::map<std::string, KeptPrim> Outputs;
     std::map<std::string, CollectionFields> Collections; // Collection property path to ordered inputs
     const Light *LightOf(const SceneNode &node) const { return node.LightIndex == NoIndex ? nullptr : &Lights[node.LightIndex]; }
     std::vector<ScenePrototype> Prototypes;

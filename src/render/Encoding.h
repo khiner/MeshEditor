@@ -22,7 +22,7 @@ inline VisibilityShadingPushConstants MeshletDecodePc(const GpuBuffers &buffers)
 inline MeshletDrawPushConstants MeshletDrawPc(
     const GpuBuffers &buffers, const MeshletCullOutput &output,
     uint32_t route, uint32_t required_instance_flags,
-    bool visibility_transmission, uint32_t edit_edge_corner = 0u
+    uint32_t visibility_transmission, uint32_t edit_edge_corner = 0u
 ) {
     return {
         .PrimitiveSlot = buffers.Render->Primitives.Buffer.Slot,

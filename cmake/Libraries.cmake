@@ -304,6 +304,7 @@ mesheditor_library(MeshEditorEditor
     src/snapshot/Workspace.cpp
     src/VideoRecorder.mm
     src/viewport/MaterialPreview.cpp
+    src/viewport/Products.cpp
     src/viewport/Viewport.cpp
     src/viewport/ViewportOps.cpp
 )

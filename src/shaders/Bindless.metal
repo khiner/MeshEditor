@@ -25,8 +25,6 @@
 
 constant uint STATE_SELECTED = 1u << 0;
 constant uint STATE_ACTIVE = 1u << 1;
-// Preserve hidden instance slots across visibility changes.
-constant uint STATE_HIDDEN = 1u << 2;
 
 inline device atomic_uint *AtomicWord(device uint *word) { return reinterpret_cast<device atomic_uint *>(word); }
 inline bool MaskBit(device const uint *words, uint i) { return (words[i / 32u] >> (i % 32u)) & 1u; }

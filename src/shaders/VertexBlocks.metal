@@ -46,7 +46,7 @@ inline VertexBlockLane ResolveVertexBlockLane(
     const DrawData draw = ComposeDraw(mesh, instance, pc.Instance);
     uint visible = 0u;
     // An instance hidden in the view's scene shows none of its vertices.
-    if (simd_is_first()) visible = (scene.InstanceState(draw) & STATE_HIDDEN) == 0u && VertexBlockVisible(scene, pc, block, MeshletWorld(scene, draw), margin) ? 1u : 0u;
+    if (simd_is_first()) visible = (scene.InstanceState(draw) & InstancePrimaryHidden) == 0u && VertexBlockVisible(scene, pc, block, MeshletWorld(scene, draw), margin) ? 1u : 0u;
     visible = simd_broadcast_first(visible);
     const uint handle = block * MeshElementBlockSize + (group % VertexBlockGroups) * VertexBlockLanes + lane;
     const bool present = visible != 0u && MaskBit(BindlessBuffer(uint, scene.B, pc.LiveSlot), scene.VertexAddress(draw, handle)) &&

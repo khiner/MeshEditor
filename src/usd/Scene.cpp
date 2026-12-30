@@ -1184,11 +1184,11 @@ struct Reader {
     bool ReadCollections(Prim prim, const std::vector<std::string> &names, KeptPrim &kept, bool light) {
         const bool binding = std::ranges::any_of(names, [](const auto &name) { return name.starts_with("material:binding:collection:"); });
         if (binding) Out.Bindings.emplace(Path(prim), SiteBindingsOf(prim));
-        if (light || std::ranges::any_of(kept.ApiSchemas, [](const auto &api) { return api.starts_with("CollectionAPI:"); })) {
+        if (light || kept.Type == "RenderPass" || std::ranges::any_of(kept.ApiSchemas, [](const auto &api) { return api.starts_with("CollectionAPI:"); })) {
             for (auto &[key, fields] : CollectionsOf(prim)) {
                 if (const auto error = ValidatePattern(fields.Expression); !error.empty()) Problem(key + ": " + error);
                 const std::string name{CollectionName(key)};
-                std::erase(kept.ApiSchemas, "CollectionAPI:" + name);
+                if (kept.Type != "RenderPass" || !IsPassRole(PassRole(name))) std::erase(kept.ApiSchemas, "CollectionAPI:" + name);
                 for (const auto suffix : CollectionProperties) kept.Properties.erase("collection:" + name + ":" + std::string(suffix));
                 Out.Collections.emplace(key, std::move(fields));
             }
@@ -1420,10 +1420,17 @@ struct Reader {
             if (CurrentPrototype == NoIndex) PhysicsPrims.push_back({prim, NoIndex, ProxyPath(Path(prim))});
             else Problem(std::format("{} prims in instance prototypes are left out", type));
             hold_kept = false;
+        } else if (std::ranges::contains(OutputTypes, type)) {
+            const auto &names = *NamesOf(std::span{&prim, 1u}).front();
+            auto kept = Keep(prim, names, true);
+            kept.Type = type;
+            ReadCollections(prim, names, kept, false);
+            Out.Outputs.emplace(Path(prim), std::move(kept));
+            hold_kept = false;
         } else if (type == "Xform" || (type != "Scope" && !type.empty())) {
             // Import bare Xforms and unsupported prims as empties while preserving data.
             node_here();
-            if (type != "Xform" && type != "SpatialAudio" && type != "SkelRoot" && type != "RenderSettings" && type != "RenderProduct") Problem(std::format("{} prims import as Empties", type));
+            if (type != "Xform" && type != "SpatialAudio" && type != "SkelRoot") Problem(std::format("{} prims import as Empties", type));
         }
         if (hold_kept) HoldKept(prim, type, node_here, unread);
         if (visit_children) {
@@ -1958,7 +1965,7 @@ std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view
     if (!root.empty()) {
         for (auto &node : reader.Out.Nodes) node.Dropped |= node.Prototype == NoIndex && !HasPrefix(node.Path, root);
     }
-    if (reader.Out.Nodes.empty() && reader.Out.Collections.empty() && !reader.Out.DomeLight) return std::unexpected{std::string{"the stage holds nothing to import"}};
+    if (reader.Out.Nodes.empty() && reader.Out.Outputs.empty() && reader.Out.Collections.empty() && !reader.Out.DomeLight) return std::unexpected{std::string{"the stage holds nothing to import"}};
     for (const auto &field : reader.FieldPrims)
         if (!reader.Fields.contains(field)) reader.Problem(std::format("{} is left out because no volume reads it", field));
     // Convert arrays on workers and release them on the stage thread.

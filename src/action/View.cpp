@@ -221,7 +221,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!world || !r.all_of<CameraOptics>(a.Entity)) return;
                 PatchView<ViewCameraState>(r, a.Viewport, [&](ViewCameraState &s) {
                     SetLookThrough(r, s, a.Entity);
-                    if (a.Output) s.Output = *a.Output;
+                    s.Output = a.Output;
                     s.Active = ViewCamera{world->P, RotationOf(*world), ViewLens(r.get<const CameraOptics>(a.Entity))};
                 });
             },

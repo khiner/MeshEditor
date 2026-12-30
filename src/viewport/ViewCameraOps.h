@@ -13,6 +13,12 @@ struct ViewCameraState {
     bool operator==(const ViewCameraState &) const = default;
 };
 
+state::Entity OutputId(const state::Registry &, std::string_view);
+const OutputDefinition *OutputAt(const state::Registry &, std::string_view);
+std::vector<std::string> OutputTargets(const state::Registry &, const OutputDefinition::Relationship &);
+bool TargetsOutput(const state::Registry &, const OutputDefinition::Relationship &, const std::string &path);
+OutputChoice SelectOutput(const state::Registry &, std::string_view settings, std::string_view product = {}, std::string_view pass = {}, std::string_view variable = {});
+OutputField PreviewField(const state::Registry &, state::Entity viewport);
 OutputFrame ResolveOutput(const state::Registry &, const OutputChoice &);
 OutputFrame OutputOf(const state::Registry &, state::Entity viewport);
 float FocusDepth(const state::Registry &, state::Entity camera, const CameraOptics &);

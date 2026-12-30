@@ -17,7 +17,7 @@ struct PbrVariant {
     mtl::RenderPipeline Visibility;
     std::optional<mtl::RenderPipeline> Prepass; // Present with the transmission feature.
     // Omit fragment shading kernels when rays shade transparent surfaces.
-    std::optional<mtl::ComputePipeline> TransparentShade;
+    std::optional<mtl::ComputePipeline> TransparentShade, MaterialOutput;
     // Filter and add separate contributions from sized and area lights.
     // Resolve transparent layers with mean light over refinement frames.
     std::optional<mtl::RenderPipeline> FilteredBackground, TransparencyResolveMean;
@@ -73,7 +73,7 @@ struct MainPipeline {
     mtl::RenderPipeline MotionBlurAccumulate, MotionBlurGather;
     mtl::ComputePipeline FastGiDepth, FastGiDepthReduce, FastGiSetup, FastGiReduce, FastGiScan, FastGiDenoise, FastGiResolve;
     mtl::ComputePipeline RayDeformation, RayTemporal, LightCull, LightPrepare, MeshLightReduce, MeshLightPlace, RayShadowBounds, RayBilateral, RayAccumulate, RayFilmReproject, RayFilmReprojectLayer, RayPointBounds, RayEnvironmentRows, RayEnvironmentMarginal, RayClassify, RayDispatch, RayReset;
-    mtl::ComputePipeline MotionBlurTilesFlatten, MotionBlurTilesDilate;
+    mtl::ComputePipeline MotionBlurTilesFlatten, MotionBlurTilesDilate, RenderVars;
     mtl::RenderPipeline WorkspaceVisibility, WorkspaceTransparent;
     mtl::RenderPipeline TransparencyInit, TransparencyResolve;
     // List transparent fragments, compute dispatch arguments and store shaded fragments in pixel layers.

@@ -265,6 +265,8 @@ std::vector<std::string> Connections(Attribute);
 // Resolve the default asset path relative to its authoring layer.
 std::optional<std::string> AnchoredAssetPath(Attribute, Time = {});
 std::vector<std::string> Targets(Relationship);
+bool HasTargets(Relationship);
+std::vector<std::string> ForwardedTargets(Relationship);
 // The prim that a volume's field relationship leads to. A field has one, directly or through other relationships.
 std::optional<std::string> FieldTarget(Relationship);
 bool ValidPropertyName(std::string_view);

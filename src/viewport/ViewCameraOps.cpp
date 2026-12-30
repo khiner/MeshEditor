@@ -3,37 +3,146 @@
 #include "TransformMath.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
+#include "usd/Kept.h"
+#include "usd/SceneImport.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/Viewport.h"
 
+#include <unordered_set>
+
+state::Entity OutputId(const state::Registry &r, std::string_view path) {
+    if (!path.empty())
+        for (auto [e, out] : r.view<const OutputDefinition>().each())
+            if (out.Path == path) return e;
+    return state::Null;
+}
+const OutputDefinition *OutputAt(const state::Registry &r, std::string_view path) {
+    const auto id = OutputId(r, path);
+    return id == state::Null ? nullptr : &r.get<const OutputDefinition>(id);
+}
+
+OutputChoice SelectOutput(const state::Registry &r, std::string_view settings, std::string_view product, std::string_view pass, std::string_view variable) {
+    OutputChoice choice{OutputId(r, settings), OutputId(r, product), OutputId(r, pass), OutputId(r, variable), true};
+    if ((!product.empty() && choice.Product == state::Null) || (!pass.empty() && choice.Pass == state::Null) || (!variable.empty() && choice.Variable == state::Null)) return {};
+    return choice;
+}
+
+// A forwarded property may itself be a terminal attribute (for example a foreign job).
+std::vector<std::string> OutputTargets(const state::Registry &r, const OutputDefinition::Relationship &rel) {
+    std::vector<std::string> result;
+    if (!rel) return result;
+    if (rel->size() == 1 && !rel->front().contains('.')) return *rel;
+    std::unordered_set<std::string> visited;
+    const auto walk = [&](this auto &&self, const std::string &path) -> void {
+        if (!visited.insert(path).second) return;
+        const auto dot = path.find('.');
+        if (dot != path.npos) {
+            const auto owner = path.substr(0, dot), key = path.substr(dot + 1);
+            if (const auto *out = OutputAt(r, owner)) {
+                const OutputDefinition::Relationship *links = nullptr;
+                if (out->LinkName() && key == out->LinkName()) links = &out->Links;
+                else if (key == "camera" && (out->Kind == OutputKind::Settings || out->Kind == OutputKind::Product)) links = &out->Camera;
+                else if (key == "renderSource" && out->Kind == OutputKind::Pass) links = &out->Source;
+                if (links) {
+                    if (*links) {
+                        for (const auto &target : **links) self(target);
+                    } else if (links == &out->Camera && r.valid(out->Fields.Camera)) {
+                        // A direct camera edit stores its entity and clears the original relationship.
+                        self(usd::PrimPathOf(r, out->Fields.Camera));
+                    }
+                    return;
+                }
+            }
+            for (auto [_, kept] : r.view<const usd::KeptPrims>().each()) {
+                auto p = kept.Prims.find(owner);
+                if (p == kept.Prims.end()) continue;
+                const auto prop = p->second.Properties.find(key);
+                if (prop != p->second.Properties.end() && prop->second.TypeName.empty()) {
+                    for (const auto &target : prop->second.Targets) self(target);
+                    return;
+                }
+            }
+        }
+        result.push_back(path);
+    };
+    for (const auto &path : *rel) walk(path);
+    return result;
+}
+
+bool TargetsOutput(const state::Registry &r, const OutputDefinition::Relationship &rel, const std::string &path) {
+    if (!rel) return false;
+    if (std::ranges::contains(*rel, path)) return true;
+    return std::ranges::any_of(*rel, [](const auto &p) { return p.contains('.'); }) && std::ranges::contains(OutputTargets(r, rel), path);
+}
+
+OutputField PreviewField(const state::Registry &r, state::Entity viewport) {
+    const auto id = r.get<const ViewCameraState>(viewport).Output.Variable;
+    if (id != state::Null && r.valid(id))
+        if (const auto *var = r.try_get<const OutputDefinition>(id)) return var->Field();
+    return {};
+}
+
 OutputFrame ResolveOutput(const state::Registry &r, const OutputChoice &choice) {
     OutputFrame result;
-    const auto *outputs = r.try_get<const RenderOutputs>(state::Document);
-    if (!outputs || choice.Settings.empty()) return result;
-    auto it = outputs->Settings.find(choice.Settings);
-    if (it == outputs->Settings.end()) return result;
+    const auto lookup = [&](state::Entity id, OutputKind kind) -> const OutputDefinition * {
+        const auto *out = r.valid(id) ? r.try_get<const OutputDefinition>(id) : nullptr;
+        return out && out->Kind == kind ? out : nullptr;
+    };
+    const auto *settings = lookup(choice.Settings, OutputKind::Settings);
+    if (!settings) return result;
+    if (choice.Pass != state::Null) {
+        const auto *pass = lookup(choice.Pass, OutputKind::Pass);
+        if (!pass || OutputTargets(r, pass->Source) != std::vector{settings->Path}) return result;
+    }
+    const auto shutter = [](const OutputDefinition &def) {
+        if (def.Fields.Shutter || !def.Instantaneous) return def.Fields.Shutter;
+        return std::optional{*def.Instantaneous ? ShutterMode::Open : ShutterMode::Camera};
+    };
     auto &f = result.Fields;
-    f = it->second.Fields;
-    if (!choice.Product.empty()) {
-        if (!std::ranges::contains(it->second.Products, choice.Product)) return result;
-        auto product = outputs->Products.find(choice.Product);
-        if (product == outputs->Products.end()) return result;
-        const auto &p = product->second.Fields;
-        if (p.Camera != state::Null || !product->second.CameraPath.empty()) f.Camera = p.Camera;
+    f = settings->Fields;
+    const auto *camera = settings;
+    f.Shutter = shutter(*settings);
+    if (choice.Product != state::Null) {
+        const auto *product = lookup(choice.Product, OutputKind::Product);
+        if (!product || !TargetsOutput(r, settings->Links, product->Path)) return result;
+        if (choice.Variable != state::Null) {
+            const auto *variable = lookup(choice.Variable, OutputKind::Variable);
+            if (!variable || !TargetsOutput(r, product->Links, variable->Path) || !variable->Field()) return result;
+        }
+        const auto &p = product->Fields;
+        if (p.Camera != state::Null || (product->Camera && !product->Camera->empty())) camera = product;
         if (p.Resolution) f.Resolution = p.Resolution;
         if (p.PixelAspect) f.PixelAspect = p.PixelAspect;
         if (p.Policy) f.Policy = p.Policy;
         if (p.Window) f.Window = p.Window;
-        if (p.Shutter) f.Shutter = p.Shutter;
+        if (auto mode = shutter(*product)) f.Shutter = mode;
         if (p.DisableDof) f.DisableDof = p.DisableDof;
     }
+    f.Camera = camera->Fields.Camera;
+    // A forwarded relationship can change without editing this product or its settings.
+    if (camera->Camera && std::ranges::any_of(*camera->Camera, [](const auto &target) { return target.contains('.'); })) {
+        const auto paths = OutputTargets(r, camera->Camera);
+        if (paths.size() != 1) f.Camera = state::Null;
+        else if (!r.valid(f.Camera) || usd::PrimPathOf(r, f.Camera) != paths.front()) {
+            f.Camera = state::Null;
+            for (auto e : r.view<const CameraOptics>(state::Documents))
+                if (usd::PrimPathOf(r, e) == paths.front()) {
+                    f.Camera = e;
+                    break;
+                }
+        }
+    }
+    f.PixelAspect = f.PixelAspect.value_or(1.f);
+    f.Policy = f.Policy.value_or(Conform::Expand);
+    f.Shutter = f.Shutter.value_or(ShutterMode::Camera);
+    f.DisableDof = f.DisableDof.value_or(false);
     const auto size = f.Resolution.value_or(std::array{2048, 1080});
     const auto window = f.Window.value_or(numeric::vec4{0, 0, 1, 1});
-    if (size[0] <= 0 || size[1] <= 0 || !(f.PixelAspect.value_or(1) > 0)) return result;
+    if (size[0] <= 0 || size[1] <= 0 || !(*f.PixelAspect > 0) || !std::isfinite(*f.PixelAspect)) return result;
     auto edge = [](float u, int d) { return std::ceil(double(u) * d - .5); };
     const double x = edge(window.x, size[0]), y = edge(window.y, size[1]);
     const auto w = edge(window.z, size[0]) - x, h = edge(window.w, size[1]) - y;
-    if (!(w > 0 && h > 0 && w <= 16384 && h <= 16384 && std::abs(x) < INT_MAX && std::abs(y) < INT_MAX)) return result;
+    if (!(w > 0 && h > 0 && w <= 16384 && h <= 16384 && std::abs(x) < 16777216 && std::abs(y) < 16777216 && double(size[1]) - y <= INT_MAX)) return result;
     f.Resolution = size;
     result.Extent = {uint32_t(w), uint32_t(h)};
     result.Origin = {float(x), float(y)};
@@ -45,7 +154,7 @@ OutputFrame OutputOf(const state::Registry &r, state::Entity viewport) {
     if (!view) return {};
     const auto &choice = view->Output;
     OutputFrame output;
-    if (!choice.Settings.empty()) {
+    if (choice.Settings != state::Null) {
         output = ResolveOutput(r, choice);
         if (!output.Valid) return {};
         output.Exact = choice.Exact;
@@ -103,9 +212,9 @@ CameraLens LookThroughLens(const state::Registry &r, state::Entity viewport, con
     if (output.Valid) {
         const auto &f = output.Fields;
         const auto size = *f.Resolution;
-        const float aspect = float(size[0]) * f.PixelAspect.value_or(1) / float(size[1]);
+        const float aspect = float(size[0]) * *f.PixelAspect / float(size[1]);
         float w = c.HalfWidth(aspect), h = c.HalfHeight;
-        const auto policy = f.Policy.value_or(Conform::Expand);
+        const auto policy = *f.Policy;
         if (policy != Conform::PixelAspect) {
             const bool width = policy == Conform::Width || (policy == Conform::Expand && w < h * aspect) || (policy == Conform::Crop && w > h * aspect);
             if (width) w = h * aspect;

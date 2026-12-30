@@ -29,8 +29,10 @@ inline float4 CompositeTransparency(TransparencyValues values, float4 under, thr
     for (uint i = TransparencyLayers; i > 0u; --i) {
         const float4 layer = float4(values.Colors[i - 1u]);
         if (isfinite(values.Depths[i - 1u])) {
-            color = layer + (1.0f - layer.a) * color;
-            transmittance *= 1.0f - layer.a;
+            const bool holdout = layer.a <= -2.f;
+            const float coverage = holdout ? -2.f - layer.a : layer.a;
+            color = (holdout ? float4(0) : layer) + (1.0f - coverage) * color;
+            transmittance *= 1.0f - coverage;
         }
     }
     return color;
@@ -56,7 +58,7 @@ inline TransparencyStore StoreTransparencyLayer(TransparencyValues values, half4
         }
     }
     if (isfinite(depth)) {
-        const float alpha = float(incoming.a);
+        const float alpha = incoming.a <= -2.h ? -2.f - float(incoming.a) : float(incoming.a);
         // Accumulate radiance times optical density. The weight/alpha limit at zero is one.
         const float weight = -log(max(1.f - alpha, 1e-6f));
         const float scale = alpha > 0.f ? weight / alpha : 1.f;
@@ -105,7 +107,7 @@ fragment TransparentLayer TransparentCompositeFragment(
         device const uint *listed = words + FragmentEntryWord(view, entry);
         if (listed[0] != key) continue;
         const half4 color = as_type<half4>(uint2(listed[2], listed[3]));
-        if (color.a < 0.0h) break;
+        if (color.a == -1.0h) break;
         // A point proxy is projected onto the near plane. Use the surface depth for both testing and sorting.
         if (position.z == 1.f) {
             const auto resolved = ResolveVisibilityPrimitive(key, bindless, view, pc);

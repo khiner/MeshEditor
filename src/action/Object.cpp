@@ -35,7 +35,9 @@
 #include "state/EntityReferences.h"
 #include "usd/Kept.h"
 #include "usd/LightFields.h"
+#include "usd/SceneImport.h"
 #include "viewport/InteractionComponents.h"
+#include "viewport/ViewCameraOps.h"
 
 namespace {
 // Bind joint j to the rest of bone `bone_of[j]`, and return the skin's slot.
@@ -614,30 +616,136 @@ void Apply(state::Registry &r, const Action &action) {
                 else if (local) r.patch<CameraPlanes>(a.Camera);
             },
             [&](const AddOutput &a) {
-                auto &outputs = r.get_or_emplace<RenderOutputs>(state::Document);
-                const bool settings = a.Parent.empty();
-                for (int i = 1;; ++i) {
-                    auto path = std::format("/{}{}", settings ? "Settings" : "Product", i);
-                    if (outputs.Settings.contains(path) || outputs.Products.contains(path)) continue;
-                    (settings ? outputs.Settings : outputs.Products).try_emplace(path);
-                    if (!settings) {
-                        auto &owner = outputs.Settings.at(a.Parent);
-                        owner.Products.push_back(path);
-                        owner.ForwardedProducts.clear();
-                    }
-                    break;
+                const auto parent = OutputId(r, a.Parent);
+                const auto kind = a.Kind;
+                if (size_t(kind) >= std::size(OutputTypes) || a.Channel >= OutputChannel::Count) return Fail(r, "Invalid output kind or source");
+                if (parent != state::Null) {
+                    const auto actual = r.get<const OutputDefinition>(parent).Kind;
+                    const auto expected = kind == OutputKind::Variable ? OutputKind::Product : OutputKind::Settings;
+                    if (kind == OutputKind::Settings || actual != expected) return Fail(r, "Invalid output parent " + a.Parent);
                 }
+                if (!a.Parent.empty() && parent == state::Null) return Fail(r, "Missing output " + a.Parent);
+                OutputDefinition out{.Kind = kind};
+                std::string leaf{OutputTypes[size_t(kind)].substr(6)};
+                if (kind == OutputKind::Variable) {
+                    const auto &preset = RenderVarPresets[size_t(a.Channel)];
+                    leaf = preset.Leaf;
+                    if (a.Channel == OutputChannel::Primvar) out.SourceType = "primvar";
+                    out.SourceName = preset.Source;
+                    out.DataType = preset.Type;
+                }
+                if (kind == OutputKind::Pass && parent != state::Null) out.Source = std::vector{a.Parent};
+                if (a.Copy != state::Null) {
+                    const auto *copy = r.valid(a.Copy) ? r.try_get<const OutputDefinition>(a.Copy) : nullptr;
+                    if (!copy || copy->Kind != kind) return Fail(r, "Invalid copy source");
+                    out = *copy;
+                    leaf = copy->Path.substr(copy->Path.rfind('/') + 1);
+                }
+                std::set<std::string> used;
+                for (auto [_, item] : r.view<const OutputDefinition>().each()) used.insert(item.Path);
+                for (auto [_, kept] : r.view<const usd::KeptPrims>().each())
+                    for (const auto &[path, prim] : kept.Prims) used.insert(path);
+                for (auto e : r.view<const ObjectKind>(state::Documents, state::Exclude<SubElementOf>)) used.insert(usd::PrimPathOf(r, e));
+                const auto base = "/Render/" + leaf;
+                out.Path = base;
+                for (unsigned i = 2; used.contains(out.Path); ++i) out.Path = base + std::to_string(i);
+                const auto id = r.create();
+                r.emplace<OutputDefinition>(id, out);
+                if (kind == OutputKind::Pass) r.emplace<PassCollections>(id);
+                else if (parent != state::Null) {
+                    auto links = OutputTargets(r, r.get<const OutputDefinition>(parent).Links);
+                    if (a.Copy == state::Null) links.push_back(out.Path);
+                    else std::ranges::replace(links, r.get<const OutputDefinition>(a.Copy).Path, out.Path);
+                    r.patch<OutputDefinition>(parent, [&](auto &p) { p.Links = std::move(links); });
+                }
+                r.get_or_emplace<RenderOutputs>(state::Document);
                 r.patch<RenderOutputs>(state::Document);
             },
             [&](const EditOutput &a) {
-                r.patch<RenderOutputs>(state::Document, [&](auto &outputs) {
-                    auto &entry = (a.Product ? outputs.Products : outputs.Settings).at(a.Path);
-                    const bool relink = entry.Products != a.Value->Products;
-                    entry = *a.Value;
-                    if (relink) entry.ForwardedProducts.clear();
-                });
+                const auto e = OutputId(r, a.Path);
+                if (e == state::Null) return Fail(r, "Missing output " + a.Path);
+                const auto &old = r.get<const OutputDefinition>(e);
+                const auto &path = a.Value ? a.Value->Path : a.Path;
+                if (a.Value && old.Kind != a.Value->Kind) return Fail(r, "Cannot change the type of " + a.Path);
+                const bool redraw = !a.Value || old.Fields != a.Value->Fields || old.Instantaneous != a.Value->Instantaneous || old.Source != a.Value->Source || old.Links != a.Value->Links || old.Camera != a.Value->Camera || old.Field() != a.Value->Field();
+                auto replacement = a.Value ? *a.Value : OutputDefinition{};
+                if (!a.Value || path != a.Path) {
+                    if (a.Value && (path.substr(0, path.rfind('/')) != a.Path.substr(0, a.Path.rfind('/')) || path.ends_with('/') || usd::PrimName(path.substr(path.rfind('/') + 1)) != path.substr(path.rfind('/') + 1) || OutputAt(r, path))) return Fail(r, "Invalid or duplicate output name");
+                    const auto targets = [&](const std::string &p) { return p == a.Path || p.starts_with(a.Path + ".") || p.starts_with(a.Path + "/"); };
+                    const auto references = [&](const auto &links) { return links && std::ranges::any_of(*links, targets); };
+                    const auto refers = [&](const OutputDefinition &def) {
+                        return references(def.Source) || references(def.Links) || references(def.Camera);
+                    };
+                    const auto redirect = [&](OutputDefinition &def) {
+                        for (auto *links : {&def.Source, &def.Camera, &def.Links})
+                            if (*links)
+                                for (auto &target : **links)
+                                    if (targets(target)) target.replace(0, a.Path.size(), path);
+                    };
+                    const bool active = r.get<const RenderOutputs>(state::Document).Active == a.Path;
+                    bool used = active;
+                    std::vector<state::Entity> users, retained;
+                    for (auto [id, def] : r.view<const OutputDefinition>().each()) {
+                        if (id != e && def.Path.starts_with(a.Path + "/")) return Fail(r, "Output has children");
+                        if (id != e && refers(def)) users.push_back(id);
+                    }
+                    for (auto object : r.view<const ObjectKind>(state::Documents, state::Exclude<SubElementOf>)) {
+                        const auto site = usd::PrimPathOf(r, object);
+                        if (site == path || site.starts_with(a.Path + "/")) return Fail(r, "A scene object occupies this site");
+                    }
+                    if (r.all_of<PassCollections>(e))
+                        for (auto role : PassRoles) used |= CollectionUsers(r, {e, role}).Count() != 0;
+                    for (auto [id, kept] : r.view<const usd::KeptPrims>().each()) {
+                        bool edit = false;
+                        for (const auto &[p, prim] : kept.Prims) {
+                            if ((a.Value && p == path) || p.starts_with(a.Path + "/")) return Fail(r, "A retained prim occupies this site");
+                            for (const auto &[_, prop] : prim.Properties)
+                                if (std::ranges::any_of(prop.Targets, targets)) used = edit = true;
+                        }
+                        bool dormant = false;
+                        kept.ForEachBranch([&](const auto &, const usd::VariantBranch &branch) {
+                            for (const auto &[site, def] : branch.Outputs) {
+                                dormant |= site == a.Path || site == path;
+                                if (refers(def)) used = edit = true;
+                            }
+                        });
+                        if (dormant) return Fail(r, "This output is shared by inactive variants");
+                        if (edit || e == id) retained.push_back(id);
+                    }
+                    if (!a.Value && (used || !users.empty())) return Fail(r, "Unlink " + path + " from all users before deleting it");
+                    if (a.Value) {
+                        redirect(replacement);
+                        for (auto id : users) r.patch<OutputDefinition>(id, redirect);
+                        for (auto id : retained) r.patch<usd::KeptPrims>(id, [&](auto &data) {
+                            if (auto node = data.Prims.extract(a.Path); node) {
+                                node.key() = path;
+                                data.Prims.insert(std::move(node));
+                            }
+                            for (auto &[_, prim] : data.Prims)
+                                for (auto &[key, prop] : prim.Properties)
+                                    for (auto &target : prop.Targets)
+                                        if (targets(target)) target.replace(0, a.Path.size(), path);
+                            data.ForEachBranch([&](const auto &, usd::VariantBranch &branch) {
+                                for (auto &[site, def] : branch.Outputs) redirect(def);
+                            });
+                        });
+                        if (active) r.patch<RenderOutputs>(state::Document, [&](auto &outputs) { outputs.Active = path; });
+                    }
+                    for (auto [id, set] : r.view<const SceneCollection>().each())
+                        if (set.Site == a.Path) {
+                            if (!a.Value) return Fail(r, "Remove collections on " + path + " first");
+                            r.patch<SceneCollection>(id, [&](auto &s) { s.Site = path; });
+                        }
+                }
+                if (a.Value) r.replace<OutputDefinition>(e, std::move(replacement));
+                else r.destroy(e);
+                if (redraw) r.patch<RenderOutputs>(state::Document);
             },
-            [&](const SetActiveOutput &a) { r.patch<RenderOutputs>(state::Document, [&](auto &outputs) { outputs.Active = a.Path; }); },
+            [&](const SetActiveOutput &a) {
+                const auto *out = OutputAt(r, a.Path);
+                if (!a.Path.empty() && (!out || out->Kind != OutputKind::Settings)) return Fail(r, "Missing settings " + a.Path);
+                if (r.all_of<RenderOutputs>(state::Document)) r.patch<RenderOutputs>(state::Document, [&](auto &outputs) { outputs.Active = a.Path; });
+            },
             [&](const PatchFields<FogVoxels, float> &a) {
                 if (r.valid(a.Entity)) r.emplace_or_replace<FogVoxels>(a.Entity, a.Value);
             },

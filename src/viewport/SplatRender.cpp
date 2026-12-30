@@ -21,7 +21,7 @@
 struct SplatPasses {
     // Compiled at their first use.
     std::map<std::string_view, mtl::ComputePipeline> Kernels;
-    std::map<std::tuple<std::string_view, bool, bool, bool>, mtl::RenderPipeline> Draws; // By fragment function, distances, split and IDs
+    std::map<std::tuple<std::string_view, bool, bool, bool, bool>, mtl::RenderPipeline> Draws;
 };
 
 namespace {
@@ -35,7 +35,7 @@ mtl::LibraryCache &LibrariesOf(state::Registry &r) { return r.Resources.get<mtl:
 
 mtl::FunctionRef FunctionOf(const char *name, SplatLayerUse use = {}) {
     const auto constant = [](SplatConstant index, bool value) { return mtl::FunctionConstant{uint32_t(index), MTL::DataTypeBool, value}; };
-    return {"Splat.metal", name, {constant(SplatConstant::Distances, use.Distances), constant(SplatConstant::Split, use.Split), constant(SplatConstant::Ids, use.Ids)}};
+    return {"Splat.metal", name, {constant(SplatConstant::Distances, use.Distances), constant(SplatConstant::Split, use.Split), constant(SplatConstant::Ids, use.Ids), constant(SplatConstant::Holdouts, use.Holdouts)}};
 }
 const mtl::ComputePipeline &KernelOf(state::Registry &r, const char *name) {
     auto &kernels = PassesOf(r).Kernels;
@@ -44,7 +44,7 @@ const mtl::ComputePipeline &KernelOf(state::Registry &r, const char *name) {
 }
 const mtl::RenderPipeline &DrawOf(state::Registry &r, const char *fragment, SplatLayerUse use, auto &&make) {
     auto &draws = PassesOf(r).Draws;
-    const std::tuple key{std::string_view{fragment}, use.Distances, use.Split, use.Ids};
+    const std::tuple key{std::string_view{fragment}, use.Distances, use.Split, use.Ids, use.Holdouts};
     if (const auto found = draws.find(key); found != draws.end()) return found->second;
     return draws.emplace(key, make(LibrariesOf(r), FunctionOf(fragment, use))).first->second;
 }
@@ -57,7 +57,7 @@ uint32_t CommonFlags(const state::Registry &r, std::span<const uint8_t> instance
         const auto *record = TryRecordOf(r, e);
         if (!record || !meshes.HasSplats(record->StoreId)) continue;
         const auto states = instance_states.subspan(models.InstanceRange.Offset, models.InstanceCount);
-        if (!std::ranges::all_of(states, [](auto state) { return (state & InstanceStateHidden) != 0u; })) flags &= meshes.Points(record->StoreId)->SplatFlags;
+        if (!std::ranges::all_of(states, [](auto state) { return (state & InstancePrimaryHidden) != 0u; })) flags &= meshes.Points(record->StoreId)->SplatFlags;
     }
     return flags;
 }
@@ -148,12 +148,14 @@ void DrawSplats(state::Registry &r, mtl::PassChain &chain, Viewport &viewport, u
     fit(layers->Distance, use.Distances, Float2, MTL::TextureUsageShaderRead);
     fit(layers->Ids, use.Ids, Uint, MTL::TextureUsageShaderRead);
     fit(layers->Back, use.Split, HdrColor, color_usage);
+    constexpr auto coverage = MTL::PixelFormatRG16Float;
+    fit(layers->Holdout, use.Holdouts, coverage, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
     fit(layers->Glass, use.Split, Float, MTL::TextureUsageUnknown, MTL::StorageModeMemoryless);
 
     const auto format = [](bool used, MTL::PixelFormat f) { return used ? f : MTL::PixelFormatInvalid; };
-    const mtl::PassFormats formats{{HdrColor, format(use.Distances, Float2), format(use.Ids, Uint), format(use.Split, HdrColor), format(use.Split, Float)}, Depth};
+    const mtl::PassFormats formats{{HdrColor, format(use.Distances, Float2), format(use.Ids, Uint), format(use.Split, HdrColor), format(use.Split, Float), format(use.Holdouts, coverage)}, Depth};
     const auto cleared = [](const mtl::Texture &texture, double value = 0) { return texture ? mtl::ClearColor(*texture, {value, 0, 0, 0}) : mtl::ColorAttachment{}; };
-    std::array colors{cleared(layers->Front), cleared(layers->Distance), cleared(layers->Ids, UINT32_MAX), cleared(layers->Back), cleared(layers->Glass)};
+    std::array colors{cleared(layers->Front), cleared(layers->Distance), cleared(layers->Ids, UINT32_MAX), cleared(layers->Back), cleared(layers->Glass), cleared(layers->Holdout)};
     colors[4].Store = MTL::StoreActionDontCare;
     const auto depth = use.Occluded ? mtl::LoadDepth(*screen.VisibilityDepth) : mtl::DepthAttachment{*screen.ScratchDepth, MTL::LoadActionClear, MTL::StoreActionDontCare};
     const auto pass = mtl::MakePassDescriptor(colors, depth);
@@ -162,7 +164,7 @@ void DrawSplats(state::Registry &r, mtl::PassChain &chain, Viewport &viewport, u
     if (use.Split) {
         DrawOf(r, "SplatGlassFragment", use, [&](auto &libraries, auto fragment) {
             using mtl::NoBlend, mtl::NoWrite;
-            return mtl::MakeMeshPipeline(libraries, {"MeshletTransform.metal", "MeshletVisibilityMesh"}, std::move(fragment), formats, {NoWrite, NoWrite, NoWrite, NoWrite, NoBlend}, nearer);
+            return mtl::MakeMeshPipeline(libraries, {"MeshletTransform.metal", "MeshletVisibilityMesh"}, std::move(fragment), formats, {NoWrite, NoWrite, NoWrite, NoWrite, NoBlend, NoWrite}, nearer);
         }).Bind(encoder);
         mtl::SetCullMode(encoder, MTL::CullModeNone);
         encode::SetFragmentPushConstants(encoder, encode::MeshletDecodePc(buffers));
@@ -180,16 +182,19 @@ void DrawSplats(state::Registry &r, mtl::PassChain &chain, Viewport &viewport, u
 void ResolveSplats(state::Registry &r, mtl::PassChain &chain, RenderTargets::SplatResourcesT &layers, std::optional<float> weight) {
     if (!weight) layers.Mean = {};
     else if (!layers.Mean) layers.Mean = mtl::CreateTexture2D(chain.Cmd.Ctx, HdrColor, layers.Front.Extent, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
+    if (!weight || !layers.Holdout) layers.MeanHoldout = {};
+    else if (!layers.MeanHoldout) layers.MeanHoldout = mtl::CreateTexture2D(chain.Cmd.Ctx, MTL::PixelFormatRG16Float, layers.Front.Extent, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
     if (!weight && !layers.Linear) return;
     const auto compute = chain.BeginCompute("SplatResolve", MTL::StageFragment | MTL::StageDispatch);
     KernelOf(r, "SplatResolve").Bind(compute);
     const auto resolve = [&](const mtl::Texture &from, const mtl::Texture &to, float share) {
-        encode::SetPushConstants(compute, SplatResolvePushConstants{share, layers.Linear});
+        encode::SetPushConstants(compute, SplatResolvePushConstants{share, layers.Linear && &from != &layers.Holdout});
         compute.Cmd->SetTexture(*from, 0);
         compute.Cmd->SetTexture(*to, 1);
         compute->dispatchThreads({from.Extent.Width, from.Extent.Height, 1}, ThreadgroupSize::Tile8);
     };
     resolve(layers.Front, layers.Shown(), weight.value_or(1.f));
+    if (layers.MeanHoldout) resolve(layers.Holdout, layers.MeanHoldout, *weight);
     if (layers.Back && layers.Linear) resolve(layers.Back, layers.Back, 1.f);
 }
 
@@ -212,12 +217,14 @@ void UnweighScene(state::Registry &r, mtl::PassChain &chain, const Viewport &vie
     compute->dispatchThreads({scene.Extent.Width, scene.Extent.Height, 1}, ThreadgroupSize::Tile8);
 }
 
-void BlendSplats(state::Registry &r, mtl::RenderEncoder encoder, const mtl::Texture &layer, float exposure, bool tone_map) {
-    DrawOf(r, "SplatBlendFragment", {}, [](auto &libraries, auto fragment) {
+void BlendSplats(state::Registry &r, mtl::RenderEncoder encoder, const RenderTargets::SplatResourcesT &layers, const mtl::Texture &layer, float exposure, bool tone_map) {
+    DrawOf(r, "SplatBlendFragment", {.Holdouts = bool(layers.Holdout)}, [](auto &libraries, auto fragment) {
         return mtl::MakeRenderPipeline(libraries, QuadVertex, std::move(fragment), {{HdrColor}, Depth}, {mtl::NoBlend}, mtl::DepthState{.Test = false, .Write = false});
     }).Bind(encoder);
     encoder.Cmd->SetTexture(*layer, 0);
-    encode::SetPushConstants(encoder, SplatBlendPushConstants{exposure, tone_map});
+    const bool back = &layer == &layers.Back;
+    if (layers.Holdout) encoder.Cmd->SetTexture(*(layers.MeanHoldout && !back ? layers.MeanHoldout : layers.Holdout), 1);
+    encode::SetPushConstants(encoder, SplatBlendPushConstants{exposure, tone_map, back});
     DrawQuad(encoder);
 }
 

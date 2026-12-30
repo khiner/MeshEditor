@@ -71,29 +71,35 @@ std::expected<Mapping, std::string> Map(const std::filesystem::path &path) {
     return Mapping{{bytes, [size](const void *held) { ::munmap(const_cast<void *>(held), size); }}, {static_cast<const std::byte *>(bytes), size}};
 }
 
-std::expected<void, std::string> WriteAtomic(const std::filesystem::path &path, const std::function<bool(std::ostream &)> &write) {
-    auto temporary = path.string() + ".tmp.XXXXXX";
-    const int fd = ::mkstemp(temporary.data());
-    if (fd < 0) return std::unexpected{std::format("Failed to create temporary file for '{}'.", path.string())};
-    ::close(fd);
-    const struct Cleanup {
-        const std::string &Path;
-        ~Cleanup() {
-            std::error_code ec;
-            std::filesystem::remove(Path, ec);
-        }
-    } cleanup{temporary};
-    std::ofstream out{temporary, std::ios::binary | std::ios::trunc};
-    const bool written = out && write(out);
-    out.close();
+AtomicOutput::~AtomicOutput() {
     std::error_code ec;
-    if (written && out) {
-        std::filesystem::rename(temporary, path, ec);
-        if (!ec) return {};
-    }
-    const auto message = ec ? std::format("Failed to replace '{}': {}", path.string(), ec.message()) : std::format("Failed to write '{}'.", path.string());
-    return std::unexpected{message};
+    if (!Temporary.empty()) std::filesystem::remove(Temporary, ec);
 }
+void AtomicOutput::Open() {
+    auto name = (Path.parent_path() / ".MeshEditor.XXXXXX").string();
+    const int fd = ::mkstemp(name.data());
+    if (fd < 0) throw std::runtime_error(std::format("Failed to create temporary file for '{}'.", Path.string()));
+    ::close(fd);
+    Temporary = std::move(name);
+    Out.open(Temporary, std::ios::binary);
+    if (!Out) throw std::runtime_error("Cannot open " + Temporary);
+}
+void AtomicOutput::Publish(bool overwrite) {
+    Out.close();
+    if (!Out) throw std::runtime_error(std::format("Failed to write '{}'.", Path.string()));
+    if (overwrite) {
+        std::filesystem::rename(Temporary, Path);
+        Temporary.clear();
+    } else std::filesystem::create_hard_link(Temporary, Path);
+}
+
+std::expected<void, std::string> WriteAtomic(const std::filesystem::path &path, const std::function<bool(std::ostream &)> &write) try {
+    AtomicOutput file{path};
+    file.Open();
+    if (!write(file.Out)) return std::unexpected{std::format("Failed to write '{}'.", path.string())};
+    file.Publish();
+    return {};
+} catch (const std::exception &e) { return std::unexpected{e.what()}; }
 
 std::expected<void, std::string> WriteAtomic(const std::filesystem::path &path, std::span<const std::byte> bytes) {
     return WriteAtomic(path, [&](auto &out) { return bool(out.write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()))); });

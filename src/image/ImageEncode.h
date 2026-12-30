@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdint>
 #include <expected>
+#include <ostream>
 #include <span>
+#include <string>
 #include <vector>
 
 inline float SrgbToLinear(float encoded) { return encoded <= .04045f ? encoded / 12.92f : std::pow((encoded + .055f) / 1.055f, 2.4f); }
@@ -37,3 +39,25 @@ std::expected<std::vector<std::byte>, std::string> EncodeImageWebpRgba8(std::spa
 // Supply one scalar or four padded RGB floats per pixel, top row first. The file holds floats of the given width.
 std::expected<std::vector<std::byte>, std::string> EncodeImageExr(std::span<const float>, uint32_t width, uint32_t height);
 std::expected<std::vector<std::byte>, std::string> EncodeImageExr(std::span<const _Float16>, uint32_t width, uint32_t height);
+
+// One interleaved record per pixel. List the channels in EXR name order.
+// Stride and offsets are in bytes. HalfToFloat widens the source while packing scanlines.
+enum class ExrType { UInt,
+                     Half,
+                     Float,
+                     HalfToFloat,
+                     OneHalf,
+                     OneFloat };
+struct ExrChannel {
+    std::string Name;
+    ExrType Type;
+    uint64_t Offset;
+};
+struct ExrImage {
+    uint32_t Width, Height;
+    std::array<int32_t, 2> Display, Origin; // Full dimensions and top-left data origin
+    float Aspect;
+    std::span<const ExrChannel> Channels;
+    uint64_t Stride;
+};
+std::expected<void, std::string> WriteExr(std::ostream &, const ExrImage &, std::span<const std::byte>, uint32_t row = 0, uint32_t rows = 0);

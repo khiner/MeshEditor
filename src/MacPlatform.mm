@@ -135,6 +135,22 @@ void Window::Show() {
     Data->NativeWindow.alphaValue = 1;
 }
 
+// Keep the window responsive during an offline render. Leave close and drop requests for the next editor frame.
+bool Window::RenderProgress(const std::string &title) {
+    @autoreleasepool {
+        Data->NativeWindow.title = title.empty() ? @"MeshEditor" : [NSString stringWithUTF8String:title.c_str()];
+        if (title.empty()) return true;
+        auto *const app = NSApplication.sharedApplication;
+        bool cancelled = false;
+        while (auto *event = [app nextEventMatchingMask:NSEventMaskAny untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES]) {
+            if (event.type == NSEventTypeKeyDown && event.keyCode == 53) cancelled = true;
+            else [app sendEvent:event];
+        }
+        [app updateWindows];
+        return !cancelled && !Data->PendingEvents.Quit && Data->PendingEvents.DroppedFiles.empty();
+    }
+}
+
 Events Window::PollEvents() {
     @autoreleasepool {
         auto *const app = NSApplication.sharedApplication;

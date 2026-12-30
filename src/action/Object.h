@@ -42,12 +42,14 @@ struct EditPlanes {
     numeric::vec4 Value{};
 };
 struct AddOutput {
-    std::string Parent; // Empty for settings, otherwise link a new product to these settings.
+    std::string Parent;
+    OutputKind Kind{};
+    OutputChannel Channel{};
+    state::Entity Copy{state::Null};
 };
 struct EditOutput {
     std::string Path;
-    bool Product;
-    std::unique_ptr<OutputDefinition> Value;
+    std::unique_ptr<OutputDefinition> Value; // Null deletes an unreferenced definition.
 };
 struct SetActiveOutput {
     std::string Path;

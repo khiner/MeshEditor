@@ -25,6 +25,8 @@
 #include "scene/Instance.h"
 #include "timeline/Timeline.h"
 #include "usd/Kept.h"
+#include "viewport/ViewCameraOps.h"
+#include "viewport/Viewport.h"
 
 namespace graph {
 // Invalidate previews on changes to graphs, material records, textures, mesh attributes or assignments.
@@ -2213,7 +2215,18 @@ void SyncAttributeRows(state::Registry &r, bool slots_changed) {
     auto &store = r.Resources.get<MeshStore>();
     const auto &shading = ShadingRegistry(r);
     auto restructured = store.TakeRestructured();
-    const bool programs = changes.Meshes.contains(state::Document) || !patterns.Rows;
+    std::vector<AttributeColumn> outputs;
+    if (r.all_of<RenderOutputs>(state::Document)) {
+        for (auto e : r.view<const Viewport, const ViewCameraState>()) {
+            const auto add = [&](const OutputField &field) {
+                if (field.Source == OutputChannel::Primvar) outputs.push_back({field.Name, field.Type});
+            };
+            if (const auto *layout = r.get<const Viewport>(e).Writing) {
+                for (const auto &placement : layout->Fields) add(placement.Field);
+            } else add(PreviewField(r, e));
+        }
+    }
+    const bool programs = changes.Meshes.contains(state::Document) || !patterns.Rows || outputs != patterns.OutputColumns;
     const bool meshes_changed = !changes.Meshes.empty();
     changes.Meshes.clear();
     if (!programs && !meshes_changed && !slots_changed && restructured.empty() && store.RecordCount() <= patterns.MeshRows) return;
@@ -2221,6 +2234,9 @@ void SyncAttributeRows(state::Registry &r, bool slots_changed) {
     if (!patterns.Rows) patterns.Rows = std::make_unique<mtl::Buffer>(r.Resources.get<GpuBuffers>().Ctx, 0);
     uint32_t written = patterns.MeshRows;
     if (programs) {
+        patterns.OutputColumns = std::move(outputs);
+        patterns.HasBindings = false;
+        if (!patterns.OutputColumns.empty() && !patterns.Records) patterns.Records = std::make_unique<mtl::Buffer>(r.Resources.get<GpuBuffers>().Ctx, 0);
         std::vector<AttributeColumn> columns(FirstUvColumn);
         columns[ColorColumn] = {std::string{ColorName}, AttributeType::Vec3};
         columns[OpacityColumn] = {std::string{OpacityName}, AttributeType::Float};
@@ -2241,6 +2257,8 @@ void SyncAttributeRows(state::Registry &r, bool slots_changed) {
             patterns.Records->GetMutableSpan<MaterialPattern>({index, 1})[0].Program.Attributes = {patterns.Records->Slot, first + 1u};
         });
         if (patterns.Records) patterns.BindingStart = patterns.Records->Count<uint32_t>();
+        for (const auto &column : patterns.OutputColumns)
+            if (!std::ranges::contains(columns, column)) columns.push_back(column);
         if (columns != patterns.Columns) written = 0u;
         patterns.Columns = std::move(columns);
     }
@@ -2257,8 +2275,8 @@ void SyncAttributeRows(state::Registry &r, bool slots_changed) {
         if (mesh < written) write(mesh, mesh, {});
     for (auto mesh = written; mesh < count; ++mesh) write(mesh, mesh, {});
 
-    // Only programs read placement attributes, through one binding per instance slot shared by every program.
-    if (patterns.Records && patterns.BindingStart > patterns.AttributeStart && (programs || moved || meshes_changed || slots_changed)) {
+    // Programs and RenderVars share one placement binding per instance slot.
+    if (patterns.Records && (patterns.BindingStart > patterns.AttributeStart || !patterns.OutputColumns.empty()) && (programs || moved || meshes_changed || slots_changed)) {
         auto &buffer = *patterns.Records;
         buffer.SetUsedSize(patterns.BindingStart * sizeof(uint32_t));
         std::vector<PatternBinding> bindings;
@@ -2294,6 +2312,7 @@ void SyncAttributeRows(state::Registry &r, bool slots_changed) {
         };
         if (!r.view<const GraphPlacements>().empty())
             for (const auto &[_, placed] : r.view<const PlacedEntities>().each()) bind(placed);
+        patterns.HasBindings = !bindings.empty();
         buffer.Update(BytesOf(bindings), buffer.UsedSize);
         ForEachPattern(r, [&](state::Entity, const MaterialCode &, uint32_t index, const MaterialProgram &) {
             buffer.GetMutableSpan<MaterialPattern>({index, 1})[0].BindingOffset = bindings.empty() ? InvalidOffset : patterns.BindingStart;

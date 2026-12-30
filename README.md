@@ -123,6 +123,19 @@ The manual covers the rest:
 * [Command-line options](https://karlhiner.com/MeshEditor/manual/advanced/cli/): the `file` argument and every option
 * [Builds and validation](https://karlhiner.com/MeshEditor/manual/advanced/validation/): build options, tests, and replay validation
 
+### USD render products
+
+Use **Scene controls → Render → Camera outputs** to edit shared RenderVars, preview passes and write multichannel OpenEXR, PNG, JPEG or WebP files.
+The [output manual](https://karlhiner.com/MeshEditor/manual/rendering/output/) covers channel names, visibility rules and file naming.
+
+```sh
+./build/MeshEditor tests/fixtures/usd/render_outputs.usda --headless \
+  --render-pass /Render/Second --write-products ./frames --frame-range 1 2
+```
+
+This writes eight EXRs across two passes and two frames, plus `object-ids.tsv`.
+Choose an empty directory or add `--overwrite` to replace existing outputs.
+
 ## Stack
 
 - [Metal](https://developer.apple.com/metal/) via [metal-cpp](https://developer.apple.com/metal/cpp/), [AppKit](https://developer.apple.com/documentation/appkit), and [ImGui](https://github.com/ocornut/imgui): graphics and immediate-mode UI

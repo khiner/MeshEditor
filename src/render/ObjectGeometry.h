@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/InstanceRecord.h"
 #include "render/RenderSchema.h"
 #include "state/Registry.h"
 
@@ -9,7 +10,6 @@ struct ObjectGeometry {
 
 // Derived from local authored visibility and the parent hierarchy. Workspace filters apply later.
 struct Hidden {};
-constexpr uint8_t InstanceStateHidden{1u << 2};
 
 // Local animated value. Absent objects inherit visibility.
 struct Visibility {

@@ -37,7 +37,8 @@ struct MaterialPatterns {
     // One row of OpAttributeRef per mesh record with a column per attribute some material reads, then rows that add placement attributes.
     // Colors, opacities and tangents come first, then the texture coordinates TextureUvs names.
     std::unique_ptr<mtl::Buffer> Rows;
-    std::vector<AttributeColumn> Columns;
+    std::vector<AttributeColumn> Columns, OutputColumns;
+    bool HasBindings{};
     uint32_t MeshRows{};
     uint32_t TextureUv{}; // Index of the texture coordinates most textures read
     bool DisplacementEdited{}, AnimatedNames{};

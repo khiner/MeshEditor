@@ -157,7 +157,7 @@ struct RenderTargets {
     struct SplatResourcesT {
         mtl::Texture Front, Back; // On either side of the nearest transparent surface
         mtl::Texture Mean; // Of the front layer over jittered frames or shutter samples, which replaces it
-        mtl::Texture Distance, Ids, Glass;
+        mtl::Texture Distance, Ids, Glass, Holdout, MeanHoldout;
         float MeanWeight{}; // Of the shutter samples so far
         bool Linear{}; // The layers hold linear colors until ResolveSplats.
         const mtl::Texture &Shown() const { return Mean ? Mean : Front; }
@@ -217,6 +217,8 @@ struct RenderTargets {
         Overflowed,
         Exhausted,
     };
+    // Start an independent image or retry an incomplete one, retaining the allocated surfaces.
+    void RestartAccumulation();
     // Sizes the fragment lists to the completed frame's listed count, up to their limit.
     // The lists keep their size until the count exceeds it or falls below a quarter of it.
     // An overflow starts the ray accumulation again.

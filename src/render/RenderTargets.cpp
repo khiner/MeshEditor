@@ -153,12 +153,12 @@ RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mt
     return Patterns.get();
 }
 
+void RenderTargets::RestartAccumulation() {
+    if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
+    Refinement.Frames = 0u;
+}
+
 RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
-    // Restart accumulation after an overflow to exclude incomplete samples.
-    const auto restart = [&] {
-        if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
-        Refinement.Frames = 0u;
-    };
     if (Patterns && std::exchange(Patterns->Recorded, false)) {
         auto &p = *Patterns;
         p.Overflowed = p.Words->GetSpan<uint32_t>({2, 1})[0] != 0;
@@ -168,7 +168,7 @@ RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
                 return FragmentFit::Exhausted;
             }
             p.Capacity = uint32_t(std::min(uint64_t(p.Capacity) * 2, uint64_t(p.Limit)));
-            restart();
+            RestartAccumulation();
             return FragmentFit::Overflowed;
         }
     }
@@ -184,7 +184,7 @@ RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
     }
     if (capacity == Fragments->Limit) return FragmentFit::Exhausted;
     capacity = uint32_t(std::min(std::bit_ceil(uint64_t(listed)), uint64_t(Fragments->Limit)));
-    restart();
+    RestartAccumulation();
     Fragments->Overflowed = true;
     return FragmentFit::Overflowed;
 }
@@ -199,7 +199,7 @@ bool RenderTargets::FitRayQueue() {
     const auto extent = RayTracing->Radiance.Extent;
     if (sampled > capacity || sampled < capacity / 4u) capacity = std::min(std::bit_ceil(std::max(sampled, 1u)), extent.Width * extent.Height);
     // Restart accumulation after sample overflow to exclude incomplete history.
-    if (overflowed) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
+    if (overflowed) RestartAccumulation();
     return overflowed;
 }
 

@@ -5,6 +5,7 @@
 #include "project/EntityStore.h"
 #include "project/ProjectSchema.h"
 #include "project/store/History.h"
+#include "viewport/Products.h"
 
 #include <map>
 #include <variant>
@@ -45,9 +46,12 @@ struct Command {
                           SaveAs,
                           Revert,
                           ClearHistory,
-                          ValidateHistory };
+                          ValidateHistory,
+                          WriteProducts };
     Kind Operation;
     std::filesystem::path Path;
+    std::shared_ptr<ProductRequest> Products{};
+    state::Entity Viewport{state::Null};
 };
 
 // Construct before engine initialization so all document entities use the versioned allocator.
@@ -90,6 +94,7 @@ struct Project {
     }
     void RequestNavigate(uint32_t node) { Pending = NavigateTo{node}; }
     void Request(SetMemoryCap cap) { Pending = cap; }
+    void RequestProducts(state::Entity viewport, ProductRequest request) { Pending = Command{Command::WriteProducts, {}, std::make_shared<ProductRequest>(std::move(request)), viewport}; }
     void Request(Command::Kind op, std::filesystem::path path = {}) { Pending = Command{op, std::move(path)}; }
     bool Audit(std::string &why);
 
@@ -147,6 +152,25 @@ private:
     LeftDocument LeaveDocument();
     // Restore the pinned document and workspace after a failed switch.
     void ReturnToLeft(const LeftDocument &);
+};
+
+// Output jobs and individual shutter samples can nest. Restore each before resuming playback.
+struct RenderSnapshot {
+    Project &Session;
+    store::Snapshot Document{Session.History.Pin()};
+    store::Version Workspace{Session.Entities.Workspace.Pin()};
+    std::optional<store::Snapshot> Playback{std::exchange(Session.PlaybackBase, std::nullopt)};
+
+    std::expected<void, std::string> Restore() {
+        const bool returning = std::exchange(Session.Returning, true);
+        auto result = Session.History.Restore(Document);
+        Session.Returning = returning;
+        Session.History.Release(Document);
+        (void)Session.Entities.Workspace.Restore(Workspace);
+        Session.Entities.Workspace.Trie.Release(Workspace);
+        Session.PlaybackBase = std::move(Playback);
+        return result;
+    }
 };
 
 Project &Session(state::Registry &);

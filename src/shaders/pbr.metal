@@ -12,17 +12,8 @@ struct PbrRefraction {
     float Slope, Ior, Thickness;
 };
 
-// Scene lights with their shadows, and image-based lighting of a rasterized surface, in a fragment or at a listed fragment.
-// Write sized and area light separately to sampled for shadow filtering.
-template<bool Filtered, bool Fragment>
-inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread RayScene &rays, uint topology, float2 point_coord, thread PbrSampledLight &sampled, thread PbrRefraction &refraction) {
-    sampled = {};
-    float4 base_color, unlit;
-    if (ShadeUnlit<Fragment, true>(scene, view, ctx, topology, point_coord, base_color, unlit)) return unlit;
-    // Skip lighting for fragments with zero coverage.
-    if constexpr (!Fragment)
-        if (base_color.a <= 0.0f && !TransparentSurface(scene.Materials(view.MaterialSlot)[ctx.In.MaterialIndex])) return float4(0.0f);
-    const PbrClosure cl = EvaluatePbrMaterial<Fragment>(scene, view, ctx, base_color, ctx.LightLut);
+template<bool Filtered, bool Fragment, typename Add>
+inline void DirectLights(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread RayScene &rays, const thread PbrClosure &cl, Add add) {
     const PbrAreaTerms area = AreaTerms(view, cl, ctx.LightLut);
     const bool filter = Filtered && FilterShadows;
     // A frame binds an acceleration structure only for a scene with an instance to hit.
@@ -35,19 +26,35 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
     float2 shadow_noise{};
     if (shadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view)) shadow_noise = ctx.LightLut.read(NoisePixel(view, uint2(ctx.In.Position.xy)), 0u).xy;
     uint rng = 0u;
-    float3 direct(0), shadowed(0), unshadowed(0);
     ForEachLight(scene, view, ctx, cl, ctx.LightLut, rays.Programs, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
         float3 visibility(1);
         bool sampled_light = record.Source.Sampled != 0;
         if (shadows && !LightVisibility(scene, ctx, rays, cl, record, light, rng, true, shadow_noise, sample, visibility, sampled_light)) return;
         visibility *= VolumeVisibility(scene, record, light, ctx.In.WorldPosition);
         const PbrLightColor l = ReflectLight(cl, light, area, ctx.LightLut, true, record.Source.Diffuse, record.Source.Specular);
+        add(l, visibility, sampled_light); }, sample);
+}
+
+// Scene lights with their shadows, and image-based lighting of a rasterized surface, in a fragment or at a listed fragment.
+// Write sized and area light separately to sampled for shadow filtering.
+template<bool Filtered, bool Fragment>
+inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread RayScene &rays, uint topology, float2 point_coord, thread PbrSampledLight &sampled, thread PbrRefraction &refraction) {
+    sampled = {};
+    float4 base_color, unlit;
+    if (ShadeUnlit<Fragment, true>(scene, view, ctx, topology, point_coord, base_color, unlit)) return unlit;
+    // Skip lighting for fragments with zero coverage.
+    if constexpr (!Fragment)
+        if (base_color.a <= 0.0f && !TransparentSurface(scene.Materials(view.MaterialSlot)[ctx.In.MaterialIndex])) return float4(0.0f);
+    const PbrClosure cl = EvaluatePbrMaterial<Fragment>(scene, view, ctx, base_color, ctx.LightLut);
+    const bool filter = Filtered && FilterShadows;
+    float3 direct(0), shadowed(0), unshadowed(0);
+    DirectLights<Filtered, Fragment>(scene, view, ctx, rays, cl, [&](PbrLightColor l, float3 visibility, bool sampled_light) __attribute__((always_inline)) {
         const float3 reflected = l.Diffuse + l.Glossy;
         if (filter && sampled_light) {
             unshadowed += reflected;
             shadowed += reflected * visibility;
         } else direct += reflected * visibility;
-    }, sample);
+    });
     const PbrImageLight image = ImageLight(scene, view, ctx, cl);
     if constexpr (!Fragment) {
         if (EnableVolumes && EnableTransmission) refraction = {image.Refracted * PbrSurfaceScale(scene, view, ctx), image.Background, cl.N, GgxAlpha(applyIorToRoughness(cl.Roughness, cl.Ior)), cl.Ior, cl.Thickness};
@@ -85,6 +92,11 @@ inline float4 ShadeVisibility(float2 pixel, texture2d<uint, access::read> visibi
     constant SceneViewUBO &view = scene.View;
     const DecodedSurface decoded = DecodeVisibility(pixel, visibility, scene.B, view, scene.Theme, scene.Workspace, pc, ReadsTextures);
     if (!decoded.Valid) discard_fragment();
+    if (EnableMatte && (scene.InstanceStates(view.InstanceStateSlot)[decoded.InstanceSlot] & InstanceMatte) != 0u) {
+        sampled = {};
+        normal = float3(0, 0, 1);
+        return float4(0);
+    }
     PbrRefraction refraction;
     return ShadeDecoded<Filtered, true>(scene, decoded, PixelPatternWord(view, decoded.Topology, uint2(pixel)), rays, sampled, refraction, normal);
 }
@@ -136,6 +148,11 @@ kernel void PbrTransparentShade(uint entry [[thread_position_in_grid]], SCENE_AR
         const float foreground = ForegroundWeight(material, color.a);
         color.rgb *= foreground;
         refraction.Weight *= foreground;
+        if (EnableMatte && (scene.InstanceStates(view.InstanceStateSlot)[decoded.InstanceSlot] & InstanceMatte) && color.a > 0.f) {
+            // A negative value below -1 distinguishes a holdout from a discarded fragment.
+            color = float4(0, 0, 0, -2.f - saturate(color.a));
+            refraction.Weight = float3(0);
+        }
         // Volumes are drawn between the surfaces of a pixel in the order of their distances.
         if (EnableVolumes && view.Volumes.Count) {
             const auto ray = VolumeViewRay(scene, uint2(pixel), 0.f);
@@ -157,3 +174,6 @@ kernel void PbrTransparentShade(uint entry [[thread_position_in_grid]], SCENE_AR
     listed[2] = stored.x;
     listed[3] = stored.y;
 }
+
+#define MATERIAL_OUTPUT
+#include "RenderVars.h"

@@ -450,6 +450,8 @@ auto ImportCollections(state::Registry &r, const Scene &scene, std::span<const s
         const auto &filter = r.get<const CollisionFilter>(id);
         if (!filter.GroupPath.empty()) keys.emplace(filter.GroupPath + ".collection:colliders", CollectionKey{id, CollectionRole::Colliders});
     }
+    for (const auto [id, pass, out] : r.view<const PassCollections, const OutputDefinition>().each())
+        for (auto role : PassRoles) keys.insert_or_assign(CollectionPath(r, {id, role}), CollectionKey{id, role});
     // Allocate a stable identity even for a definition first seen through another variant.
     const auto define = [&](const std::string &path) {
         const auto site = path.substr(0, path.find('.'));
@@ -618,6 +620,7 @@ struct Splice {
     state::Entity Parent;
     state::Entity Existing{state::Null};
     RetainedCollections Collections;
+    std::map<std::string, OutputDefinition> Outputs;
     uint32_t Root{NoIndex};
     std::vector<state::Entity> Scenes;
     std::map<uint32_t, state::Entity> Meshes, Shapes;
@@ -873,7 +876,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             }
         } else if (auto *camera = std::get_if<SceneCamera>(&node.Content)) {
             e = AddCamera(r, info, camera->Optics);
-            if (!splice) cameras.emplace(node.Path, e);
+            cameras.emplace(node.Path, e);
             if (camera->Planes) r.store<CameraPlanes>(e, std::move(*camera->Planes));
             if (first_camera == state::Null && node.Prototype == NoIndex) first_camera = e;
         } else if (const auto *light = scene.LightOf(node); light && light->Value.Type != LightType::Mesh) {
@@ -991,7 +994,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     }
     std::vector<state::Entity> filters;
     const auto frames = ImportPhysics(r, scene, objects, mesh_entities, filters);
-    const auto collections = ImportCollections(r, scene, objects, filters, splice ? &splice->Collections : nullptr);
+
     if (!splice) {
         const auto acting = FrameScene(r);
         auto loaded = objects;
@@ -1001,77 +1004,131 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         SelectLoadedObjects(r, loaded);
     }
     ImportAudio(r, scene, objects, loader.Context);
-    if (!splice) {
-        RenderOutputs outputs;
-        outputs.Active = MetadataToken(Root(stage), "renderSettingsPrimPath").value_or("");
-        for (size_t i = 0; i < objects.size(); ++i) {
-            if (objects[i] == state::Null) continue;
-            auto *saved = r.try_get<const KeptPrims>(objects[i]);
-            if (!saved) continue;
-            for (const auto &[path, kept] : saved->Prims) {
-                const bool settings = kept.Type == "RenderSettings";
-                if (!settings && kept.Type != "RenderProduct") continue;
-                auto p = PrimAt(stage, path);
-                if (!p) continue;
-                auto &out = (settings ? outputs.Settings : outputs.Products)[path];
+    const auto active = MetadataToken(Root(stage), "renderSettingsPrimPath").value_or("");
+    if (!scene.Outputs.empty() || (!splice && !active.empty())) {
+        auto &outputs = r.get_or_emplace<RenderOutputs>(state::Document);
+        std::map<std::string, state::Entity> sites;
+        for (const auto [e, def] : r.view<const OutputDefinition>().each()) sites.emplace(def.Path, e);
+        std::map<std::string, std::string> rename;
+        for (const auto &[path, kept] : scene.Outputs) {
+            auto site = path;
+            if (!splice)
+                for (unsigned n = 2; sites.contains(site) || (site != path && scene.Outputs.contains(site)); ++n)
+                    site = path + "_" + std::to_string(n);
+            if (!sites.contains(site)) sites.emplace(site, r.create());
+            if (path != site) rename.emplace(path, site);
+        }
+        const auto remap = [&](std::string path) {
+            const auto dot = path.find('.');
+            if (auto it = rename.find(path.substr(0, dot)); it != rename.end()) path.replace(0, dot, it->second);
+            return path;
+        };
+        if (!splice && outputs.Active.empty()) outputs.Active = remap(active);
+        if (!rename.empty()) {
+            decltype(scene.Collections) moved;
+            for (auto &[path, value] : scene.Collections) moved.emplace(remap(path), std::move(value));
+            scene.Collections = std::move(moved);
+        }
+        for (auto &[path, kept] : scene.Outputs) {
+            const auto p = *PrimAt(stage, path);
+            const auto site = remap(path);
+            const auto e = sites.at(site);
+            OutputDefinition out{.Path = site, .Kind = OutputKind(std::ranges::find(OutputTypes, kept.Type) - OutputTypes)};
+            auto &properties = kept.Properties;
+            const auto consume = [&](const char *key) {
+                auto it = properties.find(key);
+                if (it == properties.end()) return;
+                auto &v = it->second;
+                if (v.Metadata.empty() && (v.TypeName.empty() || v.Targets.empty())) properties.erase(it);
+                else {
+                    v.Default.reset();
+                    v.Samples.clear();
+                    if (v.TypeName.empty()) v.Targets.clear();
+                }
+            };
+            const auto read = [&]<class T>(const char *key) -> std::optional<T> {
+                auto a = AttributeOf(p, key);
+                if (!a || !HasDefault(*a)) return {};
+                auto value = Get<T>(*a);
+                if (!value) out.Blocks.emplace_back(key, TypeName(*a));
+                consume(key);
+                return value;
+            };
+            const auto token = [&](const char *key) -> std::optional<std::string> {
+                if (auto x = read.template operator()<Token>(key)) return x->Text;
+                return {};
+            };
+            const auto targets = [&](const char *key) -> OutputDefinition::Relationship {
+                auto rel = RelationshipOf(p, key);
+                if (!rel || !HasTargets(*rel)) return {};
+                auto paths = Targets(*rel);
+                for (auto &t : paths) t = remap(std::move(t));
+                consume(key);
+                return paths;
+            };
+            if (auto key = out.LinkName()) out.Links = targets(key);
+            if (out.Kind == OutputKind::Settings || out.Kind == OutputKind::Product) {
                 auto &fields = out.Fields;
-                auto &properties = r.edit<KeptPrims>(objects[i]).Prims.at(path).Properties;
-                const auto read = [&]<class T>(const char *key) -> std::optional<T> {
-                    auto a = AttributeOf(*p, key);
-                    if (!a || !HasDefault(*a)) return {};
-                    auto value = Get<T>(*a);
-                    if (!value) out.Blocks.emplace_back(key, TypeName(*a));
-                    properties.erase(key);
-                    return value;
-                };
                 fields.Resolution = read.template operator()<Int2>("resolution");
                 fields.PixelAspect = read.template operator()<float>("pixelAspectRatio");
                 if (auto window = read.template operator()<Float4>("dataWindowNDC")) fields.Window = vec4{(*window)[0], (*window)[1], (*window)[2], (*window)[3]};
-                if (auto policy = read.template operator()<Token>("aspectRatioConformPolicy")) {
+                if (auto policy = token("aspectRatioConformPolicy"))
                     for (size_t k = 0; k < ConformNames.size(); ++k)
-                        if (ConformNames[k] == policy->Text) fields.Policy = Conform(k);
-                }
+                        if (ConformNames[k] == *policy) fields.Policy = Conform(k);
                 fields.DisableDof = read.template operator()<bool>("disableDepthOfField");
                 auto motion = read.template operator()<bool>("disableMotionBlur");
-                auto instant = read.template operator()<bool>("instantaneousShutter");
+                out.Instantaneous = read.template operator()<bool>("instantaneousShutter");
                 if (motion) fields.Shutter = *motion ? ShutterMode::Current : ShutterMode::Camera;
-                else if (instant) fields.Shutter = *instant ? ShutterMode::Open : ShutterMode::Camera;
-                const auto targets = [&](const char *name) {
-                    std::vector<std::string> paths;
-                    std::set<std::string> visiting;
-                    const auto append = [&](this auto &&self, const std::string &target) -> void {
-                        const auto dot = target.find('.');
-                        if (dot == std::string::npos) {
-                            if (!std::ranges::contains(paths, target)) paths.push_back(target);
-                            return;
-                        }
-                        if (!visiting.insert(target).second) return;
-                        if (auto parent = PrimAt(stage, target.substr(0, dot)))
-                            if (auto rel = RelationshipOf(*parent, target.substr(dot + 1)))
-                                for (const auto &next : Targets(*rel)) self(next);
-                        visiting.erase(target);
-                    };
-                    if (auto rel = RelationshipOf(*p, name)) {
-                        auto direct = Targets(*rel);
-                        for (const auto &target : direct) append(target);
-                        if (std::string_view(name) == "products") {
-                            if (direct != paths) out.ForwardedProducts = std::move(direct);
-                        } else if (!direct.empty()) {
-                            out.CameraPath = paths.size() == 1 ? paths.front() : direct.front();
-                            if (direct != paths) out.ForwardedCamera = direct.front();
-                        }
+                out.Camera = targets("camera");
+                if (auto rel = RelationshipOf(p, "camera")) {
+                    auto paths = ForwardedTargets(*rel);
+                    if (paths.size() == 1) {
+                        if (auto c = cameras.find(paths.front()); c != cameras.end()) fields.Camera = c->second;
+                        else
+                            for (auto camera : r.view<const CameraOptics>(state::Documents))
+                                if (PrimPathOf(r, camera) == paths.front()) fields.Camera = camera;
                     }
-                    properties.erase(name);
-                    return paths;
-                };
-                if (settings) out.Products = targets("products");
-                if (auto paths = targets("camera"); paths.size() == 1) {
-                    if (auto c = cameras.find(paths.front()); c != cameras.end()) fields.Camera = c->second;
                 }
+                if (out.Kind == OutputKind::Product) {
+                    out.ProductType = token("productType");
+                    out.ProductName = token("productName");
+                    if (auto a = AttributeOf(p, "productName")) {
+                        for (double time : TimeSamples(*a)) {
+                            auto key = Get<Token>(*a, time);
+                            out.Names.emplace_back(TimeOf(stage).Seconds(time), key ? std::optional{key->Text} : std::nullopt);
+                        }
+                        if (!out.Names.empty()) consume("productName");
+                    }
+                }
+            } else if (out.Kind == OutputKind::Variable) {
+                out.SourceName = read.template operator()<std::string>("sourceName");
+                out.SourceType = token("sourceType");
+                out.DataType = token("dataType");
+            } else {
+                out.Source = targets("renderSource");
+                out.PassType = token("passType");
+                if (auto file = read.template operator()<AssetPath>("fileName"))
+                    out.File = file->Resolved.empty() ? file->Authored : project::AssetReference(r, file->Resolved).string();
+                if (auto a = AttributeOf(p, "command"); a && HasDefault(*a)) {
+                    out.Command = GetArray<std::string>(*a);
+                    if (!out.Command) out.Blocks.emplace_back("command", "string[]");
+                    consume("command");
+                }
+                r.emplace_or_replace<PassCollections>(e);
             }
+            if (splice)
+                if (auto old = splice->Outputs.extract(site)) {
+                    auto &edited = old.mapped();
+                    if (edited.Camera == out.Camera && !r.valid(edited.Fields.Camera)) edited.Fields.Camera = out.Fields.Camera;
+                    out = std::move(edited);
+                }
+            if (out.Kind != OutputKind::Pass) r.remove<PassCollections>(e);
+            r.emplace_or_replace<OutputDefinition>(e, std::move(out));
+            r.emplace_or_replace<KeptPrims>(e, KeptPrims{{{site, std::move(kept)}}});
         }
-        if (!outputs.Settings.empty() || !outputs.Products.empty() || !outputs.Active.empty()) r.emplace_or_replace<RenderOutputs>(state::Document, std::move(outputs));
+        r.patch<RenderOutputs>(state::Document);
     }
+    const auto collections = ImportCollections(r, scene, objects, filters, splice ? &splice->Collections : nullptr);
     std::map<state::Entity, ObjectMaterialVariants> object_materials;
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         const auto &node = scene.Nodes[n];
@@ -1476,6 +1533,21 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         collections.Keys.emplace(path, CollectionKey{id});
         keepRules(path, {id});
     }
+    splice.Outputs = std::move(incoming.Outputs);
+    std::vector<state::Entity> removed_outputs;
+    for (const auto &[id, out] : r.view<const OutputDefinition>().each()) {
+        if (!HasPrefix(out.Path, root_path)) continue;
+        const auto before = PrimAt(*previous, out.Path);
+        if (!before) continue;
+        const auto after = PrimAt(*stage, out.Path);
+        if (out.Kind == OutputKind::Pass)
+            for (auto role : PassRoles) keepRules(CollectionPath(r, {id, role}), {id, role});
+        if (after && ComposedPrim(*before) == ComposedPrim(*after)) splice.Outputs.try_emplace(out.Path, out);
+        else outgoing.Outputs.emplace(out.Path, out);
+        if (!scene.Outputs.contains(out.Path)) removed_outputs.push_back(id);
+    }
+    for (auto id : removed_outputs) r.destroy(id);
+    if (!removed_outputs.empty()) r.patch<RenderOutputs>(state::Document);
     for (const auto &[path, e] : placed) {
         if (!r.all_of<SceneLight>(e)) continue;
         for (auto role : {CollectionRole::Receivers, CollectionRole::Casters}) {
@@ -1644,7 +1716,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     for (const auto &[frame, parent] : retained) {
         if (const auto to = moved.find(parent); to != moved.end()) SetParent(r, frame, to->second);
     }
-    Repoint<CameraOptics, RenderOutputs, LightAssets, LightLinks, KeptPrims, SceneCollection, ObjectMaterialVariants, CollisionFilter, BoneConstraints, TriggerNodes, CollisionExclusions, PhysicsJoint, ViewCameraState>(r, moved);
+    Repoint<CameraOptics, OutputDefinition, PassCollections, LightAssets, LightLinks, KeptPrims, SceneCollection, ObjectMaterialVariants, CollisionFilter, BoneConstraints, TriggerNodes, CollisionExclusions, PhysicsJoint, ViewCameraState>(r, moved);
     const auto current = moved.find(owner);
     return current == moved.end() ? state::Null : current->second;
 }

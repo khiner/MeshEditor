@@ -397,6 +397,52 @@ inline float PbrSurfaceScale(const thread Scene &scene, constant SceneViewUBO &v
     return exposure * (1.0f - FaceOverlay(scene, view, ctx.In.FaceOverlayFlags).a);
 }
 
+inline float3 MaterialChannel(DebugChannel channel, const thread PbrContext &ctx, const thread PbrClosure &cl, float ao, float4 base_color, float3 emissive, bool display) {
+    const thread MeshVaryings &in = ctx.In;
+    device const PBRMaterial &material = *cl.Material;
+    const auto rgb = [&](float3 v) { return display ? linearTosRGB(v) : v; };
+    const auto signed_value = [&](auto v) { return display ? (v + 1.0f) * 0.5f : v; };
+    const NormalInfo normal_info = cl.Normal;
+    float3 dbg = float3(0.0f);
+    switch (channel) {
+        case DebugChannel::UvCoords0: dbg = float3(CoordinatesOf(ctx.S, ctx.Uvs, 0u).Value, 0.0f); break;
+        case DebugChannel::UvCoords1: dbg = float3(CoordinatesOf(ctx.S, ctx.Uvs, 1u).Value, 0.0f); break;
+        case DebugChannel::NormalTexture: dbg = signed_value(normal_info.ntex); break;
+        case DebugChannel::NormalGeometry: dbg = signed_value(normal_info.ng); break;
+        case DebugChannel::NormalShading: dbg = signed_value(cl.N); break;
+        case DebugChannel::Tangent: dbg = signed_value(normal_info.t); break;
+        case DebugChannel::Bitangent: dbg = signed_value(normal_info.b); break;
+        case DebugChannel::TangentW: dbg = float3(signed_value(in.WorldTangent.w)); break;
+        case DebugChannel::Alpha: dbg = float3(base_color.a); break;
+        case DebugChannel::Occlusion: dbg = float3(ao); break;
+        case DebugChannel::Emissive: dbg = rgb(emissive); break;
+        case DebugChannel::BaseColor: dbg = display ? linearTosRGB(max(base_color.rgb, 0.0f)) : base_color.rgb; break;
+        case DebugChannel::Metallic: dbg = float3(cl.Metallic); break;
+        case DebugChannel::Roughness: dbg = float3(cl.Roughness); break;
+        case DebugChannel::ClearcoatFactor: dbg = float3(cl.Clearcoat); break;
+        case DebugChannel::ClearcoatRoughness: dbg = float3(cl.ClearcoatRoughness); break;
+        case DebugChannel::ClearcoatNormal: dbg = signed_value(cl.ClearcoatN); break;
+        case DebugChannel::SheenColor: dbg = cl.SheenColor; break;
+        case DebugChannel::SheenRoughness: dbg = float3(cl.SheenRoughness); break;
+        case DebugChannel::SpecularFactor: dbg = float3(cl.SpecularWeight); break;
+        case DebugChannel::SpecularColor: dbg = cl.SpecularColor; break;
+        case DebugChannel::TransmissionFactor: dbg = float3(cl.Transmission); break;
+        case DebugChannel::VolumeThickness: {
+            const float denom = material.Volume.ThicknessFactor * in.WorldScale;
+            dbg = !display ? float3(cl.Thickness) : denom > 0.0f ? float3(cl.Thickness / denom) :
+                                                                   float3(0.0f);
+        } break;
+        case DebugChannel::DiffuseTransmissionFactor: dbg = rgb(float3(cl.DiffuseTransmission)); break;
+        case DebugChannel::DiffuseTransmissionColor: dbg = rgb(cl.DiffuseTransmissionColor); break;
+        case DebugChannel::IridescenceFactor: dbg = float3(cl.Iridescence); break;
+        // Iridescence thickness normalizes to the reference implementation's 1200 nm range.
+        case DebugChannel::IridescenceThickness: dbg = float3(cl.IridescenceThickness / (display ? (cl.OpenPbr ? 1.2f : 1200.f) : 1.f)); break;
+        case DebugChannel::AnisotropyStrength: dbg = float3(cl.AnisotropyStrength); break;
+        case DebugChannel::AnisotropyDirection: dbg = float3(signed_value(cl.AnisotropyDirection), 0.0f); break;
+    }
+    return dbg;
+}
+
 __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl, float3 color, float ao) {
     const thread MeshVaryings &in = ctx.In;
     device const PBRMaterial &material = *cl.Material;
@@ -406,46 +452,8 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
     const float3 emissive = cl.HasSurface() ? SurfaceTerms(cl).Emission() : cl.Emission;
     color += EnableMeshLights ? emissive * ctx.EmissionWeight : emissive;
 
-    if (EnableDebug && view.DebugChannel != DebugChannel::None) {
-        const NormalInfo normal_info = cl.Normal;
-        float3 dbg = float3(0.0f);
-        switch (view.DebugChannel) {
-            case DebugChannel::UvCoords0: dbg = float3(CoordinatesOf(ctx.S, ctx.Uvs, 0u).Value, 0.0f); break;
-            case DebugChannel::UvCoords1: dbg = float3(CoordinatesOf(ctx.S, ctx.Uvs, 1u).Value, 0.0f); break;
-            case DebugChannel::NormalTexture: dbg = (normal_info.ntex + 1.0f) * 0.5f; break;
-            case DebugChannel::NormalGeometry: dbg = (normal_info.ng + 1.0f) * 0.5f; break;
-            case DebugChannel::NormalShading: dbg = (cl.N + 1.0f) * 0.5f; break;
-            case DebugChannel::Tangent: dbg = (normal_info.t + 1.0f) * 0.5f; break;
-            case DebugChannel::Bitangent: dbg = (normal_info.b + 1.0f) * 0.5f; break;
-            case DebugChannel::TangentW: dbg = float3((in.WorldTangent.w + 1.0f) * 0.5f); break;
-            case DebugChannel::Alpha: dbg = float3(base_color.a); break;
-            case DebugChannel::Occlusion: dbg = float3(ao); break;
-            case DebugChannel::Emissive: dbg = linearTosRGB(emissive); break;
-            case DebugChannel::BaseColor: dbg = linearTosRGB(max(base_color.rgb, 0.0f)); break;
-            case DebugChannel::Metallic: dbg = float3(cl.Metallic); break;
-            case DebugChannel::Roughness: dbg = float3(cl.Roughness); break;
-            case DebugChannel::ClearcoatFactor: dbg = float3(cl.Clearcoat); break;
-            case DebugChannel::ClearcoatRoughness: dbg = float3(cl.ClearcoatRoughness); break;
-            case DebugChannel::ClearcoatNormal: dbg = (cl.ClearcoatN + 1.0f) * 0.5f; break;
-            case DebugChannel::SheenColor: dbg = cl.SheenColor; break;
-            case DebugChannel::SheenRoughness: dbg = float3(cl.SheenRoughness); break;
-            case DebugChannel::SpecularFactor: dbg = float3(cl.SpecularWeight); break;
-            case DebugChannel::SpecularColor: dbg = cl.SpecularColor; break;
-            case DebugChannel::TransmissionFactor: dbg = float3(cl.Transmission); break;
-            case DebugChannel::VolumeThickness: {
-                const float denom = material.Volume.ThicknessFactor * in.WorldScale;
-                dbg = denom > 0.0f ? float3(cl.Thickness / denom) : float3(0.0f);
-            } break;
-            case DebugChannel::DiffuseTransmissionFactor: dbg = linearTosRGB(float3(cl.DiffuseTransmission)); break;
-            case DebugChannel::DiffuseTransmissionColor: dbg = linearTosRGB(cl.DiffuseTransmissionColor); break;
-            case DebugChannel::IridescenceFactor: dbg = float3(cl.Iridescence); break;
-            // Iridescence thickness normalizes to the reference implementation's 1200 nm range.
-            case DebugChannel::IridescenceThickness: dbg = float3(cl.IridescenceThickness / (cl.OpenPbr ? 1.2f : 1200.f)); break;
-            case DebugChannel::AnisotropyStrength: dbg = float3(cl.AnisotropyStrength); break;
-            case DebugChannel::AnisotropyDirection: dbg = float3((cl.AnisotropyDirection + 1.0f) * 0.5f, 0.0f); break;
-        }
-        return float4(dbg, base_color.a);
-    }
+    if (EnableDebug && view.DebugChannel != DebugChannel::None)
+        return float4(MaterialChannel(view.DebugChannel, ctx, cl, ao, base_color, emissive, true), base_color.a);
 
     if (!TransmissionPrepass && !ctx.Secondary) color *= view.Exposure;
 

@@ -1,7 +1,8 @@
 #pragma once
 // Blender's solid viewport lighting, ported from workbench_world_light.bsl.hh.
-#include "tonemapping.metal"
 #include "Transparency.metal"
+#include "gpu/RenderVarPushConstants.h"
+#include "tonemapping.metal"
 
 inline float3 brdf_approx(float3 spec_color, float roughness, float NV) {
     const float fresnel = exp2(-8.35f * NV) * (1.0f - roughness);
@@ -131,3 +132,5 @@ fragment TransparencyStore WorkspaceTransparentFragment(
     shaded.a *= view.XRayAlpha;
     return StoreTransparency(values, shaded, surface.Position.z);
 }
+
+#include "RenderVars.h"

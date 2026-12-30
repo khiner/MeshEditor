@@ -132,7 +132,8 @@ inline VisibilityCoverageValues DecodeVisibilityCoverage(
         const auto hit = TracePoint(scene, resolved.Draw, resolved.Triangle, pixel);
         const float footprint = abs(view.ScreenPixelScale) * (scene.ViewProj() * float4(hit.Position, 1)).w;
         const float3x3 axes = transpose(view.ViewRotation.Unpack());
-        return {{}, hit.Color, float2(.5f), hit.Normal, hit.Position, axes[0] * footprint, -axes[1] * footprint, hit.GeometricNormal, hit.Valid ? hit.Depth : -1.f};
+        // Preserve the span parameter for named attributes on analytic curves.
+        return {{}, hit.Color, float2(saturate(hit.Parameter), .5f), hit.Normal, hit.Position, axes[0] * footprint, -axes[1] * footprint, hit.GeometricNormal, hit.Valid ? hit.Depth : -1.f};
     }
     const bool triangle_topology = topology == uint(MeshPrimitiveTopology::Triangle);
     const uint logical_element = resolved.LocalTriangle / 2u;

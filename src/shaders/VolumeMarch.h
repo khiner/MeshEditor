@@ -371,6 +371,7 @@ __attribute__((always_inline)) inline bool InsertTrack(thread VolumeTrack *track
 // Through is the transmittance for scattered light, which includes light that scatters forward.
 struct VolumeLightSum {
     float3 Light = float3(0), Transmittance = float3(1), Through = float3(1);
+    float Holdout = 0.f;
 };
 struct VolumeRay {
     float3 Origin, Direction;
@@ -397,13 +398,24 @@ struct VolumeMarchInput {
     float Jitter;
     float Moment; // Of the ray in the shutter, from zero to one
     device const uint *Mask; // One bit for each draw, or null for every draw
+    bool Primary = false;
     uint KeyLight = InvalidOffset; // Of the workspace lights, if they stand in for the scene's
 };
 
-inline uint VolumeMaskWord(const thread VolumeMarchInput &in, uint count, uint word) {
+inline uint VolumeMaskWord(const thread Scene &scene, const thread VolumeMarchInput &in, uint word) {
     if (in.Mask) return in.Mask[word];
-    const uint left = count - word * 32u;
-    return left < 32u ? (1u << left) - 1u : ~0u;
+    constant VolumeSlots &slots = scene.View.Volumes;
+    const uint left = slots.Count - word * 32u;
+    uint mask = left < 32u ? (1u << left) - 1u : ~0u;
+    // A camera ray continued through a blended surface has no screen tile mask.
+    if (in.Primary) {
+        for (uint bits = mask; bits; bits &= bits - 1u) {
+            const uint bit = ctz(bits);
+            const uint instance = BindlessBuffer(VolumeDraw, scene.B, slots.Draws)[word * 32u + bit].Instance;
+            if (scene.InstanceStates(scene.View.InstanceStateSlot)[instance] & InstanceCameraHidden) mask &= ~(1u << bit);
+        }
+    }
+    return mask;
 }
 
 // Choose the light cell around a position with its trilinear weight, or the cell of the read voxel where that cell has no values.
@@ -486,7 +498,7 @@ __attribute__((always_inline)) inline void SliceVolumes(const thread Scene &scen
         float3 at;
         float depth;
         for (uint word = 0; word * 32u < slots.Count; ++word, FinishStackWrites()) {
-            for (uint bits = VolumeMaskWord(in, slots.Count, word); bits; bits &= bits - 1u, FinishStackWrites()) {
+            for (uint bits = VolumeMaskWord(scene, in, word); bits; bits &= bits - 1u, FinishStackWrites()) {
                 const uint i = word * 32u + ctz(bits);
                 float size;
                 const auto hit = VolumeSlice(scene, in.Ray, i, size);
@@ -503,8 +515,14 @@ __attribute__((always_inline)) inline void SliceVolumes(const thread Scene &scen
         device const VolumeDraw &draw = BindlessBuffer(VolumeDraw, scene.B, slots.Draws)[next];
         const float3 random = RayRandom3(rng);
         const auto sample = ReadVolume(scene, draw, draw.DepthTerms, at, float3(1), random);
-        if (all(sample.Scattering <= 0.f)) continue;
         const float3 through = exp(-sample.Extinction * depth);
+        if (in.Primary && (scene.InstanceStates(scene.View.InstanceStateSlot)[draw.Instance] & InstanceMatte)) {
+            out.Holdout += dot(out.Transmittance * (1.f - through), float3(1.f / 3.f));
+            out.Transmittance *= through;
+            out.Through = out.Transmittance;
+            continue;
+        }
+        if (all(sample.Scattering <= 0.f)) continue;
         const uint cell = VolumeCell(scene, draw, at, int3(floor(at + random)), rng);
         out.Light += out.Transmittance * (1.f - through) * sample.Scattering / sample.Extinction * VolumeStudioLight(scene, in.KeyLight, VolumeCellDepth(scene, draw, cell, 0u));
         out.Transmittance *= through;
@@ -592,7 +610,7 @@ __attribute__((always_inline)) inline void MarchVolumeTracks(const thread Scene 
         if (Interiors) dt = min(dt, next - t);
         const float s = t + in.Jitter * dt;
         float clear = VolumeFar;
-        float3 extinction(0), reduced(0), emission(0), scattering(0);
+        float3 extinction(0), reduced(0), emission(0), scattering(0), matte(0);
         for (uint k = 0; k < tracked; ++k, N > 1u ? FinishStackWrites() : void()) {
             thread auto &track = tracks[k];
             if (track.Exit <= s) continue;
@@ -608,7 +626,14 @@ __attribute__((always_inline)) inline void MarchVolumeTracks(const thread Scene 
             if (Motion && seconds != 0.f && draw.Velocity != InvalidOffset) p = MovedFrom(scene, draw, p, track.Direction, seconds, still);
             const auto sample = ReadVolume(scene, draw, draw.TermCount, p, track.Direction, random);
             track.Peak = sample.Peak;
+            track.Clear = s + min(sample.Leave, still);
+            clear = min(clear, track.Clear);
             extinction += sample.Extinction;
+            if (in.Primary && (scene.InstanceStates(view.InstanceStateSlot)[draw.Instance] & InstanceMatte)) {
+                matte += sample.Extinction;
+                reduced += sample.Extinction;
+                continue;
+            }
             reduced += ReducedExtinction(sample);
             emission += sample.Emission;
             if (any(sample.Scattering > 0.f)) {
@@ -622,8 +647,6 @@ __attribute__((always_inline)) inline void MarchVolumeTracks(const thread Scene 
                     stretch.Draw = track.Draw;
                 }
             }
-            track.Clear = s + min(sample.Leave, still);
-            clear = min(clear, track.Clear);
         }
         const float3 optical = reduced * dt, passed = exp(-optical);
         const float3 reached = through * select(dt * (1.f - .5f * optical), (1.f - passed) / reduced, optical > 1e-4f);
@@ -631,7 +654,11 @@ __attribute__((always_inline)) inline void MarchVolumeTracks(const thread Scene 
         stretch.Weight += reached * scattering;
         ++steps;
         through *= passed;
-        out.Transmittance *= exp(-extinction * dt);
+        const float3 transmission = exp(-extinction * dt);
+        // Overlapping media absorb in proportion to their extinction at this sample.
+        if (in.Primary && any(matte > 0.f))
+            out.Holdout += dot(out.Transmittance * (1.f - transmission) * matte / max(extinction, 1.e-20f), float3(1.f / 3.f));
+        out.Transmittance *= transmission;
         const bool opaque = max3(through.x, through.y, through.z) < VolumeOpaque;
         if (opaque) out.Transmittance = float3(0);
         // The rest of an empty cube holds nothing, but a step can end beyond it.
@@ -650,7 +677,7 @@ __attribute__((always_inline)) inline void MarchVolumes(const thread Scene &scen
         uint count = 0;
         float end = in.Ray.End;
         for (uint word = 0; word * 32u < slots.Count; ++word, FinishStackWrites()) {
-            for (uint bits = VolumeMaskWord(in, slots.Count, word); bits; bits &= bits - 1u, FinishStackWrites()) {
+            for (uint bits = VolumeMaskWord(scene, in, word); bits; bits &= bits - 1u, FinishStackWrites()) {
                 const uint i = word * 32u + ctz(bits);
                 if (MissesVolume(scene, i, in.Ray.Origin, inverse, start, in.Ray.End)) continue;
                 device const VolumeDraw &draw = BindlessBuffer(VolumeDraw, scene.B, slots.Draws)[i];

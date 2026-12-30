@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CameraTypes.h"
 #include "scene/Collections.h"
 #include "scene/TransformStack.h"
 #include "usd/Stage.h"
@@ -50,6 +51,7 @@ struct ValueClips {
 ValueClips ReadClips(Prim, ClipSets, const StageTime &, bool converted);
 // Dormant branches keep document objects out of the active scene. Common paths retain only varying fields.
 struct VariantBranch {
+    std::map<std::string, OutputDefinition> Outputs{};
     std::map<std::string, Collection> Collections{}; // Varying rules keyed by the original collection property path.
     std::map<std::string, LocalTransformData> Transforms{};
     std::map<std::string, bool> Visibility{};

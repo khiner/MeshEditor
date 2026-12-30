@@ -1,0 +1,83 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    renderSettingsPrimPath = "/Render/Shot"
+    metersPerUnit = 1
+    startTimeCode = 1
+    endTimeCode = 2
+    timeCodesPerSecond = 24
+    framesPerSecond = 24
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Camera "Cam" {}
+    def Cube "Actor" {
+        double3 xformOp:translate = (0, 0, -6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Sphere "Set" {
+        double3 xformOp:translate = (2, 0, -9)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+def Scope "Render" {
+    def RenderSettings "Shot" {
+        rel camera = </World/Cam>
+        uniform int2 resolution = (160, 90)
+        rel products = [</Render/Film>, </Render/Utility>]
+    }
+    def RenderProduct "Film" {
+        token productName.timeSamples = { 1: "f1.exr", 2: "f2.exr" }
+        rel orderedVars = [</Render/Bundle.vars>, </Render/Beauty>, </Render/N>, </Render/ID>]
+    }
+    def RenderProduct "Utility" {
+        uniform float4 dataWindowNDC = (-0.125, 0.1, 0.875, 0.7)
+        token productName = "utility.exr"
+        rel orderedVars = [</Render/ID>, </Render/Z>]
+    }
+    def Scope "Bundle" {
+        custom rel vars = [</Render/Beauty>, </Render/Z>]
+    }
+    def RenderVar "Beauty" {
+        uniform string sourceName = "Ci"
+        custom string example:note = "keep"
+    }
+    def RenderVar "Z" {
+        uniform token dataType = "float"
+        uniform string sourceName = "cameraDepth"
+    }
+    def RenderVar "N" {
+        uniform token dataType = "normal3f"
+        uniform string sourceName = "normal"
+    }
+    def RenderVar "ID" {
+        uniform token dataType = "int"
+        uniform string sourceName = "id"
+    }
+    def RenderVar "Outside" {
+        uniform token sourceType = "lpe"
+        uniform string sourceName = "C<RD>L"
+    }
+    def RenderPass "First" {
+        rel renderSource = </Render/Shot>
+        rel collection:prune:includes = </World/Actor>
+        rel collection:cameraVisibility:excludes = </World/Set>
+    }
+    def RenderPass "Second" (
+        prepend apiSchemas = ["CollectionAPI:matte"]
+    ) {
+        uniform token passType = "foreground"
+        rel renderSource = </Render/Shot>
+        rel inputPasses = </Render/First>
+        uniform bool collection:renderVisibility:includeRoot = false
+        rel collection:renderVisibility:includes = </World/Actor>
+        rel collection:matte:includes = </World/Set>
+    }
+    def RenderPass "OutsideJob" {
+        uniform string[] command = ["example", "{fileName}"]
+        uniform asset fileName = @jobs/example.usda@
+        custom string example:node = "output"
+        rel renderSource = </Render/OutsideJob.example:node>
+        rel inputPasses = [</Render/First>, </Render/Second>]
+    }
+}

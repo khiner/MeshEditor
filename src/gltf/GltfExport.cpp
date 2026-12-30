@@ -2083,7 +2083,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         }
     }
 
-    if (r.all_of<RenderOutputs>(state::Document)) std::println(stderr, "Warning: glTF omits render settings and products.");
+    if (r.all_of<RenderOutputs>(state::Document)) std::println(stderr, "Warning: glTF omits render settings, products, variables and passes.");
     asset.cameras.reserve(camera_entities_ordered.size());
     for (const auto entity : camera_entities_ordered) {
         const auto *node = r.try_get<const GltfNode>(entity);

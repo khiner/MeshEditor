@@ -76,7 +76,9 @@ void WaitForRender(state::Registry &r) {
 
     {
         const profile::CpuScope scope{"WaitGpu"};
-        profile::Resolve(r.Resources.get<const mtl::Context>().Wait(resources.InFlight));
+        const auto completion = r.Resources.get<const mtl::Context>().Wait(resources.InFlight);
+        if (!completion.Error.empty()) action::Fail(r, completion.Error);
+        profile::Resolve(completion);
     }
     resources.InFlight = 0u;
     // Redraw after growing overflowed fragment lists or ray queues.

@@ -20,12 +20,12 @@ void ForEachInstanceBuffer(state::Registry &r, auto &&fn) {
     fn(instances.TransformBuffer, sizeof(Affine));
     fn(instances.BoundsBuffer, sizeof(AABB));
     fn(instances.RecordBuffer, sizeof(InstanceRecord));
-    for (const auto scene : r.view<const SceneBuffers>()) fn(r.edit<SceneBuffers>(scene).States, sizeof(uint8_t));
+    for (const auto scene : r.view<const SceneBuffers>()) r.edit<SceneBuffers>(scene).Each([&](SceneBuffers &entry) { fn(entry.States, sizeof(uint8_t)); });
 }
 } // namespace
 
 void ClearInstances(state::Registry &r, Range range) {
-    for (const auto [_, scene] : r.view<const SceneBuffers>().each()) std::ranges::fill(scene.States.GetMutableSpan<uint8_t>(range), uint8_t{0});
+    for (const auto [_, scene] : r.view<const SceneBuffers>().each()) scene.Each([&](const SceneBuffers &entry) { std::ranges::fill(entry.States.GetMutableSpan<uint8_t>(range), uint8_t{0}); });
     auto &owners = r.Resources.get<GpuBuffers>().Instances.Owners;
     std::fill_n(owners.begin() + range.Offset, std::min<size_t>(range.Count, owners.size() - std::min<size_t>(range.Offset, owners.size())), state::Null);
 }

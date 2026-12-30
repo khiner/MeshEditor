@@ -26,14 +26,18 @@
 #include "mesh/MeshStore.h"
 #include "ml/Models.h"
 #include "physics/PhysicsUi.h"
+#include "project/Assets.h"
+#include "project/Project.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
+#include "render/ViewportSubmission.h"
 #include "scene/Collections.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionState.h"
+#include "timeline/Timeline.h"
 #include "timeline/TimelineUi.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/Context.h"
@@ -1257,106 +1261,331 @@ void RenderOutputControls(state::Registry &r, state::Entity viewport) {
     if (Button("Add settings")) action::Emit(action::object::AddOutput{});
     const auto *outputs = r.try_get<const RenderOutputs>(state::Document);
     if (!outputs) return;
+    const auto inputPair = [](const char *label, int a, int b) {
+        auto &storage = *GetStateStorage();
+        const auto id = GetID(label);
+        std::array pair{storage.GetInt(id, a), storage.GetInt(id + 1, b)};
+        if (InputInt2(label, pair.data())) {
+            storage.SetInt(id, pair[0]);
+            storage.SetInt(id + 1, pair[1]);
+        }
+        return pair;
+    };
     const auto &shown = r.get<const ViewCameraState>(viewport).Output;
-    if (!shown.Settings.empty()) {
+    if (shown.Settings != state::Null) {
         SameLine();
         if (Button("Exit output")) action::Emit(action::view::ExitLookThroughCamera{viewport});
     }
-    const auto edit = [](const std::string &path, bool product, const OutputDefinition &def, auto change, action::Phase phase = action::Phase::Record) {
+    if (const auto field = PreviewField(r, viewport)) {
+        const auto &live = r.get<const Viewport>(viewport);
+        const auto c = field.Source;
+        TextUnformatted(r.get<const OutputDefinition>(shown.Variable).Path.c_str());
+        if (c == OutputChannel::Depth) {
+            float range[]{shown.Near, shown.Far};
+            if (DragFloat2("Display range (m)", range, .1f, 0.f, 1.e8f) && range[1] > range[0]) {
+                auto next = shown;
+                next.Near = range[0];
+                next.Far = range[1];
+                action::Emit(action::view::SetLookThroughCamera{viewport, LookThroughCamera(r, viewport), next});
+            }
+        }
+        const auto &frame = live.FrameView.Output;
+        const auto [w, h] = frame.Extent;
+        if (c >= OutputChannel::Depth)
+            TextDisabled("Pixel center at %s, opacity >= 0.5", frame.Fields.Shutter == ShutterMode::Open ? "shutter open" : "current frame");
+        if (live.OutputPixels && !live.Writing && w && h && frame.Valid && !live.RenderRequested && !r.Resources.get<const ViewportRenderResources>().RenderPending) {
+            const auto xy = inputPair("Pixel (top left)", w / 2, h / 2);
+            if (unsigned(xy[0]) < w && unsigned(xy[1]) < h) {
+                const size_t i = size_t(xy[1]) * w + xy[0];
+                const auto &buffer = *live.OutputPixels;
+                const auto words = buffer.GetSpan<uint32_t>();
+                if (c <= OutputChannel::Alpha && buffer.UsedSize == uint64_t(w) * h * 8) {
+                    auto v = buffer.GetSpan<_Float16>().subspan(i * 4, 4);
+                    if (c == OutputChannel::Color) Text("Linear RGB   %.6g  %.6g  %.6g", float(v[0]), float(v[1]), float(v[2]));
+                    else Text("Alpha   %.6g", float(v[3]));
+                } else if (c == OutputChannel::Depth && words.size() == w * h) Text("Depth   %.6g m", std::bit_cast<float>(words[i]));
+                else if (c == OutputChannel::Id && words.size() == w * h) {
+                    auto id = words[i];
+                    const auto entity = id && id <= r.EntityCapacity() ? r.EntityAt(id - 1) : state::Null;
+                    Text("ID   %u   %s", id, r.valid(entity) ? GetName(r, entity).c_str() : "Background");
+                } else if (const auto count = AttributeComponents(field.Type); c >= OutputChannel::Depth && words.size() == size_t(w) * h * count) {
+                    TextUnformatted(c == OutputChannel::Normal ? "World XYZ" : RenderVarPresets[size_t(c)].Label);
+                    for (const auto word : words.subspan(i * count, count)) {
+                        SameLine();
+                        if (field.Type == AttributeType::Int || field.Type == AttributeType::Bool) Text("%d", int32_t(word));
+                        else Text("%.6g", std::bit_cast<float>(word));
+                    }
+                }
+            }
+        }
+    }
+    const auto edit = [](const OutputDefinition &def, auto change, action::Phase phase = action::Phase::Record) {
         auto next = std::make_unique<OutputDefinition>(def);
         change(*next);
-        action::Emit(action::object::EditOutput{path, product, std::move(next)}, phase);
+        action::Emit(action::object::EditOutput{def.Path, std::move(next)}, phase);
     };
-    const auto editor = [&](const OutputChoice &choice, const OutputDefinition &def) {
-        const bool product = !choice.Product.empty();
+    const auto clearOpinion = [](bool authored) {
+        if (!authored) return false;
+        SameLine();
+        return ui::RemoveButton("Clear override", "Resume the inherited setting or schema default.");
+    };
+    const auto editor = [&](OutputChoice choice, const OutputDefinition &def) {
+        const bool product = choice.Product != state::Null;
         const auto resolved = ResolveOutput(r, choice);
         const auto &f = def.Fields;
-        const auto update = [&](auto change, action::Phase phase = action::Phase::Record) {
-            edit(product ? choice.Product : choice.Settings, product, def, change, phase);
-        };
         const auto camera = resolved.Fields.Camera;
         const bool valid = resolved.Valid && camera != state::Null && r.all_of<CameraOptics>(camera);
         BeginDisabled(!valid);
         const bool preview = Button("Preview");
         SameLine();
-        const bool exact = Button("Output size");
-        if (preview || exact) action::Emit(action::view::SetLookThroughCamera{viewport, camera, std::make_unique<OutputChoice>(choice.Settings, choice.Product, exact)});
+        choice.Exact = Button("Output size");
+        if (preview || choice.Exact) action::Emit(action::view::SetLookThroughCamera{viewport, camera, choice});
         ui::Describe("Output size", "Use this output's pixel dimensions for stills and recording. Exit output to resume viewport framing.");
         EndDisabled();
         if (!valid) TextDisabled("Choose a valid camera, resolution and window.");
         else TextDisabled("%u × %u px", resolved.Extent.x, resolved.Extent.y);
         const auto cameras = [&] {
             std::vector<state::Entity> values{state::Null};
-            for (auto e : r.view<const CameraOptics>(state::Stored)) values.push_back(e);
+            values.append_range(r.view<const CameraOptics>(state::Stored));
             return values;
         };
         const auto label = [&](auto e) {
             if (e == state::Null) return std::string{product ? "Inherit" : "None"};
             return r.valid(e) ? GetName(r, e) : std::string{"Missing"};
         };
-        const auto set_camera = [&](auto e) {
-            update([&](auto &entry) {
+        const bool inherit = product && f.Camera == state::Null && (!def.Camera || def.Camera->empty());
+        ui::ChoiceCombo("Camera", inherit ? state::Null : camera, cameras, label, [&](auto e) {
+            edit(def, [&](auto &entry) {
                 entry.Fields.Camera = e;
-                entry.CameraPath.clear();
-                entry.ForwardedCamera.clear();
+                entry.Camera.reset();
             });
-        };
-        ui::ChoiceCombo("Camera", f.Camera, cameras, label, set_camera);
+        });
         ui::Describe("Camera", "Products inherit the settings camera unless they select their own.");
         const auto field = [&](auto member, const char *key, auto fallback, const char *help, auto draw) {
             ui::ScopedID optionID{key};
             auto value = (resolved.Fields.*member).value_or(fallback);
-            if (draw(value)) {
-                const auto assign = [&](auto &entry) {
-                    entry.Fields.*member = value;
-                    std::erase_if(entry.Blocks, [&](const auto &block) { return block.Name == key || (std::same_as<decltype(value), ShutterMode> && block.Name == "instantaneousShutter"); });
-                };
-                update(assign, IsItemActive() ? action::Phase::Stage : action::Phase::Record);
-            }
+            constexpr bool shutter = std::same_as<decltype(value), ShutterMode>;
+            const bool changed = draw(value);
+            const auto phase = IsItemActive() ? action::Phase::Stage : action::Phase::Record;
             ui::Describe(key, help);
-            if (IsItemDeactivatedAfterEdit()) action::Commit();
-            if (f.*member) {
-                SameLine();
-                if (ui::RemoveButton("Clear override", "Resume the inherited setting or schema default.")) update([&](auto &entry) { (entry.Fields.*member).reset(); });
-            }
+            const bool commit = IsItemDeactivatedAfterEdit();
+            const bool clear = clearOpinion(f.*member || (shutter && def.Instantaneous));
+            if (changed || clear) edit(def, [&](auto &entry) {
+                entry.Fields.*member = clear ? std::nullopt : std::optional{value};
+                if constexpr (shutter) entry.Instantaneous.reset();
+                if (!clear) std::erase_if(entry.Blocks, [&](const auto &b) { return b.Name == key || (shutter && b.Name == "instantaneousShutter"); });
+            }, phase);
+            if (commit) action::Commit();
+        };
+        const auto options = [](const char *label, const char *items) {
+            return [=]<typename T>(T &v) {
+                int index = int(v);
+                if (!Combo(label, &index, items)) return false;
+                v = T(index);
+                return true;
+            };
         };
         field(&OutputFields::Resolution, "resolution", std::array{2048, 1080}, "Full frame in pixels before cropping or overscan.", [](auto &s) { return InputInt2("Resolution", s.data()); });
         field(&OutputFields::PixelAspect, "pixelAspectRatio", 1.f, "Width of each pixel divided by its height.", [](float &v) { return DragFloat("Pixel aspect", &v, .01f, .001f, 100.f); });
-        field(&OutputFields::Policy, "aspectRatioConformPolicy", Conform::Expand, "Fit the camera gate to the output by adjusting its width, height or pixel aspect.", [](auto &v) {
-            int k = int(v);
-            if (!Combo("Conform", &k, "Expand\0Crop\0Adjust width\0Adjust height\0Adjust pixel aspect\0")) return false;
-            v = Conform(k);
-            return true;
-        });
+        field(&OutputFields::Policy, "aspectRatioConformPolicy", Conform::Expand, "Fit the camera gate to the output by adjusting its width, height or pixel aspect.", options("Conform", "Expand\0Crop\0Adjust width\0Adjust height\0Adjust pixel aspect\0"));
         field(&OutputFields::Window, "dataWindowNDC", vec4{0, 0, 1, 1}, "Left, bottom, right and top in full-frame coordinates. Values outside zero to one include overscan.", [](vec4 &w) { return DragFloat4("Data window", &w.x, .005f); });
-        field(&OutputFields::Shutter, "disableMotionBlur", ShutterMode::Camera, "Integrate the camera interval or capture one instant at the current frame or shutter opening.", [](auto &v) {
-            int k = int(v);
-            if (!Combo("Shutter", &k, "Camera\0Current frame\0At open\0")) return false;
-            v = ShutterMode(k);
-            return true;
-        });
+        field(&OutputFields::Shutter, "disableMotionBlur", ShutterMode::Camera, "Integrate the camera interval or capture one instant at the current frame or shutter opening.", options("Shutter", "Camera\0Current frame\0At open\0"));
         field(&OutputFields::DisableDof, "disableDepthOfField", false, "Keep the entire shot sharp without changing the camera aperture.", [](bool &v) { return Checkbox("Disable depth of field", &v); });
     };
-    for (const auto &[name, settings] : outputs->Settings) {
-        if (!TreeNode(name.c_str())) continue;
-        bool active = outputs->Active == name;
-        if (Checkbox("Active on export", &active)) action::Emit(action::object::SetActiveOutput{active ? name : ""});
-        editor({name}, settings);
-        for (const auto &path : settings.Products) {
-            if (!TreeNode(path.c_str())) continue;
-            if (auto it = outputs->Products.find(path); it != outputs->Products.end()) editor({name, path}, it->second);
-            else TextDisabled("Missing product %s", path.c_str());
-            if (Button("Unlink product")) edit(name, false, settings, [&](auto &s) { std::erase(s.Products, path); });
-            TreePop();
+    std::map<std::string, const OutputDefinition *> definitions;
+    for (const auto [_, out] : r.view<const OutputDefinition>().each()) definitions.emplace(out.Path, &out);
+    const auto lookup = [&](const std::string &path) {
+        auto it = definitions.find(path);
+        return it == definitions.end() ? nullptr : it->second;
+    };
+    const auto seconds = (r.get<const TimelinePlayback>(state::Document).CurrentFrame - 1) / r.get<const TimelineRange>(state::Document).Fps;
+    const auto editText = [&](const OutputDefinition &def, const char *label, auto field, const char *key, const char *fallback = "") {
+        ui::ScopedID optionID{key};
+        auto value = (def.*field).value_or(fallback);
+        const bool changed = InputText(label, &value, ImGuiInputTextFlags_EnterReturnsTrue);
+        const auto matches = [&](const auto &b) { return b.Name == key; };
+        const bool clear = clearOpinion(def.*field || std::ranges::any_of(def.Blocks, matches));
+        if (changed || clear) edit(def, [&](auto &next) {
+            next.*field = clear ? std::nullopt : std::optional{std::move(value)};
+            std::erase_if(next.Blocks, matches);
+        });
+    };
+    const auto links = [&](const OutputDefinition &def, OutputKind kind, const char *label) {
+        auto paths = OutputTargets(r, def.Links);
+        const auto set = [&] { edit(def, [&](auto &entry) { entry.Links = paths; }); };
+        for (int i = 0; i < int(paths.size()); ++i) {
+            ui::ScopedID index{i};
+            const auto path = paths[i];
+            const auto *item = lookup(path);
+            TextUnformatted(path.c_str());
+            if (i && SmallButton("Up")) {
+                std::swap(paths[i], paths[i - 1]);
+                set();
+            }
+            if (i) SameLine();
+            if (SmallButton("Unlink")) {
+                paths.erase(paths.begin() + i);
+                set();
+                break;
+            }
+            if (item && kind == OutputKind::Variable) {
+                SameLine();
+                if (SmallButton("Make unique")) action::Emit(action::object::AddOutput{def.Path, kind, {}, OutputId(r, path)});
+                if (!item->Field()) TextDisabled("Unsupported source or type");
+            } else if (!item) TextDisabled("Missing target");
         }
-        if (Button("Add product")) action::Emit(action::object::AddOutput{name});
-        SameLine();
-        if (BeginCombo("##link", "Link product")) {
-            for (const auto &path : outputs->Products | std::views::keys)
-                if (!std::ranges::contains(settings.Products, path) && Selectable(path.c_str()))
-                    edit(name, false, settings, [&](auto &s) { s.Products.push_back(path); });
+        if (BeginCombo(label, "Link existing")) {
+            for (const auto &[path, item] : definitions)
+                if (item->Kind == kind && path != def.Path && !std::ranges::contains(paths, path) && Selectable(path.c_str())) {
+                    paths.push_back(path);
+                    set();
+                }
             EndCombo();
         }
+    };
+    const auto write = [&](ProductRequest request) {
+        if (Button("Write products...")) OpenPopup("Write products");
+        if (!BeginPopup("Write products")) return;
+        const auto &range = r.get<const TimelineRange>(state::Document);
+        auto &storage = *GetStateStorage();
+        auto *sequence = storage.GetBoolRef(GetID("sequence"), false);
+        Checkbox("Frame range", sequence);
+        if (*sequence) request.Frames = inputPair("First and last", range.StartFrame, range.EndFrame);
+        auto *overwrite = storage.GetBoolRef(GetID("overwrite"), false);
+        Checkbox("Replace existing files", overwrite);
+        request.Overwrite = *overwrite;
+        const auto description = DescribeProducts(r, viewport, request);
+        TextWrapped("%s", description ? description->c_str() : description.error().c_str());
+        TextDisabled("Press Esc to cancel while writing.");
+        BeginDisabled(!description);
+        if (Button("Choose output folder")) {
+            FileDialog::ShowPickFolder([&r, viewport, epoch = r.Epoch, request](const auto &folder) mutable {
+                if (r.Epoch != epoch || !r.valid(viewport)) return;
+                request.Directory = folder;
+                project::Session(r).RequestProducts(viewport, std::move(request));
+            });
+            CloseCurrentPopup();
+        }
+        EndDisabled();
+        EndPopup();
+    };
+    const auto preview = [&](OutputChoice choice) {
+        const auto frame = ResolveOutput(r, choice);
+        if (!frame.Valid || frame.Fields.Camera == state::Null) return;
+        action::Emit(action::Phase::Record, action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered}, action::view::SetLookThroughCamera{viewport, frame.Fields.Camera, choice});
+    };
+    const auto inspect = [&](const std::string &settings, const OutputDefinition &product, const std::string &pass = {}) {
+        for (const auto &path : OutputTargets(r, product.Links)) {
+            const auto *var = lookup(path);
+            if (var && var->Field() && SmallButton(("Inspect " + path).c_str())) preview(SelectOutput(r, settings, product.Path, pass, path));
+        }
+    };
+    for (const auto &[name, ptr] : definitions) {
+        const auto &def = *ptr;
+        if (!TreeNode(name.c_str())) continue;
+        auto leaf = name.substr(name.rfind('/') + 1);
+        if (InputText("Name", &leaf, ImGuiInputTextFlags_EnterReturnsTrue)) edit(def, [&](auto &x) { x.Path = name.substr(0, name.rfind('/') + 1) + leaf; });
+        for (const auto &[path, parent] : definitions)
+            if (TargetsOutput(r, parent->Links, name) || TargetsOutput(r, parent->Source, name))
+                TextDisabled("Used by %s", path.c_str());
+        if (def.Kind == OutputKind::Settings) {
+            bool active = outputs->Active == name;
+            if (Checkbox("Active on export", &active)) action::Emit(action::object::SetActiveOutput{active ? name : ""});
+            editor(SelectOutput(r, name), def);
+            write({.Settings = name});
+            links(def, OutputKind::Product, "Products");
+            if (Button("Add product")) action::Emit(action::object::AddOutput{name, OutputKind::Product});
+            SameLine();
+            if (Button("Add pass")) action::Emit(action::object::AddOutput{name, OutputKind::Pass});
+        } else if (def.Kind == OutputKind::Product) {
+            for (const auto &[path, parent] : definitions)
+                if (parent->Kind == OutputKind::Settings && TargetsOutput(r, parent->Links, name)) {
+                    ui::ScopedID id{path.c_str()};
+                    TextDisabled("From %s", path.c_str());
+                    editor(SelectOutput(r, path, name), def);
+                    write({.Settings = path, .Product = name});
+                    inspect(path, def);
+                }
+            editText(def, "Product type", &OutputDefinition::ProductType, "productType", "raster");
+            editText(def, "Filename", &OutputDefinition::ProductName, "productName");
+            auto key = def.NameAt(seconds);
+            if (InputText("Name at frame", &key, ImGuiInputTextFlags_EnterReturnsTrue)) edit(def, [&](auto &x) {
+                auto it = std::ranges::lower_bound(x.Names, seconds, {}, &OutputDefinition::Key::Time);
+                if (it != x.Names.end() && it->Time == seconds) it->Value = key;
+                else x.Names.insert(it, {seconds, key});
+            });
+            for (const auto &k : def.Names)
+                if (SmallButton(std::format("Remove {:.4g}s  {}", k.Time, k.Value.value_or("(blocked)")).c_str()))
+                    edit(def, [&](auto &x) { std::erase(x.Names, k); });
+            links(def, OutputKind::Variable, "Channels");
+            if (BeginCombo("Add channel", "Choose source")) {
+                for (unsigned i = 0; i < std::size(RenderVarPresets); ++i)
+                    if (Selectable(RenderVarPresets[i].Label))
+                        action::Emit(action::object::AddOutput{name, OutputKind::Variable, OutputChannel(i)});
+                EndCombo();
+            }
+        } else if (def.Kind == OutputKind::Variable) {
+            editText(def, "Source type", &OutputDefinition::SourceType, "sourceType", "raw");
+            editText(def, "Source name", &OutputDefinition::SourceName, "sourceName");
+            editText(def, "Data type", &OutputDefinition::DataType, "dataType", "color3f");
+            if (!def.Field()) TextDisabled("Unsupported for local rendering");
+        } else {
+            const auto source = OutputTargets(r, def.Source);
+            if (BeginCombo("Render source", source.empty() ? "None" : source.front().c_str())) {
+                if (Selectable("None")) edit(def, [](auto &x) { x.Source.reset(); });
+                for (const auto &[path, settings] : definitions)
+                    if (settings->Kind == OutputKind::Settings && Selectable(path.c_str()))
+                        edit(def, [&](auto &x) { x.Source = std::vector{path}; });
+                EndCombo();
+            }
+            editText(def, "Pass type", &OutputDefinition::PassType, "passType");
+            editText(def, "Job file", &OutputDefinition::File, "fileName");
+            if (SmallButton("Choose job file")) FileDialog::ShowOpen(nullptr, [&r, name, edit, epoch = r.Epoch](const auto &file) {
+                if (r.Epoch != epoch) return;
+                const auto *pass = OutputAt(r, name);
+                if (!pass || pass->Kind != OutputKind::Pass) return;
+                edit(*pass, [&](auto &next) {
+                    next.File = project::AssetReference(r, file).string();
+                    std::erase_if(next.Blocks, [](const auto &b) { return b.Name == "fileName"; });
+                });
+            });
+            if (def.Command)
+                for (size_t i = 0; i < def.Command->size(); ++i) {
+                    ui::ScopedID id{int(i)};
+                    auto text = def.Command->at(i);
+                    if (InputText("Argument", &text, ImGuiInputTextFlags_EnterReturnsTrue)) edit(def, [&](auto &x) { x.Command->at(i) = text; });
+                    SameLine();
+                    if (SmallButton("Remove")) edit(def, [&](auto &x) { x.Command->erase(x.Command->begin() + i); });
+                }
+            if (SmallButton("Add command argument")) edit(def, [](auto &x) {
+                if (!x.Command) x.Command.emplace();
+                x.Command->emplace_back();
+                std::erase_if(x.Blocks, [](const auto &b) { return b.Name == "command"; });
+            });
+            links(def, OutputKind::Pass, "Input passes");
+            const auto pass = OutputId(r, name);
+            for (auto role : PassRoles)
+                if (TreeNode(PassRoleNames[PassIndex(role)].data())) {
+                    CollectionEditor(r, {pass, role});
+                    TreePop();
+                }
+            if (def.External()) TextDisabled("External job (exchange only)");
+            else if (source.size() == 1)
+                if (const auto *shot = lookup(source.front())) {
+                    write({.Pass = name});
+                    auto products = OutputTargets(r, shot->Links);
+                    if (products.empty()) products.emplace_back();
+                    for (const auto &product : products) {
+                        ui::ScopedID id{product.c_str()};
+                        if (Button(("Preview pass " + product).c_str())) preview(SelectOutput(r, shot->Path, product, name));
+                        if (const auto *p = lookup(product)) {
+                            if (products.size() > 1) write({.Product = product, .Pass = name});
+                            inspect(shot->Path, *p, name);
+                        }
+                    }
+                }
+        }
+        if (Button("Delete definition")) action::Emit(action::object::EditOutput{name, {}});
         TreePop();
     }
 }

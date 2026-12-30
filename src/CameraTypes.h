@@ -1,10 +1,12 @@
 #pragma once
 
 #include "Field.h"
+#include "gpu/RenderVar.h"
 #include "numeric/uvec2.h"
 #include "numeric/vec2.h"
 #include "numeric/vec4.h"
 #include "scene/SceneSchema.h"
+#include <algorithm>
 #include <map>
 #include <vector>
 
@@ -94,10 +96,72 @@ struct OutputFrame {
     bool Valid{}, Exact{};
     bool operator==(const OutputFrame &) const = default;
 };
+enum class OutputKind : uint8_t { Settings,
+                                  Product,
+                                  Variable,
+                                  Pass };
+inline constexpr std::string_view OutputTypes[]{"RenderSettings", "RenderProduct", "RenderVar", "RenderPass"};
+inline std::optional<AttributeType> OutputAttributeType(std::string_view type) {
+    if (type == "float" || type == "half" || type == "double") return AttributeType::Float;
+    if (type == "float2" || type == "texCoord2f" || type == "half2") return AttributeType::Vec2;
+    if (type == "float3" || type == "color3f" || type == "point3f" || type == "vector3f" || type == "normal3f" || type == "half3") return AttributeType::Vec3;
+    if (type == "float4" || type == "color4f" || type == "half4") return AttributeType::Vec4;
+    if (type == "int") return AttributeType::Int;
+    if (type == "bool") return AttributeType::Bool;
+    return {};
+}
+struct OutputField {
+    OutputChannel Source{OutputChannel::Count};
+    AttributeType Type{};
+    std::string Name; // Attribute column for UVs and named primvars
+    explicit operator bool() const { return Source != OutputChannel::Count; }
+    uint64_t Mask() const { return *this ? OutputBit(Source) : 0; }
+    bool operator==(const OutputField &) const = default;
+};
 struct OutputDefinition {
+    std::string Path;
+    OutputKind Kind{};
     OutputFields Fields;
-    std::vector<std::string> Products, ForwardedProducts;
-    std::string CameraPath, ForwardedCamera;
+    // Direct relationship opinions. A missing opinion differs from an explicit empty list.
+    using Relationship = std::optional<std::vector<std::string>>;
+    Relationship Links, Camera, Source;
+    std::optional<bool> Instantaneous;
+    std::optional<std::string> ProductType, ProductName, SourceType, SourceName, DataType, PassType, File;
+    std::optional<std::vector<std::string>> Command;
+    struct Key {
+        double Time{};
+        std::optional<std::string> Value;
+        bool operator==(const Key &) const = default;
+    };
+    std::vector<Key> Names; // Held keys in seconds.
+    std::string NameAt(double seconds) const {
+        if (Names.empty()) return ProductName.value_or("");
+        auto it = std::ranges::upper_bound(Names, seconds, {}, &Key::Time);
+        return (it == Names.begin() ? it : std::prev(it))->Value.value_or("");
+    }
+    const char *LinkName() const {
+        constexpr const char *names[]{"products", "orderedVars", nullptr, "inputPasses"};
+        return names[size_t(Kind)];
+    }
+    bool External() const { return (Command && !Command->empty()) || (File && !File->empty()); }
+    std::string_view TypeName() const { return DataType ? *DataType : std::string_view{"color3f"}; }
+    OutputField Field() const {
+        if (!SourceName || SourceName->empty()) return {};
+        const auto type = TypeName();
+        if (SourceType == "primvar") {
+            auto name = std::string_view{*SourceName};
+            if (name.starts_with("primvars:")) name.remove_prefix(9);
+            if (auto storage = OutputAttributeType(type)) return {OutputChannel::Primvar, *storage, std::string{name}};
+        } else if (!SourceType || *SourceType == "raw") {
+            for (unsigned i = 0; i < std::size(RenderVarPresets); ++i) {
+                const auto &info = RenderVarPresets[i];
+                const auto source = OutputChannel(i);
+                if (source == OutputChannel::Primvar || *SourceName != info.Source || type != info.Type) continue;
+                return {source, info.Storage, source == OutputChannel::Uv ? "st" : source == OutputChannel::Uv1 ? "st1" : ""};
+            }
+        }
+        return {};
+    }
     struct Block {
         std::string Name, Type;
         bool operator==(const Block &) const = default;
@@ -106,13 +170,13 @@ struct OutputDefinition {
     bool operator==(const OutputDefinition &) const = default;
 };
 struct OutputChoice {
-    std::string Settings, Product;
+    state::Entity Settings{state::Null}, Product{state::Null}, Pass{state::Null}, Variable{state::Null};
     bool Exact{}, OverrideCamera{};
+    float Near{}, Far{100};
     bool operator==(const OutputChoice &) const = default;
 };
 struct RenderOutputs {
     std::string Active;
-    std::map<std::string, OutputDefinition> Settings, Products;
     bool operator==(const RenderOutputs &) const = default;
 };
 

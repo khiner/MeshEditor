@@ -25,10 +25,12 @@
 #include "render/RenderStores.h"
 #include "scene/Collections.h"
 #include "scene/Instance.h"
+#include "scene/SceneChanges.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionState.h"
 #include "viewport/InteractionComponents.h"
+#include "viewport/ViewCameraOps.h"
 #include "viewport/Viewport.h"
 #include "viewport/ViewportConsumerFence.h"
 
@@ -94,7 +96,19 @@ bool VisibleDuring(const state::Registry &r, state::Entity e, double start, doub
     return false;
 }
 
+uint8_t SceneBuffers::PassState(const state::Registry &r, state::Entity e) const {
+    if (!Queries) return 0;
+    const auto &[render, camera, prune, matte] = *Queries;
+    if (!render.Contains(r, e)) return InstanceStateHidden;
+    if (prune.Root || !prune.Rules.empty() || !prune.Paths.empty())
+        for (auto at = e; at != state::Null; at = ParentOrNull(r, at))
+            if (prune.Contains(r, at)) return InstanceStateHidden;
+    if (!camera.Contains(r, e)) return InstanceCameraHidden;
+    return matte.Contains(r, e) ? InstanceMatte : 0;
+}
+
 bool SceneBuffers::Filtered(const state::Registry &r, state::Entity e) const {
+    if (Queries) return (PassState(r, e) & InstanceStateHidden) != 0;
     if (!HiddenObjects.empty() && MatchesPlacement(r, e, [&](state::Entity site) { return HiddenObjects.contains_index(state::Index(site)); })) return true;
     if (FilterMatches.empty()) return Isolated;
     return Isolated != MatchesPlacement(r, e, [&](state::Entity site) { return FilterMatches.contains_index(state::Index(site)); });
@@ -117,14 +131,19 @@ uint8_t WriteInstanceState(const state::Registry &r, state::Entity e, uint32_t f
     const bool hidden = PlacedHidden(r, e);
     uint8_t changed = 0u;
     for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
-        const auto visibility = uint8_t(!hidden && InScene(r, e, scene) && !shown.Filtered(r, e) ? 0u : InstanceStateHidden);
-        const auto states = shown.States.GetMutableSpan<uint8_t>({first, uint32_t(selection.size())});
-        for (size_t i = 0; i < selection.size(); ++i) {
-            if (const auto next = uint8_t(selection[i] | visibility); next != states[i]) {
-                changed |= states[i] ^ next;
-                states[i] = next;
+        const bool absent = hidden || !InScene(r, e, scene);
+        shown.Each([&](const SceneBuffers &policy) {
+            const auto visibility = absent || (!policy.Queries && policy.Filtered(r, e)) ? InstanceStateHidden : uint8_t{};
+            const auto states = policy.States.GetMutableSpan<uint8_t>({first, uint32_t(selection.size())});
+            const auto *owners = !visibility && policy.Queries ? &r.Resources.get<const GpuBuffers>().Instances.Owners : nullptr;
+            for (size_t i = 0; i < selection.size(); ++i) {
+                const auto bits = owners ? policy.PassState(r, (*owners)[first + i]) : visibility;
+                if (const auto next = uint8_t(selection[i] | bits); next != states[i]) {
+                    changed |= states[i] ^ next;
+                    states[i] = next;
+                }
             }
-        }
+        });
     }
     return changed;
 }
@@ -142,7 +161,12 @@ uint8_t WriteSlotStates(state::Registry &r, const state::IndexSet &owners, bool 
     // Whether the hidden bit of a bone or joint slot differs from where its owner draws hidden in a shown scene.
     const auto stale = [&](uint32_t slot) {
         for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
-            if (((shown.States.GetSpan<uint8_t>()[slot] & InstanceStateHidden) != 0u) != HiddenIn(r, slot_owners[slot], scene)) return true;
+            const auto owner = slot_owners[slot];
+            if (((shown.States.GetSpan<uint8_t>()[slot] & InstanceStateHidden) != 0u) != HiddenIn(r, owner, scene)) return true;
+            for (const auto &[_, entry] : shown.Outputs) {
+                const auto expected = PlacedHidden(r, owner) || !InScene(r, owner, scene) ? InstanceStateHidden : entry.PassState(r, owner);
+                if ((entry.States.GetSpan<uint8_t>()[slot] & (InstanceStateHidden | InstanceCameraHidden | InstanceMatte)) != expected) return true;
+            }
         }
         return false;
     };
@@ -208,7 +232,7 @@ void RetallyMesh(state::Registry &r, state::Entity mesh_entity) {
     const auto *models = r.try_get<const ModelsBuffer>(mesh_entity);
     const Range range = models ? Range{models->InstanceRange.Offset, models->InstanceCount} : Range{};
     std::vector<std::span<const uint8_t>> scene_states;
-    for (const auto [_, shown] : r.view<const SceneBuffers>().each()) scene_states.push_back(shown.States.GetSpan<uint8_t>(range));
+    for (const auto [_, shown] : r.view<const SceneBuffers>().each()) shown.Each([&](const SceneBuffers &policy) { scene_states.push_back(policy.States.GetSpan<uint8_t>(range)); });
     const auto drawn = [&](uint32_t i) { return std::ranges::any_of(scene_states, [i](std::span<const uint8_t> states) { return (states[i] & InstanceStateHidden) == 0u; }); };
     // A drawn selected instance of an eligible mesh takes the Silhouette flag, except the mesh's primary edit instance.
     const auto outlined = [&] {
@@ -518,10 +542,11 @@ void DeriveMaterialFeatures(state::Registry &r) {
             if (keyed && program.Inputs) patterns.Animated.push_back({material.Index, block.Block});
         }
     for (const auto scene : r.view<const SceneBuffers>()) {
-        auto &shown = r.edit<SceneBuffers>(scene);
-        auto usage = DrawnMaterials(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>(), animated);
-        if (shown.Materials.Intersection != usage.Intersection) ++buffers.RayLayoutRevision;
-        shown.Materials = std::move(usage);
+        r.edit<SceneBuffers>(scene).Each([&](SceneBuffers &shown) {
+            auto usage = DrawnMaterials(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>(), animated);
+            if (shown.Materials.Intersection != usage.Intersection) ++buffers.RayLayoutRevision;
+            shown.Materials = std::move(usage);
+        });
     }
 }
 
@@ -662,6 +687,20 @@ bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
     return true;
 }
 
+static state::Entity PolicyOf(const state::Registry &r, state::Entity viewport) {
+    const auto *view = r.try_get<const ViewCameraState>(viewport);
+    if (!view || view->Output.Settings == state::Null) return state::Null;
+    const auto pass = view->Output.Pass;
+    return pass != state::Null && r.valid(pass) && r.all_of<PassCollections>(pass) ? pass : state::Document;
+}
+
+const SceneBuffers &ViewBuffers(const state::Registry &r, state::Entity viewport) {
+    const auto &scene = r.get<const SceneBuffers>(SceneOf(r, viewport));
+    if (!scene.Outputs.empty())
+        if (auto it = scene.Outputs.find(PolicyOf(r, viewport)); it != scene.Outputs.end()) return it->second;
+    return scene;
+}
+
 bool SyncShownScenes(state::Registry &r) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto shown = ShownScenes(r);
@@ -672,9 +711,31 @@ bool SyncShownScenes(state::Registry &r) {
     }
     const auto slot_count = buffers.Instances.TransformBuffer.Count<Affine>();
     for (const auto scene : shown) {
-        if (r.all_of<SceneBuffers>(scene)) continue;
-        changed = true;
-        std::ranges::fill(r.emplace<SceneBuffers>(scene, mtl::Buffer{buffers.Ctx, 0}).States.SetCount<uint8_t>(slot_count), uint8_t{0});
+        const auto initialize = [&](SceneBuffers &entry) {
+            changed = true;
+            std::ranges::fill(entry.States.SetCount<uint8_t>(slot_count), uint8_t{0});
+        };
+        if (!r.all_of<SceneBuffers>(scene)) initialize(r.emplace<SceneBuffers>(scene, mtl::Buffer{buffers.Ctx, 0}));
+        if (!r.all_of<RenderOutputs>(state::Document) && r.get<const SceneBuffers>(scene).Outputs.empty()) continue;
+        auto &views = r.edit<SceneBuffers>(scene).Outputs;
+        const auto &changes = r.Resources.get<const SceneChanges>();
+        std::vector<state::Entity> used;
+        for (const auto vp : r.view<const Viewport>()) {
+            if (!Displayed(r, vp) || SceneOf(r, vp) != scene) continue;
+            auto policy = PolicyOf(r, vp);
+            if (policy == state::Null) continue;
+            if (policy == state::Document) {
+                const auto *filter = r.try_get<const ViewportFilters>(scene);
+                if (!filter || changes.IgnoreFilters || (filter->Solo == state::Null && filter->Muted.empty() && filter->HiddenObjects.empty())) continue;
+            }
+            used.push_back(policy);
+            auto it = views.find(policy);
+            if (it == views.end()) {
+                it = views.try_emplace(policy, mtl::Buffer{buffers.Ctx, 0}).first;
+                initialize(it->second);
+            }
+        }
+        changed |= std::erase_if(views, [&](const auto &pair) { return !std::ranges::contains(used, pair.first); }) != 0;
     }
     return changed;
 }

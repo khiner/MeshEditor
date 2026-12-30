@@ -705,11 +705,13 @@ struct Writer {
         if (!fields.Expression.empty()) Put(prim, prefix + "membershipExpression", "pathExpression", PathExpression{PrintPattern(fields.Expression, fields.References, path)}, true);
     }
     void WriteCollections() {
-        if (R.view<const SceneCollection>().empty() && R.view<const LightLinks>().empty() && GroupPaths.empty()) return;
+        if (R.view<const SceneCollection>().empty() && R.view<const LightLinks>().empty() && R.view<const PassCollections>().empty() && GroupPaths.empty()) return;
         for (const auto &job : Jobs)
             if (job.Geometry != job.Path) CollectionGeometry.emplace(job.Entity, job.Geometry);
         std::string scope;
         auto &sites = CollectionSites;
+        for (auto e : R.view<const PassCollections>())
+            for (auto role : PassRoles) sites.emplace(CollectionKey{e, role}, CollectionPath(R, {e, role}));
         for (auto e : SortedEntities(R.view<const SceneCollection>())) {
             const auto &set = R.get<const SceneCollection>(e);
             SourceCollections.emplace(CollectionPath(R, {e}, true), &set);
@@ -3668,14 +3670,14 @@ struct Writer {
     void WriteProperty(PrimSpec prim, const std::string &name, const KeptProperty &property, auto rebased) {
         if (property.TypeName.empty()) {
             const auto relationship = MakeRelationship(prim, name, property.Custom);
-            SetTargets(relationship, property.Targets | std::views::transform(rebased) | std::ranges::to<std::vector>());
+            if (!S.Specs[relationship.Index].Paths) SetTargets(relationship, property.Targets | std::views::transform(rebased) | std::ranges::to<std::vector>());
             for (const auto &[key, value] : property.Metadata) SetMetadata(relationship, key, WrittenValue(value, key));
             return;
         }
         const auto attribute = MakeAttribute(prim, name, property.TypeName, property.Custom, property.Uniform);
         // An unconnected, valueless retained attribute represents a block.
         if (property.Default) SetValue(attribute, WrittenValue(*property.Default));
-        else if (property.Samples.empty() && property.Targets.empty()) Block(attribute);
+        else if (property.Samples.empty() && property.Targets.empty() && !S.Specs[attribute.Index].Default && S.Specs[attribute.Index].Samples.empty()) Block(attribute);
         for (const auto &[time, value] : property.Samples) SetValue(attribute, WrittenValue(value), time);
         if (!property.Targets.empty()) SetConnections(attribute, property.Targets | std::views::transform(rebased) | std::ranges::to<std::vector>());
         for (const auto &[key, value] : property.Metadata) SetMetadata(attribute, key, WrittenValue(value, key));
@@ -3889,7 +3891,8 @@ struct Writer {
             const auto suffix = child.substr(path.size());
             if (!base.contains(suffix) && edits.Subgraphs.contains(child)) continue;
             const auto it = SourceCollections.find(property);
-            const auto role = it != SourceCollections.end() ? CollectionRole::Named : LightLinkRole(CollectionName(property));
+            auto role = it != SourceCollections.end() ? CollectionRole::Named : LightLinkRole(CollectionName(property));
+            if (it == SourceCollections.end() && role == CollectionRole::Named) role = PassRole(CollectionName(property));
             if (it == SourceCollections.end() && role == CollectionRole::Named) continue;
             const auto name = it != SourceCollections.end() ? it->second->Name : std::string{CollectionName(property)};
             changed[suffix].insert("collection:" + name);
@@ -4048,6 +4051,14 @@ struct Writer {
                                 }
                         }
                     }
+                    const auto output = edits.Outputs.find(child_path);
+                    if (output != edits.Outputs.end()) {
+                        const auto site = dest();
+                        WriteOutput(site, output->second);
+                        if (!fresh)
+                            for (auto index : S.Specs[site.Index].Properties)
+                                changed[suffix].emplace(PropertyGroup(S.Specs[index].Name));
+                    }
                     const auto differs = [&](const auto &entry) {
                         const auto &props = original->second.Properties;
                         const auto same = props.find(entry.first);
@@ -4057,6 +4068,7 @@ struct Writer {
                     for (const auto &entry : data.Properties) {
                         const auto &[name, property] = entry;
                         if (cached_geometry && GeometryProperty(name)) continue;
+                        if (output != edits.Outputs.end() && (AttributeOf(dest(), name) || RelationshipOf(dest(), name))) continue;
                         const auto group = PropertyGroup(name);
                         if (group == "xformOp" && edits.Transforms.contains(child_path)) continue;
                         if (group == "visibility" && edits.Visibility.contains(child_path)) continue;
@@ -4129,7 +4141,7 @@ struct Writer {
                         if (!group.starts_with("collection:")) continue;
                         const auto source_prim = PrimAt(*source, path + suffix);
                         const bool light = (group == "collection:lightLink" || group == "collection:shadowLink") && source_prim && HasApiSchema(*source_prim, "LightAPI");
-                        ResetCollectionDefaults(Below(active, suffix), original->second, group, light);
+                        ResetCollectionDefaults(Below(active, suffix), original->second, group, light || (source_prim && TypeName(*source_prim) == "RenderPass" && CollectionDefaultsToAll(PassRole(group.substr(11)))));
                     }
             }
         }
@@ -4140,27 +4152,58 @@ struct Writer {
         auto *outputs = R.try_get<const RenderOutputs>(state::Document);
         if (!outputs) return;
         if (!outputs->Active.empty()) SetMetadata(Root(S), "renderSettingsPrimPath", ScalarValue(outputs->Active));
-        const auto write = [&](const auto &entry, bool settings) {
-            const auto &[name, out] = entry;
-            auto prim = DefinePrim(S, name, settings ? "RenderSettings" : "RenderProduct");
-            const auto &f = out.Fields;
-            if (auto it = Paths.find(f.Camera); it != Paths.end()) {
-                const auto &path = !out.ForwardedCamera.empty() && it->second == out.CameraPath ? out.ForwardedCamera : it->second;
-                Bind(prim, "camera", std::array{path});
-            } else if (f.Camera != state::Null) Problem(std::format("Camera for {} was removed", name));
-            else if (!out.CameraPath.empty()) Bind(prim, "camera", std::array{out.CameraPath});
-            if (settings && (!out.Products.empty() || !out.ForwardedProducts.empty())) Bind(prim, "products", out.ForwardedProducts.empty() ? out.Products : out.ForwardedProducts);
-            if (f.Resolution) Put(prim, "resolution", "int2", *f.Resolution, true);
-            if (f.PixelAspect) Put(prim, "pixelAspectRatio", "float", *f.PixelAspect, true);
-            if (f.Policy) PutToken(prim, "aspectRatioConformPolicy", ConformNames[size_t(*f.Policy)]);
-            if (auto w = f.Window) Put(prim, "dataWindowNDC", "float4", Float4{w->x, w->y, w->z, w->w}, true);
-            if (f.DisableDof) Put(prim, "disableDepthOfField", "bool", *f.DisableDof, true);
-            if (f.Shutter == ShutterMode::Open) Put(prim, "instantaneousShutter", "bool", true, true);
-            else if (f.Shutter) Put(prim, "disableMotionBlur", "bool", f.Shutter == ShutterMode::Current, true);
-            for (const auto &[key, type] : out.Blocks) Block(Attr(prim, key, type, true), {});
-        };
-        for (auto &out : outputs->Settings) write(out, true);
-        for (auto &out : outputs->Products) write(out, false);
+        for (auto e : SortedEntities(R.view<const OutputDefinition>())) {
+            const auto &out = R.get<const OutputDefinition>(e);
+            const auto &name = out.Path;
+            WriteOutput(DefinePrim(S, name, OutputTypes[size_t(out.Kind)]), out);
+        }
+    }
+    void WriteOutput(PrimSpec prim, const OutputDefinition &out) {
+        const auto &name = out.Path;
+        const auto &f = out.Fields;
+        const auto token = [&](const char *key, const auto &value) { if (value) PutToken(prim, key, *value); };
+        if (out.Kind == OutputKind::Pass) {
+            token("passType", out.PassType);
+            if (out.Source) Bind(prim, "renderSource", *out.Source);
+            if (out.Command) PutArray(prim, "command", "string[]", std::span<const std::string>{*out.Command}, true);
+            if (out.File) {
+                auto file = *out.File;
+                if (!file.empty()) {
+                    const auto resolved = project::ResolveAsset(R, file).string();
+                    if (Package && !std::filesystem::exists(resolved) && !MapPackageMember(resolved)) Error = "Missing pass file " + file;
+                    if (std::filesystem::exists(resolved) || Package || file.starts_with("asset:/")) file = AssetOf(resolved);
+                }
+                Put(prim, "fileName", "asset", AssetPath{file, {}}, true);
+            }
+        } else if (out.Kind == OutputKind::Variable) {
+            token("sourceType", out.SourceType);
+            token("dataType", out.DataType);
+            if (out.SourceName) Put(prim, "sourceName", "string", *out.SourceName, true);
+        } else if (out.Kind == OutputKind::Product) {
+            token("productType", out.ProductType);
+            if (out.ProductName || !out.Names.empty()) {
+                const auto attr = Attr(prim, "productName", "token", false);
+                if (out.ProductName) Set(attr, Token{*out.ProductName});
+                for (const auto &[seconds, key] : out.Names) {
+                    if (key) Set(attr, Token{*key}, CodeOf(seconds));
+                    else Block(attr, CodeOf(seconds));
+                }
+            }
+        }
+        if (out.Links && out.LinkName()) Bind(prim, out.LinkName(), *out.Links);
+        if (out.Camera && (out.Camera->size() != 1 || out.Camera->front().contains('.') || f.Camera == state::Null)) Bind(prim, "camera", *out.Camera);
+        else if (auto it = Paths.find(f.Camera); it != Paths.end()) Bind(prim, "camera", std::array{it->second});
+        else if (f.Camera != state::Null) Problem(std::format("Camera for {} was removed", name));
+        if (f.Resolution) Put(prim, "resolution", "int2", *f.Resolution, true);
+        if (f.PixelAspect) Put(prim, "pixelAspectRatio", "float", *f.PixelAspect, true);
+        if (f.Policy) PutToken(prim, "aspectRatioConformPolicy", ConformNames[size_t(*f.Policy)]);
+        if (auto w = f.Window) Put(prim, "dataWindowNDC", "float4", Float4{w->x, w->y, w->z, w->w}, true);
+        if (f.DisableDof) Put(prim, "disableDepthOfField", "bool", *f.DisableDof, true);
+        if (out.Instantaneous || f.Shutter == ShutterMode::Open)
+            Put(prim, "instantaneousShutter", "bool", out.Instantaneous.value_or(true), true);
+        if (f.Shutter && f.Shutter != ShutterMode::Open)
+            Put(prim, "disableMotionBlur", "bool", f.Shutter == ShutterMode::Current, true);
+        for (const auto &[key, type] : out.Blocks) Block(Attr(prim, key, type, key != "productName"), {});
     }
     void WriteKept() {
         // Mesh data may have moved into or out of a partOfParent wrapper.
@@ -5241,9 +5284,9 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     w.WriteMaterials();
     if (!w.Error.empty()) return std::unexpected{w.Error};
     if (preview_size) w.WritePreviews(r);
+    w.WriteOutputs();
     w.WriteKept();
     w.WriteCollections();
-    w.WriteOutputs();
     for (const auto &[owner, clips] : r.view<const ValueClips>().each())
         if (const auto path = w.Paths.find(owner); path != w.Paths.end())
             if (auto site = PrimAt(stage, path->second)) w.WriteClips(*site, clips, path->second, true);

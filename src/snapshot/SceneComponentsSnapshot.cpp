@@ -20,7 +20,7 @@ void RegisterScene(Tables &tables) {
         tables,
         TypeList<
             Instance, Transform, SceneLight, LightAssets, LightLinks, SceneCollection, ViewportFilters, Name, Selected, Active, ObjectKind, Scene, SceneMembership, SubElementOf,
-            ScaleLocked, ObjectGeometry, SceneParent, SceneChildren, ObjectExtrasTag, Path, CameraOptics, CameraPlanes, RenderOutputs, TimelineRange,
+            ScaleLocked, ObjectGeometry, SceneParent, SceneChildren, ObjectExtrasTag, Path, CameraOptics, CameraPlanes, RenderOutputs, OutputDefinition, PassCollections, TimelineRange,
             TimelinePlayback, TimelineNavigation, TimelineView, TimelineTheme, AnimationClips, Animations, MorphWeightRange, ImageLight, Visibility, UnkeyedPose, TransformStack, ResetTransform, FogVoxels>{},
         TypeList<CollectionView>{},
         TypeList<

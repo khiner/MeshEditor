@@ -48,7 +48,7 @@ struct CullInstance {
 inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot) {
     const InstanceRecord record = BindlessBuffer(InstanceRecord, scene.B, pc.InstanceSlot)[instance_slot];
     const uint state = uint(scene.InstanceStates(scene.View.InstanceStateSlot)[instance_slot]);
-    if (record.Mesh == InvalidOffset || (state & STATE_HIDDEN) != 0u) return {InvalidOffset, 0u, 0u, InvalidOffset, InvalidOffset, false, false};
+    if (record.Mesh == InvalidOffset || (state & InstancePrimaryHidden) != 0u) return {InvalidOffset, 0u, 0u, InvalidOffset, InvalidOffset, false, false};
     device const MeshDisplay &display = scene.MeshRecords(scene.View.MeshRecordSlot)[record.Mesh].Display;
     return {
         record.Mesh,

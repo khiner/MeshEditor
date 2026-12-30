@@ -39,6 +39,8 @@ void RefreshClusterLodAttributes(state::Registry &, mtl::ComputeChain &, std::sp
 bool BuildDemandedClusterLods(state::Registry &, mtl::ComputeChain &);
 // Return whether shown scenes changed and initialize new SceneBuffers with zero states.
 bool SyncShownScenes(state::Registry &);
+struct SceneBuffers;
+const SceneBuffers &ViewBuffers(const state::Registry &, state::Entity viewport);
 // Derives a RenderInstance for the ObjectGeometry of each document entity in RenderChanges::InstanceVisibility.
 void DeriveRenderInstances(state::Registry &);
 // Allocate slots for new document instances and drawing nodes in new blocks and compact released slots.

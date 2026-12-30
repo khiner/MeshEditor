@@ -93,7 +93,8 @@ inline SplatEntry ProjectSplat(const thread Scene &scene, constant SplatPushCons
     const float major = middle + spread;
     const float2 direction = abs(xy) > 1e-6f ? normalize(float2(xy, major - xx)) : xx >= yy ? float2(1, 0) :
                                                                                               float2(0, 1);
-    float3 color = SplatColor(scene, layers, linear, handle, -TowardViewer(view, position));
+    const bool matte = (scene.InstanceStates(view.InstanceStateSlot)[work.Draw.FirstInstance] & InstanceMatte) != 0u;
+    float3 color = matte ? float3(0) : SplatColor(scene, layers, linear, handle, -TowardViewer(view, position));
     if (PointShape(scene, work.Draw).SplatFlags & ~pc.Flags & SplatLinear) color = EncodeSrgb(color);
 
     return {
@@ -102,7 +103,7 @@ inline SplatEntry ProjectSplat(const thread Scene &scene, constant SplatPushCons
             .Major = direction * sqrt(major) * SplatExtent,
             .Minor = sqrt(max(middle - spread, .05f)) * SplatExtent,
             .Distance = distance,
-            .Color = as_type<uint2>(half4(half3(color), half(opacity))),
+            .Color = as_type<uint2>(half4(half3(color), half(matte ? -opacity : opacity))),
         },
         value,
         false,
@@ -211,12 +212,14 @@ inline uint SplatId(device const BindlessSet &bindless, constant SplatPushConsta
     return ((first + entry / MeshletSplats) << uint(VisibilityId::TriangleBits)) | (entry % MeshletSplats * 2u);
 }
 
+constant bool Holdouts [[function_constant(uint(SplatConstant::Holdouts))]];
 constant bool Distances [[function_constant(uint(SplatConstant::Distances))]];
 constant bool Split [[function_constant(uint(SplatConstant::Split))]];
 constant bool Ids [[function_constant(uint(SplatConstant::Ids))]];
 
 // Colors are display values premultiplied by opacity.
 struct SplatTarget {
+    half2 Holdout [[color(5), raster_order_group(0), function_constant(Holdouts)]];
     half4 Front [[color(0), raster_order_group(0)]];
     float2 Distance [[color(1), raster_order_group(0), function_constant(Distances)]]; // Of the front and back layers, times their opacity
     uint Id [[color(2), raster_order_group(0), function_constant(Ids)]]; // The splat that takes the front layer past half opacity
@@ -237,10 +240,11 @@ vertex SplatVaryings SplatVertex(SPLAT_ARGS, uint corner [[vertex_id]], uint ins
     const bool back = Split && in.Position.z < target.Glass;
     const half covered = back ? target.Back.a : target.Front.a;
     if (covered > FullOpacity) return target;
-    const half alpha = in.Color.a * half(exp(-.5f * r)) * (1.h - covered);
+    const half alpha = abs(in.Color.a) * half(exp(-.5f * r)) * (1.h - covered);
     const half4 added = half4(in.Color.rgb * alpha, alpha);
     if (back) target.Back += added;
     else target.Front += added;
+    if (Holdouts && in.Color.a < 0.h) target.Holdout[back ? 1 : 0] += alpha;
     if (Distances) target.Distance[back ? 1 : 0] += float(alpha) * in.Distance;
     if (Ids && !back && covered < .5h && covered + alpha >= .5h) target.Id = SplatId(bindless, pc, in.Entry);
     return target;
@@ -300,9 +304,10 @@ kernel void SplatUnweigh(texture2d<float, access::read_write> scene [[texture(0)
 // Blend a layer over a scene color, which has the exposure except in the background that glass refracts.
 fragment float4 SplatBlendFragment(
     float4 position [[position]], float4 scene [[color(0)]],
+    texture2d<float, access::read> holdout [[texture(1), function_constant(Holdouts)]],
     texture2d<float, access::read> layer [[texture(0)]], constant SplatBlendPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    const float4 blended = BlendDisplay(layer.read(uint2(position.xy)), float4(scene.rgb * pc.Exposure, scene.a), pc.ToneMap != 0u);
+    const float4 blended = BlendDisplay(layer.read(uint2(position.xy)), float4(scene.rgb * pc.Exposure, scene.a), pc.ToneMap != 0u, Holdouts ? holdout.read(uint2(position.xy))[pc.Back] : 0.f);
     return float4(blended.rgb / pc.Exposure, blended.a);
 }
 

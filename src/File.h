@@ -3,6 +3,7 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <span>
@@ -37,7 +38,18 @@ struct Mapping {
     std::span<const std::byte> Bytes;
 };
 std::expected<Mapping, std::string> Map(const std::filesystem::path &);
-// Write beside the destination, then replace it only after writing and closing succeed.
+// Open beside the destination. Unpublished writes are removed on scope exit.
+struct AtomicOutput {
+    std::filesystem::path Path;
+    std::ofstream Out;
+    explicit AtomicOutput(std::filesystem::path path) : Path(std::move(path)) {}
+    ~AtomicOutput();
+    void Open();
+    void Publish(bool overwrite = true);
+
+private:
+    std::string Temporary;
+};
 std::expected<void, std::string> WriteAtomic(const std::filesystem::path &, const std::function<bool(std::ostream &)> &write);
 std::expected<void, std::string> WriteAtomic(const std::filesystem::path &, std::span<const std::byte>);
 // `bytes` must hold `count` values.

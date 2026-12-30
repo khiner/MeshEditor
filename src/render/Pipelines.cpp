@@ -86,8 +86,10 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
     const bool filtered = HasFeature(mask, PbrFeature::FilteredShadows);
     const PassFormats filtered_formats{{formats.Color.front(), Format::HdrColor, Format::HdrColor}, formats.Depth};
     const auto visibility = [&](PbrFeatureMask features, bool filter) {
-        if (filter) return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, raster_function("PbrVisibilityFilteredFragment", features), filtered_formats, std::vector<BlendState>{Blend, NoBlend, NoBlend}, DepthOff);
-        return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, raster_function("PbrVisibilityFragment", features), formats, std::vector<BlendState>{Blend}, DepthOff);
+        // A matte in the opaque visibility buffer must also clear the world behind it.
+        const auto surface = HasFeature(features, PbrFeature::Matte) ? NoBlend : Blend;
+        if (filter) return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, raster_function("PbrVisibilityFilteredFragment", features), filtered_formats, std::vector<BlendState>{surface, NoBlend, NoBlend}, DepthOff);
+        return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, raster_function("PbrVisibilityFragment", features), formats, std::vector<BlendState>{surface}, DepthOff);
     };
     const bool transmission = HasFeature(mask, PbrFeature::Transmission);
     PbrVariant variant{
@@ -95,6 +97,12 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
         .Visibility = visibility(raster, filtered),
         .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass, false)} : std::nullopt,
     };
+    if (HasFeature(mask, PbrFeature::MaterialOutput)) {
+        const bool lighting = HasFeature(mask, PbrFeature::LightingOutput);
+        const bool shadows = lighting && HasFeature(mask, PbrFeature::Shadows);
+        const auto output = lighting ? mask : mask & ~(FeatureBit(PbrFeature::Shadows) | PbrFeature::MeshLights | PbrFeature::GraphCoverage);
+        variant.MaterialOutput.emplace(libraries, PbrFunction("ExtractMaterialVars", output, "pbr.metal", shadows, coverage));
+    }
     if (HasFeature(mask, PbrFeature::MeshLights)) variant.MeshLightLeaves.emplace(libraries, PbrFunction("MeshLightLeaves", mask, "MeshLightPrepare.metal", false, coverage));
     if (!HasFeature(mask, PbrFeature::RayTracing)) variant.TransparentShade.emplace(libraries, raster_function("PbrTransparentShade", raster));
     if (HasFeature(mask, PbrFeature::Volumes)) {
@@ -269,6 +277,7 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       RayReset{libraries, {"RayClassify.metal", "RayReset"}},
       MotionBlurTilesFlatten{libraries, {"MotionBlurTilesFlatten.metal", "MotionBlurTilesFlattenKernel"}},
       MotionBlurTilesDilate{libraries, {"MotionBlurTilesDilate.metal", "MotionBlurTilesDilateKernel"}},
+      RenderVars{libraries, {"WorkspaceLighting.metal", "ExtractRenderVars"}},
       WorkspaceVisibility{mtl::MakeRenderPipeline(libraries, {"TexQuad.metal", "TexQuadVertex"}, FunctionRef{"WorkspaceLighting.metal", "WorkspaceVisibilityFragment"}, SceneFormats(), {Blend}, DepthOff)},
       WorkspaceTransparent{CreateMeshPipeline(libraries, FunctionRef{"WorkspaceLighting.metal", "WorkspaceTransparentFragment"}, SceneFormats(), {NoWrite}, DepthOff)},
       TransparencyInit{CreateQuadPipeline(libraries, SceneFormats(), "Transparency.metal", "TransparencyInitFragment", NoWrite)},

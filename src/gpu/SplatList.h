@@ -39,6 +39,7 @@ enum class SplatConstant : uint32_t {
     Distances,
     Split,
     Ids,
+    Holdouts,
 };
 struct SplatResolvePushConstants {
     float Weight DEFAULT(1); // Of the current layer in the mean
@@ -46,5 +47,5 @@ struct SplatResolvePushConstants {
 };
 struct SplatBlendPushConstants {
     float Exposure DEFAULT(1);
-    uint32_t ToneMap DEFAULT();
+    uint32_t ToneMap DEFAULT(), Back DEFAULT();
 };

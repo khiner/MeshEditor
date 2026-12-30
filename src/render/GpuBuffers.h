@@ -26,6 +26,7 @@
 #include "metal/Image.h"
 #include "project/store/Hash.h"
 #include "render/RenderSchema.h"
+#include "scene/Collections.h"
 #include "state/Table.h"
 
 #include <map>
@@ -77,6 +78,15 @@ struct SceneBuffers {
     }
 
     MaterialUsage Materials{};
+
+    // Additional policies exist only while an authored output is displayed.
+    std::map<state::Entity, SceneBuffers> Outputs;
+    std::unique_ptr<std::array<CollectionQuery, 4>> Queries;
+    uint8_t PassState(const state::Registry &, state::Entity) const;
+    void Each(this auto &self, auto &&visit) {
+        visit(self);
+        for (auto &[_, entry] : self.Outputs) visit(entry);
+    }
 };
 
 // Use one RangeAllocator for common offsets across instance buffers.

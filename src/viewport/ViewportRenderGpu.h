@@ -5,6 +5,7 @@
 #include "gpu/MeshletRouteMode.h"
 #include "gpu/NormalDeriveEntry.h"
 #include "metal/Command.h"
+#include <expected>
 
 #include "state/Entity.h"
 
@@ -65,7 +66,7 @@ void DrawOverlayJobs(mtl::RenderEncoder, const GpuBuffers &, const MeshStore &);
 // With blended enabled, draw positive-alpha surfaces last.
 void RecordMeshletVisibilityPass(
     mtl::PassChain &, const mtl::BindlessSet &, const Pipelines &, const Viewport &, GpuBuffers &,
-    bool transmission, bool blended, uint32_t ubo_offset, std::optional<PixelRect> scissor
+    bool transmission, bool blended, uint32_t ubo_offset, std::optional<PixelRect> scissor, bool surface_data = false
 );
 void RecordSilhouetteDepthPass(state::Registry &, mtl::PassChain &, const mtl::BindlessSet &, const Pipelines &, const Viewport &, GpuBuffers &, uint32_t ubo_offset = 0);
 void DrawMeshlets(
@@ -101,6 +102,7 @@ void WriteViewUniforms(state::Registry &, state::Entity viewport, const RenderVi
 
 // Size shared scratch for the largest viewport with an image before recording to prevent growth during flight.
 void ReserveFrameScratch(state::Registry &);
+std::expected<void, std::string> ReadOutputRows(state::Registry &, state::Entity, uint32_t first, uint32_t rows);
 
 // Consume MeshBoundsDirty marks while recomputing bounds in the prelude.
 // Invalidate occlusion in every viewport after prelude geometry changes.

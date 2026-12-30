@@ -62,9 +62,10 @@ inline float3 LayerLight(float4 layer, bool toneMap) {
 }
 
 // Blend a layer with display colors over a scene color. Both are premultiplied.
-inline float4 BlendDisplay(float4 layer, float4 scene, bool toneMap) {
-    const float alpha = layer.a + (1.0f - layer.a) * scene.a;
+inline float4 BlendDisplay(float4 layer, float4 scene, bool toneMap, float holdout = 0.f) {
+    const float alpha = layer.a + (1.0f - layer.a) * scene.a - holdout;
     if (layer.a <= 0.0f) return scene;
+    if (alpha <= 0.f) return float4(0);
     const float3 below = scene.a > 0.0f ? SceneToDisplay(scene.rgb / scene.a, toneMap) * scene.a : float3(0.0f);
     return float4(DisplayToScene((layer.rgb + (1.0f - layer.a) * below) / alpha, toneMap) * alpha, alpha);
 }

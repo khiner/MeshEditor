@@ -22,7 +22,7 @@ vertex ObjectOriginVaryings ObjectOriginVertex(
     const uint slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[order];
     const ObjectOriginVaryings culled{float4(2.0f, 2.0f, 2.0f, 1.0f), float2(0.0f), float3(0.0f)};
     const uint state = uint(scene.InstanceStates(view.InstanceStateSlot)[slot]);
-    if ((state & (STATE_SELECTED | STATE_ACTIVE)) == 0u || (state & STATE_HIDDEN) != 0u) return culled;
+    if ((state & (STATE_SELECTED | STATE_ACTIVE)) == 0u || (state & InstancePrimaryHidden) != 0u) return culled;
     const uint mesh = scene.InstanceRecords(view.InstanceRecordSlot)[slot].Mesh;
     if (mesh != InvalidOffset && (scene.MeshRecords(view.MeshRecordSlot)[mesh].Display.Flags & uint(MeshletInstanceFlag::OverlayOnly)) != 0u) return culled;
     const float4 clip = scene.ViewProj() * float4(float3(scene.Model(slot).P), 1.0f);

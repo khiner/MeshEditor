@@ -14,6 +14,7 @@ struct SplatLayerUse {
     bool Split{}; // Transparent surfaces lie between a front and a back layer.
     bool Transmission{}; // Some of them transmit
     bool Ids{}; // For motion vectors
+    bool Holdouts{};
     bool Occluded{true}; // Opaque surfaces hide the splats behind them.
 };
 
@@ -28,7 +29,7 @@ void WeighScene(state::Registry &, mtl::PassChain &, const Viewport &, uint32_t 
 // Remove the weights from the average.
 void UnweighScene(state::Registry &, mtl::PassChain &, const Viewport &);
 // Blend a layer over the scene color of an open pass, whose colors lack this exposure.
-void BlendSplats(state::Registry &, mtl::RenderEncoder, const mtl::Texture &layer, float exposure, bool tone_map);
+void BlendSplats(state::Registry &, mtl::RenderEncoder, const RenderTargets::SplatResourcesT &, const mtl::Texture &layer, float exposure, bool tone_map);
 // Write the depth of opaque enough splats to visibility depth, and their visibility IDs for motion vectors.
 void CoverSplats(state::Registry &, mtl::PassChain &, const Viewport &, uint32_t view_offset, bool ids);
 // Draw the depth and object ID of selected splats into the open silhouette pass.

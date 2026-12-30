@@ -32,6 +32,7 @@ public:
 
     CA::MetalLayer *Layer() const;
     Events PollEvents();
+    bool RenderProgress(const std::string &title);
     void Show();
 
     void *NativeView() const;

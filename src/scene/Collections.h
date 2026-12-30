@@ -5,6 +5,7 @@
 #include "state/Entity.h"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
 #include <span>
@@ -16,7 +17,20 @@ struct IndexSet;
 enum class CollectionRole : uint8_t { Named,
                                       Receivers,
                                       Casters,
-                                      Colliders };
+                                      Colliders,
+                                      RenderVisibility,
+                                      CameraVisibility,
+                                      Prune,
+                                      Matte };
+inline constexpr std::string_view PassRoleNames[]{"renderVisibility", "cameraVisibility", "prune", "matte"};
+inline constexpr CollectionRole PassRoles[]{CollectionRole::RenderVisibility, CollectionRole::CameraVisibility, CollectionRole::Prune, CollectionRole::Matte};
+constexpr bool IsPassRole(CollectionRole role) { return role >= CollectionRole::RenderVisibility; }
+constexpr size_t PassIndex(CollectionRole role) { return size_t(role) - size_t(CollectionRole::RenderVisibility); }
+constexpr CollectionRole PassRole(std::string_view name) {
+    for (auto role : PassRoles)
+        if (name == PassRoleNames[PassIndex(role)]) return role;
+    return CollectionRole::Named;
+}
 struct CollectionKey {
     state::Entity Owner{state::Null};
     CollectionRole Role{};
@@ -30,6 +44,10 @@ struct CollectionTarget {
     bool operator==(const CollectionTarget &) const = default;
 };
 using Collection = CollectionData<CollectionTarget>;
+struct PassCollections {
+    std::array<Collection, 4> Rules;
+    bool operator==(const PassCollections &) const = default;
+};
 
 // An automatic list with a stored expression can change mode on its first or last edit.
 inline bool ExactList(const Collection &c) {

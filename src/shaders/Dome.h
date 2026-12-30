@@ -92,11 +92,12 @@ inline float3 AngularEmission(const thread Scene &scene, device const LightSourc
 }
 
 // Return the light from the domes along a direction, or from those that light a receiver.
-inline float3 DomeBackground(const thread Scene &scene, float3 direction, float blur = 0, uint receiver = InvalidOffset, bool specular = false) {
+inline float3 DomeBackground(const thread Scene &scene, float3 direction, float blur = 0, uint receiver = InvalidOffset, bool specular = false, bool primary = false) {
     float3 color(0);
     constant auto &view = scene.View;
     for (uint i = view.DomeStart; i < view.LightCount; ++i) {
         const auto light = LightAt(scene.B, view, i);
+        if (primary && (scene.InstanceStates(view.InstanceStateSlot)[light.Instance.Transform] & InstancePrimaryHidden)) continue;
         if (receiver != InvalidOffset && !scene.Includes(light.Instance.Receivers, receiver)) continue;
         device const LightSource &s = light.Source;
         const auto world = scene.Model(light.Instance.Transform);

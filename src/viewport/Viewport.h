@@ -3,10 +3,12 @@
 #include "gpu/PbrFeature.h"
 #include "render/RayTracingScene.h"
 #include "render/RenderTargets.h"
+#include "viewport/OutputLayout.h"
 #include "viewport/RenderView.h"
 #include "viewport/VideoRecording.h"
 #include "viewport/ViewportRenderGpu.h"
 
+struct OutputMotion;
 struct FrameShading {
     // Last display with available pipelines and its specialization features
     ViewportDisplay Display;
@@ -27,6 +29,15 @@ struct Viewport {
     std::optional<VideoRecording> Recording{};
 
     RenderTargets Targets;
+    // Only a writer holds an output layout. Inspection derives a single channel from the current selection.
+    const OutputLayout *Writing{};
+    std::shared_ptr<OutputMotion> Motion;
+    uint64_t OutputInstances{};
+    bool Accumulating(const RayTracingSettings &ray) const {
+        const auto &rt = Targets.RayTracing;
+        return Targets.Refinement.Active || (ray.Enabled && ray.Denoise && rt && rt->Frames && rt->Frames < std::clamp(ray.RefinementFrames, 1u, 4096u));
+    }
+    std::unique_ptr<mtl::Buffer> OutputPixels;
     std::unique_ptr<RayTracingScene> Rays;
     RenderSamplerSlots Samplers;
     // The live view at instance zero and one aligned instance per motion-blur step.
@@ -46,6 +57,8 @@ struct Viewport {
 
 // Request a new frame and invalidate the depth pyramid.
 void RequestFrame(state::Registry &, state::Entity viewport);
+uint64_t RequestedOutputs(const state::Registry &, state::Entity);
+const SceneViewUBO &OutputMotionView(const Viewport &);
 // Use the previous display during pipeline compilation.
 const ViewportDisplay &FrameDisplay(const state::Registry &, state::Entity viewport);
 RenderView CurrentRenderView(const state::Registry &, state::Entity viewport);
@@ -98,7 +111,8 @@ void DisplayViewport(state::Registry &, state::Entity viewport, bool active);
 void WaitForRender(state::Registry &);
 
 // Present the current scene synchronously at viewport size after headless replay.
-void PresentViewport(state::Registry &, state::Entity viewport);
+// Read the completed frame before releasing its sampled pose.
+void PresentViewport(state::Registry &, state::Entity viewport, const std::function<void()> &read = {});
 
 bool ViewportImageReady(const Viewport &);
 // Report dropped fragments or ray samples after increasing storage.

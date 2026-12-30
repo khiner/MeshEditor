@@ -26,6 +26,7 @@
 #include "usd/SceneImport.h"
 #include "usd/ShapeFields.h"
 #include "viewport/FrameState.h"
+#include "viewport/Products.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportComponents.h"
 #include "volume/VolumeStore.h"
@@ -1136,6 +1137,449 @@ def Capsule_1 "Piston" {
     }
 }
 
+// The start of a layer of four frames in metres with Y up.
+constexpr std::string_view UsdHeader = "#usda 1.0\n(\n    endTimeCode = 4\n    metersPerUnit = 1\n    startTimeCode = 1\n    timeCodesPerSecond = 24\n    upAxis = \"Y\"\n)\n";
+std::string ShaderPrim(std::string_view name, std::string_view type, std::string_view node, std::initializer_list<std::string> inputs) {
+    auto text = std::format("    def Shader \"{}\" {{\n        uniform token info:id = \"ND_{}\"\n        {} outputs:out\n", name, node, type);
+    for (const auto &input : inputs) text += "        " + input + '\n';
+    return text + "    }\n";
+}
+// A material with the shaders named Surface and Volume as its outputs.
+std::string MaterialPrim(std::string_view name, std::string_view shaders) {
+    auto text = std::format("def Material \"{}\" {{\n", name);
+    for (const auto &[output, shader] : {std::pair{"surface", "Surface"}, std::pair{"volume", "Volume"}})
+        if (shaders.contains(std::format("Shader \"{}\"", shader))) text += std::format("    token outputs:mtlx:{}.connect = </{}/{}.outputs:out>\n", output, name, shader);
+    return text.append(shaders) + "}\n";
+}
+
+void EditOutput(Fixture &f, const std::string &path, auto change) {
+    auto next = std::make_unique<OutputDefinition>(*OutputAt(f.R, path));
+    change(*next);
+    f.Do(action::object::EditOutput{path, std::move(next)});
+}
+
+bool WriteOutput(Fixture &f, state::Entity viewport, const ProductRequest &job) {
+    const auto result = WriteProducts(f.R, viewport, job);
+    expect(result.has_value()) << (result ? "" : result.error());
+    return result.has_value();
+}
+
+void OutputVariants(Fixture &f, const std::filesystem::path &dir) {
+    WriteFile(dir / "variants.usda", R"(#usda 1.0
+def Camera "A" {}
+def Camera "B" {}
+def RenderSettings "Source" {
+    rel camera = </A>
+}
+def RenderSettings "Linked" {
+    rel camera = </Source.camera>
+}
+def Xform "Render" (
+    variants = { string take = "A" }
+    prepend variantSets = "take"
+) {
+    def RenderProduct "Film" {}
+    variantSet "take" = {
+        "A" {
+            over "Film" {
+                token productName = "A.exr"
+            }
+        }
+        "B" {
+            over "Film" {
+                token productName = "B.exr"
+            }
+            def RenderVar "Z" {
+                uniform string sourceName = "cameraDepth"
+                uniform token dataType = "float"
+            }
+        }
+    }
+}
+)");
+    f.Do(action::io::Load{dir / "variants.usda"});
+    auto &r = f.R;
+    const auto linked = [&] { return ResolveOutput(r, SelectOutput(r, "/Linked")).Fields.Camera; };
+    expect(linked() == EntityNamed(r, "A"));
+    EditOutput(f, "/Source", [&](auto &source) {
+        source.Fields.Camera = EntityNamed(r, "B");
+        source.Camera.reset();
+    });
+    expect(linked() == EntityNamed(r, "B"));
+    f.Undo();
+    expect(linked() == EntityNamed(r, "A"));
+    f.Redo();
+    expect(linked() == EntityNamed(r, "B"));
+    const auto id = OutputId(r, "/Render/Film");
+    const auto set = [&](const char *choice) {
+        for (auto e : r.view<const ObjectKind, const usd::KeptPrims>())
+            if (r.get<const usd::KeptPrims>(e).FindSet("/Render", "take")) {
+                f.SelectVariant(e, "take", choice, "/Render");
+                return;
+            }
+        expect(false);
+    };
+    EditOutput(f, "/Render/Film", [](auto &copy) { copy.ProductName = "editedA.exr"; });
+    set("B");
+    expect(r.get<const OutputDefinition>(id).ProductName == "B.exr" && OutputAt(r, "/Render/Z"));
+    EditOutput(f, "/Render/Film", [](auto &copy) { copy.ProductName = "editedB.exr"; });
+    set("A");
+    expect(r.get<const OutputDefinition>(id).ProductName == "editedA.exr" && !OutputAt(r, "/Render/Z"));
+    const auto to = dir / "takes.usda";
+    const auto stage = SaveAndOpenUsd(f, to);
+    for (const auto *choice : {"A", "B"}) {
+        const auto saved = usd::Open(to, true, std::array{usd::VariantChoice{"/Render", "take", choice}});
+        if (!expect(saved.has_value())) continue;
+        const auto product = usd::PrimAt(*saved, "/Render/Film");
+        if (expect(product.has_value())) expect(usd::Get<usd::Token>(*product, "productName")->Text == std::format("edited{}.exr", choice));
+    }
+}
+void OutputJobs(Fixture &f, const std::filesystem::path &dir) {
+    auto &r = f.R;
+    f.Do(action::io::Load{UsdFixtures / "render_outputs.usda"});
+    const auto vp = FirstViewport(r);
+    const auto variables = [&] { return OutputTargets(r, OutputAt(r, "/Render/Film")->Links); };
+    expect(variables() == std::vector<std::string>{"/Render/Beauty", "/Render/Z", "/Render/N", "/Render/ID"});
+    expect(!ProductSettings(r, {.Pass = "/Render/OutsideJob"}));
+    const auto cam = ResolveOutput(r, SelectOutput(r, "/Render/Shot", "/Render/Film")).Fields.Camera;
+    f.Do(action::view::SetViewportShading{vp, ViewportShadingMode::Rendered});
+    f.Do(action::view::SetLookThroughCamera{vp, cam, SelectOutput(r, "/Render/Shot", "/Render/Film", "/Render/Second", "/Render/Z")});
+    if (Render) {
+        const auto &image = r.get<const Viewport>(vp).OutputPixels;
+        if (expect(image && image->UsedSize == 160 * 90 * 4)) {
+            const auto z = image->GetSpan<float>();
+            expect(std::isinf(z.front()) && std::abs(z[45 * 160 + 80] - 5.f) < .0001f);
+        }
+    }
+    f.Do(action::view::AddViewport{});
+    for (auto e : r.view<const ViewCameraState>())
+        if (e != vp) {
+            f.Do(action::view::SetLookThroughCamera{e, cam, SelectOutput(r, "/Render/Shot", "/Render/Film", "/Render/First")});
+            if (Render) expect(&ViewBuffers(r, vp) != &ViewBuffers(r, e));
+            break;
+        }
+    EditOutput(f, "/Render/Z", [](auto &v) { v.Path = "/Render/Depth"; });
+    expect(variables()[1] == "/Render/Depth");
+    expect(r.get<const ViewCameraState>(vp).Output.Variable == OutputId(r, "/Render/Depth") && PreviewField(r, vp).Source == OutputChannel::Depth);
+    f.Undo();
+    expect(variables()[1] == "/Render/Z");
+    f.Redo();
+    EditOutput(f, "/Render/Film", [](auto &p) { p.Names.back().Value = "last.exr"; });
+    f.Do(action::object::AddOutput{"/Render/Film", OutputKind::Variable, OutputChannel::Alpha});
+    expect(variables().back() == "/Render/alpha");
+    const ProductRequest job{.Directory = dir / "frames", .Pass = "/Render/Second", .Frames = std::array{1, 2}};
+    expect(!WriteProducts(r, vp, job, [](const auto &) { return false; }) && !std::filesystem::exists(job.Directory));
+    EditOutput(f, "/Render/Utility", [](auto &p) { p.Links = std::vector<std::string>{"/Render/Outside"}; });
+    expect(!DescribeProducts(r, vp, job));
+    expect(DescribeProducts(r, vp, {.Settings = "active", .Product = "/Render/Film"}).has_value());
+    f.Undo();
+    for (auto name : {"f1.exr/file", "../file", "image.png", "f1.exr"}) {
+        EditOutput(f, "/Render/Film", [&](auto &p) { p.Names.back().Value = name; });
+        expect(!WriteProducts(r, vp, job) && !std::filesystem::exists(job.Directory));
+        f.Undo();
+    }
+    EditOutput(f, "/Render/First", [](auto &p) { p.Links = std::vector<std::string>{"/Render/Second"}; });
+    expect(!WriteProducts(r, vp, job) && !std::filesystem::exists(job.Directory));
+    f.Undo();
+    if (Render) {
+        const auto original = f.P->History.Present;
+        const auto choice = r.get<const ViewCameraState>(vp).Output;
+        WriteOutput(f, vp, job);
+        expect(f.P->History.Present == original && choice == r.get<const ViewCameraState>(vp).Output);
+        expect(r.get<const TimelinePlayback>(state::Document).CurrentFrame == 1);
+        const auto header = ReadImageFileHeader(job.Directory / "Render/Second/utility.0001.exr", "exr");
+        expect(header && header->Width == 160 && header->Height == 54);
+        for (const auto *pass : {"Render/First", "Render/Second"}) {
+            for (auto name : {"f1.exr", "last.exr", "utility.0001.exr", "utility.0002.exr"})
+                expect(std::filesystem::file_size(job.Directory / pass / name) > 0u);
+            const auto rgb = DecodeExrLevelRgba16f(*File::Read(job.Directory / pass / "f1.exr"), 0, "Beauty");
+            if (expect(rgb && rgb->Width == 160 && rgb->Height == 90))
+                expect((rgb->Pixels[(45 * 160 + 80) * 4] > 0) == (std::string_view{pass} == "Render/Second"));
+        }
+        expect(!WriteProducts(r, vp, job));
+
+        // The only animation is the filename. Each frame must start with the same ray samples.
+        f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::RefinementFrames>(vp, 4u));
+        f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(vp, true));
+        const ProductRequest traced{.Directory = dir / "traced", .Settings = "active", .Product = "/Render/Film", .Frames = job.Frames};
+        if (WriteOutput(f, vp, traced)) {
+            const auto first = File::Read(traced.Directory / "f1.exr");
+            expect(first && first == File::Read(traced.Directory / "last.exr"));
+        }
+    }
+    const auto saved = SaveAndOpenUsd(f, dir / "outputs.usdc");
+    const auto film = usd::PrimAt(saved, "/Render/Film");
+    if (!expect(film.has_value())) return;
+    expect(usd::Get<usd::Token>(*film, "productName", 2)->Text == "last.exr");
+    expect(usd::Targets(*usd::RelationshipOf(*film, "orderedVars")) == variables());
+    expect(usd::MetadataToken(usd::Root(saved), "renderSettingsPrimPath") == "/Render/Shot");
+}
+
+void OutputChannelsTest(Fixture &f, const std::filesystem::path &dir) {
+    std::string scene = R"(#usda 1.0
+(
+    defaultPrim = "World"
+    renderSettingsPrimPath = "/Render/Shot"
+    metersPerUnit = 1
+    startTimeCode = 1
+    endTimeCode = 2
+    timeCodesPerSecond = 24
+    framesPerSecond = 24
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Camera "Cam" {
+        float fStop = 2
+        float focusDistance = 5
+    }
+    def Mesh "Actor" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    ) {
+        rel material:binding = </World/Red>
+        point3f[] points = [(-1,-1,-5), (1,-1,-5), (1,1,-5), (-1,1,-5)]
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0,1,2,3]
+        uniform token subdivisionScheme = "none"
+        texCoord2f[] primvars:st = [(0,0),(1,0),(1,1),(0,1)] (interpolation = "faceVarying")
+        float[] primvars:weight = [2,4,6,4] (interpolation = "vertex")
+        int[] primvars:group = [16777217] (interpolation = "uniform")
+        double3 xformOp:translate.timeSamples = {1:(0,0,0), 2:(0.1,0,0)}
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Points "Dots" {
+        point3f[] points = [(2,2,-3), (0.4,0.3,-3)]
+        float[] widths = [0.1,0.1]
+        float[] primvars:weight = [7,9] (interpolation = "vertex")
+        int[] primvars:group = [11,12] (interpolation = "vertex")
+    }
+    def BasisCurves "Strand" {
+        uniform token type = "linear"
+        int[] curveVertexCounts = [2]
+        point3f[] points = [(-0.6,-0.2,-3), (-0.2,-0.2,-3)]
+        float[] widths = [0.1,0.1]
+        float[] primvars:weight = [10,14] (interpolation = "vertex")
+        int[] primvars:group = [15,19] (interpolation = "vertex")
+    }
+    def Material "Red" {
+        token outputs:surface.connect = </World/Red/P.outputs:surface>
+        def Shader "P" {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.8,0.2,0.1)
+            color3f inputs:emissiveColor = (0.02,0.03,0.04)
+            float inputs:roughness = 0.38
+            float inputs:metallic = 0.27
+            token outputs:surface
+        }
+    }
+    def DistantLight "Light" {
+        float inputs:intensity = 2
+    }
+}
+def Scope "Render" {
+    def RenderSettings "Shot" {
+        rel camera = </World/Cam>
+        uniform int2 resolution = (384, 197)
+        rel products = [</Render/Film>, </Render/png>, </Render/jpg>, </Render/webp>]
+    }
+    def RenderProduct "Film" {
+        token productName = "all.exr"
+        rel orderedVars = [)";
+    std::string vars;
+    const auto channel = [&](std::string_view leaf, std::string_view source, std::string_view type, bool primvar) {
+        if (!vars.empty()) scene += ", ";
+        scene += std::format("</Render/{}>", leaf);
+        vars += std::format(R"(    def RenderVar "{}" {{
+        uniform string sourceName = "{}"
+        uniform token dataType = "{}"
+        uniform token sourceType = "{}"
+    }}
+)", leaf, source, type, primvar ? "primvar" : "raw");
+    };
+    channel("weight", "primvars:weight", "float", true);
+    channel("group", "group", "int", true);
+    for (const auto &info : RenderVarPresets) channel(info.Leaf, info.Source, info.Type, info.Source == std::string_view{"st"});
+    scene += "]\n    }\n";
+    for (std::string_view ext : {"png", "jpg", "webp"})
+        scene += std::format(R"(    def RenderProduct "{0}" {{
+        token productName = "image.{0}"
+        rel orderedVars = [</Render/color>{1}]
+    }}
+)", ext, ext == "jpg" ? "" : ", </Render/alpha>");
+    WriteFile(dir / "channels.usda", scene + vars + "}\n");
+    auto &r = f.R;
+    f.Do(action::io::Load{dir / "channels.usda"});
+    const auto vp = FirstViewport(r);
+    const ProductRequest job{.Directory = dir / "channels", .Settings = "active"};
+    const auto description = DescribeProducts(r, vp, job);
+    expect(description.has_value()) << (description ? "" : description.error());
+    if (!description || !Render || !WriteOutput(f, vp, job)) return;
+
+    // The many channels span multiple ZIP batches and a partial last block.
+    auto bytes = File::Read(job.Directory / "all.exr");
+    if (!expect(bytes.has_value())) return;
+    const auto read = [&](const char *layer) {
+        auto image = DecodeExrLevelRgba16f(*bytes, 0, layer);
+        if (!expect(image && image->Width == 384 && image->Height == 197)) return 0.f;
+        return float(image->Pixels[(98 * 384 + 192) * 4]);
+    };
+    const float direct = read("directDiffuse"), specular = read("directSpecular");
+    expect(direct > 0 && specular > 0);
+    expect(std::abs(read("baseColor") - .8f) < .001f);
+    expect(std::abs(read(nullptr) - direct - specular - read("emission") - read("remainder")) < .001f);
+    const auto load = [&](const char *name) {
+        const auto bytes = File::Read(job.Directory / name);
+        return DecodeImageRgba8(bytes ? std::span<const std::byte>{*bytes} : std::span<const std::byte>{}, name);
+    };
+    auto png = load("image.png"), webp = load("image.webp"), jpeg = load("image.jpg");
+    expect(png && webp && jpeg && png->Pixels == webp->Pixels && jpeg->Width == 384 && jpeg->Height == 197);
+
+    // A ray frame jitters its view separately from the sharp direct-light sample.
+    f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::RefinementFrames>(vp, 2u));
+    f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(vp, true));
+    const ProductRequest traced{.Directory = dir / "lit", .Settings = "active", .Product = "/Render/Film"};
+    if (WriteOutput(f, vp, traced)) {
+        bytes = File::Read(traced.Directory / "all.exr");
+        if (expect(bytes.has_value())) expect(read("directDiffuse") > 0);
+    }
+    f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(vp, false));
+    const auto cam = ResolveOutput(r, SelectOutput(r, "/Render/Shot", "/Render/Film")).Fields.Camera;
+    f.Do(action::view::SetViewportShading{vp, ViewportShadingMode::Rendered});
+    for (const auto &[name, count, expected] : std::array<std::tuple<const char *, uint32_t, float>, 5>{{{"st", 2, .5f}, {"weight", 1, 4.f}, {"tangent", 3, 1.f}, {"motion", 3, 12.88f}, {"group", 1, 0.f}}}) {
+        f.Do(action::view::SetLookThroughCamera{vp, cam, SelectOutput(r, "/Render/Shot", "/Render/Film", "", std::string{"/Render/"} + name)});
+        const auto &buffer = r.get<const Viewport>(vp).OutputPixels;
+        if (!expect(buffer && buffer->UsedSize == count * 384 * 197 * sizeof(float))) continue;
+        const auto index = count * (98 * 384 + 192);
+        if (name == std::string_view{"group"}) {
+            const auto values = buffer->GetSpan<uint32_t>();
+            expect(values[index] == 16777217u);
+            expect(values[34 * 384 + 278] == 12u);
+            expect(values[141 * 384 + 90] == 15u && values[141 * 384 + 126] == 19u);
+        } else {
+            const auto values = buffer->GetSpan<float>();
+            expect(std::abs(values[index] - expected) < .02f) << name << values[index];
+            if (name == std::string_view{"weight"}) {
+                expect(std::abs(values[34 * 384 + 278] - 9.f) < .001f);
+                expect(std::abs(values[141 * 384 + 105] - 12.f) < .1f);
+            }
+        }
+    }
+}
+
+void OutputMattes(Fixture &f, const std::filesystem::path &dir) {
+    std::string scene{UsdHeader};
+    scene += MaterialPrim("Look", ShaderPrim("Volume", "token", "standard_volume", {"float inputs:density = 0.5"}));
+    scene += R"(def Camera "Cam" {}
+def Camera "Lens" {
+    float fStop = 8
+    float focusDistance = 2
+}
+def Cube "Front" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+    double size = 0.5
+    rel material:binding = </Surface>
+    double3 xformOp:translate = (0, 0, -1.5)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+def Material "Surface" {
+    token outputs:surface.connect = </Surface/P.outputs:surface>
+    def Shader "P" {
+        uniform token info:id = "UsdPreviewSurface"
+        float inputs:opacity = 0.5
+        uniform token inputs:opacityMode = "presence"
+        token outputs:surface
+    }
+}
+def Cube "Plate" {
+    double size = 0.35
+    double3 xformOp:translate = (0, 0, -6)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+def ParticleField3DGaussianSplat "Cloud" {
+    point3f[] positions = [(0, 0, -1.5)]
+    float3[] scales = [(0.1,0.1,0.1)]
+    quatf[] orientations = [(1,0,0,0)]
+    float[] opacities = [0.5]
+    float3[] radiance:sphericalHarmonicsCoefficients = [(0,0,0)]
+    uniform int radiance:sphericalHarmonicsDegree = 0
+}
+def Cube "Fog" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+    rel material:binding = </Look>
+    double size = 2
+    double3 xformOp:translate = (0, 0, -3)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+def RenderSettings "Shot" {
+    rel camera = </Cam>
+    uniform int2 resolution = (101, 51)
+    rel products = </Image>
+}
+def RenderProduct "Image" {
+    token productName = "plate.png"
+    rel orderedVars = [</color>, </alpha>]
+}
+def RenderVar "color" {
+    uniform string sourceName = "Ci"
+}
+def RenderVar "alpha" {
+    uniform token dataType = "float"
+    uniform string sourceName = "a"
+}
+)";
+    // Two meters of fog at extinction 0.5 transmit this fraction of the plate.
+    const float through = std::exp(-1.f);
+    struct Pass {
+        const char *Name, *Prune, *Matte, *Hide;
+        float Alpha;
+    };
+    const Pass passes[]{
+        {"Mattes", "</Front>", "[</Fog>, </Cloud>]", "", .5f * through},
+        {"Clear", "[</Fog>, </Front>]", "", "", 1.f},
+        {"Near", "[</Fog>, </Cloud>]", "</Front>", "", .5f},
+        {"Far", "[</Fog>, </Cloud>]", "</Plate>", "", .5f},
+        {"Hidden", "[</Fog>, </Cloud>]", "", "</Plate>", .5f},
+        {"ThroughFog", "</Cloud>", "</Fog>", "", .5f + .5f * through},
+        {"HiddenFog", "[</Cloud>, </Plate>]", "", "</Fog>", .5f},
+        {"Solid", "[</Fog>, </Cloud>]", "</Plate>", "</Front>", 0.f},
+    };
+    for (const auto &pass : passes) {
+        const auto schema = pass.Name == std::string_view{"Mattes"} ? R"( (prepend apiSchemas = ["CollectionAPI:matte"]))" : "";
+        scene += std::format("def RenderPass \"{}\"{} {{\n    rel renderSource = </Shot>\n    rel collection:prune:includes = {}\n", pass.Name, schema, pass.Prune);
+        if (*pass.Matte) scene += std::format("    rel collection:matte:includes = {}\n", pass.Matte);
+        if (*pass.Hide) scene += std::format("    rel collection:cameraVisibility:excludes = {}\n", pass.Hide);
+        scene += "}\n";
+    }
+    WriteFile(dir / "mattes.usda", scene);
+    f.Do(action::io::Load{dir / "mattes.usda"});
+    if (!Render) return;
+    const auto vp = FirstViewport(f.R);
+    const auto check = [&](std::string pass, float center, state::Entity camera = state::Null) {
+        const ProductRequest job{.Directory = dir / "mattes", .Pass = "/" + pass, .Camera = camera, .Overwrite = true};
+        if (!WriteOutput(f, vp, job)) return;
+        const auto bytes = File::Read(job.Directory / pass / "plate.png");
+        if (!expect(bytes.has_value())) return;
+        const auto image = DecodeImageRgba8(*bytes, "plate.png");
+        if (!expect(image && image->Width == 101 && image->Height == 51)) return;
+        const auto alpha = [&](int x, int y) { return uint8_t(image->Pixels[(y * 101 + x) * 4 + 3]); };
+        if (camera == state::Null) expect(std::abs(alpha(50, 25) - 255.f * center) < 1.5f) << pass << int(alpha(50, 25));
+        if (pass == "Clear") {
+            expect(alpha(0, 0) == 0) << int(alpha(0, 0));
+            expect(alpha(25, 25) > 0 && alpha(25, 25) < 64);
+        }
+        if (pass == "Solid") expect(alpha(0, 0) == 255);
+        if (pass == "Near" || pass == "Far") expect(uint8_t(image->Pixels[(25 * 101 + 50) * 4]) > 0);
+    };
+    check("Clear", 1.f, EntityNamed(f.R, "Lens"));
+    f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::RefinementFrames>(vp, 4u));
+    for (bool traced : {false, true}) {
+        f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(vp, traced));
+        for (const auto &pass : passes) {
+            const bool solid = pass.Name == std::string_view{"Solid"};
+            if (solid) f.Do(action::UpdateOf<&RenderedLighting::Value, &PBRViewportLighting::WorldOpacity>(vp, 1.f));
+            check(pass.Name, pass.Alpha);
+            if (solid) f.Do(action::UpdateOf<&RenderedLighting::Value, &PBRViewportLighting::WorldOpacity>(vp, 0.f));
+        }
+    }
+}
+
 void CameraShot(Fixture &f, const std::filesystem::path &dir) {
     WriteFile(dir / "shot.usda", R"(#usda 1.0
 (
@@ -1168,7 +1612,7 @@ def RenderProduct "Crop" {
 }
 )");
     f.Do(action::io::Load{dir / "shot.usda"});
-    const auto image = ResolveOutput(f.R, {"/Shot", "/Crop"});
+    const auto image = ResolveOutput(f.R, SelectOutput(f.R, "/Shot", "/Crop"));
     const auto e = image.Fields.Camera;
     if (!expect(image.Valid && e != state::Null)) return;
     expect(image.Extent == uvec2{160, 180} && image.Fields.Shutter == ShutterMode::Camera);
@@ -1177,7 +1621,7 @@ def RenderProduct "Crop" {
         if (name.Value == "Subject") f.Do(action::UpdateOf<&CameraOptics::FocusTarget>(e, subject));
     const auto &lens = f.R.get<const CameraOptics>(e);
     expect(!lens.Parallel && std::abs(lens.FocalLength() - .06f) < 1e-6f && std::abs(FocusDepth(f.R, e, lens) - 4.f) < 1.e-5f);
-    f.Do(action::view::SetLookThroughCamera{FirstViewport(f.R), e, std::make_unique<OutputChoice>("/Shot", "/Crop", true)});
+    f.Do(action::view::SetLookThroughCamera{FirstViewport(f.R), e, SelectOutput(f.R, "/Shot", "/Crop")});
     expect(ExactOutput(f.R, FirstViewport(f.R)));
     f.Do(action::animation::InsertKey{{e, animation::Target<&CameraOptics::Open>()}});
     f.Do(action::object::EditPlanes{e, action::object::EditPlanes::Add});
@@ -1587,25 +2031,10 @@ void WriteVdb(const std::filesystem::path &file, std::span<const vdb::Topology> 
     expect(bool(File::WriteAtomic(file, vdb::Write(topologies, grids, std::array<std::span<const uint32_t>, sizeof...(values)>{words(values)...}).value())));
 }
 
-// The start of a layer of four frames in metres with Y up.
-constexpr std::string_view UsdHeader = "#usda 1.0\n(\n    endTimeCode = 4\n    metersPerUnit = 1\n    startTimeCode = 1\n    timeCodesPerSecond = 24\n    upAxis = \"Y\"\n)\n";
-std::string ShaderPrim(std::string_view name, std::string_view type, std::string_view node, std::initializer_list<std::string> inputs) {
-    auto text = std::format("    def Shader \"{}\" {{\n        uniform token info:id = \"ND_{}\"\n        {} outputs:out\n", name, node, type);
-    for (const auto &input : inputs) text += "        " + input + '\n';
-    return text + "    }\n";
-}
 // A field that reads the grid of its name.
 std::string FieldPrim(std::string_view name, std::string_view file) {
     return std::format("    def OpenVDBAsset \"{0}\" {{\n        asset filePath = @./{1}@\n        token fieldName = \"{0}\"\n    }}\n", name, file);
 }
-// A material with the shaders named Surface and Volume as its outputs.
-std::string MaterialPrim(std::string_view name, std::string_view shaders) {
-    auto text = std::format("def Material \"{}\" {{\n", name);
-    for (const auto &[output, shader] : {std::pair{"surface", "Surface"}, std::pair{"volume", "Volume"}})
-        if (shaders.contains(std::format("Shader \"{}\"", shader))) text += std::format("    token outputs:mtlx:{}.connect = </{}/{}.outputs:out>\n", output, name, shader);
-    return text.append(shaders) + "}\n";
-}
-
 // Mean brightness of each 8x8 pixel block of a 64x64 image.
 using PixelBlocks = std::array<float, 64>;
 PixelBlocks BlocksOf(const std::vector<std::byte> &image) {
@@ -2671,6 +3100,10 @@ def Xform "Group" {
         Scenario(f, other, "exported USD rest", [&](Fixture &f) { ExportedUsdRest(f, package.Path); });
         Scenario(f, other, "image sequence", [&](Fixture &f) { ImageSequence(f, package.Path); });
         Scenario(f, other, "animated primitive", [&](Fixture &f) { AnimatedPrimitive(f, package.Path); });
+        Scenario(f, other, "output variants", [&](Fixture &f) { OutputVariants(f, package.Path); });
+        Scenario(f, other, "render outputs", [&](Fixture &f) { OutputJobs(f, package.Path); });
+        Scenario(f, other, "output mattes", [&](Fixture &f) { OutputMattes(f, package.Path); });
+        Scenario(f, other, "output channels", [&](Fixture &f) { OutputChannelsTest(f, package.Path); });
         Scenario(f, other, "camera shot", [&](Fixture &f) { CameraShot(f, package.Path); });
         Scenario(f, other, "splat views", [&](Fixture &f) { SplatViews(f, package.Path / "splats.ply"); });
         Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });

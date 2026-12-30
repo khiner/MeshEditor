@@ -60,6 +60,7 @@
 #include "usd/SceneImport.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
+#include "viewport/Products.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/Viewport.h"
@@ -410,7 +411,7 @@ void RequestSave(state::Registry &r, Command::Kind kind) {
     });
 }
 
-void ApplyProjectCommand(state::Registry &r, const Command &command, bool &validation_requested) {
+void ApplyProjectCommand(state::Registry &r, const Command &command, bool &validation_requested, MacPlatform::Window &window) {
     auto &session = Session(r);
     const auto &path = command.Path;
     switch (command.Operation) {
@@ -435,6 +436,13 @@ void ApplyProjectCommand(state::Registry &r, const Command &command, bool &valid
             if (SaveWorkspace(r)) session.ClearHistory();
             break;
         case Command::ValidateHistory: validation_requested = true; break;
+        case Command::WriteProducts:
+            if (command.Products && r.valid(command.Viewport)) {
+                auto result = WriteProducts(r, command.Viewport, *command.Products, [&](const auto &title) { return window.RenderProgress(title); });
+                window.RenderProgress({});
+                if (!result) action::Fail(r, result.error());
+            }
+            break;
     }
 }
 
@@ -1265,6 +1273,10 @@ Scene:
   --camera NAME               Frame the named camera
   --render-settings PATH      Render at the output extent (use active for the stage selection)
   --render-product PATH       Select a product of those settings
+  --render-pass PATH          Select a local RenderPass and its settings
+  --write-products FOLDER     Write EXR, PNG, JPEG or WebP products in headless mode
+  --frame-range FIRST LAST    Write the inclusive frame range
+  --overwrite                 Replace existing product files
   --shading MODE              wireframe | solid | preview | rendered
   --ray-tracing N             Enable hardware ray tracing with 1-64 indirect samples
   --ray-roughness N           Reflection roughness cutoff (default .5; 1 traces all)
@@ -1340,7 +1352,8 @@ struct CaptureRequest {
     int BenchFrames{0}, BenchSettle{0}, BenchWarmup{0};
     BenchmarkAction BenchAction{BenchmarkAction::Steady};
     uint32_t BenchActionCount{64};
-    std::string CameraName{}, SettingsPath{}, ProductPath{};
+    std::string CameraName;
+    ProductRequest Products;
     std::optional<ViewportShadingMode> Shading{};
     std::optional<bool> Overlays{}; // Override the capture or editor default when set
     std::optional<Element> EditMode{}; // Select mesh objects and enter this element mode when set
@@ -1503,22 +1516,27 @@ SceneStatus SeedScene(state::Registry &r, const CaptureRequest &capture, const c
         }
     }
     if (!loaded || !SelectSceneCamera(r, capture.CameraName)) return SceneStatus::Failed;
-    if (!capture.SettingsPath.empty() || !capture.ProductPath.empty()) {
-        const auto *outputs = r.try_get<const RenderOutputs>(state::Document);
-        const auto settings = (capture.SettingsPath == "active" || capture.SettingsPath.empty()) && outputs ? outputs->Active : capture.SettingsPath;
-        OutputChoice choice{settings, capture.ProductPath, true, !capture.CameraName.empty()};
+    const auto &request = capture.Products;
+    if (request.Directory.empty() && (!request.Settings.empty() || !request.Product.empty() || !request.Pass.empty())) {
+        const auto settings = ProductSettings(r, request);
+        if (!settings) {
+            std::println(stderr, "{}", settings.error());
+            return SceneStatus::Failed;
+        }
+        auto choice = SelectOutput(r, *settings, request.Product, request.Pass);
+        choice.OverrideCamera = !capture.CameraName.empty();
         const auto image = ResolveOutput(r, choice);
         const auto viewport = FirstViewport(r);
         const auto camera = capture.CameraName.empty() ? image.Fields.Camera : LookThroughCamera(r, viewport);
         if (!image.Valid || camera == state::Null || !r.all_of<CameraOptics>(camera)) {
-            std::println(stderr, "Cannot resolve output '{}' / '{}' and its camera.", settings, capture.ProductPath);
+            std::println(stderr, "Cannot resolve output '{}' / '{}' and its camera.", *settings, request.Product);
             return SceneStatus::Failed;
         }
         if (!capture.RecordPath.empty() && capture.RecordPath.extension() != ".wav" && (image.Extent.x & 1)) {
             std::println(stderr, "Video recording requires an even output width.");
             return SceneStatus::Failed;
         }
-        Perform(r, action::view::SetLookThroughCamera{viewport, camera, std::make_unique<OutputChoice>(choice)});
+        Perform(r, action::view::SetLookThroughCamera{viewport, camera, choice});
         if (!ExactOutput(r, viewport)) return SceneStatus::Failed;
     }
     return SceneStatus::Ok;
@@ -1849,7 +1867,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
         const auto events = window.PollEvents();
         r.Resources.get<AudioSamples>().PressTime = events.PressTime;
         for (const auto &path : events.DroppedFiles) {
-            if (IsProjectPath(path)) ApplyProjectCommand(r, {Command::Open, path}, validation_requested);
+            if (IsProjectPath(path)) ApplyProjectCommand(r, {Command::Open, path}, validation_requested, window);
             else action::Emit(action::io::Load{.Path = path});
         }
         auto &frame_state = r.Resources.get<FrameState>();
@@ -1975,7 +1993,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 #endif
         }
 
-        if (command) ApplyProjectCommand(r, *command, validation_requested);
+        if (command) ApplyProjectCommand(r, *command, validation_requested, window);
         static auto next_workspace_save = SteadyClock::now();
         if (ui_gesture_settled && (io.WantSaveIniSettings || SteadyClock::now() >= next_workspace_save)) {
             SaveWorkspace(r, /*force=*/false);
@@ -2017,6 +2035,19 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
     // Resolve the viewport after loading the project's workspace, defaulting to the window size.
     const auto viewport = FirstViewport(r);
     if (r.get<const ViewportPanel>(viewport).Extent == uvec2{}) r.patch<ViewportPanel>(viewport, [](ViewportPanel &panel) { panel.Extent = DefaultWindowSize; });
+    if (!capture.Products.Directory.empty()) {
+        auto request = capture.Products;
+        if (!capture.CameraName.empty()) request.Camera = LookThroughCamera(r, viewport);
+        while (!MediaReady(r)) {
+            Session(r).Frame();
+            if (ReportActionErrors(r) == SceneStatus::Failed) return SceneStatus::Failed;
+        }
+        if (auto written = WriteProducts(r, viewport, request); !written) {
+            std::println(stderr, "Write products failed: {}", written.error());
+            return SceneStatus::Failed;
+        }
+        return SceneStatus::Ok;
+    }
     if (capture.Selection.VertexNormals) Perform(r, action::UpdateOf<&ViewportDisplay::Selection, &SelectionOverlays::VertexNormals>(viewport, true));
     if (capture.Selection.FaceNormals) Perform(r, action::UpdateOf<&ViewportDisplay::Selection, &SelectionOverlays::FaceNormals>(viewport, true));
     if (capture.Selection.BoundingBoxes) Perform(r, action::UpdateOf<&ViewportDisplay::Selection, &SelectionOverlays::BoundingBoxes>(viewport, true));
@@ -2317,10 +2348,27 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
             }
         } else if (a == "--bench-action-count" && std::next(it) != args.end()) {
             capture.BenchActionCount = uint32_t(std::max(1, std::atoi((++it)->c_str())));
+        } else if (a == "--render-pass" && std::next(it) != args.end()) {
+            capture.Products.Pass = *++it;
+        } else if (a == "--write-products" && std::next(it) != args.end()) {
+            capture.Products.Directory = *++it;
+            if (capture.Products.Directory.empty()) return std::unexpected(1);
+        } else if (a == "--overwrite") {
+            capture.Products.Overwrite = true;
+        } else if (a == "--frame-range" && args.end() - it > 2) {
+            auto &range = capture.Products.Frames.emplace();
+            for (auto &frame : range) {
+                const auto &str = *++it;
+                const auto [end, ec] = std::from_chars(str.data(), str.data() + str.size(), frame);
+                if (ec != std::errc{} || end != str.data() + str.size()) {
+                    std::println(stderr, "Invalid output frame {}", str);
+                    return std::unexpected(1);
+                }
+            }
         } else if (a == "--render-settings" && std::next(it) != args.end()) {
-            capture.SettingsPath = *++it;
+            capture.Products.Settings = *++it;
         } else if (a == "--render-product" && std::next(it) != args.end()) {
-            capture.ProductPath = *++it;
+            capture.Products.Product = *++it;
         } else if (a == "--camera" && std::next(it) != args.end()) {
             capture.CameraName = *++it;
         } else if (a == "--shading" && std::next(it) != args.end()) {
@@ -2395,6 +2443,18 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
         } else if (initial_file.empty()) {
             initial_file = *it;
         }
+    }
+    if (!capture.Products.Settings.empty() && !capture.Products.Pass.empty()) {
+        std::println(stderr, "Choose either --render-settings or --render-pass");
+        return std::unexpected(1);
+    }
+    if ((capture.Products.Frames || capture.Products.Overwrite) && capture.Products.Directory.empty()) {
+        std::println(stderr, "--frame-range and --overwrite require --write-products");
+        return std::unexpected(1);
+    }
+    if (!capture.Products.Directory.empty() && (!headless || !capture.RecordPath.empty() || !capture.ScreenshotPath.empty() || !capture.RenderBasename.empty() || !render_queue.empty() || capture.BenchFrames || capture.Play)) {
+        std::println(stderr, "Use --write-products with --headless and no other capture mode");
+        return std::unexpected(1);
     }
     if (capture.BenchSettle && (!headless || capture.BenchFrames <= 0 || capture.BenchFrames > INT_MAX - capture.BenchSettle)) {
         std::println(stderr, "--bench-settle requires --headless and a positive --frames count within the integer limit");

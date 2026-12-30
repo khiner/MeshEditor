@@ -52,15 +52,18 @@
     X(DomeSampling, DomeSampling)                                                                                                              \
     X(Volumes, EnableVolumes) /* Volumes shade themselves and cast shadows on surfaces. */                                                     \
     X(Interiors, EnableInteriors) /* Some volumes fill closed meshes. */                                                                       \
-    X(Debug, EnableDebug)
+    X(Debug, EnableDebug)                                                                                                                      \
+    X(Matte, EnableMatte)
 
 enum class PbrFeature : uint32_t {
 #define FEATURE_BIT(bit, symbol) bit,
     PBR_FEATURES(FEATURE_BIT)
 #undef FEATURE_BIT
-    // These two select pipelines on the CPU.
+    // These select pipelines on the CPU.
     BoundedAreaShadows,
     RayTracing,
+    MaterialOutput,
+    LightingOutput,
 };
 
 #ifdef __METAL_VERSION__
@@ -72,7 +75,7 @@ PBR_FEATURES(FEATURE_CONSTANT)
 
 // The surface pattern driver specializes its input mask outside the 64 feature bits.
 GPU_CONSTANT uint32_t PrimaryNeedsConstant = 64;
-static_assert(uint32_t(PbrFeature::RayTracing) < PrimaryNeedsConstant);
+static_assert(uint32_t(PbrFeature::LightingOutput) < PrimaryNeedsConstant);
 
 // Check the drawn features when scheduling and the material inputs when shading.
 // Rough diffuse only needs directional evaluation when tracing a diffuse bounce.

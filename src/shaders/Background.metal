@@ -25,6 +25,6 @@ fragment float4 BackgroundFragment(
     const float3 env_dir = view.EnvRotation.Unpack() * world_dir;
     const uint mip_count = max(view.Ibl.SpecularEnvMipCount, 1u);
     const float lod = clamp(view.BackgroundBlur, 0.0f, 1.0f) * float(mip_count - 1u);
-    const float3 linear_color = scene.SampleCubeLod(view.Ibl.SpecularEnvSamplerSlot, env_dir, lod).rgb * view.EnvIntensity + DomeBackground(scene, world_dir, saturate(view.BackgroundBlur));
+    const float3 linear_color = scene.SampleCubeLod(view.Ibl.SpecularEnvSamplerSlot, env_dir, lod).rgb * view.EnvIntensity + DomeBackground(scene, world_dir, saturate(view.BackgroundBlur), InvalidOffset, false, !TransmissionPrepass);
     return float4(TransmissionPrepass ? linear_color : linear_color * view.Exposure, view.WorldOpacity);
 }

@@ -420,6 +420,14 @@ void UpdateVisibility(state::Registry &r, const state::DirtySet &dirty) {
 bool UpdateCollectionFilters(state::Registry &r, const SceneChanges &changes, state::IndexSet &owners) {
     bool all = false;
     for (auto [scene, shown, view] : r.view<const SceneBuffers, const ViewportFilters>().each()) {
+        for (const auto &[id, old] : shown.Outputs) {
+            if (id == state::Document || (old.Queries && old.FilterRevision == changes.Revision)) continue;
+            auto &entry = r.edit<SceneBuffers>(scene).Outputs.at(id);
+            entry.FilterRevision = changes.Revision;
+            if (!entry.Queries) entry.Queries = std::make_unique<std::array<CollectionQuery, 4>>();
+            for (auto role : PassRoles) (*entry.Queries)[PassIndex(role)] = CachedQuery(r, {id, role});
+            all = true;
+        }
         if (shown.FilterRevision == changes.Revision && !changes.Filters.contains(scene)) continue;
         if (!shown.Isolated && shown.FilterMatches.empty() && shown.HiddenObjects.empty() &&
             (changes.IgnoreFilters || (view.Solo == state::Null && view.Muted.empty() && view.HiddenObjects.empty()))) continue;
@@ -467,31 +475,32 @@ void LayoutLights(state::Registry &r, GpuBuffers &buffers) {
     LightGroups groups{r, buffers.Instances.TransformBuffer.Count<Affine>()};
     uint32_t count = 0;
     for (auto scene : SortedEntities(r.view<const SceneBuffers>())) {
-        auto &shown = r.edit<SceneBuffers>(scene);
-        auto bindings = buffers.LightBindings.SetCount<LightBinding>(count + uint32_t(lights.size()));
-        shown.Lights.Offset = count;
-        shown.DomeStart = shown.MeshCount = 0;
-        shown.HasDome = shown.HasMeshLight = shown.MeshLinks = false;
-        for (auto e : lights) {
-            if (!InScene(r, e, scene) || shown.Filtered(r, e)) continue;
-            const auto index = indices.at(source(e));
-            const bool dome = values[index].Type == LightType::Dome;
-            shown.HasDome |= dome;
-            const bool mesh = values[index].Type == LightType::Mesh;
-            shown.HasMeshLight |= mesh;
-            const auto slot = r.get<const RenderInstance>(e).BufferIndex;
-            if (slot == InvalidOffset || PlacedHidden(r, e)) continue;
-            if (!dome) ++shown.DomeStart;
-            if (mesh) ++shown.MeshCount;
-            auto &binding = bindings[count++];
-            binding = {slot, index};
-            if (const auto *links = r.try_get<const LightLinks>(PlacedSource(r, e))) {
-                binding.Receivers = groups.Add(e, CollectionRole::Receivers, *links);
-                binding.Casters = groups.Add(e, CollectionRole::Casters, *links);
-                shown.MeshLinks |= mesh && (binding.Receivers || binding.Casters);
+        r.edit<SceneBuffers>(scene).Each([&](SceneBuffers &shown) {
+            auto bindings = buffers.LightBindings.SetCount<LightBinding>(count + uint32_t(lights.size()));
+            shown.Lights.Offset = count;
+            shown.DomeStart = shown.MeshCount = 0;
+            shown.HasDome = shown.HasMeshLight = shown.MeshLinks = false;
+            for (auto e : lights) {
+                if (!InScene(r, e, scene) || (!shown.Queries && shown.Filtered(r, e))) continue;
+                const auto index = indices.at(source(e));
+                const bool dome = values[index].Type == LightType::Dome;
+                shown.HasDome |= dome;
+                const bool mesh = values[index].Type == LightType::Mesh;
+                shown.HasMeshLight |= mesh;
+                const auto slot = r.get<const RenderInstance>(e).BufferIndex;
+                if (slot == InvalidOffset || PlacedHidden(r, e) || (shown.Queries && shown.Filtered(r, e))) continue;
+                if (!dome) ++shown.DomeStart;
+                if (mesh) ++shown.MeshCount;
+                auto &binding = bindings[count++];
+                binding = {slot, index};
+                if (const auto *links = r.try_get<const LightLinks>(PlacedSource(r, e))) {
+                    binding.Receivers = groups.Add(e, CollectionRole::Receivers, *links);
+                    binding.Casters = groups.Add(e, CollectionRole::Casters, *links);
+                    shown.MeshLinks |= mesh && (binding.Receivers || binding.Casters);
+                }
             }
-        }
-        shown.Lights.Count = count - shown.Lights.Offset;
+            shown.Lights.Count = count - shown.Lights.Offset;
+        });
     }
     buffers.LightBindings.SetUsedSize(count * sizeof(LightBinding));
     std::ranges::copy(groups.Words, buffers.LightGroups.SetCount<uint32_t>(uint32_t(groups.Words.size())).begin());
@@ -637,14 +646,19 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     if (!rendering && (pass == EventPass::Restore || !animation_changes.Edited.empty())) {
         animation_changes.SceneAnimated = false;
+        auto &visibility = animation_changes.VisibilityKeys;
+        visibility.clear();
         animation_changes.GraphInputs.clear();
         for (const auto [e, clips] : r.view<const AnimationClips>(state::Stored).each()) {
             const auto channels = ChannelsOf(animation::ActiveClip(r, clips));
             if (channels.empty()) continue;
             if (r.any_of<graph::GraphNode, graph::SubgraphInterface>(e)) animation_changes.GraphInputs.push_back(e);
+            for (const auto &ch : channels)
+                if (ch.Target.Component == state::Key<Visibility>()) visibility.append_range(ch.Times);
             if (!animation_changes.SceneAnimated)
                 animation_changes.SceneAnimated = std::ranges::any_of(channels, [](const auto &ch) { return ch.Target.Component != state::Key<CameraOptics>(); });
         }
+        std::ranges::sort(visibility);
     }
     animation::EvaluateOwners(r, eval_seconds, advance || rendering, pass != EventPass::Restore && (advance || rendering || !animation_changes.Edited.empty()));
     if (advance || !animation_changes.Edited.empty()) redraw();
@@ -976,7 +990,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         if (scenes_changed) {
             for (const auto mesh_entity : r.view<const ModelsBuffer>()) RetallyMesh(r, mesh_entity);
         }
-        if (changed & InstanceStateHidden) request();
+        if (changed & InstanceStateHidden) ++buffers.RayLayoutRevision;
+        if (changed & (InstanceStateHidden | InstanceCameraHidden | InstanceMatte)) request();
         else if (changed || AnyChanged(selected_tracker, active_tracker) || state::AnyDocumentChanged(render_changes.InstanceVisibility)) redraw();
     }
     {
@@ -1028,7 +1043,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (!lenses.empty()) {
         scene_state.OverlayJobsDirty = true;
         for (const auto [viewport, view, display] : r.view<const ViewCameraState, const ViewportDisplay>().each()) {
-            if (!view.Output.Settings.empty() && lenses.contains(state::Document)) {
+            if (view.Output.Settings != state::Null && lenses.contains(state::Document)) {
                 RequestFrame(r, viewport);
                 continue;
             }
@@ -1458,7 +1473,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (shading_changed || animation_changes.Edited.contains(state::Document) ||
         std::ranges::any_of(animation_changes.Edited.Documents(), [&](state::Entity e) { return r.valid(e) && r.any_of<Material, graph::Op, graph::SubgraphNode, graph::SubgraphInterface>(e); }))
         DeriveMaterialFeatures(r);
-    if (filters_changed || sync.SlotsChanged || scenes_changed || mode_changed || mesh_layout || displays_refreshed || refit_geometry ||
+    if (sync.SlotsChanged || scenes_changed || mode_changed || mesh_layout || displays_refreshed || refit_geometry ||
         AnyChanged(mesh_changes.Geometry, mesh_changes.Material, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership, render_changes.ActiveMaterialVariant, render_changes.ObjectMaterials)) {
         ++buffers.RayLayoutRevision;
     } else if (!scene_changes.WorldTransform.empty()) {
@@ -1528,7 +1543,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     scene.Parent.bind(r).on<ResetTransform>(On::Create | On::Destroy).on<SceneParent>(On::Create | On::Update | On::Destroy);
     scene.Hierarchy.bind(r).on<SceneParent>(On::Create | On::Update | On::Destroy).on<SceneChildren>(On::Create | On::Update | On::Destroy);
     scene.Membership.bind(r).on<SceneMembership>(On::Create | On::Update | On::Destroy);
-    scene.Collections.bind(r).on<SceneCollection>(On::Create | On::Update | On::Destroy).on<LightLinks>(On::Create | On::Update | On::Destroy).on<CollisionFilter>(On::Create | On::Update | On::Destroy);
+    scene.Collections.bind(r).on<PassCollections>(On::Create | On::Update | On::Destroy).on<SceneCollection>(On::Create | On::Update | On::Destroy).on<LightLinks>(On::Create | On::Update | On::Destroy).on<CollisionFilter>(On::Create | On::Update | On::Destroy);
     scene.Names.bind(r).on<Name>(On::Create | On::Update | On::Destroy);
     // Deleted identities must still invalidate cached paths and API names.
     scene.Filters.bind(r).on<ViewportFilters>(On::Create | On::Update);

@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <functional>
+#include <memory>
 #include <zlib.h>
 
 #define STB_IMAGE_WRITE_STATIC
@@ -165,41 +167,19 @@ EncodeImageJpegRgba8(std::span<const std::byte> rgba8, uint32_t width, uint32_t 
 }
 
 namespace {
-// Floats in zip blocks: one gray channel, or RGBA with an alpha of one.
-// A single linear representation preserves signed normals, height and HDR values across all tiles.
-template<typename Float> std::expected<std::vector<std::byte>, std::string> EncodeExr(std::span<const Float> texels, uint32_t width, uint32_t height) {
-    const auto pixels = size_t(width) * height;
-    if (!pixels || (texels.size() != pixels && texels.size() != 4 * pixels)) return std::unexpected{"Invalid EXR texture size"};
-    const auto stride = uint32_t(texels.size() / pixels);
-    constexpr uint32_t BlockLines{16};
-    const uint32_t blocks = (height + BlockLines - 1u) / BlockLines;
-    std::vector<std::vector<Bytef>> made(blocks);
-    ParallelFor(blocks, [&](uint32_t block) {
-        const uint32_t first = block * BlockLines, lines = std::min(BlockLines, height - first);
-        // A line holds its channels one after another in the order of their names: A, B, G, R.
-        std::vector<Float> planar(size_t(lines) * width * stride);
-        auto *value = planar.data();
-        for (uint32_t y = first; y < first + lines; ++y) {
-            const Float *line = texels.data() + size_t(y) * width * stride;
-            if (stride == 4u) value = std::fill_n(value, width, Float(1));
-            for (uint32_t c = std::min(stride, 3u); c-- > 0u;)
-                for (uint32_t x = 0; x < width; ++x) *value++ = line[size_t(x) * stride + c];
-        }
-        // A zip block holds the even bytes and then the odd bytes, each as its difference from the byte before.
-        const auto *plain = reinterpret_cast<const Bytef *>(planar.data());
-        const size_t size = planar.size() * sizeof(Float);
-        std::vector<Bytef> ordered(size);
-        for (size_t i = 0; i < size; ++i) ordered[(i & 1u) * (size / 2u) + i / 2u] = plain[i];
-        for (size_t i = size - 1u; i > 0u; --i) ordered[i] = Bytef(ordered[i] - ordered[i - 1u] + 128u);
-        auto &deflated = made[block];
-        uLongf length = compressBound(uLong(size));
-        deflated.resize(length);
-        deflated.resize(compress2(deflated.data(), &length, ordered.data(), uLong(size), 5) == Z_OK ? length : 0u);
-        // A block that deflate does not shrink holds the lines themselves.
-        if (deflated.size() >= size) deflated.assign(plain, plain + size);
-    });
-    if (std::ranges::any_of(made, [](const auto &block) { return block.empty(); })) return std::unexpected{"Failed to encode a baked OpenEXR texture"};
-
+// Stream bounded batches of ZIP blocks. Both bake images and camera products use this layout.
+template<typename Write>
+std::expected<void, std::string> EncodeScanlines(const ExrImage &image, std::span<const std::byte> source, Write write, uint32_t row = 0, uint32_t rows = 0, uint64_t end = 0) {
+    const auto width = image.Width, height = image.Height;
+    constexpr uint32_t BlockLines = 16;
+    if (!rows) rows = height;
+    if (row >= height || rows > height - row || row % BlockLines || (rows % BlockLines && row + rows != height))
+        return std::unexpected{"Invalid EXR scanline range"};
+    const uint64_t pixels = uint64_t(width) * rows;
+    if (!pixels || width > INT_MAX || height > INT_MAX || image.Display[0] <= 0 || image.Display[1] <= 0 || !std::isfinite(image.Aspect) || image.Aspect <= 0 || image.Channels.empty())
+        return std::unexpected{"Invalid EXR image dimensions or channels"};
+    const uint32_t blocks = (rows + BlockLines - 1) / BlockLines;
+    if (!image.Stride || pixels > source.size() / image.Stride) return std::unexpected{"Invalid EXR source layout"};
     std::vector<std::byte> out;
     const auto put = [&](const auto &value) { Append(out, &value, sizeof value); };
     const auto attribute = [&](const char *name, const char *type, std::span<const std::byte> value) {
@@ -209,38 +189,134 @@ template<typename Float> std::expected<std::vector<std::byte>, std::string> Enco
     };
     const auto bytes = [](const auto &value) { return std::as_bytes(std::span{&value, 1u}); };
     std::vector<std::byte> channels;
-    for (const char name : std::string_view{stride == 1u ? "Y" : "ABGR"}) {
-        // The type (1 for 16-bit floats, 2 for 32-bit), whether it is perceptually linear, and the sampling across and down
-        const int32_t channel[]{sizeof(Float) == 2u ? 1 : 2, 0, 1, 1};
-        channels.insert(channels.end(), {std::byte(name), std::byte{0}});
+    bool long_names = false;
+    uint64_t row_bytes = 0;
+    std::string_view previous;
+    for (const auto &ch : image.Channels) {
+        if (ch.Name <= previous) return std::unexpected{"EXR channel names must be unique and sorted"};
+        previous = ch.Name;
+        if (ch.Name.empty() || ch.Name.size() > 255 || ch.Name.contains('\0')) return std::unexpected{"Invalid EXR channel name"};
+        long_names |= ch.Name.size() > 31;
+        const bool half = ch.Type == ExrType::Half || ch.Type == ExrType::OneHalf;
+        const uint32_t input = half || ch.Type == ExrType::HalfToFloat ? 2u : 4u;
+        if (input > image.Stride || ch.Offset > image.Stride - input) return std::unexpected{"Invalid EXR channel offset"};
+        row_bytes += uint64_t(width) * (half ? 2u : 4u);
+        const int32_t type = ch.Type == ExrType::UInt ? 0 : (half ? 1 : 2);
+        const int32_t channel[]{type, 0, 1, 1};
+        Append(channels, ch.Name.c_str(), ch.Name.size() + 1);
         Append(channels, channel, sizeof channel);
     }
+    if (row_bytes > INT_MAX / BlockLines) return std::unexpected{"EXR scanline block too large"};
     channels.push_back(std::byte{0});
-    const int32_t window[]{0, 0, int32_t(width - 1u), int32_t(height - 1u)};
+    const auto [x, y] = image.Origin;
+    if (int64_t(x) + width - 1 > INT_MAX || int64_t(y) + height - 1 > INT_MAX) return std::unexpected{"EXR data window overflow"};
+    const int32_t window[]{x, y, x + int32_t(width - 1), y + int32_t(height - 1)};
+    const int32_t display[]{0, 0, image.Display[0] - 1, image.Display[1] - 1};
     const float center[]{0.f, 0.f};
     // The magic number and the version. Compression 3 is zip, and line order 0 is top first.
-    put(uint32_t{20000630u}), put(uint32_t{2u});
+    put(uint32_t{20000630u}), put(uint32_t{long_names ? 0x402u : 2u});
     attribute("channels", "chlist", channels);
     attribute("compression", "compression", bytes(uint8_t{3u}));
     attribute("dataWindow", "box2i", bytes(window));
-    attribute("displayWindow", "box2i", bytes(window));
+    attribute("displayWindow", "box2i", bytes(display));
     attribute("lineOrder", "lineOrder", bytes(uint8_t{0u}));
-    attribute("pixelAspectRatio", "float", bytes(1.f));
+    attribute("pixelAspectRatio", "float", bytes(image.Aspect));
     attribute("screenWindowCenter", "v2f", bytes(center));
     attribute("screenWindowWidth", "float", bytes(1.f));
     attribute("xDensity", "float", bytes(72.f));
     out.push_back(std::byte{0});
-    // The offset of each block, then the blocks, each after its first line and its size
-    uint64_t offset = out.size() + sizeof(uint64_t) * blocks;
-    for (const auto &block : made) put(offset), offset += 2u * sizeof(int32_t) + block.size();
-    out.reserve(offset);
-    for (uint32_t block = 0; block < blocks; ++block) {
-        put(int32_t(block * BlockLines)), put(int32_t(made[block].size()));
-        Append(out, made[block].data(), made[block].size());
+    if (!row && !write(0, out.data(), out.size())) return std::unexpected{"EXR header write failed"};
+    std::vector<uint64_t> offsets(blocks);
+    uint64_t offset = row ? end : out.size() + ((height + BlockLines - 1) / BlockLines) * sizeof(uint64_t);
+    const uint32_t batch = uint32_t(std::clamp<uint64_t>((32u << 20) / (row_bytes * BlockLines), 1, 16));
+    for (uint32_t first = 0; first < blocks; first += batch) {
+        const auto count = std::min(batch, blocks - first);
+        std::vector<std::vector<Bytef>> made(count);
+        ParallelFor(count, [&](uint32_t index) {
+            const uint32_t begin = (first + index) * BlockLines, lines = std::min(BlockLines, rows - begin);
+            const size_t size = lines * row_bytes;
+            auto scratch = std::make_unique_for_overwrite<Bytef[]>(2 * size);
+            auto *plain = scratch.get(), *ordered = plain + size;
+            auto *value = plain;
+            for (uint32_t line = begin; line < begin + lines; ++line)
+                for (const auto &ch : image.Channels) {
+                    const auto copy = [&](auto v, auto convert) {
+                        const auto *start = source.data() + ch.Offset + size_t(line) * width * image.Stride;
+                        for (uint32_t col = 0; col < width; ++col) {
+                            std::memcpy(&v, start + col * image.Stride, sizeof v);
+                            const auto sample = convert(v);
+                            std::memcpy(value, &sample, sizeof sample);
+                            value += sizeof sample;
+                        }
+                    };
+                    switch (ch.Type) {
+                        case ExrType::OneFloat: copy(1.f, [](float) { return 1.f; }); break;
+                        case ExrType::OneHalf: copy(_Float16(1), [](_Float16) { return _Float16(1); }); break;
+                        case ExrType::HalfToFloat: copy(_Float16{}, [](auto h) { return float(h); }); break;
+                        case ExrType::Half: copy(uint16_t{}, std::identity{}); break;
+                        default: copy(uint32_t{}, std::identity{}); break;
+                    }
+                }
+            // A zip block holds the even bytes and then the odd bytes, each as its difference from the byte before.
+            for (size_t i = 0; i < size / 2; ++i) {
+                ordered[i] = plain[2 * i];
+                ordered[size / 2 + i] = plain[2 * i + 1];
+            }
+            for (size_t i = size - 1u; i > 0u; --i) ordered[i] = Bytef(ordered[i] - ordered[i - 1u] + 128u);
+            auto &deflated = made[index];
+            uLongf length = compressBound(uLong(size));
+            deflated.resize(length);
+            deflated.resize(compress2(deflated.data(), &length, ordered, uLong(size), 5) == Z_OK ? length : 0u);
+            // A block that deflate does not shrink holds the lines themselves.
+            if (deflated.size() >= size) deflated.assign(plain, plain + size);
+        });
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &block = made[i];
+            if (block.empty()) return std::unexpected{"Failed to compress EXR scanlines"};
+            offsets[first + i] = offset;
+            const int32_t info[]{y + int32_t(row + (first + i) * BlockLines), int32_t(block.size())};
+            if (!write(offset, info, sizeof info) || !write(offset + sizeof info, block.data(), block.size())) return std::unexpected{"EXR block write failed"};
+            offset += sizeof info + block.size();
+        }
     }
-    return out;
+    if (!write(out.size() + row / BlockLines * sizeof(uint64_t), offsets.data(), offsets.size() * sizeof(uint64_t))) return std::unexpected{"EXR offset write failed"};
+    return {};
+}
+
+template<typename Float> std::expected<std::vector<std::byte>, std::string> EncodeExr(std::span<const Float> texels, uint32_t width, uint32_t height) {
+    const size_t pixels = size_t(width) * height;
+    if (!pixels || (texels.size() != pixels && texels.size() != 4 * pixels)) return std::unexpected{"Invalid EXR texture size"};
+    const auto stride = texels.size() / pixels;
+    constexpr auto type = sizeof(Float) == 2 ? ExrType::Half : ExrType::Float;
+    std::array<ExrChannel, 4> channels;
+    if (stride == 1) channels[0] = {"Y", type, 0};
+    else {
+        channels[0] = {"A", sizeof(Float) == 2 ? ExrType::OneHalf : ExrType::OneFloat, 0};
+        for (unsigned i = 0; i < 3; ++i) channels[3 - i] = {std::string(1, "RGB"[i]), type, i * sizeof(Float)};
+    }
+    std::vector<std::byte> result;
+    const ExrImage image{width, height, {int32_t(width), int32_t(height)}, {}, 1, std::span{channels}.first(stride), stride * sizeof(Float)};
+    auto status = EncodeScanlines(image, std::as_bytes(texels), [&](uint64_t offset, const void *data, size_t size) {
+        if (result.size() < offset + size) result.resize(offset + size);
+        std::memcpy(result.data() + offset, data, size);
+        return true;
+    });
+    if (!status) return std::unexpected{status.error()};
+    return result;
 }
 } // namespace
+
+std::expected<void, std::string> WriteExr(std::ostream &file, const ExrImage &image, std::span<const std::byte> source, uint32_t row, uint32_t rows) {
+    const uint64_t end = row ? uint64_t(file.tellp()) : 0;
+    uint64_t pos = end;
+    auto result = EncodeScanlines(image, source, [&](uint64_t offset, const void *data, size_t size) {
+        if (pos != offset) file.seekp(std::streamoff(offset));
+        pos = offset + size;
+        return bool(file.write(static_cast<const char *>(data), std::streamsize(size))); }, row, rows, end);
+    if (!result) return result;
+    if (rows && row + rows < image.Height && !file.seekp(0, std::ios::end)) return std::unexpected{"EXR seek failed"};
+    return {};
+}
 
 std::expected<std::vector<std::byte>, std::string> EncodeImageExr(std::span<const float> texels, uint32_t width, uint32_t height) { return EncodeExr(texels, width, height); }
 std::expected<std::vector<std::byte>, std::string> EncodeImageExr(std::span<const _Float16> texels, uint32_t width, uint32_t height) { return EncodeExr(texels, width, height); }

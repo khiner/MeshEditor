@@ -154,6 +154,7 @@ RenderTargets::VolumeResourcesT *ListVolumes(state::Registry &r, const mtl::Cont
     for (const auto [e, volume, models] : r.view<const MeshVolume, const ModelsBuffer>().each()) {
         const auto &record = RecordOf(r, e);
         for (uint32_t slot = models.InstanceRange.Offset; slot < models.InstanceRange.Offset + models.InstanceCount; ++slot) {
+            // Keep camera-hidden volumes available to shadow and indirect rays.
             if (instance_states[slot] & InstanceStateHidden) continue;
             const auto key = studio ? std::nullopt : graph::FillKeyOf(r, record, slot);
             const auto found = key ? volume.Fills.find(*key) : volume.Fills.end();
@@ -396,6 +397,7 @@ void ShadeVolumes(state::Registry &r, mtl::PassChain &chain, const Viewport &vie
         shade.Cmd->SetTexture(*splats->Front, 3);
         if (splats->Back) shade.Cmd->SetTexture(*splats->Back, 4);
         shade.Cmd->SetTexture(*splats->Distance, 5);
+        if (splats->Holdout) shade.Cmd->SetTexture(*splats->Holdout, 6);
     }
     if (volumes.Refractions) {
         KernelOf(r, volumes, "VolumeRefract", volumes.Motion, volumes.SplatLayers).Bind(shade);
@@ -431,7 +433,7 @@ void DrawVolumeBricks(state::Registry &r, mtl::RenderEncoder encoder, std::span<
         const auto &record = records[volume.Lattice];
         VolumeBricksPushConstants pc{.ObjectFromVoxel = volume.ObjectFromVoxel, .Store = BuffersOf(store), .Lattice = volume.Lattice};
         for (uint32_t slot = models.InstanceRange.Offset; slot < models.InstanceRange.Offset + models.InstanceCount; ++slot) {
-            if (instance_states[slot] & InstanceStateHidden) continue;
+            if (instance_states[slot] & InstancePrimaryHidden) continue;
             pc.Instance = slot;
             // Each dispatch stays within the mesh grid's dimension limit.
             const auto groups = (record.BrickCount + record.TileCount + 3u) / 4u;

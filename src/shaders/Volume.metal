@@ -9,8 +9,9 @@
 // The layers of splats in the view: none, a front one, or one on each side of the nearest transparent surface.
 constant uint SplatLayers [[function_constant(VolumeSplatsConstant)]];
 constant bool HasSplats = SplatLayers > 0u;
-constant bool HasBackSplats = SplatLayers > 1u;
-#define SPLAT_LAYER_ARGS texture2d<float, access::read> front_splats [[texture(3), function_constant(HasSplats)]], texture2d<float, access::read> back_splats [[texture(4), function_constant(HasBackSplats)]], texture2d<float, access::read> splat_distance [[texture(5), function_constant(HasSplats)]]
+constant bool HasBackSplats = (SplatLayers & 2u) != 0;
+constant bool HasHoldouts = (SplatLayers & 4u) != 0;
+#define SPLAT_LAYER_ARGS texture2d<float, access::read> splat_holdout [[texture(6), function_constant(HasHoldouts)]], texture2d<float, access::read> front_splats [[texture(3), function_constant(HasSplats)]], texture2d<float, access::read> back_splats [[texture(4), function_constant(HasBackSplats)]], texture2d<float, access::read> splat_distance [[texture(5), function_constant(HasSplats)]]
 
 // The distance along a ray to a layer's mean distance along the view direction, which `weighted` holds times the opacity.
 inline float LayerDistance(const thread Scene &scene, VolumeRay ray, float weighted, float alpha) {
@@ -175,7 +176,7 @@ kernel void VolumePrepare(SCENE_ARGS, device uint *tiles [[buffer(6)]], uint i [
             hi = max(hi, pixel);
         }
         if (behind && behind < corners) lo = float2(0), hi = size;
-        if (all(hi > 0.f) && all(lo < size)) out.Pixels = uint4(uint2(max(floor(lo), 0.f)), uint2(min(ceil(hi), size)));
+        if (all(hi > 0.f) && all(lo < size) && !(scene.InstanceStates(view.InstanceStateSlot)[draw.Instance] & InstanceCameraHidden)) out.Pixels = uint4(uint2(max(floor(lo), 0.f)), uint2(min(ceil(hi), size)));
     }
     BindlessBufferMutable(VolumeView, bindless, view.Volumes.Views)[i] = out;
     BindlessBufferMutable(AABB, bindless, view.Volumes.Worlds)[i] = world;
@@ -454,6 +455,7 @@ kernel void VolumeShade(
 
     const Scene scene{bindless, view, theme, workspace};
     VolumeMarchInput in;
+    in.Primary = true;
     const float surface = pc.OccludedByDepth ? depth.read(pixel) : 0.f;
     const auto ray = VolumeViewRay(scene, pixel, surface);
     in.Mask = tiles + TileMask(view, tile);
@@ -463,17 +465,19 @@ kernel void VolumeShade(
     uint rng = VolumeSeed(ray, pc.Frame);
     const bool studio = pc.KeyLight != InvalidOffset;
     float4 front(0), back(0);
-    float2 layer_distance(0);
+    float2 layer_distance(0), splat_matte(0);
     if (HasSplats) {
         front = front_splats.read(pixel);
+        if (HasHoldouts) splat_matte = splat_holdout.read(pixel).xy;
         if (HasBackSplats) back = back_splats.read(pixel);
         const float2 weighted = splat_distance.read(pixel).xy;
         layer_distance = {front.a > 0.f ? LayerDistance(scene, ray, weighted.x, front.a) : 0.f, back.a > 0.f ? LayerDistance(scene, ray, weighted.y, back.a) : 0.f};
-        front.rgb = LayerLight(front, !studio);
-        back.rgb = LayerLight(back, !studio);
+        front.rgb = LayerLight(float4(front.rgb, front.a - splat_matte.x), !studio);
+        back.rgb = LayerLight(float4(back.rgb, back.a - splat_matte.y), !studio);
     }
     VolumeLightSum sum;
     float3 light_sum(0), transmittance_sum(0);
+    float held_out = 0.f;
     for (uint k = 0; k < pc.Rays; ++k, FinishStackWrites()) {
         const float2 offset = fract(noise + RaySampleOffset(pc.Frame + k));
         in.Ray = ray;
@@ -484,18 +488,20 @@ kernel void VolumeShade(
         for (uint entry = nearest;; FinishStackWrites()) {
             // March to the next surface, or to the end of the ray behind the last one.
             float4 color(0);
+            float holdout = 0.f;
             in.Ray.End = ray.End;
             bool last = entry == FragmentListEnd && !front_left && !back_left;
             const float listed_at = entry == FragmentListEnd ? VolumeFar : as_type<float>(BindlessBuffer(uint, bindless, view.FragmentListSlot)[FragmentEntryWord(view, entry)]);
             if (front_left || (back_left && layer_distance.y < listed_at)) {
                 in.Ray.End = min(front_left ? layer_distance.x : layer_distance.y, ray.End);
                 color = front_left ? front : back;
+                holdout = front_left ? splat_matte.x : splat_matte.y;
                 (front_left ? front_left : back_left) = false;
             } else if (!last) {
                 device const uint *listed = BindlessBuffer(uint, bindless, view.FragmentListSlot) + FragmentEntryWord(view, entry);
                 entry = listed[1];
                 color = float4(as_type<half4>(uint2(listed[2], listed[3]))); // With the exposure
-                if (color.a < 0.f) continue;
+                if (color.a == -1.f) continue;
                 const float at = as_type<float>(listed[0]);
                 // A point's surface can be behind the opaque one. Others passed the depth test.
                 last = at > ray.End * 1.001f;
@@ -504,6 +510,12 @@ kernel void VolumeShade(
             if (in.Ray.End > in.Ray.Start) MarchVolumes(scene, in, sum, rng);
             if (last) break;
             in.Ray.Start = max(in.Ray.Start, in.Ray.End);
+            // The matte absorbs light from behind without adding its own opacity.
+            if (color.a <= -2.f) {
+                color.a = -2.f - color.a;
+                holdout = color.a;
+            }
+            held_out += holdout * dot(sum.Transmittance, float3(1.f / 3.f));
             light_sum += sum.Through * color.rgb;
             sum.Transmittance *= 1.f - color.a;
             sum.Through *= 1.f - color.a;
@@ -511,16 +523,17 @@ kernel void VolumeShade(
         }
         if (!studio) ScatterBackground(scene, in.Ray.Direction, surface > 0.f, sum);
         light_sum += (studio ? 1.f : view.Exposure) * sum.Light;
+        held_out += sum.Holdout;
         transmittance_sum += sum.Transmittance;
     }
     sum.Light = min(light_sum / float(pc.Rays), 65504.f);
-    sum.Transmittance = transmittance_sum / float(pc.Rays);
+    float4 transmission = float4(transmittance_sum, held_out) / float(pc.Rays);
     if (view.SampleWeight < 1.f) {
         sum.Light = mix(light.read(pixel).rgb, sum.Light, view.SampleWeight);
-        sum.Transmittance = mix(transmittance.read(pixel).rgb, sum.Transmittance, view.SampleWeight);
+        transmission = mix(transmittance.read(pixel), transmission, view.SampleWeight);
     }
     light.write(float4(sum.Light, 0.f), pixel);
-    transmittance.write(float4(sum.Transmittance, 0.f), pixel);
+    transmittance.write(transmission, pixel);
 }
 
 vertex float4 VolumeTileVertex(
@@ -536,8 +549,9 @@ fragment float4 VolumeCompositeFragment(
     texture2d<float, access::read> light [[texture(0)]], texture2d<float, access::read> transmittance [[texture(1)]]
 ) {
     const uint2 pixel = uint2(position.xy);
-    const float3 through = transmittance.read(pixel).rgb;
-    return float4(light.read(pixel).rgb + through * behind.rgb, 1.f - (1.f - behind.a) * dot(through, float3(1.f / 3.f)));
+    const float4 through = transmittance.read(pixel);
+    const float alpha = 1.f - (1.f - behind.a) * dot(through.rgb, float3(1.f / 3.f)) - through.a;
+    return float4(light.read(pixel).rgb + through.rgb * behind.rgb, max(0.f, alpha));
 }
 
 struct VolumeOutlineTarget {

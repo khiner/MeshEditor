@@ -249,8 +249,21 @@ const ViewportDisplay &FrameDisplay(const state::Registry &r, state::Entity view
     return live.Compiling ? live.Shading.Display : r.get<const ViewportDisplay>(viewport);
 }
 
+uint64_t RequestedOutputs(const state::Registry &r, state::Entity viewport) {
+    if (const auto *layout = r.get<const Viewport>(viewport).Writing) return layout->Mask;
+    if (!r.all_of<RenderOutputs>(state::Document)) return 0;
+    return PreviewField(r, viewport).Mask();
+}
+
 RenderView CurrentRenderView(const state::Registry &r, state::Entity viewport) {
-    const auto output = OutputOf(r, viewport);
+    auto output = OutputOf(r, viewport);
+    if (output.Valid) {
+        const auto mask = RequestedOutputs(r, viewport);
+        if (mask && !(mask & (ColorPlanes | LightingPlanes))) {
+            output.Fields.DisableDof = true;
+            if (output.Fields.Shutter != ShutterMode::Open) output.Fields.Shutter = ShutterMode::Current;
+        }
+    }
     return {ViewCameraOf(r, viewport, output), RenderExtentPx(r, viewport, output), FrameDisplay(r, viewport), output};
 }
 
@@ -300,6 +313,7 @@ struct BlurSchedule {
     bool Fast{};
     uint32_t Count{};
     double Lo{}, Hi{};
+    bool ResolveAtOpen{};
     auto operator<=>(const BlurSchedule &) const = default;
 };
 
@@ -322,7 +336,7 @@ BlurSchedule ScheduleOf(const state::Registry &r, const RenderView &view) {
             const double lo = time + (mode == ShutterMode::Current ? 0 : c.Open) * range.Fps;
             const double hi = mode == ShutterMode::Camera ? time + c.Close * range.Fps : lo;
             if (!std::isfinite(lo) || !std::isfinite(hi) || hi < lo || (hi == time && lo == time && !lens)) return {};
-            return {false, lo == hi && !lens ? 1u : MotionBlurSteps(display), lo, hi};
+            return {false, lo == hi && !lens ? 1u : MotionBlurSteps(display), lo, hi, mode == ShutterMode::Open && lo != time};
         }
     }
     if ((!display.MotionBlur && !frame.Capturing) || mb.Shutter <= 0 || !(playback.Playing || frame.Scrubbing || frame.Capturing)) return {};
@@ -446,18 +460,23 @@ struct ShutterGeometry {
     }
 };
 
-void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::span<ViewRequest> group) {
+std::vector<state::Entity> MovingSurfaces(const state::Registry &r) {
+    auto timed = TimeDependentMeshes(r);
+    std::erase_if(timed, [&](state::Entity e) {
+        const auto *volume = r.try_get<const MeshVolume>(e);
+        return !r.any_of<EvaluatedMesh, graph::GraphPlacements>(e) || (volume && !volume->Inside);
+    });
+    return timed;
+}
+
+void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::span<ViewRequest> group, const std::function<void()> &read = {}) {
     const mtl::AutoreleaseScope native_scope;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     // Shader values and animated placement attributes can change the grouping of poses during a shutter.
     const auto &scene = r.Resources.get<const GpuSceneState>();
     const double current_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     const bool settled = schedule.Lo == current_frame && schedule.Hi == current_frame;
-    auto timed = settled ? std::vector<state::Entity>{} : TimeDependentMeshes(r);
-    std::erase_if(timed, [&](state::Entity e) {
-        const auto *volume = r.try_get<const MeshVolume>(e);
-        return !r.any_of<EvaluatedMesh, graph::GraphPlacements>(e) || (volume && !volume->Inside);
-    });
+    auto timed = settled ? std::vector<state::Entity>{} : MovingSurfaces(r);
     const auto &textures = r.Resources.get<const TextureStore>();
     const auto &patterns = r.Resources.get<const MaterialPatterns>();
     const bool animated_images = !textures.Animated.empty();
@@ -468,7 +487,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         schedule.Fast = false;
         schedule.Count = MotionBlurSteps(group.front().View.Display);
     }
-    const auto [fast, count, lo, hi] = schedule;
+    const auto [fast, count, lo, hi, at_open] = schedule;
     const auto &range = r.get<const TimelineRange>(state::Document);
     const double settled_pf = r.get<const PlaybackFrame>(state::Document).Value;
 
@@ -522,7 +541,10 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     };
 
     // Bind the live scene throughout an aperture sweep. Only the small view records vary.
-    const bool sample_fields = !settled && (sample_material || (animated_images && !CanCaptureFrames(textures, count)));
+    const auto &keys = r.Resources.get<const AnimationChanges>().VisibilityKeys;
+    const auto next = std::ranges::upper_bound(keys, (std::min(lo, current_frame) - 1) / range.Fps);
+    const bool visibility_changes = next != keys.end() && *next <= (std::max(hi, current_frame) - 1) / range.Fps;
+    const bool sample_fields = !settled && (at_open || visibility_changes || sample_material || (animated_images && !CanCaptureFrames(textures, count)));
     const bool stationary = settled || (!animated_images && !sample_fields && timed.empty() && r.view<const PhysicsBodyHandle>().empty() && !r.Resources.get<const AnimationChanges>().SceneAnimated);
     // Each output coalesces identical views independently. Distinct aperture positions can share a pose.
     const auto append = [&](uint32_t i, const GpuBuffers::RenderPose *pose, bool same_pose, const ShutterGeometry *geometry = nullptr) {
@@ -557,10 +579,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     // A shutter sample may have its own connectivity, shading streams and placement blocks.
     // Publish one pose at a time, then restore the settled document before resolving overlays.
     if (!fast && (sample_fields || !timed.empty())) {
-        auto &session = project::Session(r);
-        auto pin = session.History.Pin();
-        auto workspace = session.Entities.Workspace.Pin();
-        auto playback = std::exchange(session.PlaybackBase, std::nullopt);
+        project::RenderSnapshot snapshot{project::Session(r)};
         if (lo == hi) {
             EvaluateSceneFrame(r, lo, EventPass::SampleGeometry);
             for (uint32_t i = 0; i < count; ++i) append(i, nullptr, true);
@@ -570,15 +589,21 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
                 EvaluateSceneFrame(r, sample_time(i), EventPass::SampleGeometry);
                 render(i ? RenderPhase::BlurAccumulate : RenderPhase::BlurAccumulateFirst, i + 1);
             }
-        const bool returning = std::exchange(session.Returning, true);
-        if (auto result = session.History.Restore(pin); !result) action::Fail(r, result.error());
-        session.Returning = returning;
-        session.History.Release(pin);
-        (void)session.Entities.Workspace.Restore(workspace);
-        session.Entities.Workspace.Trie.Release(workspace);
-        session.PlaybackBase = std::move(playback);
+        // An instantaneous shutter moves the sharp hit as well as the integrated image.
+        // Resolve with the matching pose, lights and draw lists before releasing the sample.
+        std::exception_ptr failure;
+        if (at_open) {
+            for (auto &request : group) request.View.Camera = ViewCameraOf(r, request.Viewport, request.View.Output);
+            render(RenderPhase::BlurResolve);
+            try {
+                if (read) read();
+            } catch (...) { failure = std::current_exception(); }
+        }
+        if (auto result = snapshot.Restore(); !result) action::Fail(r, result.error());
         restore_frame();
-        return render(RenderPhase::BlurResolve);
+        if (failure) std::rethrow_exception(failure);
+        if (!at_open) render(RenderPhase::BlurResolve);
+        return;
     }
     std::vector<ShutterGeometry> geometry;
     const auto poses = !fast && lo == hi ? 1u : count;
@@ -601,7 +626,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
             restore_frame();
             schedule.Fast = false;
             schedule.Count = MotionBlurSteps(group.front().View.Display);
-            return RenderMotionBlurredFrames(r, schedule, group);
+            return RenderMotionBlurredFrames(r, schedule, group, read);
         }
         append(i, &pose, false, geometry.empty() ? nullptr : &geometry.back());
     }
@@ -614,6 +639,44 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
 }
 } // namespace
 
+struct OutputMotion {
+    GpuBuffers::RenderPose Pose;
+    std::optional<ShutterGeometry> Geometry;
+    SceneViewUBO View;
+};
+
+const SceneViewUBO &OutputMotionView(const Viewport &viewport) { return viewport.Motion->View; }
+
+namespace {
+void SampleOutputMotion(state::Registry &r, state::Entity viewport, const RenderView &view) {
+    auto &live = r.edit<Viewport>(viewport);
+    if (!view.Output.Valid || !(RequestedOutputs(r, viewport) & OutputBit(OutputChannel::Motion))) {
+        live.Motion.reset();
+        return;
+    }
+    if (live.Motion && !live.RenderRequested) return;
+    WaitForRender(r);
+    const auto now = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    const auto settled = r.get<const PlaybackFrame>(state::Document).Value;
+    const auto schedule = ScheduleOf(r, view);
+    const auto next = (schedule.ResolveAtOpen ? schedule.Lo : double(now)) + 1.;
+    const auto fps = r.get<const TimelineRange>(state::Document).Fps;
+    auto timed = MovingSurfaces(r);
+    auto future = std::make_shared<OutputMotion>();
+    EvaluateSceneFrame(r, next, EventPass::Sample);
+    CaptureRenderPose(r, future->Pose, nullptr, !timed.empty());
+    future->View = SampleView(r, {viewport, view}, 0, 1, (next - 1) / fps);
+    future->Pose.ApplyTo(future->View);
+    if (!timed.empty()) {
+        auto &geometry = future->Geometry.emplace(r, timed, next, future->Pose.Transforms->GetMutableSpan<Affine>());
+        if (geometry.Compatible) future->View.MeshRecordSlot = geometry.Records.Slot;
+    }
+    EvaluateSceneFrame(r, now, EventPass::Render);
+    r.edit<PlaybackFrame>(state::Document).Value = settled;
+    r.edit<Viewport>(viewport).Motion = std::move(future);
+}
+} // namespace
+
 void SubmitViewports(state::Registry &r) {
     const profile::CpuScope scope{"SubmitViewports"};
     std::vector<std::pair<state::Entity, RenderView>> sharp;
@@ -623,14 +686,12 @@ void SubmitViewports(state::Registry &r) {
         const auto view = StepViewport(r, viewport);
         const auto &live = r.get<const Viewport>(viewport);
         if (view.Display != FrameDisplay(r, viewport) || !ViewportImageReady(live)) continue;
+        if (live.RenderRequested) SampleOutputMotion(r, viewport, view);
         if (const auto schedule = ScheduleOf(r, view); schedule.Count) {
             if (live.RenderRequested) groups[schedule].push_back({viewport, view});
             continue;
         }
-        const auto &ray = view.Display.RayTracing;
-        const bool accumulating = (ray.Enabled && ray.Denoise && live.Targets.RayTracing && live.Targets.RayTracing->Frames > 0 && live.Targets.RayTracing->Frames < std::clamp<uint32_t>(ray.RefinementFrames, 1, 4096)) ||
-            live.Targets.Refinement.Active;
-        if (live.RenderRequested || BlurredPhase(live.RecordedPhase) || accumulating) sharp.push_back({viewport, view});
+        if (live.RenderRequested || BlurredPhase(live.RecordedPhase) || live.Accumulating(view.Display.RayTracing)) sharp.push_back({viewport, view});
     }
     if (!groups.empty()) {
         // Preserve pending requests on other views across temporary shutter evaluations.
@@ -783,15 +844,18 @@ void DeinitViewport(state::Registry &r) {
     DeinitEntityNames(r);
 }
 
-void PresentViewport(state::Registry &r, state::Entity viewport) {
+void PresentViewport(state::Registry &r, state::Entity viewport, const std::function<void()> &read) {
     ProcessComponentEvents(r, EventPass::Settle);
     const auto view = StepViewport(r, viewport);
     if (!ViewportImageReady(r.get<const Viewport>(viewport))) return;
+    SampleOutputMotion(r, viewport, view);
     if (const auto schedule = ScheduleOf(r, view); schedule.Count) {
         ViewRequest group[]{{viewport, view}};
-        RenderMotionBlurredFrames(r, schedule, group);
+        RenderMotionBlurredFrames(r, schedule, group, read);
+        if (schedule.ResolveAtOpen) return;
     } else {
         SubmitFrame(r, viewport, view);
         WaitForRender(r);
     }
+    if (read) read();
 }

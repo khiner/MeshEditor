@@ -1,4 +1,5 @@
 #include "scene/Collections.h"
+#include "CameraTypes.h"
 
 #include "SortUnique.h"
 #include "armature/ArmatureComponents.h"
@@ -19,7 +20,7 @@
 using state::Entity, state::Null;
 
 bool CollectionDefaultsToAll(CollectionRole role) {
-    return role == CollectionRole::Receivers || role == CollectionRole::Casters;
+    return role == CollectionRole::Receivers || role == CollectionRole::Casters || role == CollectionRole::RenderVisibility || role == CollectionRole::CameraVisibility;
 }
 
 const CollectionTarget *SharedCollectionInput(const Collection &data, CollectionRole role, bool expression) {
@@ -33,6 +34,8 @@ const CollectionTarget *SharedCollectionInput(const Collection &data, Collection
 void StoreCollection(state::Registry &r, CollectionKey key, Collection data) {
     if (key.Role == CollectionRole::Named) {
         r.patch<SceneCollection>(key.Owner, [&](auto &set) { set.Dormant = false; set.Rules = std::move(data); });
+    } else if (IsPassRole(key.Role)) {
+        r.patch<PassCollections>(key.Owner, [&](auto &pass) { pass.Rules[PassIndex(key.Role)] = std::move(data); });
     } else if (key.Role == CollectionRole::Colliders) {
         r.patch<CollisionFilter>(key.Owner, [&](auto &filter) {
             if (data == Collection{} && filter.GroupPath.empty()) filter.Members.reset();
@@ -52,6 +55,10 @@ const Collection *DefinitionOf(const state::Registry &r, CollectionKey key) {
         const auto *set = r.try_get<const SceneCollection>(key.Owner);
         return set && !set->Dormant ? &set->Rules : nullptr;
     }
+    if (IsPassRole(key.Role)) {
+        const auto *pass = r.try_get<const PassCollections>(key.Owner);
+        return pass ? &pass->Rules[PassIndex(key.Role)] : nullptr;
+    }
     static const Collection empty;
     if (key.Role == CollectionRole::Colliders) {
         const auto *filter = r.try_get<const CollisionFilter>(key.Owner);
@@ -67,6 +74,7 @@ std::string CollectionLabel(const state::Registry &r, CollectionKey key) {
     if (key.Role == CollectionRole::Named)
         if (const auto *set = r.try_get<const SceneCollection>(key.Owner)) return set->Dormant ? set->Label() + " (inactive)" : set->Label();
     if (!DefinitionOf(r, key)) return "Missing collection";
+    if (IsPassRole(key.Role)) return r.get<const OutputDefinition>(key.Owner).Path + " / " + std::string{PassRoleNames[PassIndex(key.Role)]};
     if (key.Role == CollectionRole::Colliders) return r.get<const CollisionFilter>(key.Owner).Name + " / Colliders";
     return GetName(r, key.Owner) + (key.Role == CollectionRole::Casters ? " / Shadow casters" : " / Receivers");
 }
@@ -77,6 +85,7 @@ std::string CollectionPath(const state::Registry &r, CollectionKey key, bool sou
         const auto &filter = r.get<const CollisionFilter>(key.Owner);
         return (filter.GroupPath.empty() ? "/Physics/" + usd::PrimName(filter.Name) : filter.GroupPath) + ".collection:colliders";
     }
+    if (IsPassRole(key.Role)) return r.get<const OutputDefinition>(key.Owner).Path + ".collection:" + std::string{PassRoleNames[PassIndex(key.Role)]};
     if (key.Role != CollectionRole::Named)
         return usd::PrimPathOf(r, key.Owner) + (key.Role == CollectionRole::Casters ? ".collection:shadowLink" : ".collection:lightLink");
     const auto &set = r.get<const SceneCollection>(key.Owner);
@@ -86,6 +95,8 @@ std::string CollectionPath(const state::Registry &r, CollectionKey key, bool sou
 
 namespace {
 void ForDefinitions(const state::Registry &r, auto &&fn) {
+    for (const auto [e, pass] : r.view<const PassCollections>().each())
+        for (auto role : PassRoles) fn(CollectionKey{e, role}, pass.Rules[PassIndex(role)]);
     for (const auto [e, filter] : r.view<const CollisionFilter>().each())
         if (filter.Members) fn(CollectionKey{e, CollectionRole::Colliders}, *filter.Members);
     for (const auto [e, set] : r.view<const SceneCollection>().each()) fn(CollectionKey{e}, set.Rules);
@@ -665,6 +676,8 @@ void RemoveCollectionTargets(state::Registry &r, std::span<const Entity> removed
             RemoveReferences(next.Rules, stale);
         });
     }
+    for (const auto [e, pass] : r.view<const PassCollections>().each())
+        if (std::ranges::any_of(pass.Rules, affected)) r.patch<PassCollections>(e, [&](auto &value) { for (auto &data : value.Rules) RemoveReferences(data, stale); });
     for (const auto [e, filter] : r.view<const CollisionFilter>().each()) {
         if (filter.Members && affected(*filter.Members)) r.patch<CollisionFilter>(e, [&](auto &value) { RemoveReferences(*value.Members, stale); });
     }
