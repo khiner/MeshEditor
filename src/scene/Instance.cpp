@@ -714,7 +714,6 @@ void OwnResources(state::Registry &r, std::span<const SourceCopy> copies, std::v
     }
     for (const auto &pair : copies) {
         if (const auto *modifier = r.try_get<const ArmatureModifier>(pair.CopyEntity); modifier && CopyFor(armatures, modifier->ArmatureEntity) != modifier->ArmatureEntity) r.patch<ArmatureModifier>(pair.CopyEntity, [&](auto &v) { v.ArmatureEntity = CopyFor(armatures, v.ArmatureEntity); });
-        if (const auto *attachment = r.try_get<const BoneAttachment>(pair.CopyEntity); attachment && CopyFor(armatures, attachment->ArmatureEntity) != attachment->ArmatureEntity) r.patch<BoneAttachment>(pair.CopyEntity, [&](auto &v) { v.ArmatureEntity = CopyFor(armatures, v.ArmatureEntity); });
         if (const auto *name = r.try_get<const Name>(pair.CopyEntity)) {
             const std::string stem{NameStem(name->Value)};
             r.remove<Name>(pair.CopyEntity);

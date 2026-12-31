@@ -63,6 +63,8 @@ std::vector<uint32_t> SceneOrder(const state::Registry &);
 Affine ParentWorld(const state::Registry &, state::Entity);
 
 state::Entity ParentOrNull(const state::Registry &, state::Entity);
+// The nearest ancestor that is not a bone: the armature for an object under a bone.
+state::Entity ParentObject(const state::Registry &, state::Entity);
 
 // Resolve unparented sub-elements through their owner and return null for roots without scenes.
 state::Entity MembershipRoot(const state::Registry &, state::Entity node);

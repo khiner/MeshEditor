@@ -24,6 +24,7 @@
 #include "audio/AudioSystem.h"
 #include "audio/RealImpact.h"
 #include "audio/WavWriter.h"
+#include "gltf/GltfScene.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/MaterialImport.h"
@@ -457,9 +458,37 @@ struct Writer {
         auto &spec = attr.Owner->Specs[attr.Index];
         spec.Spline = OutputCurve(*channel.Curve(), StartCode, CodesPerSecond, scale, spec.TypeName);
     }
+    // An object under a bone is a prim below its armature. A leading operation holds the bone's frame in the skeleton,
+    // sampled on frames for other readers, and the joint's token restores the parent on import.
+    Token WriteParentJoint(PrimSpec prim, state::Entity bone) {
+        const auto armature = R.get<const SubElementOf>(bone).Parent;
+        const auto &object = R.get<const ArmatureObject>(armature);
+        const auto &bones = R.get<const Armature>(object.Entity).Bones;
+        std::vector<uint32_t> chain;
+        for (auto i = R.get<const BoneIndex>(bone).Index; i != InvalidBoneIndex; i = bones[i].ParentIndex) chain.push_back(i);
+        const auto frame = [&](std::optional<double> seconds) {
+            auto m = Identity4;
+            for (const auto i : chain) m = Multiply(Compose(ComposeWithDelta(bones[i].RestLocal, At(object.BoneEntities[i], BoneDelta{}, seconds).Value)), m);
+            return m;
+        };
+        std::vector<double> times;
+        for (const auto i : chain)
+            for (const auto *channel : ChannelsOf(object.BoneEntities[i])) {
+                if (channel->Times.empty()) continue;
+                animation::AppendTimes(times, *channel);
+                AddFrames(*channel, times);
+            }
+        const Token name{"xformOp:transform:parentJoint"};
+        const auto attr = Attr(prim, name.Text, "matrix4d");
+        Set(attr, std::bit_cast<Matrix4d>(frame({})));
+        ForEachSample(std::span<const AnimationChannel *>{}, [&](double t, double code) { Set(attr, std::bit_cast<Matrix4d>(frame(t)), code); }, std::move(times));
+        PutCustom(prim, "parentJoint", "token", SkeletonJoints.at(armature)[chain.front()]);
+        return name;
+    }
     void WriteTransform(PrimSpec prim, state::Entity e, const Transform &rest, const TransformStack *local = nullptr, bool reset = false, std::span<const AnimationClip> clips = {}) {
         std::vector<Token> order;
         if (reset) order.push_back({"!resetXformStack!"});
+        if (const auto parent = e == state::Null ? state::Null : ParentOrNull(R, e); R.all_of<BoneIndex>(parent)) order.push_back(WriteParentJoint(prim, parent));
         const auto *clip = e == state::Null ? nullptr : ClipOf(e);
         for (auto &candidate : clips)
             if (candidate.Animation == ActiveAnimation) clip = &candidate;
@@ -1660,8 +1689,22 @@ struct Writer {
         std::vector<std::string> Prototypes{};
         std::string Type{};
         std::string Geometry{}; // Nest the gprim under an Xform when the object has children.
+        std::string Skeleton{}; // The Skeleton prim of an armature
+        uint32_t Copy{};
     };
     std::vector<Job> Jobs{};
+    // The scene is one copy and each prototype another. An object of a subgraph in the scene is planned in both,
+    // and the prims of a copy refer to the paths of that copy.
+    uint32_t Copy{}, Copies{}, Entered{~0u};
+    void Enter(uint32_t copy) {
+        if (copy == Entered) return;
+        Entered = copy;
+        for (const auto &job : Jobs) {
+            if (job.Copy != copy) continue;
+            Paths[job.Entity] = job.Path;
+            if (!job.Skeleton.empty()) SkeletonPaths[job.Entity] = job.Skeleton;
+        }
+    }
     struct InstancerSample {
         PrimSpec Prim;
         const Job &Plan;
@@ -1747,11 +1790,16 @@ struct Writer {
     bool Skipped(state::Entity e) const {
         return R.any_of<BoneIndex, BoneJoint>(e) || !R.all_of<ObjectKind>(e) || PhysicsFrames.contains(e);
     }
+    // Objects under an armature's bones are prims below the armature.
     std::vector<state::Entity> ChildrenOf(state::Entity e) const {
         std::vector<state::Entity> children;
-        for (const auto child : ::Children{&R, e}) {
-            if (!Skipped(child)) children.push_back(child);
-        }
+        const auto visit = [&](this const auto &self, state::Entity parent) -> void {
+            for (const auto child : ::Children{&R, parent}) {
+                if (!Skipped(child)) children.push_back(child);
+                else if (R.all_of<BoneIndex>(child)) self(child);
+            }
+        };
+        visit(e);
         return children;
     }
     std::string PathFor(state::Entity e, std::string_view parent) {
@@ -1786,7 +1834,7 @@ struct Writer {
     void Plan(state::Entity e, std::string_view parent, std::optional<std::string> forced = {}) {
         const auto path = forced ? *forced : PathFor(e, parent);
         Paths[e] = path;
-        Job job{.Entity = e, .Path = path, .Kind = Kind::Xform};
+        Job job{.Entity = e, .Path = path, .Kind = Kind::Xform, .Copy = Copy};
         const auto kind = R.get<const ObjectKind>(e).Value;
         auto children = ChildrenOf(e);
         if (kind == ObjectType::Armature) {
@@ -1794,15 +1842,15 @@ struct Writer {
             // Reuse the nearest Empty as SkelRoot or insert one at the skeleton path.
             Job *root = nullptr;
             for (auto parent = ParentOrNull(R, e); parent != state::Null && !root; parent = ParentOrNull(R, parent)) {
-                const auto found = std::ranges::find(Jobs, parent, &Job::Entity);
-                if (found == Jobs.end()) break;
+                const auto found = std::ranges::find(Jobs | std::views::reverse, parent, &Job::Entity);
+                if (found == Jobs.rend()) break;
                 if (found->Kind == Kind::Xform && (found->Type == "Xform" || found->Type == "SkelRoot")) root = &*found;
                 else if (found->Kind != Kind::Xform) break;
             }
             if (root) root->Type = "SkelRoot";
             // Import expects armature children below Skeleton.
             job.Type = root ? "Xform" : "SkelRoot";
-            SkeletonPaths[e] = root ? path : UniquePath(path, "Skeleton");
+            job.Skeleton = SkeletonPaths[e] = root ? path : UniquePath(path, "Skeleton");
         } else if (kind == ObjectType::Mesh) {
             job.Kind = GeometryKind(e);
             if (job.Kind == Kind::Instancer) job.Parts = {e};
@@ -1855,7 +1903,10 @@ struct Writer {
         }
         Jobs.push_back(std::move(job));
         for (const auto child : children) Plan(child, path);
+        if (prototype_roots.empty()) return;
+        const auto outer = std::exchange(Copy, ++Copies);
         for (const auto &[root, root_path] : prototype_roots) Plan(root, "", root_path);
+        Copy = outer;
     }
     // Reserve paths and write references in the same order, with the selected choice first.
     static void Branches(const InstanceVariantSet &set, auto &&visit) {
@@ -1886,6 +1937,7 @@ struct Writer {
         }
         for (size_t i = 0; i < Prototypes.size(); ++i) {
             const auto subgraph = Prototypes[i];
+            Copy = ++Copies;
             for (const auto root : RootsOf(subgraph)) Plan(root, PrototypePaths.at(subgraph));
         }
     }
@@ -1903,7 +1955,7 @@ struct Writer {
         const auto objects = SubgraphObjects(R, subgraph);
         std::vector<state::Entity> roots;
         for (const auto o : objects) {
-            if (!std::ranges::binary_search(objects, ParentOrNull(R, o)) && !Skipped(o)) roots.push_back(o);
+            if (!std::ranges::binary_search(objects, ParentObject(R, o)) && !Skipped(o)) roots.push_back(o);
         }
         std::ranges::sort(roots, {}, [&](state::Entity e) { return Order[state::Index(e)]; });
         return roots;
@@ -1945,6 +1997,7 @@ struct Writer {
     }
 
     void Write(const Job &job) {
+        Enter(job.Copy);
         const auto e = job.Entity;
         const auto shape = job.Kind == Kind::Shape ? ShapeOf(R, R.get<const ObjectGeometry>(e).Entity) : std::nullopt;
         const auto type = [&]() -> std::string {
@@ -2451,6 +2504,9 @@ struct Writer {
         if (std::ranges::any_of(std::views::iota(0u, n), [&](uint32_t i) { return joint_paths[i].substr(joint_paths[i].rfind('/') + 1u) != armature.Bones[i].Name; })) {
             PutArray(prim, "jointNames", "token[]", std::span<const Token>{armature.Bones | std::views::transform([](const ArmatureBone &bone) { return Token{bone.Name}; }) | std::ranges::to<std::vector>()}, true);
         }
+        // A bone entity is named apart from its joint when another entity holds the joint's name.
+        if (const auto names = object.BoneEntities | std::views::transform([&](state::Entity bone) { return Token{std::string{GetName(R, bone)}}; }) | std::ranges::to<std::vector>(); !std::ranges::equal(names, armature.Bones, {}, &Token::Text, &ArmatureBone::Name))
+            SetArray(Custom(prim, "boneNames", "token[]"), std::span<const Token>{names});
         PutArray(prim, "restTransforms", "matrix4d[]", std::span<const Matrix4d>{rest_matrices}, true);
         // Preserve bone rest transforms separately when decomposition changes them.
         if (std::ranges::any_of(std::views::iota(0u, n), [&](uint32_t i) { return Decompose(rest[i]) != armature.Bones[i].RestLocal; })) {
@@ -2499,11 +2555,15 @@ struct Writer {
             const auto relative = Custom(animation, name, delta_type);
             std::vector<decltype(encode_delta(Transform{}.*M))> deltas(n);
             std::vector<bool> at_rest(n, true);
+            // Joint and sample pairs for the samples a joint takes at the key times of other joints.
+            std::vector<int32_t> filled;
+            int32_t sample = 0;
             ForEachSample(channels, [&](double t, double code) {
                 for (uint32_t i = 0; i < n; ++i) {
                     const auto &local = armature.Bones[i].RestLocal;
                     BoneDelta delta;
                     if (channels[i]) animation::ApplyChannel(delta, *channels[i], t);
+                    if (channels[i] && !std::ranges::binary_search(channels[i]->Times, t)) filled.append_range(std::array{int32_t(i), sample});
                     const auto offset = delta.Value.*M;
                     if (offset != Transform{}.*M) at_rest[i] = false;
                     values[i] = encode(channels[i] ? ComposeWithDelta(local, delta.Value).*M : local.*M);
@@ -2511,7 +2571,9 @@ struct Writer {
                 }
                 SetArray(attribute, std::span{std::as_const(values)}, code);
                 SetArray(relative, std::span{std::as_const(deltas)}, code);
+                ++sample;
             });
+            if (!filled.empty()) SetArray(Custom(animation, std::format("filled:{}", name), "int[]"), std::span<const int32_t>{filled});
             std::vector<Token> explicit_keys;
             for (uint32_t i = 0; i < n; ++i)
                 if (channels[i] && at_rest[i]) explicit_keys.push_back(SkeletonJoints[e][i]);
@@ -5222,6 +5284,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     if (const auto *animations = r.try_get<const Animations>(state::Document); animations && !animations->Names.empty()) w.ActiveAnimation = animations->Active;
     if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Names.size() > 1u) w.Problem("Animations other than the active one are left out");
     if (r.view<const ::Scene>().size() > 1u) w.Problem("Scenes other than the active one are left out");
+    if (std::ranges::any_of(r.view<const GltfNode>(state::Documents), [&](state::Entity e) { return !r.any_of<ObjectKind, BoneIndex>(e); })) w.Problem("glTF nodes outside every scene are left out");
     SetMetadata(root, "upAxis", ScalarValue(Token{"Y"}));
     // Use frame numbers as time codes and the timeline as stage range.
     for (const auto &[key, value] : std::initializer_list<std::pair<std::string_view, double>>{{"metersPerUnit", 1}, {"kilogramsPerUnit", 1}, {"timeCodesPerSecond", range.Fps}, {"framesPerSecond", range.Fps}, {"startTimeCode", double(range.StartFrame)}, {"endTimeCode", double(range.EndFrame)}}) SetMetadata(root, key, ScalarValue(value));
@@ -5261,6 +5324,8 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
         else w.Write(*job);
     }
     for (const auto *job : skinned) w.Write(*job);
+    // Later passes use the copy planned last.
+    for (uint32_t copy = 0; copy <= w.Copies; ++copy) w.Enter(copy);
     for (const auto &[mesh, path] : w.PointPrototypePaths) {
         if (r.all_of<graph::SubgraphItems>(mesh)) continue;
         const auto shape = w.EmittingMeshes.contains(mesh) ? std::nullopt : ShapeOf(r, mesh);
@@ -5291,7 +5356,15 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
         if (const auto path = w.Paths.find(owner); path != w.Paths.end())
             if (auto site = PrimAt(stage, path->second)) w.WriteClips(*site, clips, path->second, true);
     if (const auto result = w.WriteSourceVariants(); !result) return std::unexpected{result.error()};
-    if (!w.Error.empty()) return std::unexpected{w.Error};
+    // An image that the stage reads has an asset path, a sequence or written tiles.
+    std::vector<state::Entity> unread;
+    AppendDocumentImages(r, unread, true);
+    std::erase_if(unread, [&](state::Entity e) {
+        const auto file = ImageFile(r, e);
+        return w.Files.contains(file) || w.Sequences.contains(file) || w.Images.Patterns.contains(e);
+    });
+    std::ranges::sort(unread);
+    if (roots.empty() && !unread.empty()) w.Problem("Images are left out of a stage without objects");
     if (!roots.empty()) {
         // A scene root can also appear in a prototype planned later.
         const auto &root_path = w.Jobs.front().Path;
@@ -5300,7 +5373,17 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
         const auto default_prim = *PrimAt(stage, root_path);
         if (const auto *name = r.try_get<const Name>(scene)) w.PutCustom(default_prim, "scene", "string", name->Value);
         if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Active < animations->Names.size()) w.PutCustom(default_prim, "animation", "string", animations->Names[animations->Active]);
+        // Images that nothing in the stage reads stay with the default prim.
+        for (uint32_t i = 0; i < unread.size(); ++i) {
+            auto written = r.all_of<Udim>(unread[i]) ? w.Images.WriteTiles(r, unread[i]) : std::expected<std::string, std::string>{ImageFile(r, unread[i])};
+            if (!written) return std::unexpected{written.error()};
+            const auto file = std::move(*written);
+            const auto prefix = std::format("image{}:", i);
+            w.PutCustom(default_prim, prefix + "file", "asset", AssetPath{w.AssetOf(file), ""});
+            w.PutHeldImage(default_prim, file, prefix);
+        }
     }
+    if (!w.Error.empty()) return std::unexpected{w.Error};
     if (const auto *review = r.Resources.find<const ExportReview>(); review && !w.Problems.empty() && std::filesystem::exists(path) && !review->Confirm(path, w.Problems))
         return std::vector<std::string>{};
     if (!package) {

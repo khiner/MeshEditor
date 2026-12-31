@@ -34,7 +34,7 @@ template<typename T> consteval std::string_view CanonicalName() { return {Canoni
 // Each domain owns a dense slot range and lists its types in its <Domain>Schema.h header.
 inline constexpr TypeId ActionCount = 41;
 inline constexpr TypeId AnimationCount = 4;
-inline constexpr TypeId ArmatureCount = 15;
+inline constexpr TypeId ArmatureCount = 14;
 inline constexpr TypeId AudioCount = 31;
 inline constexpr TypeId AudioSurfaceCount = 2;
 inline constexpr TypeId EditorCount = 2;

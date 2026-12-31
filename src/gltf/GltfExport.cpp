@@ -691,22 +691,39 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         for (const auto [e, node] : r.view<const GltfNode>().each()) {
             if (node.Index) entities_by_source[*node.Index].emplace_back(e);
         }
-        std::unordered_map<uint32_t, uint32_t> source_to_dense;
         // A single EXT_mesh_gpu_instancing node shares its mesh, parent and visibility channels.
         const auto split_instances = [&](std::span<const state::Entity> entities) {
-            if (entities.size() < 2 || !r.all_of<ObjectKind, ObjectGeometry>(entities.front())) return false;
+            const auto instances = entities | std::views::filter([&](state::Entity e) { return !r.all_of<BoneIndex>(e); }) | std::ranges::to<std::vector>();
+            if (instances.size() < 2 || !r.all_of<ObjectKind, ObjectGeometry>(instances.front())) return false;
             const auto group = [&](auto e) { return std::tuple{GetMeshEntity(r, e), ParentOrNull(r, e), visible(e)}; };
-            const auto first = group(entities.front());
-            for (auto e : entities) {
+            const auto first = group(instances.front());
+            for (auto e : instances) {
                 if (const auto *clips = r.try_get<const AnimationClips>(e))
                     for (const auto &clip : clips->Clips)
                         if (clip.Find(animation::Target<&Visibility::Visible>())) return true;
-                if (e != entities.front() && group(e) != first) return true;
+                if (e != instances.front() && group(e) != first) return true;
             }
             return false;
         };
-        for (auto &[source, entities] : entities_by_source) {
+        // A mesh on a joint shares the joint's node while it rests on the joint's bone or the bone follows it.
+        for (auto &entities : entities_by_source | std::views::values) {
             std::ranges::sort(entities);
+            const auto bone = [&](state::Entity e) { return r.all_of<BoneIndex>(e) && std::ranges::contains(entities, e); };
+            if (std::ranges::none_of(entities, bone)) continue;
+            const auto follows = [&](state::Entity b, state::Entity e) {
+                const auto *constraints = r.try_get<const BoneConstraints>(b);
+                return constraints && std::ranges::contains(constraints->Stack, e, &BoneConstraint::TargetEntity);
+            };
+            const auto object = [&](state::Entity e) { return r.all_of<ObjectKind>(e); };
+            const auto shares = [&](state::Entity e) {
+                if (!object(e) || std::ranges::any_of(entities, [&](state::Entity b) { return follows(b, e); })) return true;
+                return bone(ParentOrNull(r, e)) && !r.all_of<TransformStack>(e) && r.get<const Transform>(e) == Transform{} && !TransformKeys{r.try_get<const AnimationClips>(e)}.Base();
+            };
+            entities = entities | std::views::filter(shares) | std::ranges::to<std::vector>();
+            if (split_instances(entities)) std::erase_if(entities, object);
+        }
+        std::unordered_map<uint32_t, uint32_t> source_to_dense;
+        for (auto &[source, entities] : entities_by_source) {
             const bool split = split_instances(entities);
             source_to_dense[source] = uint32_t(nodes.size());
             for (const auto e : entities) {
@@ -780,10 +797,11 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
                 if (it != source_to_dense.end()) parent = it->second;
             }
             // Use the edited hierarchy for scene objects. Only stubs and skeleton links need source parents.
-            if (!node || (r.all_of<ObjectKind>(e) && !r.any_of<BoneIndex, ArmatureModifier>(e) && (!parent || !r.all_of<BoneIndex>(nodes[*parent].Entity)))) {
+            if (!node || (r.all_of<ObjectKind>(e) && !r.any_of<BoneIndex, ArmatureModifier>(e))) {
                 const auto it = node_index_of.find(ParentOrNull(r, e));
                 if (it == node_index_of.end()) parent.reset();
-                else parent = it->second;
+                // A mesh resting on its joint keeps the joint's source parent.
+                else if (it->second != ni) parent = it->second;
             }
             if (parent) children[*parent].push_back(child_of(ni, node ? node->Sibling : std::nullopt));
         }
@@ -2267,15 +2285,23 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
 
         const auto &world_transform = *WorldTransformOf(r, entity);
 
+        const auto bone_node = [&](state::Entity e) {
+            const auto found = r.all_of<BoneIndex>(e) ? node_index_of.find(e) : node_index_of.end();
+            return found == node_index_of.end() ? std::nullopt : std::optional{found->second};
+        };
+        // A mesh resting on its joint takes the joint's transform.
+        const auto joint = bone_node(ParentOrNull(r, entity)) == uint32_t(&export_node - nodes.data()) ? ParentOrNull(r, entity) : entity;
         const Transform local_transform = [&] {
             if (r.all_of<ArmatureModifier>(entity)) return Transform{};
-            const auto rest = bone_rest.find(entity);
+            const auto rest = bone_rest.find(joint);
             if (export_node.Parent) {
                 const auto src_parent = nodes[*export_node.Parent].Entity;
-                const auto parent = ParentOrNull(r, entity);
+                const auto parent = ParentOrNull(r, joint);
                 // Preserve root joint rest transforms below an armature at the object's origin.
                 const bool at_armature_origin = rest != bone_rest.end() && r.all_of<ArmatureObject>(parent) && ParentOrNull(r, parent) == src_parent && authored(parent) == Transform{};
-                if (src_parent != state::Null && parent != src_parent && !at_armature_origin) return ToTransform(Inverse(rest_world_of(src_parent)) * rest_world_of(entity));
+                // A joint's node is in the rest frame of its bone.
+                const bool below_bone = bone_node(parent) == export_node.Parent;
+                if (src_parent != state::Null && parent != src_parent && !below_bone && !at_armature_origin) return ToTransform(Inverse(rest_world_of(src_parent)) * rest_world_of(joint));
             }
             if (rest != bone_rest.end()) return rest->second;
             return export_node.Root >= nodes.size() ? r.get<const Transform>(entity) : authored(entity);

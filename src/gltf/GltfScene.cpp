@@ -1109,6 +1109,8 @@ struct NodePlan {
     std::vector<bool> UsedSkin, IsBone;
     std::vector<bool> IsObjectEmitted;
     std::vector<std::optional<uint32_t>> NearestObjectAncestor;
+    // The joint an object hangs from: its own node for a mesh on a joint, or its parent node.
+    std::vector<std::optional<uint32_t>> ParentBone;
     // Armature-root node per skin, or empty for the scene root.
     std::vector<std::optional<uint32_t>> SkinArmaNode;
     std::vector<std::vector<uint32_t>> SkinJointNodes;
@@ -1128,6 +1130,7 @@ NodePlan PlanNodes(const fastgltf::Asset &asset, uint32_t scene_index) {
         .IsBone = std::vector(node_count, false),
         .IsObjectEmitted = std::vector(node_count, false),
         .NearestObjectAncestor = std::vector<std::optional<uint32_t>>(node_count),
+        .ParentBone = std::vector<std::optional<uint32_t>>(node_count),
         .SkinArmaNode = std::vector<std::optional<uint32_t>>(asset.skins.size()),
         .SkinJointNodes = std::vector<std::vector<uint32_t>>(asset.skins.size()),
     };
@@ -1221,6 +1224,11 @@ NodePlan PlanNodes(const fastgltf::Asset &asset, uint32_t scene_index) {
     }
     for (uint32_t node_index = 0; node_index < node_count; ++node_index) {
         plan.NearestObjectAncestor[node_index] = FindNearestMarkedAncestor(node_index, plan.Parents, [&](uint32_t n) { return plan.IsObjectEmitted[n]; });
+        if (!plan.IsObjectEmitted[node_index]) continue;
+        // A joint follows its own moving body through a constraint, so that body stays outside the joint.
+        const auto &body = asset.nodes[node_index].physicsRigidBody;
+        if (plan.IsBone[node_index] && !(body && body->motion)) plan.ParentBone[node_index] = node_index;
+        else if (const auto parent = plan.Parents[node_index]; parent && plan.IsBone[*parent]) plan.ParentBone[node_index] = parent;
     }
     return plan;
 }
@@ -1461,7 +1469,8 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
         const uint32_t count = instanced ? uint32_t(instance_transforms.size()) : 1u;
         for (uint32_t i = 0; i < count; ++i) {
             auto name = instanced ? std::format("{}.{}", base_name, i) : base_name;
-            const auto transform = instanced ? ToTransform(ToMatrix(plan.LocalTransforms[node_index]) * ToMatrix(instance_transforms[i])) : plan.LocalTransforms[node_index];
+            const auto local = plan.ParentBone[node_index] == node_index ? Transform{} : plan.LocalTransforms[node_index];
+            const auto transform = instanced ? ToTransform(ToMatrix(local) * ToMatrix(instance_transforms[i])) : local;
             auto node = SourceGltfNode(plan, node_index);
             state::Entity e = state::Null;
             if (primary_mesh != state::Null) {
@@ -1497,7 +1506,8 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
     const auto link = [&](this const auto &self, uint32_t node_index) -> void {
         if (linked[node_index]) return;
         linked[node_index] = true;
-        if (plan.IsObjectEmitted[node_index]) {
+        // Objects below joints wait for their armature's bone entities.
+        if (plan.IsObjectEmitted[node_index] && !plan.ParentBone[node_index]) {
             const auto parent = plan.NearestObjectAncestor[node_index];
             const auto parent_entity = parent ? objects.Of(*parent) : state::Null;
             for (const auto &[_, e] : objects.OfNode(node_index)) SetParent(r, e, parent_entity);
@@ -1869,12 +1879,7 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
         for (uint32_t k = 0; k < group.BoneNodes.size(); ++k) {
             const auto node = group.BoneNodes[k];
             const auto parent_bone_id = group.BoneParents[k] ? std::optional{bone_id_by_node.at(*group.BoneParents[k])} : std::nullopt;
-            const auto bone_id = armature.AddBone(MakeNodeName(asset, node), parent_bone_id, group.RestLocals[k], node);
-            bone_id_by_node.emplace(node, bone_id);
-            if (const auto object = objects.Of(node);
-                object != state::Null && r.all_of<ObjectGeometry>(object) && !r.all_of<PhysicsMotion>(object) && !r.all_of<BoneAttachment>(object)) {
-                r.emplace<BoneAttachment>(object, armature_data_entity, bone_id);
-            }
+            bone_id_by_node.emplace(node, armature.AddBone(MakeNodeName(asset, node), parent_bone_id, group.RestLocals[k], node));
         }
 
         // Preserve source joint order to align JOINTS_n indices with skin.joints and inverseBindMatrices.
@@ -1898,7 +1903,6 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
         EmplaceObject(r, armature_entity, ObjectType::Armature);
         r.emplace<ArmatureObject>(armature_entity, armature_data_entity);
         r.emplace<Transform>(armature_entity, arma_node ? ToTransform(plan.WorldTransforms[*arma_node]) : Transform{});
-        const mat4 armature_world = ToMatrix(ComposeTransform(r, armature_entity, state::Null, {}));
         const auto skin_name = [&]() -> std::string {
             for (const auto skin_index : group.SkinIndices) {
                 if (const auto &name = asset.skins[skin_index].name; !name.empty()) return std::string(name);
@@ -1941,13 +1945,26 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
             r.emplace<GltfNode>(bone_entities[i], std::move(bone_node));
             out.Bones.emplace_back(*joint_node_index, bone_entities[i]);
         }
+    }
 
-        const auto find_physics_ancestor_entity = [&](uint32_t node_index) -> state::Entity {
-            for (std::optional<uint32_t> cur = node_index; cur; cur = plan.Parents[*cur]) {
-                if (const auto object = objects.Of(*cur); object != state::Null && r.all_of<PhysicsMotion>(object)) return object;
-            }
-            return state::Null;
-        };
+    // A joint in several armatures holds its objects in the first.
+    std::unordered_map<uint32_t, state::Entity> bone_by_node;
+    for (const auto &[node_index, bone] : out.Bones) bone_by_node.try_emplace(node_index, bone);
+    for (const auto &[node_index, e] : objects.Entities) {
+        if (const auto bone = plan.ParentBone[node_index]; bone && !r.all_of<ArmatureModifier>(e)) SetParent(r, e, bone_by_node.at(*bone));
+    }
+
+    const auto find_physics_ancestor_entity = [&](uint32_t node_index) -> state::Entity {
+        for (std::optional<uint32_t> cur = node_index; cur; cur = plan.Parents[*cur]) {
+            if (const auto object = objects.Of(*cur); object != state::Null && r.all_of<PhysicsMotion>(object)) return object;
+        }
+        return state::Null;
+    };
+    // Constraints read world transforms through the finished hierarchy.
+    for (const auto armature_entity : out.Objects) {
+        const auto &bone_entities = r.get<const ArmatureObject>(armature_entity).BoneEntities;
+        const auto &armature = r.get<const Armature>(r.get<const ArmatureObject>(armature_entity).Entity);
+        const mat4 armature_world = ToMatrix(ComposeTransform(r, armature_entity, state::Null, {}));
         for (uint32_t i = 0; i < armature.Bones.size(); ++i) {
             const auto &bone = armature.Bones[i];
             if (!bone.JointNodeIndex) continue;

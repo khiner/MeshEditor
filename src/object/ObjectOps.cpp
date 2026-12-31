@@ -58,7 +58,6 @@ void Destroy(state::Registry &r, std::span<const state::Entity> entities, std::s
         };
         if (const auto *armature = r.try_get<ArmatureObject>(e)) try_add_armature_data(armature->Entity);
         if (const auto *armature_modifier = r.try_get<ArmatureModifier>(e)) try_add_armature_data(armature_modifier->ArmatureEntity);
-        if (const auto *bone_attachment = r.try_get<BoneAttachment>(e)) try_add_armature_data(bone_attachment->ArmatureEntity);
 
         if (r.all_of<ArmatureObject>(e)) {
             const auto &arm = r.get<ArmatureObject>(e);
@@ -97,7 +96,6 @@ void ProcessObjectRemovals(state::Registry &r) {
         for (const auto [_, collider] : r.view<const ColliderShape>().each()) geometry.erase(collider.MeshEntity);
         for (const auto [_, arm] : r.view<const ArmatureObject>().each()) armatures.erase(arm.Entity);
         for (const auto [_, modifier] : r.view<const ArmatureModifier>().each()) armatures.erase(modifier.ArmatureEntity);
-        for (const auto [_, attachment] : r.view<const BoneAttachment>().each()) armatures.erase(attachment.ArmatureEntity);
         auto removed = std::exchange(pending->Dependents, {});
         removed.append_range(geometry);
         removed.append_range(armatures);

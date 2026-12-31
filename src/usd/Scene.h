@@ -152,6 +152,7 @@ using NodeContent = std::variant<std::monostate, uint32_t /*SceneMesh index*/, S
 struct SceneNode {
     std::string Path, Name;
     uint32_t Parent{NoIndex};
+    uint32_t ParentJoint{NoIndex}; // The joint of the parent node's skeleton that holds this node
     uint32_t Prototype{NoIndex}; // NoIndex outside prototypes
     mat4 Transform; // Local, in its parent's space
     std::optional<bool> Visible; // Authored inherited and an absent opinion are distinct.

@@ -149,7 +149,6 @@ state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, 
     }
     const auto duplicate = ::AddMeshObject(r, copy->Copy, info);
     if (const auto *armature_modifier = r.try_get<ArmatureModifier>(e)) r.emplace<ArmatureModifier>(duplicate, *armature_modifier);
-    if (const auto *bone_attachment = r.try_get<BoneAttachment>(e)) r.emplace<BoneAttachment>(duplicate, *bone_attachment);
     if (const auto *weights = r.try_get<const MorphWeightRange>(e)) r.emplace<MorphWeightRange>(duplicate, r.Resources.get<GpuBuffers>().MorphWeightBuffer.Clone(weights->Weights), weights->Channels);
     return duplicate;
 }
@@ -191,7 +190,6 @@ state::Entity DuplicateLinkedOne(state::Registry &r, state::Entity e) {
     const Transform t_new{ToTransform(*WorldTransformOf(r, e))};
     r.emplace_or_replace<Transform>(e_new, t_new);
     if (const auto *armature_modifier = r.try_get<ArmatureModifier>(e)) r.emplace<ArmatureModifier>(e_new, *armature_modifier);
-    if (const auto *bone_attachment = r.try_get<BoneAttachment>(e)) r.emplace<BoneAttachment>(e_new, *bone_attachment);
     if (const auto *weights = r.try_get<const MorphWeightRange>(e)) r.emplace<MorphWeightRange>(e_new, r.Resources.get<GpuBuffers>().MorphWeightBuffer.Clone(weights->Weights), weights->Channels);
 
     r.emplace<Selected>(e_new);
@@ -271,7 +269,7 @@ void Apply(state::Registry &r, const Action &action) {
         // Duplicate selected descendants under their copied parents.
         // Duplicate instances individually with the same subgraph.
         const auto joins_parent = [&](state::Entity e) {
-            const auto parent = ParentOrNull(r, e);
+            const auto parent = ParentObject(r, e);
             return parent != state::Null && !has_instance(parent) && std::ranges::contains(entities, parent);
         };
         std::vector<std::vector<state::Entity>> groups;
@@ -280,7 +278,7 @@ void Apply(state::Registry &r, const Action &action) {
         for (const auto e : entities) {
             if (!joins_parent(e)) continue;
             auto root = e;
-            while (joins_parent(root)) root = ParentOrNull(r, root);
+            while (joins_parent(root)) root = ParentObject(r, root);
             std::ranges::find(groups, root, [](const auto &group) { return group.front(); })->push_back(e);
         }
         const auto copied = [&](const std::vector<state::Entity> &group) {

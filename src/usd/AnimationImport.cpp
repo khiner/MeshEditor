@@ -46,7 +46,22 @@ state::Entity AddSkeleton(state::Registry &r, const SceneAnimation &animation, u
         armature.Skins.push_back(std::move(skin));
     }
     armature.FinalizeStructure();
-    return AddArmature(r, data_entity, info);
+    const auto object = AddArmature(r, data_entity, info);
+    const auto &entities = r.get<const ArmatureObject>(object).BoneEntities;
+    for (uint32_t j = 0; j < skeleton.BoneNames.size(); ++j) {
+        if (GetName(r, entities[j]) == skeleton.BoneNames[j]) continue;
+        r.remove<Name>(entities[j]);
+        EmplaceUniqueName(r, entities[j], skeleton.BoneNames[j]);
+    }
+    return object;
+}
+
+state::Entity JointBone(const state::Registry &r, state::Entity armature, uint32_t joint) {
+    const auto *object = r.try_get<const ArmatureObject>(armature);
+    if (!object) return state::Null;
+    const auto &bones = r.get<const Armature>(object->Entity).Bones;
+    const auto bone = std::ranges::find(bones, std::optional{joint}, &ArmatureBone::JointNodeIndex);
+    return bone == bones.end() ? state::Null : object->BoneEntities[bone - bones.begin()];
 }
 
 void SkinMeshes(state::Registry &r, const Scene &scene, std::span<const state::Entity> objects) {
@@ -63,16 +78,12 @@ void SkinMeshes(state::Registry &r, const Scene &scene, std::span<const state::E
     for (const auto &skeleton : animation.Skeletons) {
         const auto object = objects[skeleton.Node];
         if (object == state::Null || skeleton.Constraints.empty()) continue;
-        const auto *armature = r.try_get<const ArmatureObject>(object);
-        if (!armature) continue;
-        const auto &bones = r.get<const Armature>(armature->Entity).Bones;
         for (const auto &constraint : skeleton.Constraints) {
-            const auto bone = std::ranges::find(bones, std::optional{constraint.Joint}, &ArmatureBone::JointNodeIndex);
-            if (bone == bones.end()) continue;
+            const auto e = JointBone(r, object, constraint.Joint);
+            if (e == state::Null) continue;
             const auto target = std::ranges::find(scene.Nodes, constraint.Target, &SceneNode::Path);
             BoneConstraint added{.TargetEntity = target == scene.Nodes.end() ? state::Null : objects[target - scene.Nodes.begin()], .Influence = constraint.Influence};
             if (constraint.Inverse) added.Data = ChildOfData{ToMat4(*constraint.Inverse)};
-            const auto e = armature->BoneEntities[bone - bones.begin()];
             if (r.all_of<BoneConstraints>(e)) r.patch<BoneConstraints>(e, [&](BoneConstraints &constraints) { constraints.Stack.push_back(added); });
             else r.emplace<BoneConstraints>(e, BoneConstraints{.Stack = {added}});
         }

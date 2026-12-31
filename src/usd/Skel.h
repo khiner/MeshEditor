@@ -22,6 +22,7 @@ struct SceneSkeleton {
     uint32_t Node;
     std::vector<std::string> Joints;
     std::vector<std::string> Names; // Use jointNames or the final path element.
+    std::vector<std::string> BoneNames; // The names of bone entities where another entity holds a joint's name
     std::vector<uint32_t> Parents; // Root sentinel ~0u
     std::vector<Transform> Rest; // Local restTransforms or derived from bindTransforms
     std::vector<Matrix4> Bind; // In the skeleton's space

@@ -36,7 +36,7 @@ void RegisterArmature(Tables &tables) {
         tables,
         TypeList<
             Armature, ArmatureObject, BoneJointEntities, BoneJoint, BoneSubPartOf, BoneActive, BoneSelection, BoneConstraints,
-            ArmatureModifier, BoneIndex, BoneDisplayScale, BoneAttachment, BoneDelta>{},
+            ArmatureModifier, BoneIndex, BoneDisplayScale, BoneDelta>{},
         TypeList<>{},
         TypeList<PosedLocal, ArmaturePoseState>{}
     );

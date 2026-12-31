@@ -2,7 +2,6 @@
 
 #include "Range.h"
 #include "armature/ArmatureSchema.h"
-#include "armature/BoneId.h"
 #include "gpu/Transform.h"
 
 struct ArmatureObject {
@@ -41,12 +40,6 @@ struct BoneIndex {
 // Separate display length from unit scale to preserve child positions during forward kinematics.
 struct BoneDisplayScale {
     float Value;
-};
-
-// Supports direct glTF joint and mesh nodes independently of skin deformation.
-struct BoneAttachment {
-    state::Entity ArmatureEntity;
-    BoneId Bone;
 };
 
 // Identity represents the rest pose.

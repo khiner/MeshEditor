@@ -1064,10 +1064,6 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
                     Text("Armature object: %s", GetName(r, armature_modifier->ArmatureObjectEntity).c_str());
                 }
             }
-            if (const auto *bone_attachment = r.try_get<BoneAttachment>(active_entity); bone_attachment && ui::PropertyMatches("Bone attachment")) {
-                const auto &armature = r.get<const Armature>(bone_attachment->ArmatureEntity);
-                if (auto index = armature.FindBoneIndex(bone_attachment->Bone)) Text("Bone: %s", armature.Bones[*index].Name.c_str());
-            }
         }
         if (ui::PropertySection("Collections", false, "membership add to collection remove from collection")) {
             if (InScene(r, active_entity, FrameScene(r))) CollectionSummary(r, active_entity, explicit_target);

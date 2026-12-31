@@ -118,6 +118,9 @@ state::Entity ParentOrNull(const state::Registry &r, state::Entity e) {
     const auto *parent = r.try_get<const SceneParent>(e);
     return parent ? parent->Parent : state::Null;
 }
+state::Entity ParentObject(const state::Registry &r, state::Entity e) {
+    return FindAncestorIf(r, ParentOrNull(r, e), [&](state::Entity a) { return !r.all_of<BoneIndex>(a); });
+}
 
 state::Entity MembershipRoot(const state::Registry &r, state::Entity node) {
     for (auto e = node; e != state::Null;) {

@@ -352,6 +352,12 @@ struct Reader {
     // Read each ordered attribute once. A paired inverse shares the same value and schedule.
     void ReadTransform(Prim prim, uint32_t index) {
         auto &node = Out.Nodes[index];
+        // The parent joint counts only below the skeleton that holds it.
+        const auto *skeleton = node.Parent == NoIndex ? nullptr : std::get_if<Skeleton>(&Out.Nodes[node.Parent].Content);
+        if (const auto joint = skeleton ? Get<Token>(prim, "mesheditor:parentJoint") : std::nullopt) {
+            const auto &joints = Out.Animation.Skeletons[skeleton->Index].Joints;
+            if (const auto held = std::ranges::find(joints, joint->Text); held != joints.end()) node.ParentJoint = uint32_t(held - joints.begin());
+        }
         const auto order = GetArray<Token>(prim, "xformOpOrder");
         const auto ops = order ? EffectiveOrder(*order) : std::span<const Token>{};
         node.Local.Reset = order && ops.size() != order->size();
@@ -370,6 +376,8 @@ struct Reader {
         int prior = -1;
         for (const auto &token : ops) {
             const auto name = OpProperty(token);
+            // The parent bone supplies the frame that this operation holds for other readers.
+            if (node.ParentJoint != NoIndex && name == "xformOp:transform:parentJoint") continue;
             const bool inv = name.size() != token.Text.size();
             if (auto seen = std::ranges::find(names, name); seen != names.end()) {
                 stack.Order.push_back({uint32_t(seen - names.begin()), inv});

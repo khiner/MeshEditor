@@ -895,7 +895,10 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             e = AddEmpty(r, info);
         }
         objects[n] = e;
-        if (node.Parent != NoIndex) SetParent(r, e, objects[node.Parent]);
+        if (node.Parent != NoIndex) {
+            const auto bone = node.ParentJoint == NoIndex ? state::Null : JointBone(r, objects[node.Parent], node.ParentJoint);
+            SetParent(r, e, bone == state::Null ? objects[node.Parent] : bone);
+        }
         if (node.Kept.Prims.empty()) return;
         if (node.Prototype == NoIndex || scene.Prototypes[node.Prototype].InstancePath.empty()) {
             r.emplace<KeptPrims>(e, node.Kept);
@@ -1218,6 +1221,15 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         r.emplace_or_replace<KeptPrims>(acting, KeptPrims{std::move(scene_kept)});
     }
     KeyChannels(r, scene, objects, std::move(loader.Channels), HeldName(stage, "mesheditor:animation").value_or(path.stem().string()), splice != nullptr);
+    // The default prim holds the images that nothing in the stage reads.
+    if (const auto prim = splice ? std::nullopt : DefaultPrim(stage)) {
+        for (uint32_t i = 0;; ++i) {
+            const auto prefix = std::format("image{}:", i);
+            const auto file = Get<AssetPath>(*prim, std::format("mesheditor:{}file", prefix));
+            if (!file) break;
+            if (!file->Resolved.empty()) graph::ImportImage(r, loader.Context, file->Resolved, HeldImageOf(*prim, prefix));
+        }
+    }
     if (!scene.Clips.empty()) ImportValueClips(r, scene, objects, path, choices);
     // Resolve source choices at the owning instance or object path.
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {

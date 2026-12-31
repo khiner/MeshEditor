@@ -103,7 +103,7 @@ constexpr Exception SubtreeExceptions[]{
     {"extensionsUsed", "extensionsUsed is computed from what we re-emit; membership/order diverges when extension data isn't fully re-emitted"},
     {"extensions.KHR_xmp_json_ld", "not imported"},
     {"extensions.KHR_xmp", "not imported"},
-    {"materials[*].extensions.KHR_materials_volume_scatter", "not imported"},
+    {"materials[*].extensions.KHR_materials_scatter", "not imported"},
     {"materials[*].extensions.KHR_materials_retroreflection", "not imported"},
 
     {"animations[*].channels", "channels are re-emitted in scene entity order, so their positions and sampler indices differ from the source"},
@@ -1288,6 +1288,15 @@ state::Entity FirstMeshNode(state::Registry &r) {
     return state::Null;
 }
 
+// Collapse an object with its descendants and add an instance of the subgraph at x = 5.
+void InstanceCollapsed(state::Registry &r, state::Entity root) {
+    auto items = graph::GraphItems(r, FrameScene(r));
+    std::erase_if(items, [&, closure = ObjectClosure(r, root)](state::Entity e) { return !std::ranges::binary_search(closure, e); });
+    action::nodes::Apply(r, action::nodes::Action{action::nodes::Collapse{FrameScene(r), std::move(items)}});
+    AddInstance(r, {.Base = {*r.view<const graph::SubgraphItems>().begin()}}, {.Transform = {.P = {5, 0, 0}}});
+    ProcessComponentEvents(r);
+}
+
 std::unique_ptr<SceneFixture> RoundtripEdited(const fs::path &sample, const fs::path &out_path, auto &&edit) {
     using namespace boost::ut;
     SceneFixture fx;
@@ -1365,6 +1374,29 @@ SceneCounts CountScene(SceneFixture &f) {
     };
 }
 
+state::Entity ObjectNamed(const state::Registry &r, std::string_view name) {
+    for (const auto [e, n, kind] : r.view<const Name, const ObjectKind>().each())
+        if (n.Value == name) return e;
+    return state::Null;
+}
+
+// A mesh on a joint and the nodes below a joint follow the joint at rest and posed.
+void CheckJointChildren(state::Registry &r) {
+    using namespace boost::ut;
+    const auto held = ObjectNamed(r, "HeldMesh"), tip = ObjectNamed(r, "Tip"), carried = ObjectNamed(r, "Carried");
+    expect(fatal(held != state::Null && tip != state::Null && carried != state::Null));
+    const auto world_at = [&](double seconds, state::Entity e) {
+        action::timeline::Apply(r, action::timeline::SetFrame{1. + seconds * r.get<const TimelineRange>(state::Document).Fps});
+        ProcessComponentEvents(r);
+        return *WorldTransformOf(r, e);
+    };
+    expect(VecEq(world_at(0, held).P, vec3{1.25f, 0, -1.5f}));
+    expect(VecEq(world_at(0, tip).P, vec3{1, 0, -1}));
+    expect(VecEq(world_at(0, carried).P, vec3{0.5f, 0, 3}));
+    expect(VecEq(world_at(1, held).P, vec3{0, 0.5f, -1.25f}));
+    expect(VecEq(world_at(1, tip).Linear[0], vec3{0, 0, -1}));
+}
+
 struct FixtureCheck {
     std::string_view Name;
     void (*Check)(state::Registry &);
@@ -1373,6 +1405,8 @@ struct FixtureCheck {
 const FixtureCheck FixtureChecks[]{
     // Preserve custom attributes per corner when welded values disagree and per vertex otherwise.
     {"CustomAttributes", CheckCustomAttributes},
+    // The comparator matches the reloaded document with the loaded one, and neither with the source hierarchy.
+    {"JointChildren", CheckJointChildren},
     // Check the second scene explicitly because the comparator ignores the default scene index.
     {"MultiScene", [](state::Registry &r) {
          using namespace boost::ut;
@@ -1478,11 +1512,7 @@ int main(int argc, const char **argv) {
             auto root = *source.R.view<const ArmatureObject>().begin();
             while (ParentOrNull(source.R, root) != state::Null) root = ParentOrNull(source.R, root);
             original_skins = source.R.view<const ArmatureModifier>().size();
-            auto items = graph::GraphItems(source.R, FrameScene(source.R));
-            std::erase_if(items, [&, closure = ObjectClosure(source.R, root)](state::Entity e) { return !std::ranges::binary_search(closure, e); });
-            action::nodes::Apply(source.R, action::nodes::Action{action::nodes::Collapse{FrameScene(source.R), std::move(items)}});
-            AddInstance(source.R, {.Base = {*source.R.view<const graph::SubgraphItems>().begin()}}, {.Transform = {.P = {5, 0, 0}}});
-            ProcessComponentEvents(source.R);
+            InstanceCollapsed(source.R, root);
             expect(source.R.view<const ArmatureModifier>().size() == original_skins * 2);
         });
         expect(fatal(restored != nullptr));
@@ -1496,6 +1526,56 @@ int main(int argc, const char **argv) {
         std::ranges::sort(armatures);
         armatures.erase(std::ranges::unique(armatures).begin(), armatures.end());
         expect(armatures.size() == 2u);
+    };
+
+    "mesh moved off its joint"_test = [&] {
+        const auto moved = RoundtripEdited(SamplePath("tests/fixtures/JointChildren/JointChildren.gltf"), tmp_root / "JointChildrenMoved.gltf", [](SceneFixture &source) {
+            source.R.patch<Transform>(ObjectNamed(source.R, "Tip"), [](Transform &t) { t.P = {0, 0, 2}; });
+        });
+        expect(fatal(moved != nullptr));
+        ProcessComponentEvents(moved->R);
+        const auto tip = ObjectNamed(moved->R, "Tip");
+        expect(fatal(tip != state::Null));
+        expect(moved->R.all_of<BoneIndex>(ParentOrNull(moved->R, tip)));
+        expect(VecEq(WorldTransformOf(moved->R, tip)->P, vec3{1, 2, -1}));
+    };
+
+    "duplicated joint children"_test = [&] {
+        SceneFixture f;
+        expect(fatal(LoadFile(f, SamplePath("tests/fixtures/JointChildren/JointChildren.gltf"), tmp_root / "DuplicatedJointChildren.project")));
+        const auto armature_of = [&](state::Entity e) { return ParentObject(f.R, ParentOrNull(f.R, e)); };
+        const auto held = ObjectNamed(f.R, "HeldMesh");
+        action::selection::Apply(f.R, action::selection::SelectAll{});
+        action::object::Apply(f.R, action::object::Duplicate{});
+        ProcessComponentEvents(f.R);
+        const auto copy = ObjectNamed(f.R, "HeldMesh_1");
+        expect(fatal(copy != state::Null));
+        expect(f.R.all_of<ArmatureObject>(armature_of(copy)) && armature_of(copy) != armature_of(held));
+        expect(VecEq(WorldTransformOf(f.R, copy)->P, WorldTransformOf(f.R, held)->P));
+    };
+
+    "instanced joint children"_test = [&] {
+        for (const std::string_view format : GltfAndCrate) {
+            SceneFixture source, restored;
+            const auto dir = tmp_root / std::format("InstancedJointChildren{}", format);
+            expect(fatal(LoadFile(source, SamplePath("tests/fixtures/JointChildren/JointChildren.gltf"), dir / "source.project")));
+            InstanceCollapsed(source.R, ObjectNamed(source.R, "Rig"));
+            const auto out = dir / fs::path{"Instanced"}.replace_extension(format);
+            if (format == ".gltf") action::io::Apply(source.R, action::io::SaveGltf{.Path = out});
+            else action::io::Apply(source.R, action::io::SaveUsd{.Path = out});
+            expect(fatal(LoadFile(restored, out, dir / "restored.project"))) << format;
+            std::vector<float> held;
+            for (const auto [e, name, kind] : restored.R.view<const Name, const ObjectKind>().each()) {
+                if (!name.Value.starts_with("HeldMesh")) continue;
+                const auto world = *WorldTransformOf(restored.R, e);
+                expect(NumberEq(world.P.y, 0) && NumberEq(world.P.z, -1.5)) << format << world.P.y << world.P.z;
+                held.push_back(world.P.x);
+            }
+            std::ranges::sort(held);
+            expect(restored.R.view<const ArmatureModifier>().size() == source.R.view<const ArmatureModifier>().size()) << format;
+            expect(fatal(held.size() == 2u)) << format << held.size();
+            expect(NumberEq(held[0], 1.25) && NumberEq(held[1], 6.25)) << format << held[0] << held[1];
+        }
     };
 
     // A modal result round-trips exactly, and identical content reuses its content-addressed file.

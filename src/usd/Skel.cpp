@@ -56,6 +56,19 @@ void ReadJointChannels(Prim animation, SceneSkeleton &skeleton, const Conversion
         }
         if (kept.empty()) return;
         const auto keyed = Tokens(animation, std::format("mesheditor:keyedAtRest:{}", name));
+        // Drop the samples that export filled in at the key times of other joints.
+        std::vector<std::vector<uint32_t>> filled(joints.size());
+        if (const auto pairs = GetArray<int32_t>(animation, std::format("mesheditor:filled:{}", name)); pairs && kept.size() == times.size()) {
+            const auto &e = pairs->Elements;
+            for (size_t i = 0; i + 1u < e.size(); i += 2u)
+                if (uint32_t(e[i]) < joints.size() && uint32_t(e[i + 1u]) < kept.size()) filled[e[i]].push_back(uint32_t(e[i + 1u]));
+        }
+        const auto own = [&](uint32_t a, const auto &all, size_t width) {
+            std::remove_cvref_t<decltype(all)> held;
+            for (size_t sample = 0; sample < kept.size(); ++sample)
+                if (!std::ranges::binary_search(filled[a], uint32_t(sample))) held.insert(held.end(), all.begin() + sample * width, all.begin() + (sample + 1u) * width);
+            return held;
+        };
         for (uint32_t a = 0; a < joints.size(); ++a) {
             const auto j = joint_of[a];
             if (j < 0) continue;
@@ -65,7 +78,7 @@ void ReadJointChannels(Prim animation, SceneSkeleton &skeleton, const Conversion
                 for (unsigned i = 0; i < 3; ++i) rest[i] = float(Half(rest[i]));
             if (AtRest(values[a], std::bit_cast<Words>(rest)) && !std::ranges::contains(keyed, joints[a])) continue;
             if (skeleton.Tracks.empty()) skeleton.Tracks.resize(skeleton.Joints.size());
-            auto &ch = skeleton.Tracks[j].emplace_back(AnimationChannel{.Target = target, .Times = kept, .Keys = std::move(values[a])});
+            auto &ch = skeleton.Tracks[j].emplace_back(AnimationChannel{.Target = target, .Times = own(a, kept, 1u), .Keys = own(a, values[a], std::tuple_size_v<Words>)});
             if (!relative) ConvertBoneChannel(ch, skeleton.Rest[j], true);
         }
     };
@@ -193,6 +206,7 @@ std::optional<SceneSkeleton> ReadSkeleton(std::span<const Prim> chain, std::stri
     const auto n = uint32_t(skeleton.Joints.size());
     skeleton.Names = Tokens(prim, "jointNames");
     if (skeleton.Names.size() != n) skeleton.Names = skeleton.Joints | std::views::transform([](const std::string &joint) { return joint.substr(joint.rfind('/') + 1u); }) | std::ranges::to<std::vector>();
+    if (auto names = Tokens(prim, "mesheditor:boneNames"); names.size() == n) skeleton.BoneNames = std::move(names);
     skeleton.Parents.assign(n, NoJoint);
     std::map<std::string_view, uint32_t> index;
     for (uint32_t j = 0; j < n; ++j) index.emplace(skeleton.Joints[j], j);
