@@ -75,16 +75,32 @@ inline float3 get_world_lighting(const thread Scene &scene, float3 base_color, f
     return diffuse_light + specular_light;
 }
 
-inline float4 ShadeWorkspace(MeshVaryings in, const thread Scene &scene, constant SceneViewUBO &view) {
-    const float3x3 view_rotation = view.ViewRotation.Unpack();
-    // View-space directions match Blender's camera-relative lighting default.
-    float3 N = normalize(view_rotation * ShadingWorldNormal(in));
+struct WorkspaceSample {
+    float4 Color;
+    float Depth;
+};
+
+inline WorkspaceSample ShadeWorkspace(const thread Scene &scene, uint id, float4 position, VisibilityShadingPushConstants pc) {
+    const auto resolved = ResolveVisibilityId(id, scene.B, scene.View, scene.Theme, scene.Workspace, pc);
+    const auto decoded = DecodeVisibilityResolved(scene, resolved, position.xy, false);
+    if (!decoded.Valid) discard_fragment();
+    const thread auto &in = decoded.V;
+    const auto normal = ShadingWorldNormal(in);
+    const bool point = resolved.Draw.PointData.Slot != InvalidSlot;
+    const bool triangle = !point && decoded.Topology == uint(MeshPrimitiveTopology::Triangle);
+    // Smooth normals can turn away inside a visible triangle near its silhouette.
+    // Orient the triangle normal to the shading normal to account for mirrored winding.
+    const float3 face = decoded.GeometricNormal;
+    const float3 facing = triangle ? faceforward(face, -normal, face) : normal;
+    constant auto &view = scene.View;
     const float3 view_dir = TowardViewer(view, in.WorldPosition);
-    N = faceforward(N, -(view_rotation * view_dir), N);
+    const float3x3 view_rotation = view.ViewRotation.Unpack();
+    const float3 N = faceforward(normalize(view_rotation * normal), -view_dir, facing);
     const float3 I = normalize(view_rotation * view_dir);
+    const float4 base = point ? float4(0.8f, 0.8f, 0.8f, 1.f) : in.Color;
 
     // pack_data() applies the Disney square-root roughness remap to Blender's 0.4 default.
-    float3 color = get_world_lighting(scene, in.Color.rgb, sqrt(0.4f), 0.0f, N, I);
+    float3 color = get_world_lighting(scene, base.rgb, sqrt(0.4f), 0.0f, N, I);
     const uint overlay_flags = in.FaceOverlayFlags & 3u;
     if (overlay_flags != 0u) {
         constant ViewportThemeColors &colors = scene.Theme.Colors;
@@ -95,16 +111,7 @@ inline float4 ShadeWorkspace(MeshVaryings in, const thread Scene &scene, constan
             sRGBToLinear(selected.rgb);
         color = mix(color, overlay, selected.a);
     }
-    return float4(color, in.Color.a);
-}
-
-inline MeshVaryings WorkspaceSurface(const thread Scene &scene, uint id, float4 position, VisibilityShadingPushConstants pc) {
-    const auto resolved = ResolveVisibilityId(id, scene.B, scene.View, scene.Theme, scene.Workspace, pc);
-    auto decoded = DecodeVisibilityResolved(scene, resolved, position.xy, false);
-    if (!decoded.Valid) discard_fragment();
-    if (resolved.Draw.PointData.Slot != InvalidSlot) decoded.V.Color = float4(0.8f, 0.8f, 0.8f, 1.0f);
-    else if (decoded.Topology == uint(MeshPrimitiveTopology::Triangle)) decoded.V.Position = position;
-    return decoded.V;
+    return {float4(color, base.a), triangle ? position.z : in.Position.z};
 }
 
 fragment float4 WorkspaceVisibilityFragment(
@@ -116,7 +123,7 @@ fragment float4 WorkspaceVisibilityFragment(
     const uint id = visibility.read(uint2(quad.Position.xy)).r;
     if (id == VisibilityBackground) discard_fragment();
     const Scene scene{bindless, view, theme, workspace};
-    return ShadeWorkspace(WorkspaceSurface(scene, id, quad.Position, pc), scene, view);
+    return ShadeWorkspace(scene, id, quad.Position, pc).Color;
 }
 
 fragment TransparencyStore WorkspaceTransparentFragment(
@@ -127,10 +134,9 @@ fragment TransparencyStore WorkspaceTransparentFragment(
     constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     const Scene scene{bindless, view, theme, workspace};
-    const auto surface = WorkspaceSurface(scene, id, position, pc);
-    float4 shaded = ShadeWorkspace(surface, scene, view);
-    shaded.a *= view.XRayAlpha;
-    return StoreTransparency(values, shaded, surface.Position.z);
+    auto sample = ShadeWorkspace(scene, id, position, pc);
+    sample.Color.a *= view.XRayAlpha;
+    return StoreTransparency(values, sample.Color, sample.Depth);
 }
 
 #include "RenderVars.h"

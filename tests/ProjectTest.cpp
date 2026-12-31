@@ -3043,6 +3043,23 @@ void TestProject() {
         Scenario(f, other, "unkeyed animated pose", UnkeyedPoseAuthoring);
         Scenario(f, other, "extruded closed region visibility", ExtrudedClosedRegionVisibility);
         Scenario(f, other, "viewport backface policy", ViewportBackfacePolicy);
+        Scenario(f, other, "solid grazing normals", [](Fixture &f) {
+            MeshSource quad{.Data = {{{-1, 0, 1}, {1, 0, 1}, {1, 0, -1}, {-1, 0, -1}}, {{0, 1, 2, 3}}}};
+            quad.Attrs.Normals = SourceNormals{std::vector<vec3>(4, {.6f, .8f, 0})};
+            auto created = CreateMesh(f.R, std::move(quad));
+            const auto mesh = ::AddMesh(f.R, created.StoreId, {}).first;
+            f.R.emplace<AuthoredCornerNormals>(mesh, std::move(created.AuthoredCornerNormals));
+            f.Commit("Add quad");
+            const auto vp = FirstViewport(f.R);
+            f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(vp, false));
+            // The center ray is tangent to the shading normal. Lighting must stay continuous across it.
+            const auto camera = f.R.get<const ViewCameraState>(vp);
+            f.R.patch<ViewCameraState>(vp, [](auto &v) { v.Active = ViewCamera{vec3{-4, 3, 0}, vec3{}, v.Active.Data}; });
+            const auto image = f.Image();
+            f.R.replace<ViewCameraState>(vp, camera);
+            const auto red = [&](int y) { return int(image[4 * (y * 64 + 32)]); };
+            expect(red(31) != int(image[0]) && std::abs(red(31) - red(32)) <= 3) << red(31) << red(32);
+        });
         Scenario(f, other, "textures reopen with two viewports", TexturesReopenWithTwoViewports);
         Scenario(f, other, "image light on another scene", [](Fixture &f) { SceneImageLights(f, "ImageLightOtherScene", {"EmptySceneWorld", "Warm"}); });
         Scenario(f, other, "image light on the default scene", [](Fixture &f) { SceneImageLights(f, "ImageLightDefaultScene", {"Warm", "EmptySceneWorld"}); });
