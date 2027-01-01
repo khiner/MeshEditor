@@ -151,6 +151,7 @@ struct Mesh {
     ElementView<uvec3> DerivedTriangles() const;
     TriangleVertexView TriangleVertices() const;
     std::span<const Vertex> VertexValues() const; // By handle
+    std::span<const uint32_t> CornerVertices() const; // Vertex handle by halfedge handle
     uint32_t TriangleIndexCount() const;
 
     he::HandleRange<VH> vertices() const { return {C.VertexLive}; }
@@ -173,5 +174,8 @@ bool HasMesh(const state::Registry &, state::Entity);
 bool DrawsMesh(const state::Registry &, state::Entity);
 // Resolve graph outputs, owned records and bone or joint vertex records.
 std::optional<uint32_t> DrawnStoreId(const state::Registry &, state::Entity);
+// The displayed record may be the control cage. Use ReadPolygons for a transient
+// polygon operation or TryGetPolygons for an already registered polygon reader.
 Mesh GetMesh(const state::Registry &, state::Entity);
+std::optional<Mesh> TryGetPolygons(const state::Registry &, state::Entity);
 std::optional<Mesh> TryGetMesh(const state::Registry &, state::Entity);

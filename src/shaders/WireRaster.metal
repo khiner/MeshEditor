@@ -93,8 +93,9 @@ kernel void WireRasterKernel(
 
         const bool x_major = abs(delta.x) >= abs(delta.y);
         const float major0 = x_major ? p0.x : p0.y, major1 = x_major ? p1.x : p1.y;
-        const int begin = max(0, int(floor(min(major0, major1) - reach)));
-        const int end = min(int(x_major ? extent.x : extent.y) - 1, int(ceil(max(major0, major1) + reach)));
+        // Pixel centers lie at step + 0.5, including at the round end caps.
+        const int begin = max(0, int(ceil(min(major0, major1) - reach - 0.5f)));
+        const int end = min(int(x_major ? extent.x : extent.y) - 1, int(floor(max(major0, major1) + reach - 0.5f)));
         const int spread = int(ceil(reach));
         for (int step = begin; step <= end; ++step) {
             const float t = major0 != major1 ? saturate((float(step) + 0.5f - major0) / (major1 - major0)) : 0.0f;

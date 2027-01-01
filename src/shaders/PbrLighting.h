@@ -1,4 +1,6 @@
 #pragma once
+#include "gpu/PbrFeature.h"
+#define SPECIALIZE_PBR_SCENE
 #include "EeveeDenoise.h"
 #include "LightCullingLib.h"
 #include "PbrMaterial.h"

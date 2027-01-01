@@ -200,7 +200,7 @@ std::optional<Array<Float3>> MeshPoints(Prim prim, Time &time, bool motion, Time
     return lower;
 }
 
-GeometrySamples SamplesOf(Prim prim, std::span<const Primvar> primvars = {}) {
+GeometrySamples SamplesOf(Prim prim, std::span<const Primvar> primvars, bool subdivision = false) {
     GeometrySamples result;
     const auto add = [&](std::optional<Attribute> attr, bool points = false, bool widths = false) {
         if (!attr) return;
@@ -215,10 +215,14 @@ GeometrySamples SamplesOf(Prim prim, std::span<const Primvar> primvars = {}) {
     };
     for (const auto &name : PropertyNames(prim)) {
         static constexpr std::string_view streams[]{"points", "curveVertexCounts", "tangents", "widths", "faceVertexCounts", "faceVertexIndices", "normals", "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "holeIndices", "creaseIndices", "creaseLengths", "creaseSharpnesses", "cornerIndices", "cornerSharpnesses", "velocities", "accelerations", "positions", "orientations", "orientationsf", "scales", "angularVelocities", "ids", "protoIndices", "invisibleIds"};
+        // Subdivision derives its normals from the surface. Authored normals
+        // cannot require a new cage or a full attribute sample.
+        if (subdivision && name == "normals") continue;
         if (!std::ranges::contains(streams, name) && !std::ranges::contains(SplatNames, name) && !name.starts_with("mesheditor:")) continue;
         add(AttributeOf(prim, name), name == "points" || name == "velocities" || name == "accelerations", name == "widths");
     }
     for (const auto &pv : primvars) {
+        if (subdivision && pv.Name == "normals") continue;
         if (pv.Name == "widths") result.WidthsOnly = false;
         add(pv.Value);
         add(pv.Indices);
@@ -722,7 +726,9 @@ struct Reader {
         const auto node_index = uint32_t(&node - Out.Nodes.data());
         if (path != node.Path) node.GprimPath = path;
         const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
-        auto samples = !Sample ? SamplesOf(prim, primvars) : GeometrySamples{};
+        const auto scheme = kind == MeshKind::Polygons ? TokenOf(prim, "subdivisionScheme", SubdivisionSchemeTokens[0]) : "none";
+        const auto subdivision = std::ranges::find(SubdivisionSchemeTokens, scheme);
+        auto samples = !Sample ? SamplesOf(prim, primvars, subdivision != SubdivisionSchemeTokens.end()) : GeometrySamples{};
         if (!samples.Times.empty()) samples.Prim = PrototypeInstancePath(path);
         const auto source = Sample || !samples.Times.empty() ? path : GeometryKey(path);
         const auto slots = SlotsByPath.find(path);
@@ -764,7 +770,7 @@ struct Reader {
         mesh.Samples = std::move(samples);
         mesh.Kind = kind;
         MeshJob job{.Mesh = mesh_index, .Points = std::move(*points), .Splats = std::move(splats), .Movement = std::move(movement)};
-        if (const auto attr = AttributeOf(prim, "normals"); (attr && IsAuthored(*attr)) || std::ranges::contains(primvars, std::string_view{"normals"}, &Primvar::Name)) mesh.Samples.PointsOnly = false;
+        if (const auto attr = AttributeOf(prim, "normals"); subdivision == SubdivisionSchemeTokens.end() && ((attr && IsAuthored(*attr)) || std::ranges::contains(primvars, std::string_view{"normals"}, &Primvar::Name))) mesh.Samples.PointsOnly = false;
         job.LeftHanded = AuthoredToken(prim, "orientation") == "leftHanded";
         const bool double_sided = Read<bool>(prim, "doubleSided", false);
         mesh.Slots.push_back(MaterialSlot{MaterialOpinions(prim), double_sided});
@@ -792,10 +798,9 @@ struct Reader {
                 const auto found = std::ranges::find(tokens, Read(prim, name, Token{std::string{tokens[fallback]}}, time).Text);
                 return found == tokens.end() ? fallback : uint32_t(found - tokens.begin());
             };
-            const auto scheme = TokenOf(prim, "subdivisionScheme", SubdivisionSchemeTokens[0]);
-            if (const auto found = std::ranges::find(SubdivisionSchemeTokens, scheme); found != SubdivisionSchemeTokens.end()) {
+            if (subdivision != SubdivisionSchemeTokens.end()) {
                 mesh.Subdivision = Subdivision{.Rules = {
-                                                   .Scheme = SubdivisionScheme(found - SubdivisionSchemeTokens.begin()),
+                                                   .Scheme = SubdivisionScheme(subdivision - SubdivisionSchemeTokens.begin()),
                                                    .Boundary = BoundaryInterpolation(token_index(BoundaryTokens, "interpolateBoundary", 2)),
                                                    .FaceVarying = FaceVaryingInterpolation(token_index(FaceVaryingTokens, "faceVaryingLinearInterpolation", 2)),
                                                    .Triangles = TriangleSubdivision(token_index(TriangleSubdivisionTokens, "triangleSubdivisionRule", 0)),

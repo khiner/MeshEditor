@@ -8,14 +8,17 @@
 #include "editor/AudioExcitation.h"
 #include "editor/AudioIntegration.h"
 #include "editor/AudioJobs.h"
+#include "image/ImageEncode.h"
 #include "npy.h"
 #include "project/Assets.h"
 #include "render/MaterialComponents.h"
 #include "scene/Collections.h"
 #include "selection/SelectionState.h"
 #include "viewport/FrameState.h"
+#include "viewport/SurfaceFrame.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportScene.h"
+#include <fstream>
 
 #include <imgui_internal.h>
 #include <random>
@@ -86,6 +89,24 @@ struct HistoryFixture : GraphFixture {
         const auto material = Created<Material>(action::object::AddMaterial{0u, mesh});
         Do(action::nodes::AddMaterialGraph{material});
         return material;
+    }
+    auto AddDisplacedSurface(state::Entity mesh) {
+        const auto material = AddGraphedMaterial(mesh);
+        const auto source = R.get<const graph::GeometryGraph>(mesh).DisplayNode;
+        const auto sub = Append(mesh, graph::KindOf<graph::SubdivisionSurface>);
+        Route(mesh, {source, sub});
+        return std::pair{material, sub};
+    }
+    const SurfaceFrame &DisplacedFrame(state::Entity mesh, bool sampled) {
+        const auto &frame = R.get<const Viewport>(FirstViewport(R)).Surfaces;
+        expect(boost::ut::fatal(frame && !frame->Fixed));
+        expect(bool(frame->Draws.at(mesh).Sites.Count) == sampled && bool(frame->Output.Offsets.UsedSize) == sampled);
+        return *frame;
+    }
+    state::Entity ConstantHeight(state::Entity material, float value) {
+        const auto height = Append(material, "constant", {Literal("value", value)});
+        LinkInput(*this, material, height, PbrInput::Displacement);
+        return height;
     }
     void MoveCamera(state::Entity viewport, vec3 target) {
         Do(action::view::SetViewCameraTarget{viewport, target});
@@ -2263,6 +2284,164 @@ void TestHistory() {
         LinkInput(f, material, f.Append(material, "UsdUVTexture"), PbrInput::Roughness);
         f.Undo();
         expect(f.Fault(turned).has_value());
+    });
+    for (bool singular : {false, true}) Scenario(f, other, singular ? "adaptive singular displacement" : "adaptive continuous displacement", [singular](HistoryFixture &f) {
+        // On the quad the tangent cross product vanishes at the middle collinear corner.
+        MeshData data{{{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {0, 1, 0}}, {{0, 1, 2, 3}}};
+        const auto mesh = singular ? f.AddSourced({.Data = std::move(data)}).first : f.AddGenerated(primitive::Torus{.MajorSegments = 16, .MinorSegments = 12});
+        const auto [material, sub] = f.AddDisplacedSurface(mesh);
+        if (singular) f.Do(action::UpdateOf<&graph::SubdivisionSurface::Boundary>(sub, BoundaryInterpolation::EdgeAndCorner));
+        const auto height = f.ConstantHeight(material, .08f);
+        for (const float value : {.08f, -.03f}) {
+            if (value < 0.f) SetLiteral(f, height, "value", value);
+            if (!Render) continue;
+            const auto &out = f.DisplacedFrame(mesh, singular).Output;
+            const auto grid = out.Grids.GetSpan<SurfaceGrid>().front();
+            expect(grid.Owner == 0u && bool(grid.Rejected) == singular);
+            if (singular) expect(std::ranges::any_of(out.Offsets.GetSpan<vec3>(), [&](vec3 d) { return std::abs(d.z - value) < 1e-5f; }));
+            else expect(std::abs(grid.Height - value) < 1.e-6f);
+        }
+    });
+    const TestDir images{"/tmp/mesheditor-scratch/height-images"};
+    Scenario(f, other, "adaptive varying displacement", [&](HistoryFixture &f) {
+        auto plane = primitive::CreateMesh(primitive::Plane{.Subdivisions = {4, 4}}, true);
+        // Translate the left half by one period. The two sides agree only when U repeats.
+        auto &words = plane.Attrs.Custom.front().Words;
+        for (uint32_t i = 0; i < words.size(); i += 2)
+            if ((i / 8) % 4 < 2) words[i] = std::bit_cast<uint32_t>(std::bit_cast<float>(words[i]) - 1.f);
+        const auto mesh = f.AddSourced(std::move(plane)).first;
+        const auto [material, sub] = f.AddDisplacedSurface(mesh);
+        f.Do(action::UpdateOf<&graph::SubdivisionSurface::Boundary>(sub, BoundaryInterpolation::EdgeAndCorner));
+        f.Do(action::UpdateOf<&graph::SubdivisionSurface::FaceVarying>(sub, FaceVaryingInterpolation::All));
+        const auto vp = FirstViewport(f.R);
+        f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, .125f));
+        const auto position = f.Append(material, "position", {Text("space", "object")});
+        const auto x = f.Append(material, "separate3", {From("in", position)});
+        const auto phase = f.Append(material, "multiply", {Literal("in2", 8.f)});
+        f.Do(action::nodes::Link{material, x, f.OpSocket(x, "outx"), phase, f.OpSocket(phase, "in1")});
+        const auto wave = f.Append(material, "sin", {From("in", phase)});
+        const auto height = f.Append(material, "multiply", {From("in1", wave), Literal("in2", .025f)});
+        LinkInput(f, material, height, PbrInput::Displacement);
+        const auto check = [&](float frequency, bool cubic = false) {
+            if (!Render) return;
+            const auto &frame = f.DisplacedFrame(mesh, false);
+            const auto &out = frame.Output;
+            const auto &g = out.Grids.GetSpan<SurfaceGrid>().front();
+            expect(g.Owner == 0u && !g.Rejected && g.Function != InvalidOffset && !frame.Draws.at(mesh).Reduction);
+            if (!frequency && !cubic) expect(std::ranges::max(frame.Output.Requests.GetSpan<uint32_t>()) <= 4u);
+            const auto weight = [&](double t) {
+                const double a = std::abs(t);
+                if (!cubic) return std::max(1. - a, 0.);
+                return (a < 1. ? 4. - 6. * a * a + 3. * a * a * a : std::pow(std::max(2. - a, 0.), 3)) / 6.;
+            };
+            const auto height = [&](double x, double z) {
+                return frequency ? .025 * std::sin(x * frequency) : .12 * weight((x + 1.) * 16. - 5.5) * weight((z + 1.) * 8. - 3.5);
+            };
+            double error = 0;
+            float normal_error = 0, peak = 0;
+            for (auto [v, n] : std::views::zip(out.Corners.GetSpan<uint32_t>(), out.Normals.GetSpan<vec3>())) {
+                const auto [x, y, z] = out.Positions.GetSpan<vec3>()[v];
+                peak = std::max(peak, y);
+                error = std::max(error, std::abs(y - height(x, z)));
+                // Compare with a centered gradient except where linear filtering has two one-sided slopes.
+                constexpr double h = 1.e-6;
+                if (!frequency && !cubic && (std::abs(std::remainder(x * 16. - .5, 1.)) < 1e-4 || std::abs(std::remainder(z * 8. - .5, 1.)) < 1e-4)) continue;
+                const auto normal = Normalize(vec3{float(height(x - h, z) - height(x + h, z)), float(2. * h), float(height(x, z - h) - height(x, z + h))});
+                normal_error = std::max(normal_error, Length(n - normal));
+            }
+            expect(peak > .02f && error < 2e-5 && normal_error < 2e-5f) << peak << error << normal_error;
+        };
+        check(8.f);
+        SetLiteral(f, phase, "in2", 12.f);
+        check(12.f);
+
+        // A one-texel peak entirely between the old grid locations.
+        std::vector<uint32_t> pixels(32 * 16, 0xff000000u);
+        pixels[3 * 32 + 5] = 0xff0000ffu;
+        std::filesystem::create_directories(images.Path);
+        const auto file = images.Path / "peak.png";
+        const auto png = EncodeImagePngRgba8(std::as_bytes(std::span{pixels}), 32, 16, "peak.png").value();
+        std::ofstream{file, std::ios::binary}.write(reinterpret_cast<const char *>(png.data()), png.size());
+        f.Do(action::object::AddImage{file});
+        const auto image = FindActiveNode(f.R);
+        const auto read = f.Append(material, "image", {Literal("default", 0.f)});
+        f.Do(OpInputOf(read, "file", ImageRead{image, false}));
+        const auto peak = f.Append(material, "multiply", {From("in1", read), Literal("in2", .12f)});
+        LinkInput(f, material, peak, PbrInput::Displacement);
+        check(0.f);
+        f.Do(OpInputOf(read, "filtertype", std::string{"cubic"}));
+        check(0.f, true);
+        f.Do(action::UpdateOf<&graph::SubdivisionSurface::FaceVarying>(sub, FaceVaryingInterpolation::Boundaries));
+        check(0.f, true);
+        const auto sampled = [&] {
+            if (Render) expect(f.DisplacedFrame(mesh, true).Output.Grids.GetSpan<SurfaceGrid>().front().Owner == InvalidOffset);
+        };
+        f.Do(OpInputOf(read, "uaddressmode", std::string{"clamp"}));
+        sampled();
+        f.Do(OpInputOf(read, "uaddressmode", std::string{"periodic"}));
+        f.Do(OpInputOf(read, "filtertype", std::string{"closest"}));
+        sampled();
+    });
+    for (bool mixed : {false, true}) Scenario(f, other, mixed ? "adaptive displaced wire junction" : "adaptive material displacement", [mixed](HistoryFixture &f) {
+        MeshData data{{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {-1, 0, 0}, {-2, 1, 0}}, {{0, 1, 2, 3}}};
+        data.Edges = {{0, 4}};
+        const auto mesh = mixed ? f.AddSourced({.Data = std::move(data)}).first : f.AddGenerated(primitive::Plane{.Subdivisions = {2, 2}});
+        const auto [material, sub] = f.AddDisplacedSurface(mesh);
+        const auto height = f.ConstantHeight(material, .25f);
+        const auto vp = FirstViewport(f.R);
+        f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(sub, 1u));
+        const auto fixed = Live::Frame(f);
+        f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(sub, graph::SubdivisionSurface::Auto));
+        const auto check = [&](float value, bool exact = false) {
+            if (!Render) return;
+            const auto &frame = f.R.get<const Viewport>(vp).Surfaces;
+            expect(boost::ut::fatal(frame && frame->Fixed == exact && frame->Draws.at(mesh).Input->Mixed == mixed));
+            const auto &out = frame->Output;
+            const auto points = out.Positions.GetSpan<vec3>();
+            const auto normal = f.Store().GetCornerNormalView(RecordOf(f.R, mesh).StoreId).FaceNormals[0];
+            const auto corners = out.Corners.GetSpan<uint32_t>(frame->Draws.at(mesh).Corners);
+            expect(!corners.empty() && std::ranges::all_of(corners, [&](uint32_t v) { return std::abs(Dot(points[v], normal) - value) < 1e-5f; }));
+            if (!exact) {
+                const auto offsets = f.DisplacedFrame(mesh, true).Output.Offsets.GetSpan<vec3>();
+                expect(std::ranges::all_of(offsets, [&](vec3 v) { return Length(v - value * normal) < 1e-5f; }));
+            }
+            if (!mixed) return;
+            const auto first = out.Streams.GetSpan<SurfaceStreams>().front().FirstLoose;
+            expect(boost::ut::fatal(first && first < points.size()));
+            const auto contains = [](auto range, vec3 p) { return std::ranges::any_of(range, [&](vec3 q) { return Length(q - p) < 1e-5f; }); };
+            expect(contains(points.first(first), {0, 0, value}) && contains(points.subspan(first), {0, 0, value}));
+            expect(contains(points.subspan(first), {-2, 1, 0}));
+        };
+        check(.25f);
+        f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, 0.f));
+        check(.25f, true);
+        if (Render) expect(f.Image() == fixed);
+        f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, .125f));
+        SetLiteral(f, height, "value", -.125f);
+        check(-.125f);
+        f.EnterEdit(Element::Face);
+        expect(!f.R.all_of<MeshDisplacement>(mesh));
+        f.Do(action::view::SetInteractionMode{InteractionMode::Object});
+        check(-.125f);
+
+        if (mixed) return;
+        // The third placement shares the first pose across a differently displaced middle slot.
+        for (float z : {3.f, 0.f}) {
+            f.Do(action::object::DuplicateLinked{});
+            f.Do(action::UpdateOf<&Transform::P>(FindActiveEntity(f.R), vec3{0, 0, z}));
+        }
+        LinkInput(f, material, f.Append(material, "position", {Text("space", "world")}), PbrInput::Displacement);
+        if (!Render) return;
+        const auto &frame = f.R.get<const Viewport>(vp).Surfaces;
+        if (!expect(frame && !frame->Fixed && frame->Draws.size() == 2u)) return;
+        const auto &a = frame->Draws.begin()->second, &b = frame->Draws.rbegin()->second;
+        expect(a.RecordId != b.RecordId && a.Sites.Count && a.Sites.Count == b.Sites.Count);
+        expect(a.FirstEnvelope != b.FirstEnvelope);
+        expect(a.Slots.size() + b.Slots.size() == 3u);
+        for (const auto &draw : {&a, &b})
+            for (auto slot : draw->Slots) expect(frame->DrawId(slot, draw->Input->StoreId) == draw->RecordId);
+        for (const auto &[p, q] : std::views::zip(frame->Output.Offsets.GetSpan<vec3>(a.Sites), frame->Output.Offsets.GetSpan<vec3>(b.Sites)))
+            expect(std::abs(Length(p - q) - 3.f) < 1e-4f);
     });
     Scenario(f, other, "shared values and displacement across linked copies", [](HistoryFixture &f) {
         const auto mesh = f.AddGenerated(primitive::Cube{});

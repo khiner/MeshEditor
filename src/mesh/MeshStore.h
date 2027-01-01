@@ -250,7 +250,7 @@ struct MeshStore {
         // Save source masks and the active handle at the start of additive gestures.
         std::vector<std::pair<uint32_t, SelectionBlock>> SelectionBaseline{};
         uint32_t SelectionBaselineActive{InvalidOffset};
-        uint64_t NormalRevision{};
+        uint64_t NormalRevision{}, SurfaceRevision{}, PointRevision{};
         uint64_t CreatedStep{};
     };
 
@@ -429,6 +429,12 @@ struct MeshStore {
     const Record &Get(uint32_t id) const { return Records.at(id); }
     const Record *TryGet(uint32_t id) const { return id < Records.size() && Records[id].Alive ? &Records[id] : nullptr; }
     Record &WriteRecord(uint32_t id);
+    // Preserve the cage and its field classifications across certified position-only cooks.
+    void PublishSurface(uint32_t id, bool points_only) {
+        auto &d = DerivedRecords.at(id);
+        d.PointRevision = ++NextSurfaceRevision;
+        if (!points_only) d.SurfaceRevision = d.PointRevision;
+    }
     const DerivedRecord &GetDerived(uint32_t id) const { return DerivedRecords.at(id); }
     // Release zeroes the storage of these records, since no version before the step contains them.
     bool CreatedInStep(uint32_t id) const { return DerivedRecords.at(id).CreatedStep >= Step; }
@@ -618,7 +624,7 @@ private:
     MeshSlots SlotTable;
     std::vector<Record> Records{};
     std::vector<DerivedRecord> DerivedRecords{};
-    uint64_t NextNormalRevision{};
+    uint64_t NextNormalRevision{}, NextSurfaceRevision{};
     // Advance on capture, pin, restore or step end so current-step records remain outside saved states.
     // Hash-only checks preserve the counter to keep later release writes unchanged.
     uint64_t Step{1};

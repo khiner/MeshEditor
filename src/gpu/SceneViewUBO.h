@@ -68,6 +68,7 @@ struct SceneViewUBO {
     // Decode TextureUv, the index of the texture coordinates most textures read, once per pixel.
     uint32_t AttributeRowSlot DEFAULT(), AttributeColumns DEFAULT(), TextureUv DEFAULT();
     uint32_t InstanceRecordSlot DEFAULT();
+    uint32_t SurfaceMeshes DEFAULT(InvalidSlot), SurfaceInstances DEFAULT(InvalidSlot), SurfaceAttributes DEFAULT(InvalidSlot);
     uint32_t InstanceStateSlot DEFAULT(InvalidSlot);
     uint32_t BoneXRay DEFAULT();
     float XRayAlpha DEFAULT(1);

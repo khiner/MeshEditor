@@ -246,12 +246,15 @@ struct Bisect {
 };
 struct SubdivisionSurface {
     static constexpr uint32_t Auto = 7;
+    static constexpr uint32_t AutoLevel(bool render) { return render ? 2u : 1u; }
     uint32_t Levels{Auto}, RenderLevels{Auto};
     bool Limit{true}, EditCage{true}, CacheRules{};
     SubdivisionScheme Scheme{SubdivisionScheme::CatmullClark};
     BoundaryInterpolation Boundary{BoundaryInterpolation::EdgeOnly};
     FaceVaryingInterpolation FaceVarying{FaceVaryingInterpolation::Boundaries};
     TriangleSubdivision Triangles{TriangleSubdivision::CatmullClark};
+    bool UsesAdaptive(bool render) const { return Levels == Auto && (!render || RenderLevels == Auto) && Scheme == SubdivisionScheme::CatmullClark && Limit; }
+    state::Entity AdaptiveOwner(const state::Registry &, state::Entity node, bool render) const;
 };
 // Add Cuts vertices per edge on patches interpolating shading normals, with creases at flat faces and sharp edges.
 // Requires a closed mesh.
@@ -1878,8 +1881,8 @@ template<> inline constexpr field::SpecTable<graph::Extrude> Specs<graph::Extrud
     {&graph::Extrude::Center, field::SpecOf<&action::mesh::Revolve::Center>},
 };
 template<> inline constexpr field::SpecTable<graph::SubdivisionSurface> Specs<graph::SubdivisionSurface>{
-    {&graph::SubdivisionSurface::Levels, {.Min = 0, .Max = 7, .Label = "Viewport Levels", .Help = "Auto chooses detail within the scene budget. Zero displays the cage."}},
-    {&graph::SubdivisionSurface::RenderLevels, {.Min = 0, .Max = 7, .Label = "Render Levels", .Help = "Use the viewport setting or override the final capture detail."}},
+    {&graph::SubdivisionSurface::Levels, {.Min = 0, .Max = 7, .Label = "Viewport Levels", .Help = "Auto samples a terminal Catmull-Clark limit surface to the viewport LOD error, capped at 0.5 pixels. Polygon tools and export use the scene budget. Zero displays the cage."}},
+    {&graph::SubdivisionSurface::RenderLevels, {.Min = 0, .Max = 7, .Label = "Render Levels", .Help = "Auto samples the limit surface to at most 0.25 pixels of error. Choose a level for uniform subdivision."}},
     {&graph::SubdivisionSurface::CacheRules, {.Widget = FieldWidget::Checkbox, .Label = "Use animated rules", .Help = "Read animated boundary, face-varying and triangle rules from the Geometry Cache at its current time."}},
     {&graph::SubdivisionSurface::Limit, {.Widget = FieldWidget::Checkbox, .Label = "Limit Surface", .Help = "Place refined vertices on the smooth limit surface."}},
     {&graph::SubdivisionSurface::EditCage, {.Widget = FieldWidget::Checkbox, .Label = "Edit Cage", .Help = "Insert mesh edits before subdivision while displaying the smooth surface."}},

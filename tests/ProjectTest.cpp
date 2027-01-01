@@ -6,6 +6,7 @@
 #include "armature/Armature.h"
 #include "gltf/GltfScene.h"
 #include "gpu/SplatList.h"
+#include "gpu/WideTree.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/MaterialImport.h"
@@ -15,9 +16,11 @@
 #include "ml/Models.h"
 #include "physics/PhysicsSystem.h"
 #include "project/Assets.h"
+#include "render/ClusterLod.h"
 #include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
+#include "render/RayTracingScene.h"
 #include "render/SceneUpdates.h"
 #include "selection/SelectionState.h"
 #include "usd/LightFields.h"
@@ -27,6 +30,7 @@
 #include "usd/ShapeFields.h"
 #include "viewport/FrameState.h"
 #include "viewport/Products.h"
+#include "viewport/SurfaceFrame.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportComponents.h"
 #include "volume/VolumeStore.h"
@@ -719,7 +723,53 @@ void CheckFrames(Fixture &f, std::initializer_list<std::pair<double, double>> sa
     }
 }
 
-void SkinningMethods(Fixture &f, const std::filesystem::path &dir) {
+state::Entity AddSubdivision(GraphFixture &f, state::Entity mesh) {
+    const auto source = f.R.get<const graph::GeometryGraph>(mesh).DisplayNode;
+    const auto sub = f.Append(mesh, graph::KindOf<graph::SubdivisionSurface>);
+    f.Route(mesh, {source, sub});
+    return sub;
+}
+
+const SurfaceFrame &AdaptiveFrame(Fixture &f) {
+    const auto &frame = f.R.get<const Viewport>(FirstViewport(f.R)).Surfaces;
+    expect(fatal(frame && !frame->Fixed && frame->ExtraMeshlets && frame->ExtraNodes));
+    for (const auto &[key, draw] : frame->Draws) {
+        const auto &geometry = frame->Geometry(draw);
+        const auto *record = frame->Records.Find<MeshRecord>(draw.RecordId);
+        expect(fatal(record && geometry.Meshlets.Count && frame->Sampled(draw.RecordId, key.Mesh) == &geometry));
+        const auto &display = record->Display;
+        expect(display.Bases.SurfaceSlot == frame->Output.Streams.Slot && display.Bases.Meshlets == geometry.Meshlets.Offset && display.LodNodes == geometry.FirstNode);
+        for (auto slot : draw.Slots) expect(frame->DrawId(slot, draw.Input->StoreId) == draw.RecordId);
+    }
+    return *frame;
+}
+
+state::Entity SurfaceObject(Fixture &f, state::Entity mesh) {
+    for (const auto [object, geometry] : f.R.view<const ObjectGeometry>().each())
+        if (geometry.Entity == mesh) return object;
+    throw std::runtime_error("Missing surface object");
+}
+
+// A physical reader keeps polygons while the shaded placement still uses its cage.
+void WithSurfaceCollider(Fixture &f, state::Entity mesh, auto &&check) {
+    using Motion = action::physics::SetMotionType;
+    const auto faces = GetMesh(f.R, mesh).FaceCount();
+    const auto object = SurfaceObject(f, mesh);
+    // Set the mesh shape before the first physics update. These fixtures include flat patches.
+    f.R.emplace<ColliderShape>(object, ColliderShape{physics::TriangleMesh{}, mesh});
+    f.R.emplace<ColliderPolicy>(object, ColliderPolicy{.LockedKind = true});
+    f.Commit("Add surface collider");
+    if (Render) {
+        const auto &evaluated = f.R.get<const EvaluatedMesh>(mesh);
+        expect(evaluated.Deferred.Shared() && !RecordOf(f.R, mesh).MeshletData.Count && !RecordOf(f.R, mesh).GroupData.Count);
+        expect(SurfaceMesh(f.R, mesh) != mesh && GetMesh(f.R, SurfaceMesh(f.R, mesh)).FaceCount() == faces);
+        check();
+    }
+    f.Do(Motion{Motion::Type::None, object});
+    expect(GetMesh(f.R, mesh).FaceCount() == faces);
+}
+
+void SkinningMethods(GraphFixture &f, const std::filesystem::path &dir) {
     WriteFile(dir / "skin.usda", R"(#usda 1.0
 (
     metersPerUnit = 1
@@ -738,7 +788,9 @@ def SkelRoot "Rig" (prepend apiSchemas = ["SkelBindingAPI"]) {
         int[] faceVertexIndices = [0,1,2]
         point3f[] points = [(0,0,0),(1,0,0),(0,1,0)]
         uniform token subdivisionScheme = "none"
+        color3f[] primvars:displayColor = [(1,0,0),(0,1,0),(0,0,1)] (interpolation = "varying")
         uniform token[] skel:joints = ["B","A"]
+        normal3f[] normals = [(0.6,0,0.8),(0.6,0,0.8),(0.6,0,0.8)] (interpolation = "faceVarying")
         matrix4d primvars:skel:geomBindTransform = ((1,0,0,0),(0,1,0,0),(0,0,1,0),(1,0,0,1))
         int[] primvars:skel:jointIndices = [0,1,0,1,1] (
             elementSize = 5
@@ -759,7 +811,6 @@ def SkelRoot "Rig" (prepend apiSchemas = ["SkelBindingAPI"]) {
     const auto check = [&](bool dual, vec3 expected) {
         expect(f.R.get<const ArmatureModifier>(object).DualQuaternion == dual);
         if (!Render) return;
-        f.Image();
         const auto &buffers = f.R.Resources.get<const GpuBuffers>();
         const auto root = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(object).BufferIndex].FirstPosition;
         const auto actual = buffers.PosedPositions.Buffer.GetSpan<vec3>()[root + 2u];
@@ -774,6 +825,54 @@ def SkelRoot "Rig" (prepend apiSchemas = ["SkelBindingAPI"]) {
     f.Add(action::object::DuplicateLinked{});
     f.Do(action::UpdateOf<&ArmatureModifier::DualQuaternion>(object, false));
     expect(f.R.get<const BoundsRun>(mesh).Entries.Count == 2u);
+    const auto sub = AddSubdivision(f, mesh);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Boundary>(sub, BoundaryInterpolation::EdgeAndCorner));
+    const auto vp = FirstViewport(f.R);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(sub, 1u));
+    const auto fixed = Live::Frame(f);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(sub, graph::SubdivisionSurface::Auto));
+    expect(f.R.get<const EvaluatedMesh>(mesh).Deferred.Levels == 1u);
+    const auto check_poses = [&](bool shared) {
+        if (!Render) return;
+        const auto &frame = AdaptiveFrame(f);
+        expect(fatal(frame.Draws.size() == (shared ? 1u : 2u)));
+        if (shared) {
+            expect(frame.Draws.at(mesh).Slots.size() == 2u);
+            return;
+        }
+        expect(frame.Draws.begin()->second.RecordId != frame.Draws.rbegin()->second.RecordId);
+        const auto original = f.R.Resources.get<const GpuBuffers>().Instances.RecordBuffer.GetSpan<InstanceRecord>();
+        for (const auto &[key, draw] : frame.Draws) {
+            expect(fatal(draw.Slots.size() == 1u));
+            const auto slot = draw.Slots.front();
+            const auto *instance = frame.Instances.Find<InstanceRecord>(slot);
+            expect(instance && instance->FirstPosition == InvalidOffset && instance->ArmatureDeformOffset == InvalidOffset);
+            const vec3 target = original[slot].ArmatureDeformOffset & DualQuaternionBit ? vec3{-.35355338f, 1.767767f, 0} : vec3{-.5f, 1, 0};
+            const auto corners = frame.Output.Corners.GetSpan<uint32_t>(draw.Corners);
+            const auto positions = frame.Output.Positions.GetSpan<vec3>();
+            expect(std::ranges::any_of(corners, [&](auto v) { return Length(positions[v] - target) < 1e-5f; }));
+            const auto *row = frame.Rows.Find<OpAttributeRef>(draw.RecordId);
+            expect(fatal(row && row[ColorColumn].Values.ValuesSlot == frame.Output.Values.Slot));
+            const auto colors = frame.Output.Values.GetSpan<vec3>({row[ColorColumn].Values.Offset + draw.Corners.Offset, draw.Corners.Count});
+            expect(std::ranges::any_of(colors, [](vec3 c) { return c.z > .99f; }));
+            // Both poses rotate the authored positive X component toward Y.
+            const auto normals = frame.Output.Normals.GetSpan<vec3>(draw.Corners);
+            expect(std::ranges::all_of(normals, [](vec3 n) { return n.x > .2f && n.y > .2f && n.z > .6f; })) << normals.front().x << normals.front().y << normals.front().z;
+        }
+    };
+    check_poses(false);
+    WithSurfaceCollider(f, mesh, [&] {
+        check_poses(false);
+        f.Do(action::UpdateOf<&ArmatureModifier::DualQuaternion>(object, true));
+        check_poses(true);
+        f.Undo();
+        check_poses(false);
+    });
+    f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, 0.f));
+    if (Render) expect(f.Image() == fixed);
+    f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, 1.f));
+    f.Do(action::UpdateOf<&ArmatureModifier::DualQuaternion>(object, true));
+    check_poses(true);
 }
 
 void ShapeEditing(GraphFixture &f, const std::filesystem::path &dir) {
@@ -813,10 +912,23 @@ void ShapeEditing(GraphFixture &f, const std::filesystem::path &dir) {
     expect(record().MorphTargetCount == 2u);
     f.Undo();
     expect(record().MorphTargetCount == 3u && delta(1) == .5f);
-    const auto source = f.R.get<const graph::GeometryGraph>(mesh).DisplayNode;
-    const auto sub = f.Append(mesh, graph::KindOf<graph::SubdivisionSurface>, {From(0u, source)});
-    f.Do(action::nodes::SetDisplay{mesh, sub});
+    const auto sub = AddSubdivision(f, mesh);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(sub, 1u));
     expect(record().CageDeform && !record().Morph.Count);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(sub, graph::SubdivisionSurface::Auto));
+    const auto checkPose = [&](float expected) {
+        if (!Render) return;
+        const auto &frame = AdaptiveFrame(f);
+        expect(frame.Draws.at(mesh).FirstPosition != InvalidOffset);
+        const auto points = frame.Output.Positions.GetSpan<vec3>();
+        const auto [lo, hi] = std::ranges::minmax(points, {}, [](auto v) { return v.y; });
+        expect(std::abs(.5f * (hi.y + lo.y) - expected) < 1e-5f) << expected << lo.y << hi.y;
+    };
+    checkPose(.75f);
+    f.Do(action::timeline::SetFrame{1});
+    checkPose(.5f);
+    f.Do(action::timeline::SetFrame{2});
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(sub, 1u));
     f.Do(action::animation::EditShape{mesh, round, primary, std::make_unique<std::string>("Round"), .6f});
     expect(record().Shapes[0].Inbetweens[0].Weight == .6f);
     f.Do(action::animation::SculptShape{mesh, round});
@@ -1376,7 +1488,12 @@ void OutputJobs(Fixture &f, const std::filesystem::path &dir) {
     expect(usd::MetadataToken(usd::Root(saved), "renderSettingsPrimPath") == "/Render/Shot");
 }
 
-void OutputChannelsTest(Fixture &f, const std::filesystem::path &dir) {
+enum class SurfaceMovement { Rigid,
+                             Deform,
+                             Displace };
+
+// The same camera and animated quad exercise polygon and adaptive RenderVars.
+std::string OutputScene(std::optional<SurfaceMovement> motion = {}) {
     std::string scene = R"(#usda 1.0
 (
     defaultPrim = "World"
@@ -1390,24 +1507,45 @@ void OutputChannelsTest(Fixture &f, const std::filesystem::path &dir) {
 )
 def Xform "World" {
     def Camera "Cam" {
-        float fStop = 2
         float focusDistance = 5
-    }
-    def Mesh "Actor" (
-        prepend apiSchemas = ["MaterialBindingAPI"]
-    ) {
-        rel material:binding = </World/Red>
-        point3f[] points = [(-1,-1,-5), (1,-1,-5), (1,1,-5), (-1,1,-5)]
+)";
+    scene += motion ? "        float fStop = 4\n        double shutter:open = 0\n        double shutter:close = 0.5\n" : "        float fStop = 2\n";
+    scene += R"(    }
+    def Mesh "Actor" (prepend apiSchemas = ["MaterialBindingAPI"]) {
         int[] faceVertexCounts = [4]
         int[] faceVertexIndices = [0,1,2,3]
-        uniform token subdivisionScheme = "none"
-        texCoord2f[] primvars:st = [(0,0),(1,0),(1,1),(0,1)] (interpolation = "faceVarying")
         float[] primvars:weight = [2,4,6,4] (interpolation = "vertex")
+)";
+    if (motion) scene += "        uniform token subdivisionScheme = \"catmullClark\"\n";
+    else scene += R"(        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Red>
+        texCoord2f[] primvars:st = [(0,0),(1,0),(1,1),(0,1)] (interpolation = "faceVarying")
         int[] primvars:group = [16777217] (interpolation = "uniform")
-        double3 xformOp:translate.timeSamples = {1:(0,0,0), 2:(0.1,0,0)}
+)";
+    if (motion == SurfaceMovement::Deform) scene += R"(        point3f[] points.timeSamples = {
+            1: [(-1,-1,-5),(1,-1,-5),(1,1,-5),(-1,1,-5)],
+            1.5: [(-1,-1,-5),(1,-1,-5),(1,1,-2),(-1,1,-5)],
+            2: [(-1,-1,-5),(1,-1,-5),(1.2,1,-5),(-0.8,1,-5)]
+        }
+)";
+    else scene += "        point3f[] points = [(-1,-1,-5), (1,-1,-5), (1,1,-5), (-1,1,-5)]\n";
+    if (!motion || motion == SurfaceMovement::Rigid) scene += R"(        double3 xformOp:translate.timeSamples = {1:(0,0,0), 2:(0.1,0,0)}
         uniform token[] xformOpOrder = ["xformOp:translate"]
+)";
+    if (motion == SurfaceMovement::Displace) scene += R"(        rel material:binding = </World/Offset>
     }
-    def Points "Dots" {
+    def Material "Offset" {
+        token outputs:surface.connect = </World/Offset/Shader.outputs:surface>
+        token outputs:displacement.connect = </World/Offset/Shader.outputs:displacement>
+        def Shader "Shader" {
+            uniform token info:id = "UsdPreviewSurface"
+            float inputs:displacement.timeSamples = {1:0, 2:0.4}
+            token outputs:surface
+            token outputs:displacement
+        }
+)";
+    scene += "    }\n";
+    if (!motion) scene += R"(    def Points "Dots" {
         point3f[] points = [(2,2,-3), (0.4,0.3,-3)]
         float[] widths = [0.1,0.1]
         float[] primvars:weight = [7,9] (interpolation = "vertex")
@@ -1435,16 +1573,18 @@ def Xform "World" {
     def DistantLight "Light" {
         float inputs:intensity = 2
     }
-}
-def Scope "Render" {
-    def RenderSettings "Shot" {
+)";
+    scene += std::format(R"(}}
+def Scope "Render" {{
+    def RenderSettings "Shot" {{
         rel camera = </World/Cam>
-        uniform int2 resolution = (384, 197)
-        rel products = [</Render/Film>, </Render/png>, </Render/jpg>, </Render/webp>]
-    }
-    def RenderProduct "Film" {
-        token productName = "all.exr"
-        rel orderedVars = [)";
+        uniform int2 resolution = {}
+        rel products = [</Render/Film>{}]
+    }}
+    def RenderProduct "Film" {{
+        token productName = "{}.exr"
+        rel orderedVars = [)",
+                         motion ? "(161, 91)" : "(384, 197)", motion ? "" : ", </Render/png>, </Render/jpg>, </Render/webp>", motion ? "patch" : "all");
     std::string vars;
     const auto channel = [&](std::string_view leaf, std::string_view source, std::string_view type, bool primvar) {
         if (!vars.empty()) scene += ", ";
@@ -1458,17 +1598,27 @@ def Scope "Render" {
                             leaf, source, type, primvar ? "primvar" : "raw");
     };
     channel("weight", "primvars:weight", "float", true);
-    channel("group", "group", "int", true);
-    for (const auto &info : RenderVarPresets) channel(info.Leaf, info.Source, info.Type, info.Source == std::string_view{"st"});
+    if (motion) {
+        channel("Beauty", "Ci", "color3f", false);
+        channel("motion", "motion", "vector3f", false);
+    } else {
+        channel("group", "group", "int", true);
+        for (const auto &info : RenderVarPresets) channel(info.Leaf, info.Source, info.Type, info.Source == std::string_view{"st"});
+    }
     scene += "]\n    }\n";
-    for (std::string_view ext : {"png", "jpg", "webp"})
-        scene += std::format(R"(    def RenderProduct "{0}" {{
+    if (!motion)
+        for (std::string_view ext : {"png", "jpg", "webp"})
+            scene += std::format(R"(    def RenderProduct "{0}" {{
         token productName = "image.{0}"
         rel orderedVars = [</Render/color>{1}]
     }}
 )",
-                             ext, ext == "jpg" ? "" : ", </Render/alpha>");
-    WriteFile(dir / "channels.usda", scene + vars + "}\n");
+                                 ext, ext == "jpg" ? "" : ", </Render/alpha>");
+    return scene + vars + "}\n";
+}
+
+void OutputChannelsTest(Fixture &f, const std::filesystem::path &dir) {
+    WriteFile(dir / "channels.usda", OutputScene());
     auto &r = f.R;
     f.Do(action::io::Load{dir / "channels.usda"});
     const auto vp = FirstViewport(r);
@@ -1868,14 +2018,527 @@ def Xform "Base" {
     expect(Length(WorldTransformOf(r, find("Lever"))->P - vec3{2, 0, 0}) < 1.e-6f);
 }
 
+constexpr std::string_view PatchHeader = "#usda 1.0\n(\n    metersPerUnit = 1\n    upAxis = \"Z\"\n)\n";
+
+auto LoadSurface(Fixture &f, const std::filesystem::path &file, std::string_view source) {
+    WriteFile(file, source);
+    f.Do(action::io::Load{file});
+    const auto nodes = f.R.view<const graph::SubdivisionSurface>();
+    expect(fatal(nodes.size() == 1u));
+    return std::pair{nodes.front(), f.R.get<const graph::GraphNode>(nodes.front()).Graph};
+}
+
+void AdaptiveViewport(Fixture &f, const std::filesystem::path &dir) {
+    const auto [surface, mesh] = LoadSurface(f, dir / "patch.usda", std::string{PatchHeader} + R"(def Mesh "Patch" {
+    uniform token subdivisionScheme = "catmullClark"
+    int[] faceVertexCounts = [4,4,4,4]
+    int[] faceVertexIndices = [0,1,4,3, 1,2,5,4, 3,4,7,6, 4,5,8,7]
+    point3f[] points = [(-1,-1,0),(0,-1,0),(1,-1,0), (-1,0,0),(0,0,2),(1,0,0), (-1,1,0),(0,1,0),(1,1,0)]
+}
+)");
+    const auto viewport = FirstViewport(f.R);
+    const auto frame = [&] { return f.R.get<const Viewport>(viewport).Surfaces; };
+    const auto inspect = [&](bool adaptive) {
+        const auto indicators = [&](bool enable) {
+            f.Do(action::UpdateOf<&ViewportDisplay::Selection, &SelectionOverlays::VertexNormals>(viewport, enable));
+            f.Do(action::UpdateOf<&ViewportDisplay::Selection, &SelectionOverlays::FaceNormals>(viewport, enable));
+        };
+        indicators(true);
+        auto normals = Live::Frame(f);
+        if (Render && adaptive) expect(frame() && frame()->Indicators.Count<vec3>() == 2u * (25u + 16u));
+        indicators(false);
+        f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Wireframe});
+        auto wires = Live::Frame(f);
+        if (Render) {
+            const auto &cull = f.R.Resources.get<const GpuBuffers>().SceneCull;
+            const auto &routes = cull.Routes.GetSpan<MeshletRouteState>({0, 1}).front();
+            expect(routes.Counts[uint32_t(MeshletRoute::Wire)] && routes.Offsets.back() + routes.Counts.back() <= cull.Visible.Count<VisibleMeshlet>());
+        }
+        f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Solid});
+        return std::pair{std::move(normals), std::move(wires)};
+    };
+    f.Do(action::selection::SelectAll{});
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 1u));
+    const auto [indicators, wires] = inspect(false);
+    const auto before = Live::Frame(f);
+    const auto faces = [&] { return GetMesh(f.R, mesh).FaceCount(); };
+    expect(!frame() && faces() == 16u);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, graph::SubdivisionSurface::Auto));
+    expect(faces() == 4u);
+    expect(f.R.get<const EvaluatedMesh>(mesh).Deferred.Levels == 1u && SurfaceLevel(f.R, mesh) == 1u);
+    expect(!RecordOf(f.R, mesh).GroupData.Count);
+    // A much smaller copy needs fewer triangles, whether linked or independent.
+    if (Render)
+        for (bool linked : {true, false}) {
+            const auto copy = linked ? f.Add(action::object::DuplicateLinked{}) : f.Add(action::object::Duplicate{});
+            f.Do(action::UpdateOf<&Transform::S>(copy, vec3{.01f}));
+            const auto &split = AdaptiveFrame(f);
+            expect(fatal(split.Draws.size() == 2u));
+            const auto &small = split.Draws.at(f.R.get<const ObjectGeometry>(copy).Entity);
+            const auto &large = linked ? split.Draws.rbegin()->second : split.Draws.at(mesh);
+            expect(small.Triangles.Count < large.Triangles.Count && small.Triangles.Count > 0u);
+            f.Undo();
+            f.Undo();
+        }
+    auto &capture = f.R.Resources.get<FrameState>().RenderingStill;
+    for (uint32_t levels : {graph::SubdivisionSurface::Auto, 2u}) {
+        if (levels == 2u) f.Do(action::UpdateOf<&graph::SubdivisionSurface::RenderLevels>(surface, levels));
+        project::RenderSnapshot snapshot{*f.P};
+        capture = true;
+        Live::Frame(f);
+        const bool deferred = levels == graph::SubdivisionSurface::Auto;
+        expect(faces() == (deferred ? 4u : 64u));
+        if (deferred) expect(f.R.get<const EvaluatedMesh>(mesh).Deferred.Levels == 2u);
+        if (Render) expect(deferred ? frame() && !frame()->Fixed && frame()->Error == .25f && frame()->ExtraMeshlets : !frame());
+        if (Render && deferred) {
+            f.R.patch<ViewportDisplay>(viewport, [](auto &v) { v.ViewportShading = ViewportShadingMode::Wireframe; });
+            Live::Frame(f);
+            expect(frame() && frame()->Fixed && frame()->Output.Triangles.Count<uvec3>() == 128u);
+        }
+        capture = false;
+        expect(snapshot.Restore().has_value());
+    }
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::RenderLevels>(surface, graph::SubdivisionSurface::Auto));
+    if (Render) {
+        expect(frame() && frame()->ExtraMeshlets && frame()->ExtraNodes && f.Image() != before);
+        const auto [normals, wireframe] = inspect(true);
+        // Allow one quantization step for differences in stroke coverage at the edges.
+        expect(indicators != before && std::ranges::equal(normals, indicators, [](auto x, auto y) { return std::abs(int(x) - int(y)) <= 1; }));
+        expect(wireframe == wires);
+    }
+    const auto check_exact = [&](const char *name, uint32_t count) {
+        expect(gltf::SaveGltf(dir / name, f.R).has_value());
+        f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(viewport, 0.f));
+        expect(faces() == count);
+        if (Render) {
+            expect(frame() && frame()->Fixed && frame()->Output.Triangles.Count<uvec3>() == 32u);
+            expect(f.Image() == before) << name;
+        }
+        f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(viewport, 1.f));
+    };
+    check_exact("patch.glb", 4u);
+    WithSurfaceCollider(f, mesh, [&] { check_exact("retained.glb", 16u); });
+    f.Do(action::selection::SelectAll{});
+    f.EnterEdit(Element::Face);
+    expect(SurfaceMesh(f.R, mesh) != mesh && GetMesh(f.R, SurfaceMesh(f.R, mesh)).FaceCount() == 4u);
+    if (Render) expect(frame() && frame()->ExtraMeshlets);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::EditCage>(surface, false));
+    expect(SurfaceMesh(f.R, mesh) == mesh && faces() == 16u);
+    f.Do(action::view::SetInteractionMode{InteractionMode::Object});
+    expect(faces() == 4u);
+    f.Do(action::nodes::FreezeGraph{mesh});
+    expect(faces() == 16u);
+    f.Undo();
+    expect(faces() == 4u);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 1u));
+    expect(!frame() && faces() == 16u);
+    if (Render) expect(f.Image() == before);
+}
+
+void AdaptiveProduct(Fixture &f, const std::filesystem::path &dir, SurfaceMovement movement) {
+    const bool deform = movement == SurfaceMovement::Deform, displaced = movement == SurfaceMovement::Displace;
+    const auto name = deform ? "deform" : (displaced ? "displaced" : "surface");
+    const auto [node, mesh] = LoadSurface(f, dir / std::format("{}-product.usda", name), OutputScene(movement));
+    auto &r = f.R;
+    const auto vp = FirstViewport(r);
+    const auto camera = ResolveOutput(r, SelectOutput(r, "/Render/Shot", "/Render/Film")).Fields.Camera;
+    const auto preview = [&](const char *name) {
+        f.Do(action::view::SetLookThroughCamera{vp, camera, SelectOutput(r, "/Render/Shot", "/Render/Film", "", std::string{"/Render/"} + name)});
+    };
+    f.Do(action::view::SetViewportShading{vp, ViewportShadingMode::Rendered});
+    const auto shutter = [&](float duration) {
+        f.Do(action::UpdateOf<&ViewportDisplay::MotionBlur>(vp, std::optional{MotionBlur{.Shutter = duration, .Steps = 3}}));
+    };
+    shutter(deform || displaced ? .5f : 0.f);
+    preview("weight");
+    if (!Render) return;
+    const auto live = [&]() -> const Viewport & { return r.get<const Viewport>(vp); };
+    expect(fatal(live().OutputPixels && live().OutputPixels->UsedSize == 161 * 91 * sizeof(float)));
+    const float weight = live().OutputPixels->GetSpan<float>()[45 * 161 + 80];
+    expect(std::abs(weight - 4.f) < .02f) << weight;
+    expect(AdaptiveFrame(f).Error <= .25f && live().Surfaces->Draws.at(mesh).Tiles.Count);
+    // The primvar preview disables depth of field. Use Beauty for the aperture and shutter.
+    preview("Beauty");
+    const auto &frame = AdaptiveFrame(f);
+    if (deform || displaced) expect(frame.ShutterSamples == 4u) << frame.ShutterSamples;
+    if (deform) {
+        // Only the intermediate pose bends.
+        const auto swept = frame.Draws.at(mesh).Triangles.Count;
+        shutter(0.f);
+        const auto &sharp = AdaptiveFrame(f);
+        expect(swept > sharp.Draws.at(mesh).Triangles.Count && !sharp.ShutterSamples);
+        shutter(.5f);
+    } else if (!displaced) {
+        const auto eyes = frame.Output.Clips.GetSpan<mat4>(frame.Draws.at(mesh).Clips);
+        expect(eyes.size() == 4u) << eyes.size();
+        for (uint32_t i = 1; i < eyes.size(); ++i) {
+            const auto &eye = *reinterpret_cast<const SceneViewUBO *>(live().SceneViewUBO.Contents().data() + GpuBuffers::SceneViewUboOffset(i));
+            expect(eyes[i] != eyes[0] && eye.SurfaceMeshes == frame.Records.Slot());
+        }
+    }
+    preview("motion");
+    expect(fatal(live().Motion && live().Surfaces && !live().Surfaces->Fixed && live().OutputPixels && live().OutputPixels->UsedSize == 161 * 91 * 3 * sizeof(float)));
+    const auto velocity = [&](uint32_t row) { return live().OutputPixels->GetSpan<float>()[3 * (row * 161 + (displaced ? 110 : 80))]; };
+    const float pixels = velocity(45);
+    expect((SurfaceMotionSlot(live()) != InvalidSlot) == (deform || displaced));
+    if (deform || displaced) {
+        if (deform) expect(velocity(25) > pixels + 1.f && velocity(65) < pixels - 1.f) << velocity(25) << pixels << velocity(65);
+        else expect(std::abs(pixels - 30.f * .4f / 4.6f) < .01f) << pixels;
+        expect(GetMesh(r, mesh).FaceCount() == 1u);
+        f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, 0.f));
+        expect(live().Surfaces && live().Surfaces->Fixed && std::abs(velocity(45) - pixels) < .001f) << velocity(45) << pixels;
+        f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, 1.f));
+    }
+    if (!displaced) {
+        f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(node, 1u));
+        const float fixed = velocity(45);
+        expect(fixed > 5.f && std::abs(pixels - fixed) < .001f) << pixels << fixed;
+        f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(node, graph::SubdivisionSurface::Auto));
+    }
+    const ProductRequest job{.Directory = dir / name, .Settings = "active"};
+    if (!WriteOutput(f, vp, job)) return;
+    const auto bytes = File::Read(job.Directory / "patch.exr");
+    if (!expect(bytes.has_value())) return;
+    const auto image = DecodeExrLevelRgba16f(*bytes, 0, "Beauty");
+    if (expect(image && image->Width == 161 && image->Height == 91)) {
+        const auto center = float(image->Pixels[(45 * 161 + 80) * 4]);
+        expect(std::isfinite(center) && center > 0 && center != float(image->Pixels.front())) << center;
+    }
+    expect(r.get<const EvaluatedMesh>(mesh).Deferred.Levels == 1u);
+    if (deform) {
+        // The sharp time is planar. A failure at the intermediate pose must
+        // prevent publication of the product and still restore the playhead.
+        const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+        f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, 1.e-10f));
+        const ProductRequest strict{.Directory = dir / "strict", .Settings = "active"};
+        const auto failed = WriteProducts(r, vp, strict);
+        expect(!failed && failed.error().contains("Render Levels") && !std::filesystem::exists(strict.Directory / "patch.exr"));
+        expect(!r.Resources.get<const FrameState>().RenderingStill && frame == r.get<const TimelinePlayback>(state::Document).CurrentFrame);
+        f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, 1.f));
+    }
+}
+
+// Use the same UV texture as an emissive checker or a green-channel displacement ramp.
+void AdaptiveTexture(GraphFixture &f, const std::filesystem::path &dir, bool displacement) {
+    const auto file = dir / (displacement ? "height.usda" : "field-patch.usda");
+    const auto name = file.stem().string() + ".png";
+    // Only green is used for height. Red and blue perturb the checker independently.
+    const std::array pixels{0xff1000ffu, 0xff10ff10u, 0xffff0010u, 0xffe0ffe0u};
+    const auto png = EncodeImagePngRgba8(std::as_bytes(std::span{pixels}), 2, 2, name).value();
+    WriteFile(dir / name, {reinterpret_cast<const char *>(png.data()), png.size()});
+    const auto geometry = displacement ? R"(    uniform token subdivisionScheme = "catmullClark"
+    uniform token interpolateBoundary = "edgeAndCorner"
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0,1,2,3]
+    point3f[] points = [(-1,-1,0),(1,-1,0),(1,1,0),(-1,1,0)])" :
+                                         R"(    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [4,4]
+    int[] faceVertexIndices = [0,1,4,3, 1,2,5,4]
+    point3f[] points = [(-1,-1,0),(0,-1,0),(1,-1,0),(-1,1,0),(0,1,0),(1,1,0)]
+    color3f[] primvars:displayColor = [(1,0,0),(0,0,1)] (interpolation = "uniform")
+    float[] primvars:displayOpacity = [1,1] (interpolation = "uniform")
+    int[] primvars:st:indices = [0,1,2,3, 0,1,2,3]
+    normal3f[] normals = [(0.6,0,0.8),(0.6,0,0.8),(0.6,0,0.8),(0.6,0,0.8),
+                         (-0.6,0,0.8),(-0.6,0,0.8),(-0.6,0,0.8),(-0.6,0,0.8)] (interpolation = "faceVarying"))";
+    const auto output = displacement ? "token outputs:displacement.connect = </Paint/Pbr.outputs:displacement>" : "";
+    const auto input = displacement ? "float inputs:displacement.connect = </Paint/Image.outputs:g>" : "color3f inputs:emissiveColor.connect = </Paint/Image.outputs:rgb>";
+    WriteFile(file, std::string{PatchHeader} + std::format(R"(def Material "Paint" {{
+    token outputs:surface.connect = </Paint/Pbr.outputs:surface>
+    {}
+    def Shader "Pbr" {{
+        uniform token info:id = "UsdPreviewSurface"
+        token outputs:surface
+        token outputs:displacement
+        {}
+    }}
+    def Shader "Image" {{
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @{}@
+        float2 inputs:st.connect = </Paint/Uv.outputs:result>
+        float3 outputs:rgb
+        float outputs:g
+        token inputs:sourceColorSpace = "raw"
+        float4 inputs:scale = (1,0.2,1,1)
+        float4 inputs:bias = (0,-0.05,0,0)
+    }}
+    def Shader "Uv" {{
+        uniform token info:id = "UsdPrimvarReader_float2"
+        string inputs:varname = "st"
+        float2 outputs:result
+    }}
+}}
+def Mesh "Sheet" (prepend apiSchemas=["MaterialBindingAPI"]) {{
+    rel material:binding = </Paint>
+    texCoord2f[] primvars:st = [(0,0),(1,0),(1,1),(0,1)] (interpolation = "faceVarying")
+{}
+}}
+)",
+                                                           output, input, name, geometry));
+    f.Do(action::io::Load{file});
+    const auto mesh = f.R.view<const EvaluatedMesh>().front();
+    if (displacement) {
+        if (!Render) return;
+        const auto &out = AdaptiveFrame(f).Output;
+        expect(out.Heights.UsedSize && !out.Offsets.UsedSize) << SurfaceDisplayStatus(f.R, mesh);
+        const auto points = out.Positions.GetSpan<vec3>();
+        const auto normal = f.Store().GetCornerNormalView(RecordOf(f.R, mesh).StoreId).FaceNormals[0];
+        float error = 0.f;
+        for (const auto p : points)
+            error = std::max(error, std::abs(Dot(p, normal) - (.2f * std::clamp(p.x + .5f, 0.f, 1.f) - .05f)));
+        expect(points.size() > 4u && error < 1e-5f) << points.size() << error;
+        return;
+    }
+    const auto surface = AddSubdivision(f, mesh);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Boundary>(surface, BoundaryInterpolation::EdgeAndCorner));
+    const auto vp = FirstViewport(f.R);
+    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(vp, false));
+    const auto frame = [&] { return f.R.get<const Viewport>(vp).Surfaces; };
+    const auto show = [&](ViewportShadingMode mode, DebugChannel channel = DebugChannel::None) {
+        f.Do(action::view::SetViewportShading{vp, mode});
+        f.Do(action::UpdateOf<&ViewportDisplay::DebugChannel>(vp, channel));
+        return Live::Frame(f);
+    };
+    using enum ViewportShadingMode;
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 1u));
+    const auto reference = show(Rendered, DebugChannel::UvCoords0);
+    const auto painted = show(Rendered);
+    const auto solid = show(Solid);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, graph::SubdivisionSurface::Auto));
+    expect(GetMesh(f.R, mesh).FaceCount() == 2u && f.R.get<const EvaluatedMesh>(mesh).Deferred.Levels == 1u);
+    if (!Render) return;
+    const auto adaptive = f.Image();
+    expect(frame() && !frame()->Fixed && !frame()->Output.Values.UsedSize && solid != reference);
+    expect(show(Rendered, DebugChannel::UvCoords0) == reference);
+    expect(frame() && !frame()->Fixed && frame()->Output.Values.UsedSize >= 8u * sizeof(vec2));
+    const auto sampled = show(Rendered);
+    // A different perimeter tessellation can change one pixel of silhouette coverage.
+    // Require the same checker color wherever the two images both cover the sheet.
+    uint32_t coverage = 0;
+    int error = 0;
+    const auto clear = [](const auto &image, size_t i) { return std::equal(image.begin(), image.begin() + 3, image.begin() + i); };
+    for (size_t i = 0; i < sampled.size(); i += 4) {
+        if (clear(sampled, i) != clear(painted, i)) ++coverage;
+        else
+            for (uint32_t c = 0; c < 3; ++c) error = std::max(error, std::abs(int(sampled[i + c]) - int(painted[i + c])));
+    }
+    expect(coverage <= 1u && error <= 1 && painted != reference);
+    // Both the authored normals and the UVs must stay split on the shared edge.
+    expect(fatal(frame() && !frame()->Fixed && frame()->NormalInputs.UsedSize));
+    const auto &out = frame()->Output;
+    const auto normals = f.Store().GetCornerNormalView(RecordOf(f.R, mesh).StoreId);
+    const auto expected = [&](uint32_t face) { return normals[normals.Connectivity.FaceRange(face).x]; };
+    const auto points = out.Positions.GetSpan<vec3>();
+    const auto corners = out.Corners.GetSpan<uint32_t>();
+    const auto values = out.Values.GetSpan<vec2>();
+    expect(fatal(values.size() == corners.size() && out.Normals.Count<vec3>() == corners.size() && out.CornerFaces.Count<uint32_t>() == corners.size()));
+    uint32_t sides = 0;
+    for (auto [v, face, uv, n] : std::views::zip(corners, out.CornerFaces.GetSpan<uint32_t>(), values, out.Normals.GetSpan<vec3>())) {
+        expect(Length(n - expected(face)) < 1e-4f);
+        if (std::abs(points[v].x) > 1.e-6f) continue;
+        expect(std::abs(uv.x - float(1u - face)) < 1.e-6f);
+        sides |= 1u << face;
+    }
+    expect(sides == 3u && Length(expected(0) - expected(1)) > 1.f);
+    WithSurfaceCollider(f, mesh, [&] { expect(f.Image() == sampled && frame() && frame()->Output.Values.UsedSize); });
+    expect(show(Solid) == adaptive && frame() && !frame()->Fixed);
+    f.Do(action::UpdateOf<&ViewportDisplay::LodErrorPixels>(vp, 0.f));
+    expect(f.Image() == solid);
+}
+
+void AdaptiveBatch(Fixture &f, const std::filesystem::path &dir) {
+    const auto file = dir / "patches.usda";
+    std::string stage = "#usda 1.0\n(metersPerUnit = 1)\n";
+    stage += R"(def Material "Paint" {
+    token outputs:surface.connect = </Paint/Surface.outputs:surface>
+    def Shader "Surface" {
+        uniform token info:id = "UsdPreviewSurface"
+        float inputs:roughness.connect = </Paint/Reader.outputs:result>
+        token outputs:surface
+    }
+    def Shader "Reader" {
+        uniform token info:id = "UsdPrimvarReader_float"
+        string inputs:varname = "crease_vert"
+        float outputs:result
+    }
+}
+)";
+    constexpr std::array properties{
+        "point3f[] points.timeSamples = {1: [(-1,-1,0),(0,-1,0),(0,1,0),(-1,1,0)], 2: [(-1,-1,0),(0,-1,0),(0,1,1),(-1,1,0)]}",
+        "int[] cornerIndices = [0]\n    float[] cornerSharpnesses = [2.0]",
+        "",
+    };
+    for (int i = 0; i < 3; ++i) {
+        stage += std::format(R"(def Mesh "Sheet{1}" (prepend apiSchemas=["MaterialBindingAPI"]) {{
+    rel material:binding = </Paint>
+    {3}
+    uniform token subdivisionScheme = "catmullClark"
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0,1,2,3]
+    point3f[] points = [({0},-1,0),({1},-1,0),({1},1,{2}),({0},1,0)]
+    color3f[] primvars:displayColor = [({2},0,0),({2},1,0),({2},1,1),({2},0,1)] (interpolation = "vertex")
+    float[] primvars:displayOpacity = [1,0.75,1,0.75] (interpolation = "varying")
+}}
+)",
+                             i - 1, i, i * 0.5, properties[i]);
+    }
+    WriteFile(file, stage);
+    f.Do(action::io::Load{file});
+    const auto nodes = f.R.view<const graph::SubdivisionSurface>() | std::ranges::to<std::vector>();
+    if (!expect(nodes.size() == 3u)) return;
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(nodes.back(), 1u));
+    if (!Render) return;
+    const auto &frame = AdaptiveFrame(f);
+    expect(fatal(frame.Draws.size() == 2u));
+    uint32_t tile = 0, node = 0;
+    for (const auto &[mesh, draw] : frame.Draws) {
+        expect(draw.Meshlets.Offset == tile && draw.FirstNode == node);
+        // Visibility uses draw-relative triangle IDs. The payload uses absolute buffer offsets.
+        for (const auto &m : frame.Output.Meshlets.GetSpan<MeshletRecord>(draw.Meshlets)) {
+            expect(m.LocalTriangleOffset == draw.Triangles.Offset + m.TriangleOffset && m.TriangleOffset + m.TriangleCount <= draw.Triangles.Count);
+            expect(m.VertexOffset >= draw.Corners.Offset && m.VertexOffset + m.VertexCount <= draw.Corners.Offset + draw.Corners.Count);
+        }
+        const auto *row = frame.Rows.Find<OpAttributeRef>(draw.RecordId);
+        expect(fatal(row && draw.Corners.Count));
+        const auto field = [&](uint32_t column) { return Range{row[column].Values.Offset + draw.Corners.Offset, draw.Corners.Count}; };
+        const auto red = f.Store().AttributeView<vec3>(f.Store().FindAttribute(draw.Input->StoreId, ColorName))[0].x;
+        for (auto v : frame.Output.Values.GetSpan<vec3>(field(ColorColumn))) expect(std::abs(v.x - red) < 1.e-6f);
+        const auto [lo, hi] = std::ranges::minmax(frame.Output.Values.GetSpan<float>(field(OpacityColumn)));
+        expect(lo == .75f && hi == 1.f);
+        tile += draw.Meshlets.Count;
+        node += TreeNodeCount(draw.Meshlets.Count);
+    }
+    expect(tile == frame.Output.Meshlets.Count<MeshletRecord>() && node == frame.Output.Nodes.Count<LodNode>());
+    const auto plain = f.R.get<const graph::GraphNode>(nodes.back()).Graph;
+    expect(!frame.Records.Find<MeshRecord>(RecordOf(f.R, plain).StoreId));
+    const auto viewport = FirstViewport(f.R);
+    f.Do(action::timeline::SetFrame{2});
+    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Wireframe});
+    // Resolving the polygon wires must preserve display state on neighboring meshes too.
+    const auto &wires = f.R.get<const Viewport>(viewport).Surfaces->Records;
+    for (auto node : nodes) {
+        const auto id = RecordOf(f.R, f.R.get<const graph::GraphNode>(node).Graph).StoreId;
+        const auto *record = wires.Find<MeshRecord>(id);
+        expect(bool(record) == (node != nodes.back()));
+        const auto &display = (record ? *record : f.Store().Render().MeshRecords.Get({id, 1u})[0]).Display;
+        expect(display.MeshletCount && (display.Flags & uint32_t(MeshletInstanceFlag::Wire)));
+    }
+    const auto emitter = f.R.get<const graph::GraphNode>(nodes[1]).Graph;
+    f.Do(action::object::SetMeshLight{true, SurfaceObject(f, emitter)});
+    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
+    f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
+    const auto &lit = f.R.get<const Viewport>(viewport);
+    expect(lit.Rays && lit.Rays->InstanceCount() > 0u && lit.Surfaces && lit.Surfaces->Trace);
+    if (expect(lit.Surfaces && !lit.Targets.MeshLightTrees.empty() && bool(lit.Targets.MeshLightTrees[0]))) {
+        const auto tree = lit.Targets.MeshLightTrees[0]->GetSpan<MeshLightTree>()[1];
+        const auto *light = lit.Surfaces->Sampled(RecordOf(f.R, emitter).StoreId, emitter);
+        expect(light && tree.Count == light->Triangles.Count && tree.Area > 0.f);
+        const auto &geometry = lit.Surfaces->Output;
+        const auto grid = geometry.FiniteValues.GetSpan<uint32_t>();
+        expect(fatal(!lit.Surfaces->Fixed && grid.size() == 20u && grid[0] == geometry.Values.Slot));
+        expect(std::ranges::count(grid.subspan(4), std::bit_cast<uint32_t>(1.f)) == 1);
+        expect(lit.Surfaces->Published.size() == 2u);
+        for (const auto &[key, draw] : lit.Surfaces->Draws) {
+            const auto triangles = lit.Surfaces->Geometry(draw).Triangles;
+            const auto rays = geometry.RayIndices.GetSpan<uvec3>(triangles);
+            const auto corners = geometry.Corners.GetSpan<uint32_t>();
+            for (auto [tri, ray] : std::views::zip(geometry.Triangles.GetSpan<uvec3>(triangles), rays))
+                expect(ray == uvec3{corners[tri.x], corners[tri.y], corners[tri.z]});
+        }
+    }
+    f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, false));
+    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Solid});
+}
+
+void AdaptiveMotion(Fixture &f, const std::filesystem::path &dir, bool animate_rules, bool rays) {
+    const auto path = dir / (animate_rules ? "animated-rules.usda" : (rays ? "ray-patch.usda" : "animated-patch.usda"));
+    const std::string boundary = animate_rules ? R"(token interpolateBoundary.timeSamples = {1: "edgeAndCorner", 3: "edgeOnly"})" : R"(uniform token interpolateBoundary = "edgeAndCorner")";
+    std::string source{UsdHeader};
+    source += R"(def Mesh "Patch" {
+    uniform token subdivisionScheme = "catmullClark"
+    )" + boundary +
+        R"(
+    normal3f[] normals (interpolation = "constant")
+    normal3f[] normals.timeSamples = {1: [(1,0,0)], 3: [(-1,0,0)]}
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0,1,2,3]
+    point3f[] points.timeSamples = {
+        1: [(0,0,0),(1,0,0),(1,1,0),(0,1,0)],
+        3: [(0,0,0),(1,0,0),(1,1,2),(0,1,2)]
+    }
+)";
+    if (!rays) source += R"(    color3f[] primvars:displayColor (interpolation = "varying")
+    color3f[] primvars:displayColor.timeSamples = {
+        1: [(0,0,0),(0,1,0),(0,1,1),(0,0,1)],
+        3: [(0,0,0),(0,1,0),(1,1,1),(0,0,1)]
+    }
+)";
+    const auto [surface, mesh] = LoadSurface(f, path, source + "}\n");
+    expect(f.R.get<const graph::SubdivisionSurface>(surface).CacheRules == animate_rules);
+    const auto viewport = FirstViewport(f.R);
+    if (rays) {
+        f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::MaterialPreview});
+        f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
+    }
+    const auto plane = [](const SurfaceFrame &frame, double rise) {
+        const auto points = frame.Output.Positions.GetSpan<vec3>();
+        expect(!points.empty() && std::ranges::all_of(points, [&](vec3 p) { return std::abs(p.z - p.y * rise) < 1.e-5; })) << rise;
+        return points;
+    };
+    uint64_t blas = 0, version = 0;
+    store::Hash128 initial{};
+    for (const double frame : {1., 3., 2., 1.}) {
+        f.Do(action::timeline::SetFrame{frame});
+        expect(GetMesh(f.R, mesh).FaceCount() == 1u);
+        const bool round = animate_rules && frame == 3.;
+        const auto &deferred = f.R.get<const EvaluatedMesh>(mesh).Deferred;
+        expect(deferred.Levels && deferred.Rules.Boundary == (round ? BoundaryInterpolation::EdgeOnly : BoundaryInterpolation::EdgeAndCorner));
+        if (!Render) continue;
+        const auto &surface_frame = AdaptiveFrame(f);
+        const auto &draw = surface_frame.Draws.at(mesh);
+        if (initial == store::Hash128{}) initial = draw.Input->Topology;
+        expect((draw.Input->Topology != initial) == round);
+        const auto &out = surface_frame.Output;
+        const auto points = plane(surface_frame, frame - 1.);
+        if (round) expect(points.size() > 4u && std::ranges::all_of(points, [](vec3 p) { return p.x + p.y > .3f; }));
+        else expect((points.size() == 4u) == (rays || frame == 1.));
+
+        // USD subdivision ignores the animated authored normals. Only points
+        // affect this planar sheet, and its BLAS survives the motion.
+        if (rays) {
+            expect(draw.Input->NormalChannel == InvalidOffset);
+            const auto &view = f.R.get<const Viewport>(viewport);
+            if (!expect(view.Rays && surface_frame.Trace)) continue;
+            const auto id = std::bit_cast<uint64_t>(view.Rays->StructureOf(draw.Slots.front()));
+            expect(id && (!blas || id == blas) && draw.GeometryVersion > version && draw.Triangles.Count == 2u)
+                << frame << id << blas << draw.GeometryVersion << version << draw.Triangles.Count;
+            blas = id;
+            version = draw.GeometryVersion;
+            continue;
+        }
+        const auto colors = out.Values.GetSpan<vec3>();
+        expect(colors.size() == out.Corners.Count<uint32_t>());
+        for (const auto &[v, color] : std::views::zip(out.Corners.GetSpan<uint32_t>(), colors)) {
+            expect(std::abs(color.x - color.y * color.z * (frame - 1.) * .5) < 1.e-5) << frame;
+            if (!round) expect(std::abs(color.y - points[v].x) < 1.e-5 && std::abs(color.z - points[v].y) < 1.e-5);
+        }
+    }
+    if (!Render || animate_rules) return;
+    if (rays) f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, false));
+    f.Do(action::timeline::SetFrame{2});
+    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::MaterialPreview});
+    f.Do(action::UpdateOf<&ViewportDisplay::MotionBlur>(viewport, std::optional{MotionBlur{.Shutter = 1.f, .Method = MotionBlurMethod::Fast}}));
+    project::RenderSnapshot snapshot{*f.P};
+    CapturedImage(f, viewport);
+    const auto &view = f.R.get<const Viewport>(viewport);
+    expect(view.RecordedPhase == RenderPhase::BlurFast);
+    const auto count = plane(*view.Surfaces, 1.).size();
+    for (auto [i, sample] : std::views::enumerate(view.BlurSurfaces))
+        expect(sample && sample->MotionSlot() != InvalidSlot && plane(*sample, .5 + i).size() == count);
+    expect(snapshot.Restore().has_value());
+}
+
 void AnimatedSurface(Fixture &f, const std::filesystem::path &dir) {
-    WriteFile(dir / "surface.usda", R"(#usda 1.0
-(
-    metersPerUnit = 1
-    startTimeCode = 1
-    endTimeCode = 3
-)
-def Mesh "Sheet" {
+    const auto [surface, mesh] = LoadSurface(f, dir / "surface.usda", std::string{UsdHeader} + R"(def Mesh "Sheet" {
     uniform token subdivisionScheme = "loop"
     float[] primvars:heat = [0,0,1] (interpolation = "varying")
     int[] faceVertexCounts = [3]
@@ -1886,10 +2549,6 @@ def Mesh "Sheet" {
     }
 }
 )");
-    f.Do(action::io::Load{dir / "surface.usda"});
-    const auto nodes = f.R.view<const graph::SubdivisionSurface>();
-    if (!expect(nodes.size() == 1u)) return;
-    const auto surface = *nodes.begin(), mesh = f.R.get<const graph::GraphNode>(surface).Graph;
     const auto faces = [&] { return GetMesh(f.R, mesh).FaceCount(); };
     expect(faces() == 4u);
     f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 0u));
@@ -1921,8 +2580,15 @@ def Mesh "Sheet" {
     expect(faces() == 1u);
     const auto *preview = f.R.try_get<const graph::GraphPlacements>(mesh);
     expect(preview && preview->SurfacePreview && GetMesh(f.R, preview->MeshEntity).FaceCount() == 4u);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 5u));
+    {
+        const auto &record = RecordOf(f.R, SurfaceMesh(f.R, mesh));
+        expect(record.FaceData.Count == 1024u && record.Level0Count > ClusterLodPartitionSize);
+        expect(record.MeshletData.Count == record.Level0Count && !record.GroupData.Count && record.LodNodes.Count);
+    }
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 1u));
     f.Do(action::selection::SelectAll{});
-    const auto preview_mesh = preview->MeshEntity;
+    const auto preview_mesh = SurfaceMesh(f.R, mesh);
     f.Stage(action::view::TransformElements{{.P = {0.f, 0.f, 1.f}}});
     f.Stage(action::view::TransformElements{{.P = {0.f, 0.f, 2.f}}});
     check_plane(preview_mesh, 1.f, 2.f);
@@ -3191,6 +3857,16 @@ def Xform "Group" {
             {"splat views", SplatViews, "splats.ply"},
             {"strands", Strands, "strands.usdc"},
             {"transform operations", TransformOperations, "operations.usdc"},
+            {"adaptive motion", std::bind_back(AdaptiveMotion, false, false), ""},
+            {"adaptive ray refit", std::bind_back(AdaptiveMotion, false, true), ""},
+            {"adaptive animated rules", std::bind_back(AdaptiveMotion, true, false), ""},
+            {"adaptive product", std::bind_back(AdaptiveProduct, SurfaceMovement::Rigid), ""},
+            {"adaptive product motion", std::bind_back(AdaptiveProduct, SurfaceMovement::Deform), ""},
+            {"adaptive product displacement", std::bind_back(AdaptiveProduct, SurfaceMovement::Displace), ""},
+            {"adaptive texture", std::bind_back(AdaptiveTexture, true), ""},
+            {"adaptive fields and normals", std::bind_back(AdaptiveTexture, false), ""},
+            {"adaptive batch", AdaptiveBatch, ""},
+            {"adaptive viewport", AdaptiveViewport, ""},
             {"animated surface", AnimatedSurface, ""},
             {"animated topology", AnimatedTopology, "topology.usda"},
             {"volume materials", VolumeMaterials, ""},

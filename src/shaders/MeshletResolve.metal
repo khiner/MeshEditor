@@ -1,6 +1,7 @@
 #pragma once
 #include "EditSelection.metal"
 #include "MeshletShared.metal"
+#include "gpu/CornerClassMode.h"
 #include "gpu/MeshletDrawPushConstants.h"
 #include "gpu/MeshletRouteState.h"
 #include "gpu/VisibleMeshlet.h"
@@ -17,20 +18,25 @@ struct MeshletWork {
 };
 
 inline MeshletWork ResolveMeshletWork(
-    const thread Scene &scene, constant MeshletDrawPushConstants &pc, uint group_index
+    const thread Scene &scene, constant MeshletDrawPushConstants &pc, uint group_index, bool canonical_opaque = false
 ) {
     device const BindlessSet &bindless = scene.B;
     const MeshletRouteState routes = BindlessBuffer(MeshletRouteState, bindless, pc.RouteStateSlot)[0];
     const uint visible_index = routes.Offsets[pc.Route] + pc.VisibleOffset + group_index;
     const VisibleMeshlet work = BindlessBuffer(VisibleMeshlet, bindless, pc.VisibleMeshletSlot)[visible_index];
     const uint instance_slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[work.Instance];
-    const InstanceRecord instance = BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[instance_slot];
-    const MeshRecord mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[work.Mesh];
-    const uint flags = InstanceFlags(mesh.Display.Flags, mesh.Display.PrimaryEditInstanceIndex, instance_slot, uint(scene.InstanceStates(scene.View.InstanceStateSlot)[instance_slot]));
-    if ((flags & pc.RequiredInstanceFlags) != pc.RequiredInstanceFlags) {
-        return {.Instance = instance, .VisibleIndex = visible_index, .MeshletAddress = work.MeshletAddress};
+    const InstanceRecord instance = scene.Instance(instance_slot);
+    const MeshRecord mesh = scene.Mesh(work.Mesh);
+    // The opaque scene pass has no instance filter. Its meshlet address is
+    // independent of the mesh record, so both reads can start together.
+    auto display = mesh.Display;
+    if (canonical_opaque) display.Bases.SurfaceSlot = InvalidSlot;
+    else {
+        const uint flags = InstanceFlags(display.Flags, display.PrimaryEditInstanceIndex, instance_slot, uint(scene.InstanceStates(scene.View.InstanceStateSlot)[instance_slot]));
+        if ((flags & pc.RequiredInstanceFlags) != pc.RequiredInstanceFlags)
+            return {.Instance = instance, .VisibleIndex = visible_index, .MeshletAddress = work.MeshletAddress};
     }
-    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless, pc.MeshletSlot)[work.MeshletAddress];
+    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless, MeshletBuffer(bindless, display.Bases, pc.MeshletSlot))[work.MeshletAddress];
     const PrimitiveRecord primitive = BindlessBuffer(PrimitiveRecord, bindless, pc.PrimitiveSlot)[work.PrimitiveAddress];
     return {
         .Instance = instance,
@@ -38,7 +44,7 @@ inline MeshletWork ResolveMeshletWork(
         .Primitive = primitive,
         .Draw = ComposeDraw(mesh, instance, instance_slot, meshlet.Topology),
         .AuxIndices = mesh.AuxIndices,
-        .Payloads = ReadMeshletPayloads(bindless, pc.Payloads, mesh.Display.Payloads),
+        .Payloads = ReadMeshletPayloads(bindless, pc.Payloads, display, meshlet.Topology),
         .VisibleIndex = visible_index,
         .MeshletAddress = work.MeshletAddress,
         .Valid = true,
@@ -124,14 +130,15 @@ inline uint MeshletFaceMaterialIndex(
 }
 
 inline MeshletFaceValues MeshletFace(
-    const thread Scene &scene, DrawData draw, InstanceRecord instance,
+    const thread Scene &scene, DrawData draw, PrimitiveRecord primitive,
     Affine world, uint triangle, bool flat_face
 ) {
     const uint face_id = scene.TriangleFace(draw, triangle);
     const uint element_state = scene.View.InteractionMode == InteractionMode::Edit && face_id != InvalidOffset ?
         EditFaceState(scene, draw, face_id) :
         0u;
-    const uint material_index = MeshletFaceMaterialIndex(scene, draw, face_id);
+    const uint material_index = draw.CornerClassMode == uint(CornerClassMode::Sampled) ?
+        MeshletPrimitiveMaterialIndex(scene, primitive, draw.InstanceMaterialOffset) : MeshletFaceMaterialIndex(scene, draw, face_id);
     float3 flat_world_normal = float3(0.0f);
     if (flat_face) flat_world_normal = TransformNormal(world, scene.GetFaceNormal(draw, face_id));
     const float3 scale = AxisScale(world);

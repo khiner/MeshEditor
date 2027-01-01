@@ -9,6 +9,7 @@
 #include "viewport/ViewportRenderGpu.h"
 
 struct OutputMotion;
+struct SurfaceFrame;
 struct FrameShading {
     // Last display with available pipelines and its specialization features
     ViewportDisplay Display;
@@ -32,6 +33,9 @@ struct Viewport {
     // Only a writer holds an output layout. Inspection derives a single channel from the current selection.
     const OutputLayout *Writing{};
     std::shared_ptr<OutputMotion> Motion;
+    std::shared_ptr<SurfaceFrame> Surfaces;
+    std::array<std::shared_ptr<SurfaceFrame>, 2> BlurSurfaces;
+    std::string SurfaceError;
     uint64_t OutputInstances{};
     bool Accumulating(const RayTracingSettings &ray) const {
         const auto &rt = Targets.RayTracing;

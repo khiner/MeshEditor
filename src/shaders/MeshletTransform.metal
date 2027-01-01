@@ -1,6 +1,10 @@
 #include "MeshletNonTriangle.metal"
 #include "gpu/MeshletLimit.h"
 #include "gpu/VisibilityId.h"
+#include "gpu/MeshletVisibilityConstant.h"
+
+constant bool CanonicalOpaquePass [[function_constant(uint(MeshletVisibilityConstant::CanonicalOpaque))]];
+constant bool CanonicalOpaque = is_function_constant_defined(CanonicalOpaquePass) && CanonicalOpaquePass;
 
 using MeshletVisibilityOutput = metal::mesh<MeshletPositionVaryings, MeshletVisibilityPrimitiveVaryings, uint(MeshletLimit::MaxVertices), uint(MeshletLimit::MaxTriangles), metal::topology::triangle>;
 
@@ -16,7 +20,7 @@ inline uint MeshletVisibilityId(uint visible_index, uint triangle) {
     constant MeshletDrawPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     const Scene scene{bindless, view, theme, workspace};
-    const MeshletWork work = ResolveMeshletWork(scene, pc, threadgroup_position.x);
+    const MeshletWork work = ResolveMeshletWork(scene, pc, threadgroup_position.x, CanonicalOpaque);
     if (!work.Valid) {
         output.set_primitive_count(0u);
         return;

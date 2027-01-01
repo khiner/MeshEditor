@@ -115,7 +115,7 @@ add_custom_target(GeometryOracles
     DEPENDS "${geometry_dir}/CMakeCache.txt" BYPRODUCTS ${geometry_oracles})
 
 mesheditor_test(MeshEditorGeometryTest GeometryOperationsTest.cpp MeshEditorEditor meshoptimizer ${geometry_oracles})
-add_dependencies(MeshEditorGeometryTest GeometryOracles)
+add_dependencies(MeshEditorGeometryTest GeometryOracles MeshEditorShaderLibraries)
 target_include_directories(MeshEditorGeometryTest SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/lib/manifold/include" "${CMAKE_SOURCE_DIR}/lib/opensubdiv")
 target_sources(MeshEditorGeometryTest PRIVATE ClusterLodTest.cpp ManifoldOracleTest.cpp MetalBufferTest.cpp ProgramTest.cpp SubdivisionOracleTest.cpp)
 if(DEFINED oracle_python)

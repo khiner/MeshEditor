@@ -21,7 +21,9 @@
 #include "gpu/ViewportTheme.h"
 #include "gpu/WorkspaceLights.h"
 
-#define SCENE_ARGS device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]], constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]], constant ViewportThemeUbo &theme [[buffer(BufferIndex_ViewportTheme)]], constant WorkspaceLights &workspace [[buffer(BufferIndex_WorkspaceLights)]]
+#define SCENE_UNIFORMS constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]], constant ViewportThemeUbo &theme [[buffer(BufferIndex_ViewportTheme)]], constant WorkspaceLights &workspace [[buffer(BufferIndex_WorkspaceLights)]]
+#define SCENE_ARGS device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]], SCENE_UNIFORMS
+#define SCENE_JOB_ARGS(Job) JOB_TABLE_ARGS(Job), SCENE_UNIFORMS
 
 constant uint STATE_SELECTED = 1u << 0;
 constant uint STATE_ACTIVE = 1u << 1;
@@ -198,6 +200,24 @@ struct ColorRefs {
     OpAttributeRef Color, Opacity;
 };
 
+// Only pipelines built with the PBR feature mask can omit surface lookups.
+#ifdef SPECIALIZE_PBR_SCENE
+constant bool UseSurfaceOverrides = EnableSurfaceOverrides;
+#else
+constant bool UseSurfaceOverrides = true;
+#endif
+
+// Surface overrides have a uint offset per canonical row. Zero selects
+// the scene buffer. The remaining entries point into the packed overrides.
+template<typename T, typename Set>
+inline device const T *SceneRow(device const Set &b, uint slot, uint overrides, uint row, uint width = 1) {
+    if (UseSurfaceOverrides && overrides != InvalidSlot) {
+        const uint offset = BindlessBuffer(uint, b, overrides)[row];
+        if (offset) return BindlessBuffer(T, b, overrides) + offset;
+    }
+    return BindlessBuffer(T, b, slot) + row * width;
+}
+
 // Provides resources outside an entry point's explicit parameters because MSL has no global resource bindings.
 template<typename SetT>
 struct SceneT {
@@ -214,7 +234,8 @@ struct SceneT {
     device const uint *Indices(uint slot) const { return BindlessBuffer(uint, B, slot); }
     device const uint *FaceTriangles(uint slot) const { return BindlessBuffer(uint, B, slot); }
     device const BoundsEntry *BoundsEntries(uint slot) const { return BindlessBuffer(BoundsEntry, B, slot); }
-    device const MeshRecord *MeshRecords(uint slot) const { return BindlessBuffer(MeshRecord, B, slot); }
+    device const MeshRecord &Mesh(uint id) const { return *SceneRow<MeshRecord>(B, View.MeshRecordSlot, View.SurfaceMeshes, id); }
+    device const OpAttributeRef *Attributes(uint row) const { return SceneRow<OpAttributeRef>(B, View.AttributeRowSlot, View.SurfaceAttributes, row, View.AttributeColumns); }
     device const uchar *InstanceStates(uint slot) const { return BindlessBuffer(uchar, B, slot); }
     device const BoneDeformVertex *BoneDeforms(uint slot) const { return BindlessBuffer(BoneDeformVertex, B, slot); }
     device const mat4 *ArmatureDeforms(uint slot) const { return BindlessBuffer(mat4, B, slot); }
@@ -253,7 +274,7 @@ struct SceneT {
     uint TriangleFace(DrawData draw, uint triangle) const {
         return TriangleFaceHandle(B, draw.Connectivity, draw.TriangleSlot, triangle);
     }
-    OpAttributeRef MeshAttribute(DrawData draw, uint column) const { return BindlessBuffer(OpAttributeRef, B, View.AttributeRowSlot)[draw.AttributeRow * View.AttributeColumns + column]; }
+    OpAttributeRef MeshAttribute(DrawData draw, uint column) const { return Attributes(draw.AttributeRow)[column]; }
     // Index an attribute's values by a corner, or by a point or line draw's vertex.
     uint AttributeIndex(DrawData draw, OpAttributeRef attribute, uint handle) const {
         const bool at_vertex = attribute.Element == OpElement::Vertices && draw.TriangleSlot != InvalidSlot;
@@ -271,7 +292,7 @@ struct SceneT {
         if (draw.TriangleSlot == InvalidSlot && attribute.Element != OpElement::Vertices) attribute.Values.ValuesSlot = InvalidSlot;
         return attribute;
     }
-    device const SplatLayers &SplatsOf(DrawData draw) const { return MeshRecords(View.MeshRecordSlot)[draw.AttributeRow].Splats; }
+    device const SplatLayers &SplatsOf(DrawData draw) const { return Mesh(draw.AttributeRow).Splats; }
     ColorRefs ColorsOf(DrawData draw) const { return {ColorAttribute(draw, ColorColumn), ColorAttribute(draw, OpacityColumn)}; }
     float3 ColorAt(DrawData draw, OpAttributeRef colors, uint handle) const { return Held(colors) ? float3(BindlessBuffer(packed_float3, B, colors.Values.ValuesSlot)[AttributeIndex(draw, colors, handle)]) : float3(1.0f); }
     float OpacityAt(DrawData draw, OpAttributeRef opacities, uint handle) const { return Held(opacities) ? BindlessBuffer(float, B, opacities.Values.ValuesSlot)[AttributeIndex(draw, opacities, handle)] : 1.0f; }
@@ -292,11 +313,11 @@ struct SceneT {
     float4 SampleCube(uint slot, float3 dir) const { return B.CubeSampler[slot].Texture.sample(B.CubeSampler[slot].Sampler, dir); }
     float4 SampleCubeLod(uint slot, float3 dir, float lod) const { return B.CubeSampler[slot].Texture.sample(B.CubeSampler[slot].Sampler, dir, level(lod)); }
 
-    device const InstanceRecord *InstanceRecords(uint slot) const { return BindlessBuffer(InstanceRecord, B, slot); }
+    device const InstanceRecord &Instance(uint id) const { return *SceneRow<InstanceRecord>(B, View.InstanceRecordSlot, View.SurfaceInstances, id); }
 
     DrawData InstanceDraw(uint slot) const {
-        const InstanceRecord instance = InstanceRecords(View.InstanceRecordSlot)[slot];
-        return ComposeDraw(MeshRecords(View.MeshRecordSlot)[instance.Mesh], instance, slot);
+        const InstanceRecord instance = Instance(slot);
+        return ComposeDraw(Mesh(instance.Mesh), instance, slot);
     }
     // Use the first instance's mesh and pose with the mesh's edit selection.
     DrawData BoundsDraw(BoundsEntry entry) const {

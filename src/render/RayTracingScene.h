@@ -9,6 +9,7 @@ struct MeshStore;
 struct PBRMaterial;
 struct MainPipeline;
 struct SceneViewUBO;
+struct SurfaceFrame;
 
 // Share mesh acceleration structures, indices and triangle handles across viewport ray scenes.
 struct RayGeometryCache;
@@ -25,7 +26,7 @@ public:
     RayTracingScene(const RayTracingScene &) = delete;
     // Returns the hit instance buffer address for this sample, or zero for an empty scene.
     // Use the link cell bit or the plain bit outside all cells and include the volume bit for volumes.
-    uint64_t Build(mtl::PassChain &, const MeshStore &, const GpuBuffers &, const SceneViewUBO &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states, const state::Registry &, const MainPipeline &);
+    uint64_t Build(mtl::PassChain &, const MeshStore &, const GpuBuffers &, const SceneViewUBO &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states, const state::Registry &, const MainPipeline &, const std::shared_ptr<SurfaceFrame> & = {});
     void Bind(mtl::Command &, uint64_t hit_instances) const;
     bool HasDeformationHistory() const;
     void BindPreviousPositions(mtl::Command &) const;

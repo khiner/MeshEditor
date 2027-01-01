@@ -718,6 +718,77 @@ OpGraph SurfaceGraph(const state::Registry &r, const SurfaceLinks &links, Compil
     return graph;
 }
 
+// Follow one scalar component through the same graph used for the displacement program.
+// Unsupported inputs retain the full program and its camera-independent sampling grid.
+std::optional<HeightRecipe> HeightOf(const ops::Graph &graph, const MaterialCode &code) {
+    using Op = HeightRecipe::Operation;
+    if (code.Words != 1 || graph.Outputs.size() != 1 || code.Attributes.size() > 1 || !code.AttributeInputs.empty()) return {};
+    auto link = graph.Outputs.front();
+    HeightRecipe height;
+    bool wave = false, selected = false;
+    for (;;) {
+        const auto &node = graph.Nodes.at(link.Node);
+        const auto *index = std::get_if<uint32_t>(&node.Op);
+        if (!index) return {};
+        const auto &decl = mx::Libraries().Declarations[*index];
+        const auto &name = decl.Node;
+        const auto *in = std::get_if<ops::Link>(SourceOf(node, "in"));
+        if (name == "separate2" || name == "separate3" || name == "separate4") {
+            if (selected || !in) return {};
+            selected = true;
+            height.Component = link.Output;
+            link = *in;
+            continue;
+        }
+        if (link.Output) return {};
+        if (name == "add" || name == "subtract" || name == "multiply") {
+            const auto *source = std::get_if<ops::Link>(SourceOf(node, "in1"));
+            const auto *word = std::get_if<ops::Word>(SourceOf(node, "in2"));
+            if (!source || !word || (word->Type != mx::Type::Float && word->Type != decl.Outputs[0].Type)) return {};
+            height.Steps.push_back({name == "add" ? Op::Add : name == "subtract" ? Op::Subtract :
+                                                                                   Op::Multiply,
+                                    word->Offset + (word->Type == mx::Type::Float ? 0u : height.Component)});
+            link = *source;
+            continue;
+        }
+        if (name == "sin" || name == "cos") {
+            if (wave || !in) return {};
+            wave = true;
+            height.Steps.push_back({name == "sin" ? Op::Sine : Op::Cosine});
+            link = *in;
+            continue;
+        }
+        if (height.Component >= mx::Words(decl.Outputs[0].Type)) return {};
+        if (name == "position") {
+            if (!code.Attributes.empty() || !selected) return {};
+        } else if (name == "image") {
+            const auto *file = std::get_if<ops::Image>(SourceOf(node, "file"));
+            if (!file || file->Dynamic || file->Tiled || file->Slot >= code.Images.size() || code.Attributes.size() != 1) return {};
+            if (const auto *uv = SourceOf(node, "texcoord")) {
+                const auto *from = std::get_if<ops::Link>(uv);
+                if (!from || from->Output != 0u) return {};
+                const auto &coord = graph.Nodes[from->Node];
+                const auto *id = std::get_if<uint32_t>(&coord.Op);
+                if (!id) return {};
+                const auto &source = mx::Libraries().Declarations[*id];
+                if (source.Outputs[0].Type != mx::Type::Vector2 || (source.Node != "geompropvalue" && source.Node != "texcoord")) return {};
+            }
+            const auto text = [&](std::string_view port) {
+                const auto value = InputOf(node, decl, port);
+                const auto *literal = std::get_if<ops::Literal>(&value);
+                return literal ? std::get<std::string>(literal->Value) : std::string{};
+            };
+            const auto filter = text("filtertype"), u = text("uaddressmode"), v = text("vaddressmode");
+            if ((filter != "linear" && filter != "cubic") || u.empty() || v.empty()) return {};
+            height.Cubic = filter == "cubic";
+            height.Image = file->Slot;
+            height.Sampling = PackSampling(ops::ImageSampling(u, v, filter));
+        } else if ((name != "geompropvalue" && name != "texcoord") || code.Attributes.size() != 1) return {};
+        std::ranges::reverse(height.Steps);
+        return height;
+    }
+}
+
 // Component-wise operations preserve channel dependencies.
 constexpr std::array<std::string_view, 23> ComponentwiseNodes{"add", "subtract", "multiply", "divide", "modulo", "fract", "absval", "sign", "floor", "ceil", "round", "power", "safepower", "sqrt", "exp", "ln", "min", "max", "clamp", "mix", "invert", "smoothstep", "remap"};
 // Track component use back to each image's alpha channel.
@@ -972,6 +1043,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         MaterialCode code;
         m.Displacement = compile(field, code);
         if (m.Displacement) {
+            kept.Height = HeightOf(field.Graph, code);
             kept.Displacement = std::make_unique<MaterialCode>(std::move(code));
             // Only inputs read by the displacement branch require a new geometry sample.
             for (const auto &node : field.Graph.Nodes)
@@ -1007,7 +1079,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     if (shades) m.Compiled = compile(source, kept);
     DropFaultsExcept(r, links, faulted);
     if (shades && !m.Compiled) {
-        kept = {.Displacement = std::move(kept.Displacement), .Volume = std::move(kept.Volume), .AlphaImages = std::move(kept.AlphaImages), .Bindings = std::move(kept.Bindings)};
+        kept = {.Displacement = std::move(kept.Displacement), .Height = std::move(kept.Height), .Volume = std::move(kept.Volume), .AlphaImages = std::move(kept.AlphaImages), .Bindings = std::move(kept.Bindings)};
         return m;
     }
     // Cutouts are tested on candidates. Evaluate optical properties only on the selected boundary.

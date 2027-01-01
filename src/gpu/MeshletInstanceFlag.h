@@ -36,4 +36,6 @@ enum class MeshletInstanceFlag : uint32_t {
     Surface = 131072u,
     SurfacePreview = 262144u,
     Displaced = 524288u,
+    // The object retaining the polygon mesh already draws the origin of its shaded placement.
+    SharedSurface = 1048576u,
 };

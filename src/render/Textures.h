@@ -76,7 +76,7 @@ struct TextureStore {
     // Only readers driven by the active clip or a frame pattern change between events.
     std::vector<decltype(Inputs)::iterator> Animated, Changed;
     std::vector<ImageInput> GeometryInputs;
-    uint64_t FrameRevision{};
+    uint64_t FrameRevision{}, UploadRevision{};
     bool FrameInputsDirty{};
     std::vector<TextureEntry> Textures;
     std::unordered_map<state::Entity, uint32_t> Index;

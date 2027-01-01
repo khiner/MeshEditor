@@ -45,4 +45,5 @@ struct MeshletCullPushConstants {
     uint32_t EditOverlayHasSharpEdges DEFAULT();
     uint32_t SourceVisibleSlot DEFAULT(InvalidSlot);
     uint32_t SourceRouteStateSlot DEFAULT(InvalidSlot);
+    vec4 Scissor DEFAULT();
 };

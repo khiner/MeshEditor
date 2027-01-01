@@ -50,8 +50,25 @@ struct MaterialVolume {
     uint32_t Parts{}; // A bit per part that is not zero at every voxel
     std::vector<PartColors> Points{};
 };
+// A displacement input whose variation the patch evaluator can bound.
+// Keep offsets into the live value block so animated coefficients follow the material.
+struct HeightRecipe {
+    enum class Operation { Add,
+                           Subtract,
+                           Multiply,
+                           Sine,
+                           Cosine };
+    struct Step {
+        Operation Op;
+        uint32_t Word{};
+    };
+    std::vector<Step> Steps;
+    uint32_t Component{}, Image{InvalidOffset}, Sampling{};
+    bool Cubic{};
+};
 struct MaterialProgram : MaterialCode {
     std::unique_ptr<MaterialCode> Displacement;
+    std::optional<HeightRecipe> Height;
     std::unique_ptr<VolumeCode> Volume;
     std::vector<uint32_t> Surface;
     std::vector<state::Entity> AlphaImages;

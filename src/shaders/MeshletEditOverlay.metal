@@ -11,11 +11,11 @@ using MeshletSelectFacePointOutput = metal::mesh<ElementIdVaryings, void, uint(M
 using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(MeshletLimit::MaxTriangles) * 3u, uint(MeshletLimit::MaxTriangles), metal::topology::triangle>;
 
 inline uint EditFacePickId(const thread Scene &scene, const thread MeshletWork &work, uint face) {
-    device const auto &mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[work.Instance.Mesh];
+    device const auto &mesh = scene.Mesh(work.Instance.Mesh);
     const SlotOffset parents = mesh.CageFaces;
     if (parents.Slot == InvalidSlot || face == InvalidOffset) return scene.FacePickId(work.Draw, face);
     const uint source = BindlessBuffer(uint, scene.B, parents.Slot)[parents.Offset + face];
-    return scene.MeshRecords(scene.View.MeshRecordSlot)[mesh.CageMesh].Connectivity.Bases.Faces + source + 1u;
+    return scene.Mesh(mesh.CageMesh).Connectivity.Bases.Faces + source + 1u;
 }
 
 [[mesh]] void MeshletSelectFaceMesh(

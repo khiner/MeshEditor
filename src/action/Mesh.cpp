@@ -101,7 +101,12 @@ void CombineSelected(state::Registry &r, const action::mesh::Boolean &boolean) {
     const auto to_first = Inverse(ToMatrix(first_world)) * ToMatrix(second_world);
     const auto rotation = ToMat3(to_first);
     if (!(Determinant(rotation) > 0.f)) return action::Fail(r, "A boolean cannot combine an object mirrored relative to the active one");
-    if (!BooleanTask(GetMesh(r, first), GetMesh(r, second), boolean.Operation, rotation, vec3(to_first[3]))) return action::Fail(r, "A boolean combines closed surfaces");
+    bool valid = false;
+    ReadPolygons(r, std::array{first, second}, [&](const SurfaceInputs &ids) {
+        const auto &store = r.Resources.get<const MeshStore>();
+        valid = bool(BooleanTask(Mesh{store, ids.at(first)}, Mesh{store, ids.at(second)}, boolean.Operation, rotation, vec3(to_first[3])));
+    });
+    if (!valid) return action::Fail(r, "A boolean combines closed surfaces");
     namespace nodes = action::nodes;
     const auto boolean_entity = nodes::AppendNode(r, first, graph::KindOf<graph::Boolean>);
     if (boolean_entity == state::Null) return;

@@ -1648,6 +1648,13 @@ struct CaptureDriver {
     bool CaptureFrame(state::Registry &r, state::Entity viewport, bool settled) {
         bool done = false;
         settled = settled && MediaReady(r);
+        if (settled && (RecordingMode() || ScreenshotMode())) {
+            const auto &error = r.get<const Viewport>(viewport).SurfaceError;
+            if (!error.empty()) {
+                action::Fail(r, error);
+                return true;
+            }
+        }
         if (ScreenshotMode() && !ScreenshotSaved && settled && !SwitchTowardChoice(r)) {
             ReportScreenshot(r, viewport, ScreenshotPath);
             if (auto name = RenderMode() ? SelectNextVariant(r) : std::nullopt) {
@@ -1714,6 +1721,11 @@ struct CaptureDriver {
 };
 
 CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capture, const char *initial_file, bool empty, bool fixed_step) {
+    // The load action cooks geometry too. Use the same subdivision rules
+    // during load and replay, before we know whether a render is animated.
+    auto &state = r.Resources.get<FrameState>();
+    state.Capturing = !capture.RecordPath.empty() && capture.RecordPath.extension() != ".wav";
+    state.RenderingStill = !capture.ScreenshotPath.empty() || !capture.RenderBasename.empty();
     const auto seeded = SeedScene(r, capture, initial_file, empty);
     std::error_code ec;
     if (const auto parent = capture.RenderBasename.parent_path(); !parent.empty()) fs::create_directories(parent, ec);

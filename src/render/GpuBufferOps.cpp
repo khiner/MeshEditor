@@ -118,6 +118,7 @@ void Reset(MaterialRecords &materials, state::Registry &) {
 }
 
 void Reset(GpuBuffers &b, state::Registry &) {
+    b.SurfaceTables.reset();
     b.ShownSceneCount = 0;
     b.LightSources.UsedSize = b.LightBindings.UsedSize = b.LightGroups.UsedSize = 0;
     b.LightIndices.clear();

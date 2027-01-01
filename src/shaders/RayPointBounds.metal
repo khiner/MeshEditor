@@ -10,8 +10,8 @@ kernel void RayPointBoundsKernel(
     device AABB *bounds [[buffer(4)]]
 ) {
     const auto job = jobs[PartitionPoint(count, [&](uint j) { return jobs[j].First <= i; }) - 1];
-    const auto instance = BindlessBuffer(InstanceRecord, b, view.InstanceRecordSlot)[job.Slot];
-    const auto mesh = BindlessBuffer(MeshRecord, b, view.MeshRecordSlot)[instance.Mesh];
+    const auto instance = *SceneRow<InstanceRecord>(b, view.InstanceRecordSlot, view.SurfaceInstances, job.Slot);
+    const auto mesh = *SceneRow<MeshRecord>(b, view.MeshRecordSlot, view.SurfaceMeshes, instance.Mesh);
     const auto draw = ComposeDraw(mesh, instance, job.Slot, 2u);
     const auto position = [&](uint v) {
         if (draw.FirstPosition != InvalidOffset) return float3(BindlessBuffer(packed_float3, b, view.PosedPositionSlot)[draw.FirstPosition + v]);

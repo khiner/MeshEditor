@@ -228,7 +228,10 @@ bool LibraryCache::LoadSet(std::string_view name, const std::function<void()> &c
 bool LibraryCache::CompileSet(std::string_view name, const std::function<void(LibraryCache &)> &create) const {
     if (SetsDir.empty()) return false;
     {
-        LibraryCache cache{Ctx, ShadersDir, SetsDir / std::format("{}.mtl4a", name), ArchiveMode::Write};
+        // LoadSet already missed. Do not feed a stale set back to concurrent
+        // Metal compiles as a lookup archive while replacing it.
+        LibraryCache cache{Ctx, ShadersDir, {}, ArchiveMode::Write};
+        cache.ArchivePath = SetsDir / std::format("{}.mtl4a", name);
         create(cache);
         if (!cache.WriteArchive()) return false;
     }

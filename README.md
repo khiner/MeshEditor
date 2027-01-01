@@ -65,7 +65,14 @@ The notes below cover notable implementation details.
 
 ### Rendering
 
-* Each mesh is stored as meshlets at several levels of simplification, and every frame, compute passes set the level of each cluster from its screen-space error, cull hidden clusters, and write the arguments of the indirect draws, so one mesh draws coarse in the distance and at full detail up close
+* Polygon meshes are stored as meshlets at several levels of simplification, and every frame, compute passes set the level of each cluster from its screen-space error, cull hidden clusters, and write the arguments of the indirect draws, so one mesh draws coarse in the distance and at full detail up close
+* Adaptive Catmull–Clark subdivision compiles the control cage into reusable patches.
+  The GPU emits meshlets directly from the limit surface without building a dense intermediate mesh or storing simplified copies.
+  Screen-space error sets each patch's resolution, and shared edge samples prevent cracks.
+  As the view changes, the GPU reuses unchanged meshlets and batches updates across meshes.
+  Rasterization and ray tracing share deformed and displaced geometry, and motion blur tracks the same surface points across shutter samples.
+  The design draws on [EBOAT](https://diglib.eg.org/items/355afc64-03d3-43c8-9385-ffcc1bae8aba)
+  and [GPU View-Adaptive Crack-Free Subdivision of Bézier Surfaces](https://gpuopen.com/download/GPU_view-adaptive_crack-free_subdivision.pdf)
 * Opaque meshlets rasterize IDs into a visibility buffer, then attributes and materials are decoded once per pixel
 * Transparent surfaces composite in one pass that stores each pixel's nearest four surfaces in depth order and a weighted sum of the rest
 * A mesh edit rebuilds the finest clusters that contain its changed triangles and the coarser levels above them

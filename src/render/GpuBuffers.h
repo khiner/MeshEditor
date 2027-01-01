@@ -30,6 +30,8 @@
 #include "state/Table.h"
 
 #include <map>
+#include <unordered_map>
+struct SurfaceArena;
 struct RayGeometryCache;
 
 // EEVEE lookup tables from res/eevee/utility.bin
@@ -267,6 +269,7 @@ struct GpuBuffers {
     mtl::Buffer WireCoverageBuffer{Ctx, 0};
     // Share bottom-level structures, indices and triangle handles across viewport ray scenes.
     std::shared_ptr<RayGeometryCache> RayGeometry;
+    std::weak_ptr<SurfaceArena> SurfaceTables;
     uint64_t RayLayoutRevision{};
 };
 

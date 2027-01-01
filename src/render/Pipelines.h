@@ -80,7 +80,7 @@ struct MainPipeline {
     mtl::RenderPipeline TransparentList;
     mtl::ComputePipeline FragmentListArguments;
     mtl::RenderPipeline TransparentComposite;
-    mtl::RenderPipeline MeshletVisibilityOpaque, MeshletVisibilityCoverage, MeshletVisibilityLayer, MeshletVisibilityMotion;
+    mtl::RenderPipeline MeshletVisibilityOpaque, MeshletVisibilitySurface, MeshletVisibilityCoverage, MeshletVisibilityLayer, MeshletVisibilityMotion;
     mtl::RenderPipeline MeshletEditEdges, MeshletEditSmoothEdges;
     mtl::RenderPipeline VertexBlockPoints;
     mtl::RenderPipeline FaceNormalMesh, VertexNormalMesh, OverlayJobLines;
@@ -125,7 +125,7 @@ struct Pipelines {
     SelectionFragmentPipeline SelectionFragment;
     mtl::ComputePipeline VisibilityObjectSelection, OutlineOccluderSeed, GeometryEdit, FinalizeElementWork;
     mtl::ComputePipeline PosePrepass;
-    mtl::ComputeDriver *Displace{};
+    mtl::ComputeDriver *Displace{}, *SurfaceDisplacement{};
     mtl::ComputePipeline PosedMeshletBounds;
     mtl::ComputePipeline BoundsCombine;
     mtl::ComputePipeline WireRaster;

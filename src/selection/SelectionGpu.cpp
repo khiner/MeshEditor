@@ -155,7 +155,9 @@ void RecordSelectionVisibility(
     const auto &pipelines = GetPipelines(r);
     const bool exact_edit_geometry = element != Element::None;
     const uint32_t flags = exact_edit_geometry && r.all_of<graph::SelectionEditing>(state::Document) ? uint32_t(MeshletInstanceFlag::ElementSelection) : 0u;
-    RecordMeshletCull(chain, slots, pipelines, buffers, viewport, {.Mode = mode, .RequiredInstanceFlags = flags, .ExactEditGeometry = exact_edit_geometry, .PickFaces = element == Element::Face});
+    RecordMeshletCull(chain, slots, pipelines, buffers, viewport, {
+        .Mode = mode, .RequiredInstanceFlags = flags, .ExactEditGeometry = exact_edit_geometry, .PickFaces = element == Element::Face, .Scissor = rect
+    });
     RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, false, false, 0u, rect);
 }
 
@@ -284,27 +286,25 @@ std::optional<PixelRect> ObjectQueryRect(const ObjectSelectQuery &query, mtl::Ex
 }
 
 void RecordVisibilityObjectSelection(
-    state::Registry &r, const Viewport &viewport, mtl::PassChain &chain, const ObjectSelectQuery &query
+    state::Registry &r, const Viewport &viewport, mtl::PassChain &chain, const ObjectSelectQuery &query, PixelRect rect
 ) {
     const auto &slots = r.Resources.get<const mtl::BindlessSet>();
     const auto &pipelines = GetPipelines(r);
     const auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &screen = *viewport.Targets.Screen;
 
-    const auto rect = ObjectQueryRect(query, screen.VisibilityImage.Extent);
-    if (!rect) return;
-    RecordSelectionVisibility(r, viewport, chain, *rect, MeshletRouteMode::Selection);
+    RecordSelectionVisibility(r, viewport, chain, rect, MeshletRouteMode::Selection);
 
     const auto encoder = chain.BeginCompute("VisibilityObjectSelection", MTL::StageFragment);
     encode::BindCompute(encoder, pipelines.VisibilityObjectSelection, slots, buffers, viewport);
     encoder.Cmd->SetTexture(*screen.VisibilityImage, 0u);
     encoder.Cmd->SetTexture(*screen.VisibilityDepth, 1u);
-    encode::SetPushConstants(encoder, VisibilitySelectionPushConstants{encode::VisibilityDecodePc(buffers), query, rect->Origin, rect->Extent});
+    encode::SetPushConstants(encoder, VisibilitySelectionPushConstants{encode::VisibilityDecodePc(buffers), query, rect.Origin, rect.Extent});
     encoder->dispatchThreadgroups(
-        MTL::Size((rect->Extent.x + 15u) / 16u, (rect->Extent.y + 15u) / 16u, 1u),
+        MTL::Size((rect.Extent.x + 15u) / 16u, (rect.Extent.y + 15u) / 16u, 1u),
         ThreadgroupSize::Tile16
     );
-    PickVolumes(r, chain, viewport, query, rect->Origin, rect->Extent, true);
+    PickVolumes(r, chain, viewport, query, rect.Origin, rect.Extent, true);
 }
 
 // Include every covered surface in through mode.
@@ -313,20 +313,21 @@ void RenderSelectionPickPass(state::Registry &r, const Viewport &viewport, mtl::
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &pipelines = GetPipelines(r);
     const auto &selection = pipelines.SelectionFragment;
+    const auto target = viewport.Targets.Screen->ScratchDepth.Extent;
+    const auto rect = object ? ObjectQueryRect(*object, target) : pick ? RadiusRect(pick->Px, pick->RadiusSq, target) : std::nullopt;
+    if (!rect) return;
     const bool raster_all = object && (object->BestKeySlot != InvalidSlot || through);
     if (object) {
         if (raster_all) {
-            RecordMeshletCull(chain, r.Resources.get<const mtl::BindlessSet>(), pipelines, buffers, viewport, {.Mode = MeshletRouteMode::Selection});
-            if (const auto rect = ObjectQueryRect(*object, viewport.Targets.Screen->ScratchDepth.Extent)) PickVolumes(r, chain, viewport, *object, rect->Origin, rect->Extent, false);
+            RecordMeshletCull(chain, r.Resources.get<const mtl::BindlessSet>(), pipelines, buffers, viewport, {.Mode = MeshletRouteMode::Selection, .Scissor = *rect});
+            PickVolumes(r, chain, viewport, *object, rect->Origin, rect->Extent, false);
         } else {
-            RecordVisibilityObjectSelection(r, viewport, chain, *object);
+            RecordVisibilityObjectSelection(r, viewport, chain, *object, *rect);
         }
         RecordOverlayJobCull(chain, r.Resources.get<const mtl::BindlessSet>(), pipelines, buffers, viewport, true);
     }
     const bool sound = sound_object != state::Null;
-    const auto sound_rect = sound && pick ? RadiusRect(pick->Px, pick->RadiusSq, viewport.Targets.Screen->ScratchDepth.Extent) : std::nullopt;
-    if (sound && !sound_rect) return;
-    RunSelectionPass(r, viewport, chain, sound_rect, Element::None, std::nullopt, pick.has_value(), [&](mtl::RenderEncoder encoder, mtl::Extent2D, bool resolve_id) {
+    RunSelectionPass(r, viewport, chain, sound ? rect : std::nullopt, Element::None, std::nullopt, pick.has_value(), [&](mtl::RenderEncoder encoder, mtl::Extent2D, bool resolve_id) {
         if (sound) {
             const SelectionElementPushConstants point_pc{MakeElementQuery(sel_slots, {}, {}, pick, resolve_id)};
             selection.ElementRaster(Element::Vertex, false, false).Bind(encoder);
@@ -334,8 +335,6 @@ void RenderSelectionPickPass(state::Registry &r, const Viewport &viewport, mtl::
             DrawVertexBlocks(encoder, r, r.get<const ObjectGeometry>(sound_object).Entity, r.get<const RenderInstance>(sound_object).BufferIndex, true);
         }
         if (object) {
-            const auto rect = ObjectQueryRect(*object, viewport.Targets.Screen->ScratchDepth.Extent);
-            if (!rect) return;
             encoder->setScissorRect({rect->Origin.x, rect->Origin.y, rect->Extent.x, rect->Extent.y});
             if (raster_all) {
                 selection.ObjectPick.Bind(encoder);
@@ -454,11 +453,13 @@ void ForEachHitSlot(const state::Registry &r, std::span<const uint32_t> bits, ui
 std::optional<float> PickFocus(state::Registry &r, state::Entity viewport, uvec2 pixel) {
     const auto &v = r.get<const Viewport>(viewport);
     if (!v.Targets.Screen) return {};
+    const auto rect = RadiusRect(pixel, 0, v.Targets.Screen->VisibilityImage.Extent);
+    if (!rect) return {};
     const auto &slots = r.Resources.get<const SelectionSlots>();
     auto &scratch = r.Resources.get<GpuBuffers>().ElementPickId;
     scratch.SetCount<float>(1)[0] = -1;
     SubmitSelectionPasses(r, [&](mtl::PassChain &chain) {
-        RecordVisibilityObjectSelection(r, v, chain, {.TargetPx = pixel, .BestKeySlot = slots.ElementPickId});
+        RecordVisibilityObjectSelection(r, v, chain, {.TargetPx = pixel, .BestKeySlot = slots.ElementPickId}, *rect);
     });
     const float z = scratch.GetSpan<float>()[0];
     if (z < 0) return {};

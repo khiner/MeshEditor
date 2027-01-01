@@ -41,8 +41,8 @@ inline VertexBlockLane ResolveVertexBlockLane(
     const thread Scene &scene, constant VertexBlockPushConstants &pc, uint group, uint lane, float margin = 0.0f
 ) {
     const uint block = pc.FirstBlock + group / VertexBlockGroups;
-    const InstanceRecord instance = scene.InstanceRecords(scene.View.InstanceRecordSlot)[pc.Instance];
-    const MeshRecord mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[instance.Mesh];
+    const InstanceRecord instance = scene.Instance(pc.Instance);
+    const MeshRecord mesh = scene.Mesh(instance.Mesh);
     const DrawData draw = ComposeDraw(mesh, instance, pc.Instance);
     uint visible = 0u;
     // An instance hidden in the view's scene shows none of its vertices.

@@ -63,6 +63,8 @@ constexpr std::array Families{
     PassFamily{MeshPass::MeshletBoundsRefit, MeshPass::MeshletBoundsRefit, "MeshletBoundsRefit.metal"},
     PassFamily{MeshPass::TopologyGatherCorners, MeshPass::TopologyEdgeAttributes, "MeshTopology.metal"},
     PassFamily{MeshPass::LodNodeRefit, MeshPass::LodNodeRefit, "LodNodeRefit.metal"},
+    PassFamily{MeshPass::SurfaceControls, MeshPass::SurfaceMeshlets, "AdaptiveSurface.metal"},
+    PassFamily{MeshPass::SurfaceIndicators, MeshPass::SurfaceIndicators, "NormalIndicator.metal"},
     PassFamily{MeshPass::MeshletOwners, MeshPass::MeshletOwners, "MeshletOwners.metal"},
     PassFamily{MeshPass::MeshletBuildElements, MeshPass::MeshletBuildPrimitives, "MeshletBuild.metal"},
     PassFamily{MeshPass::CloneCopyByteRuns, MeshPass::CloneOffsetHandles, "MeshClone.metal"},

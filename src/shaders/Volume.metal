@@ -575,7 +575,7 @@ fragment VolumeOutlineTarget VolumeOutlineFragment(
             const float t = VolumeCover(scene, ray, i);
             if (t < 0.f || t >= nearest) continue;
             nearest = t;
-            object_id = BindlessBuffer(InstanceRecord, bindless, view.InstanceRecordSlot)[instance].ObjectId;
+            object_id = SceneRow<InstanceRecord>(bindless, view.InstanceRecordSlot, view.SurfaceInstances, instance)->ObjectId;
         }
     }
     if (object_id == 0u) discard_fragment();

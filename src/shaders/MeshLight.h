@@ -4,7 +4,7 @@
 #include "RayTracing.h"
 
 inline RayTriangle MeshLightHit(const thread Scene &scene, DrawData draw, uint triangle) {
-    const auto instance = scene.InstanceRecords(scene.View.InstanceRecordSlot)[draw.FirstInstance];
+    const auto instance = scene.Instance(draw.FirstInstance);
     return {draw, triangle, instance.ObjectId, instance.Mesh};
 }
 

@@ -15,8 +15,8 @@ kernel void PosedMeshletBoundsKernel(
     const auto job = jobs[PartitionPoint(pc.JobCount, [&](uint k) { return jobs[k].FirstGroup <= group_id; }) - 1u];
     const uint instance_id = job.Instance;
     const uint handle = job.First + group_id - job.FirstGroup;
-    const InstanceRecord instance = scene.InstanceRecords(view.InstanceRecordSlot)[instance_id];
-    const MeshRecord mesh = scene.MeshRecords(view.MeshRecordSlot)[instance.Mesh];
+    const InstanceRecord instance = scene.Instance(instance_id);
+    const MeshRecord mesh = scene.Mesh(instance.Mesh);
     const uint address = mesh.Display.Bases.Meshlets + handle;
     if (!(BindlessBuffer(uint, bindless, pc.MeshletLiveSlot)[address / RenderBlockSize] >> (address % RenderBlockSize) & 1u)) return;
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless, pc.MeshletSlot)[address];

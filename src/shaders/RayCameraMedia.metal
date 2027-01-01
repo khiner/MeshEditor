@@ -1,4 +1,6 @@
 #pragma METAL fp math_mode(relaxed)
+#include "gpu/PbrFeature.h"
+#define SPECIALIZE_PBR_SCENE
 #include "RayTracing.h"
 
 // Walk only volume boundaries in increasing distance. The first crossing of each object

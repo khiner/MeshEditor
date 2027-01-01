@@ -2,6 +2,7 @@
 // Subdivides the selected edges of a mesh like Blender's edit-mode subdivide.
 #include "MeshTopologyContext.metal"
 #include "gpu/PartitionDivisions.h"
+#include "gpu/SubdivisionMask.h"
 
 // A face loop with its cut vertices inserted, each corner carrying its output vertex, its attribute sources, and its edge.
 struct SubdivideLoop {
@@ -388,8 +389,6 @@ inline uint TopoSubdividePartition(TopoContext ctx, device const MeshTopologyJob
 
 inline uint TopoFaceVarying(device const MeshTopologyJob &job) { return (job.Flags >> TopologyFaceVaryingShift) & 7u; }
 inline bool TopoNonmanifold(device const MeshTopologyJob &job) { return !Manifold && job.BaseVertexCount != 0u; }
-// Decrease finite sharpness by one per level and treat values of 10 or more as infinite.
-inline float TopoChildSharpness(float sharpness) { return sharpness >= 10.f ? 10.f : sharpness > 1.f ? sharpness - 1.f : 0.f; }
 // A crease attribute's sharpness at a source element's handle, or zero without the attribute.
 inline float TopoCreaseAt(TopoContext ctx, device const MeshTopologyJob &job, uint attribute, uint handle) {
     return attribute == InvalidOffset ? 0.f : as_type<float>(TopoReadAttribute(ctx, TopoAttribute(ctx, job, attribute), handle).x);
@@ -516,27 +515,6 @@ inline float TopoVertexSharpness(TopoContext ctx, device const MeshTopologyJob &
     return sharpness;
 }
 
-enum class TopoVertexRule : uint {
-    Smooth,
-    Dart,
-    Crease,
-    Corner,
-};
-inline TopoVertexRule TopoRuleOf(float sharpness, uint sharp_edges) {
-    if (sharpness > 0.f || sharp_edges > 2u) return TopoVertexRule::Corner;
-    return sharp_edges == 2u ? TopoVertexRule::Crease : sharp_edges == 1u ? TopoVertexRule::Dart :
-                                                                            TopoVertexRule::Smooth;
-}
-// Blend Catmull-Clark smooth, crease and corner weights for the vertex, incident edges, faces and crease edge pairs.
-// Blend parent and child masks by fractional sharpness when sharpness decays to zero at this level.
-struct TopoVertexMask {
-    float Vertex, Smooth, Faces;
-    float Neighbor;
-    uint Ends[4];
-    float EndWeight[2];
-    float FaceWeight() const { return Smooth / (Faces * Faces); }
-    float EdgeWeight(uint h) const { return Neighbor + (h == Ends[0] || h == Ends[1] ? EndWeight[0] : 0.f) + (h == Ends[2] || h == Ends[3] ? EndWeight[1] : 0.f); }
-};
 inline float TopoDecay(float sharpness, float step) {
     return sharpness >= 10.f ? 10.f : max(0.f,sharpness-step);
 }
@@ -562,60 +540,19 @@ inline uint TopoRingStart(TopoContext ctx, device const MeshTopologyJob &job,uin
 }
 inline TopoVertexMask TopoVertexMaskOf(TopoContext ctx, device const MeshTopologyJob &job, uint v, float step, bool limit) {
     const uint2 fan = ctx.SrcFan(job, v);
-    uint edges = 0u, sharp = 0u, child_sharp = 0u, transitions = 0u;
-    float transition_sum = 0.f;
-    TopoVertexMask mask{0.f, 0.f, float(fan.y), 0.f, {InvalidOffset, InvalidOffset, InvalidOffset, InvalidOffset}, {0.f, 0.f}};
+    uint edges = 0u;
+    SubdivisionFan weights{};
     TopoVertexEdges(ctx, job, fan, [&](uint h) {
         ++edges;
-        const float sharpness = TopoDecay(TopoEdgeSharpness(ctx, job, h),step);
-        if (sharpness > 0.f && sharp < 2u) mask.Ends[sharp] = h;
-        if (TopoChildSharpness(sharpness) > 0.f && child_sharp < 2u) mask.Ends[2u + child_sharp] = h;
-        sharp += sharpness > 0.f ? 1u : 0u;
-        child_sharp += TopoChildSharpness(sharpness) > 0.f ? 1u : 0u;
-        if (sharpness > 0.f && sharpness <= 1.f) {
-            transition_sum += sharpness;
-            ++transitions;
-        }
+        weights.Add(h, TopoDecay(TopoEdgeSharpness(ctx, job, h), step));
     });
-    const float sharpness = TopoDecay(TopoVertexSharpness(ctx, job, v, fan.y, edges),step), child_sharpness = TopoChildSharpness(sharpness);
-    if (sharpness > 0.f && child_sharpness <= 0.f) {
-        transition_sum += sharpness;
-        ++transitions;
+    const float s = TopoDecay(TopoVertexSharpness(ctx, job, v, fan.y, edges), step);
+    float beta = 0.f;
+    if (job.Flags & TopologyFlagLoop) {
+        const float c = .375f + .25f * cospi(2.f / float(fan.y));
+        beta = .625f - c * c;
     }
-    const TopoVertexRule parent = TopoRuleOf(sharpness, sharp), child = TopoRuleOf(child_sharpness, child_sharp);
-    const bool transition = !limit && parent != child && parent != TopoVertexRule::Smooth && parent != TopoVertexRule::Dart;
-    const float weight = !transition ? 1.f : transitions ? min(transition_sum / float(transitions), 1.f) :
-                                                           0.f;
-    const auto add = [&](TopoVertexRule rule, float w, uint crease) {
-        if (rule == TopoVertexRule::Smooth || rule == TopoVertexRule::Dart) {
-            if (job.Flags & TopologyFlagLoop) {
-                const float c = .375f + .25f * cospi(2.f / mask.Faces);
-                const float beta = .625f - c * c;
-                const float ring = limit ? beta / (beta + .375f) : beta;
-                mask.Vertex += w * (1.f - ring);
-                mask.Neighbor += w * ring / mask.Faces;
-            } else if (limit) {
-                // Express the limit ring (center n², neighbors 4, diagonals 1) in terms of quad means.
-                const float f = 1.f / (mask.Faces + 5.f);
-                mask.Vertex = (mask.Faces - 1.f) * f;
-                mask.Neighbor = 2.f * f / mask.Faces;
-                mask.Smooth = 4.f * f * mask.Faces;
-            } else {
-                mask.Vertex += w * (mask.Faces - 2.f) / mask.Faces;
-                mask.Smooth += w;
-                mask.Neighbor += w / (mask.Faces * mask.Faces);
-            }
-        } else if (rule == TopoVertexRule::Crease) {
-            const float neighbor = limit ? 1.f/6.f : .125f;
-            mask.Vertex += w * (1.f - 2.f * neighbor);
-            mask.EndWeight[crease] += w * neighbor;
-        } else {
-            mask.Vertex += w;
-        }
-    };
-    add(parent, weight, 0u);
-    if (weight < 1.f) add(child, 1.f - weight, 1u);
-    return mask;
+    return weights.Mask(fan.y, s, limit, beta);
 }
 // Compose the remaining finite crease steps back into this vertex's stencil.
 // An ordered one-ring is closed under subdivision. The two slots per sector hold
@@ -726,11 +663,8 @@ inline uint TopoSubdivideVertexMask(TopoContext ctx, device const MeshTopologyJo
 inline float2 TopoEdgeMask(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     if (!(job.Flags & (TopologyFlagSmoothTriangles | TopologyFlagCreased))) return float2(.25f);
     const uint2 a = ctx.SrcFaceRange(job, ctx.SrcFaceOf(job, h)), b = ctx.SrcFaceRange(job, ctx.SrcFaceOf(job, ctx.Src(job).Opposite(h)));
-    const bool triangles = (job.Flags & TopologyFlagSmoothTriangles) && (a.y - a.x == 3u || b.y - b.x == 3u);
-    const float face = triangles ? .5f * ((a.y - a.x == 3u ? .47f : .25f) + (b.y - b.x == 3u ? .47f : .25f)) : .25f;
-    const float ends = triangles ? .5f * (1.f - 2.f * face) : .25f;
-    const float crease = clamp(TopoEdgeSharpness(ctx, job, h), 0.f, 1.f);
-    return float2(crease * .5f + (1.f - crease) * ends, (1.f - crease) * face);
+    const float w = SubdivisionFaceWeight(job.Flags & TopologyFlagSmoothTriangles, a.y - a.x == 3u, b.y - b.x == 3u, TopoEdgeSharpness(ctx, job, h));
+    return float2(.5f - w, w);
 }
 // Return the pair count for the edge endpoints and both incident faces.
 template<typename Emit>
@@ -861,10 +795,6 @@ inline bool TopoNonmanifoldMismatch(TopoContext ctx, device const MeshTopologyJo
 }
 // Group equal fan values in rotational order and record counts, endpoints and interior edges.
 // Classify differing far values as discontinuous and other edges by infinite, partial or decaying sharpness.
-struct TopoValueSpan {
-    uint Size, Runs, Start, End, Discontinuous, Infinite, SemiSharp, ChildSemiSharp, FirstDiscontinuous, Transitions;
-    float TransitionSum, Hold;
-};
 // Apply vertex masks where all face values agree and every edge is continuous.
 // At discontinuities preserve sharp corners and crease along region boundaries elsewhere.
 template<typename Read,typename Same>
@@ -898,11 +828,6 @@ inline auto TopoFaceVaryingVertex(TopoContext ctx, device const MeshTopologyJob 
         if (first == c) break;
     }
     if (!boundary) first = ctx.SrcFanCorner(job, fan.x);
-    const auto corner_at = [&](uint position) {
-        uint corner = first;
-        for (uint i = 0u; i < position; ++i) corner = following(corner);
-        return corner;
-    };
     // Require matching values at both endpoints for continuity.
     const auto discontinuous = [&](uint before, uint after) {
         return !same(before,after) || !same(ctx.SrcNext(job, before), ctx.SrcPrev(job, after));
@@ -927,88 +852,59 @@ inline auto TopoFaceVaryingVertex(TopoContext ctx, device const MeshTopologyJob 
     }
     const uint values = 1u + uint(has_other) + uint(has_third);
     if (!mismatch) return TopoFaceVaryingMask(ctx, job, v, fan, value, read);
+    const float sharpness = TopoVertexSharpness(ctx, job, v, n, boundary ? n + 1u : n);
+    const bool plus2 = mode == uint(FaceVaryingInterpolation::CornersPlus2);
+    const bool dependent = plus2 || mode == uint(FaceVaryingInterpolation::CornersPlus1);
+    if (linear_boundaries || sharpness >= 10.f || (dependent && values > 2u) || (plus2 && values == 1u && !boundary)) return value;
+
+    // Keep the actual endpoint handles. A closed dart has one break, which
+    // supplies both endpoints even when every corner has the same value.
     const auto span_of = [&](uint x) {
-        TopoValueSpan span{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, InvalidOffset, 0u, 0.f, 0.f};
+        SubdivisionSpan span{};
         uint corner = first, before = boundary ? InvalidOffset : previous(first);
-        for (uint i = 0u; i < n; ++i) {
-            const bool in = same(corner,x), before_in = before != InvalidOffset && same(before,x);
+        bool inside = !boundary && same(before, x);
+        for (uint i = 0; i < n; ++i) {
+            const bool in = same(corner, x);
+            const bool split = in != inside || (in && discontinuous(before, corner));
+            if (inside && split) span.Last = before;
             if (in) {
                 ++span.Size;
-                if (!before_in) {
-                    ++span.Runs;
-                    span.Start = i;
-                } else if (discontinuous(before, corner)) {
-                    ++span.Discontinuous;
-                    if (span.FirstDiscontinuous == InvalidOffset) span.FirstDiscontinuous = i;
-                } else {
-                    const float sharpness = TopoEdgeSharpness(ctx, job, corner);
-                    span.Infinite += sharpness >= 10.f ? 1u : 0u;
-                    span.SemiSharp += sharpness > 0.f && sharpness < 10.f ? 1u : 0u;
-                    span.ChildSemiSharp += TopoChildSharpness(sharpness) > 0.f && sharpness < 10.f ? 1u : 0u;
-                    if ((job.Flags & TopologyFlagLimit) && sharpness < 10.f && sharpness > span.Hold + 1.f) {
-                        const float hold = ceil(sharpness)-1.f;
-                        if (hold > span.Hold) {
-                            span.Hold = hold;
-                            span.Transitions = 0u;
-                            span.TransitionSum = 0.f;
-                        }
-                    }
-                    if (sharpness > span.Hold && sharpness <= span.Hold + 1.f) {
-                        span.TransitionSum += sharpness - span.Hold;
-                        ++span.Transitions;
-                    }
-                }
+                if (split) {
+                    ++span.Starts;
+                    span.First = corner;
+                } else span.Crease(TopoEdgeSharpness(ctx, job, corner));
+                if (boundary && i + 1 == n) span.Last = corner;
             }
+            inside = in;
             before = corner;
-            if (i + 1u < n) corner = following(corner);
+            if (i + 1 < n) corner = following(corner);
         }
-        if (span.Runs == 0u) {
-            // Bound a shared value at an interior vertex by the first discontinuous edge.
-            span.Runs = 1u;
-            span.Start = span.FirstDiscontinuous == InvalidOffset ? 0u : span.FirstDiscontinuous;
-            span.Discontinuous -= min(span.Discontinuous, 1u);
-        }
-        span.Discontinuous += span.Runs - 1u;
-        span.End = (span.Start + span.Size - 1u) % n;
         return span;
     };
-    const float sharpness = TopoVertexSharpness(ctx, job, v, n, boundary ? n + 1u : n);
-    const bool dependent = mode == uint(FaceVaryingInterpolation::CornersPlus1) || mode == uint(FaceVaryingInterpolation::CornersPlus2);
-    const bool plus2 = mode == uint(FaceVaryingInterpolation::CornersPlus2);
-    bool all_sharp = linear_boundaries || sharpness >= 10.f || (dependent && values > 2u) || ((plus2 || linear_boundaries) && values == 1u && !boundary);
-    const TopoValueSpan span = span_of(c);
-    TopoValueSpan other_span = span;
-    bool dependent_sharpen = false;
-    if (!all_sharp && dependent && values == 2u && has_other) {
-        other_span = span_of(other);
-        all_sharp = span.Infinite || other_span.Infinite || span.Discontinuous || other_span.Discontinuous || (plus2 && (span.Size == 1u || other_span.Size == 1u));
-        dependent_sharpen = (span.SemiSharp > 0u) != (other_span.SemiSharp > 0u);
+    const auto span = span_of(c);
+    if (!span.Size || span.Pinned(corners_sharp)) return value;
+    const bool limit = job.Flags & TopologyFlagLimit;
+    auto active = span;
+    if (dependent && values == 2u) {
+        const auto adjacent = span_of(other);
+        if (adjacent.Pinned(plus2)) return value;
+        if (!span.Sharp && sharpness <= 0.f && adjacent.Sharp) {
+            active = adjacent;
+            // Dependent sharpening also lasts while an edge on the seam stays semi-sharp.
+            if (!limit) {
+                bool held = false;
+                TopoVertexEdges(ctx, job, fan, [&](uint h) {
+                    const float s = TopoEdgeSharpness(ctx, job, h);
+                    held |= s > 1.f && s < 10.f;
+                });
+                if (held) return value;
+            }
+        }
     }
-    if (span.Discontinuous || all_sharp || span.Infinite || (span.Size == 1u && corners_sharp)) return value;
-    const bool semi_sharp = span.SemiSharp > 0u || (sharpness > 0.f && sharpness < 10.f);
-    // A semi-sharp value stays a corner while its vertex, or an edge within its region, stays semi-sharp in the child level.
-    // A value semi-sharp through the other value's region stays a corner while any edge at the vertex does.
-    if (!(job.Flags & TopologyFlagLimit) && (semi_sharp || dependent_sharpen)) {
-        bool child_edges = false;
-        TopoVertexEdges(ctx, job, fan, [&](uint h) {
-            const float s = TopoEdgeSharpness(ctx, job, h);
-            child_edges = child_edges || (TopoChildSharpness(s) > 0.f && s < 10.f);
-        });
-        if (TopoChildSharpness(sharpness) > 0.f || (child_edges && (!semi_sharp || span.ChildSemiSharp > 0u))) return value;
-    }
-    // Each fully sharp step halves the distance to both endpoints. Blend the
-    // final fractional step before applying the stationary cubic crease mask.
-    const auto active = dependent_sharpen && !semi_sharp ? other_span : span;
-    const float hold = max(active.Hold,ceil(sharpness)-1.f);
-    uint transitions = active.Hold == hold ? active.Transitions : 0u;
-    float sum = active.Hold == hold ? active.TransitionSum : 0.f;
-    if (sharpness > hold) {
-        sum += sharpness-hold;
-        ++transitions;
-    }
-    const float corner_weight = transitions ? min(sum / float(transitions),1.f) : 0.f;
-    const auto ends = read(ctx.SrcPrev(job, corner_at(span.Start))) + read(ctx.SrcNext(job, corner_at(span.End)));
-    const float w = (job.Flags & TopologyFlagLimit) ? exp2(-hold)*(2.f-corner_weight)/12.f : (1.f - corner_weight) * .125f;
+    active.Crease(sharpness);
+    if (!limit && active.Hold) return value;
+    const auto ends = read(ctx.SrcPrev(job, span.First)) + read(ctx.SrcNext(job, span.Last));
+    const float w = limit ? exp2(-active.Hold) * (2.f - active.Blend()) / 12.f : (1.f - active.Blend()) * .125f;
     return (1.f - 2.f*w) * value + w*ends;
 }
 // Use the source face mean for face points and the corresponding interpolation rule for edge and vertex points.

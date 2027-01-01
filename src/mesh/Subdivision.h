@@ -22,6 +22,7 @@ struct SubdivisionRules {
     BoundaryInterpolation Boundary{BoundaryInterpolation::EdgeOnly};
     FaceVaryingInterpolation FaceVarying{FaceVaryingInterpolation::Boundaries};
     TriangleSubdivision Triangles{TriangleSubdivision::CatmullClark};
+    bool operator==(const SubdivisionRules &) const = default;
 };
 
 // Decrease crease sharpness by one per level, with zero smooth and values of ten or more infinitely sharp.

@@ -1,4 +1,6 @@
 #pragma METAL fp math_mode(relaxed)
+#include "gpu/PbrFeature.h"
+#define SPECIALIZE_PBR_SCENE
 #include "MeshLight.h"
 
 // One leaf covers four consecutive live or vacant triangle handles, or four patches of a textured triangle.

@@ -45,6 +45,9 @@ struct ComputeChain {
     void Jobs(const ComputeDriver &driver, const JobTable &table, uint32_t width) {
         Record({.Driver = &driver, .Constants = BytesOf(table.Constants), .Jobs = table.Constants.Jobs.Offset, .Count = table.Groups, .Width = width});
     }
+    void IndirectJobs(const ComputePipeline &pipeline, const JobTable &table, uint32_t arguments, uint32_t width) {
+        Record({.Pipeline = &pipeline, .Constants = BytesOf(table.Constants), .Jobs = table.Constants.Jobs.Offset, .Width = width, .Arguments = &Scratch.Buffer, .ArgumentsOffset = uint64_t(arguments) * sizeof(uint32_t)});
+    }
     // Read three threadgroup counts at byte offset in arguments.
     // Retain directly bound argument storage through commit.
     void Indirect(const ComputePipeline &pipeline, const auto &pc, const Buffer &arguments, uint64_t offset, uint32_t width = 256u) {
@@ -113,7 +116,14 @@ struct ComputeChain {
     void RecordLanes();
     // Wait for submitted work, reclaim retired buffers and throw on a failed pass or a nonzero error word.
     // Run only completions when there are no passes.
-    void Submit();
+    // GPU-only consumers may run on this queue between Commit and Complete.
+    // Keep the chain and its inputs alive, and do not record into it before Complete.
+    void Commit();
+    void Complete();
+    void Submit() {
+        Commit();
+        Complete();
+    }
     // Release scratch only after submission and the last host read.
     void ReleaseScratch();
     // Submit identifier unique across chains
@@ -158,7 +168,7 @@ private:
 
     std::optional<Command> Recording;
     NS::SharedPtr<MTL4::ComputeCommandEncoder> Encoding;
-    uint64_t SubmissionSerial;
+    uint64_t SubmissionSerial, InFlight{};
     bool Committed{false};
     bool Deferring{false}, DeferredBarrier{false};
     std::vector<Buffer> Retained;
@@ -184,13 +194,23 @@ template<typename T> T Drained(BufferContext &buffers, auto &&record) {
     return value;
 }
 
-// Upload jobs with the job count and first tile indices only for tables with tiles.
+// Reuse one job array across passes with different tile counts.
+inline JobTable JobTiles(ComputeChain &chain, SlotOffset jobs, std::span<const uint32_t> tiles) {
+    const auto range = chain.Scratch.Allocate(uint32_t(tiles.size()) + 1);
+    auto firsts = chain.Scratch.GetMutable(range);
+    firsts[0] = uint32_t(tiles.size());
+    uint64_t total = 0;
+    for (auto [i, count] : std::views::enumerate(tiles)) {
+        firsts[i + 1] = uint32_t(total);
+        total += count;
+    }
+    if (total > UINT32_MAX) throw std::length_error("Too many compute job tiles");
+    return {{.Jobs = jobs, .Tiles = {chain.Scratch.Buffer.Slot, range.Offset}}, uint32_t(total)};
+}
+
 template<typename Job> JobTable UploadJobTable(ComputeChain &chain, std::span<const Job> jobs, std::span<const uint32_t> tiles) {
-    std::vector<uint32_t> firsts{uint32_t(jobs.size())};
-    uint32_t total = 0u;
-    for (const auto job_tiles : tiles) firsts.push_back(std::exchange(total, total + job_tiles));
-    if (!total) return {{}, 0u};
-    return {{.Jobs = chain.Upload(std::as_bytes(jobs), alignof(Job)), .Tiles = chain.Upload(std::as_bytes(std::span{firsts}))}, total};
+    if (std::ranges::none_of(tiles, std::identity{})) return {};
+    return JobTiles(chain, chain.Upload(std::as_bytes(jobs), alignof(Job)), tiles);
 }
 
 // Gather jobs in order across lanes of the same kind and step or record immediately outside a lane.

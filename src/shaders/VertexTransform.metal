@@ -26,7 +26,8 @@ inline float3 CornerNormal(
     const uint source_face = mixed ? scene.CornerFace(draw, vertex_id) : InvalidOffset;
     const bool flat = draw.CornerClassMode == uint(CornerClassMode::UniformFace) ||
         (mixed && LayerBit(scene.B, draw.SharpFaces, source_face));
-    const uint root = mixed && !flat ? CornerSectorRoot(scene.B, draw.CornerSectors, vertex_id) : InvalidOffset;
+    const uint root = draw.CornerClassMode == uint(CornerClassMode::Sampled) ? vertex_id :
+        mixed && !flat ? CornerSectorRoot(scene.B, draw.CornerSectors, vertex_id) : InvalidOffset;
     float3 normal;
     if (flat) {
         if (coarse) return coarse_normal; // Already computed from posed vertices.

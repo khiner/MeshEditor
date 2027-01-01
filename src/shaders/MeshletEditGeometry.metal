@@ -1,5 +1,6 @@
 #pragma once
 #include "MeshletNonTriangle.metal"
+#include "gpu/CornerClassMode.h"
 
 struct MeshletEditEdgeGeometry {
     float4 Clip0, Clip1;
@@ -12,6 +13,9 @@ inline uint MeshletEditEdge(device const BindlessSet &bindless, const thread Mes
     const uint3 corners = uint3(BindlessBuffer(packed_uint3, bindless, work.Draw.TriangleSlot)[work.Draw.Connectivity.Bases.Triangles + triangle]);
     const ConnectivityView conn{bindless, work.Draw.Connectivity};
     const uint next = corners[(edge_corner + 1u) % 3u];
+    // Exact viewport quads have consecutive corners. Emit the four directed sides and skip the diagonal.
+    if (work.Draw.CornerClassMode == uint(CornerClassMode::Sampled))
+        return (corners[edge_corner] + 1u) % 4u == next % 4u ? 0u : InvalidOffset;
     return conn.Next(corners[edge_corner]) == next && conn.EdgeFirst(next) ? conn.Edge(next) : InvalidOffset;
 }
 

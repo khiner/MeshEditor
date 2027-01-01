@@ -15,7 +15,9 @@
 #include "audio/ContactModel.h"
 #include "audio/SurfaceContact.h"
 #include "graph/AudioGraphs.h"
+#include "graph/Cook.h"
 #include "graph/GeometryCache.h"
+#include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/NodeTheme.h"
 #include "mesh/MeshStores.h"
@@ -45,6 +47,7 @@
 #include "viewport/InteractionComponents.h"
 #include "viewport/MaterialPreview.h"
 #include "viewport/RenderExtent.h"
+#include "viewport/SurfaceFrame.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportConsumerFence.h"
@@ -330,6 +333,7 @@ void ReconcileWorkspace(state::Registry &r) {
 }
 namespace {
 RenderView StepViewport(state::Registry &r, state::Entity viewport) {
+    r.edit<Viewport>(viewport).SurfaceError.clear();
     auto view = CurrentRenderView(r, viewport);
     if (const auto &live = r.get<const Viewport>(viewport); live.RenderedScene != SceneOf(r, viewport) || live.FrameView != view) RequestFrame(r, viewport);
     StepShading(r, viewport, view.Display);
@@ -395,6 +399,7 @@ struct ViewRequest {
     state::Entity Viewport;
     RenderView View;
     std::vector<uint32_t> Weights;
+    std::optional<SurfaceShutter> Shutter;
 };
 
 // The sampled eye and an oblique projection intersect the same point at the focus distance.
@@ -432,10 +437,11 @@ SceneViewUBO SampleView(state::Registry &r, const ViewRequest &request, uint32_t
 // Shutter poses borrow the settled draw topology. A point must still belong to
 // the same face loop before its position can participate in a motion vector.
 struct ShutterGeometry {
-    mtl::Buffer Records, Vertices, PointData;
+    SurfaceOverrides Records;
+    mtl::Buffer Vertices, PointData;
     bool Compatible{};
     ShutterGeometry(state::Registry &r, std::span<const state::Entity> meshes, double frame, std::span<Affine> output)
-        : Records(r.Resources.get<GpuBuffers>().Ctx, 0), Vertices(Records.Ctx, 0), PointData(Records.Ctx, 0) {
+        : Records(r.Resources.get<GpuBuffers>().Ctx), Vertices(Records.Data.Ctx, 0), PointData(Records.Data.Ctx, 0) {
         // A moving cage with skinning needs both sets of controls per sample. Use the full geometry path.
         SurfacePose pose;
         for (const auto mesh : meshes) {
@@ -444,17 +450,18 @@ struct ShutterGeometry {
         const auto &store = r.Resources.get<const MeshStore>();
         const auto &arena = store.Arenas().Vertices;
         const auto &records = store.Arenas().Render.MeshRecords.Buffer;
-        Records.Update(records.GetSpan<std::byte>());
+        Records.Reset(records.Count<MeshRecord>());
+        const auto captured = [&](uint32_t id) -> MeshRecord & {
+            return Records.Override(id, records.GetSpan<MeshRecord>({id, 1})).front();
+        };
         Vertices.SetUsedSize(arena.Buffer.GetSpan<std::byte>().size());
         ShutterSample shutter{.BaseFrame = double(r.get<const TimelinePlayback>(state::Document).CurrentFrame)};
         if (SampleSurfacePoints(r, meshes, frame, shutter.BaseFrame, Vertices.Slot)) {
-            auto captured = Records.GetMutableSpan<MeshRecord>();
-            for (const auto mesh : meshes) captured[r.get<const EvaluatedMesh>(mesh).StoreId].VertexSlot = Vertices.Slot;
+            for (const auto mesh : meshes) captured(r.get<const EvaluatedMesh>(mesh).StoreId).VertexSlot = Vertices.Slot;
             Compatible = true;
             return;
         }
         FrameReader{r, meshes}.Read(frame, [&](std::span<const uint32_t> samples) {
-            auto captured = Records.GetMutableSpan<MeshRecord>();
             std::unordered_map<const graph::GraphPlacements *, std::vector<Transform>> placed;
             std::vector<std::pair<uint32_t, Range>> fields;
             size_t shape_words = 0;
@@ -473,13 +480,13 @@ struct ShutterGeometry {
                 const auto target = store.Get(id).Vertices, source = store.Get(samples[i]).Vertices;
                 // Empty on both sides of the shutter means no visible surface needs a vector.
                 if (!target.Count && !source.Count) continue;
-                if (id >= captured.size() || target.Count != source.Count || arena.LiveBound(target) != target.Count || arena.LiveBound(source) != source.Count ||
+                if (id >= Records.Count || target.Count != source.Count || arena.LiveBound(target) != target.Count || arena.LiveBound(source) != source.Count ||
                     graph::CacheDomainHash(store, id, Element::Face) != graph::CacheDomainHash(store, samples[i], Element::Face)) return;
                 const auto dst = arena.Dense(target);
                 if (dst.Offset + dst.Count > vertices.size()) return;
                 if (!store.Get(id).PointData.Count || !std::ranges::equal(arena.Get(source), arena.Get(target), {}, &Vertex::Position, &Vertex::Position)) {
                     std::ranges::copy(arena.Get(source), vertices.begin() + dst.Offset);
-                    captured[id].VertexSlot = Vertices.Slot;
+                    captured(id).VertexSlot = Vertices.Slot;
                 }
                 if (const auto data = store.Get(samples[i]).PointData; data.Count) {
                     const auto &words = store.Arenas().PointData;
@@ -499,7 +506,7 @@ struct ShutterGeometry {
             uint32_t offset = 0;
             for (const auto &[id, data] : fields) {
                 std::ranges::copy(store.Arenas().PointData.Get(data), PointData.GetMutableSpan<uint32_t>().begin() + offset);
-                captured[id].PointData = {PointData.Slot, offset};
+                captured(id).PointData = {PointData.Slot, offset};
                 offset += data.Count;
             }
             Compatible = true; }, &shutter);
@@ -515,7 +522,41 @@ std::vector<state::Entity> MovingSurfaces(const state::Registry &r) {
     return timed;
 }
 
-void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::span<ViewRequest> group, const std::function<void()> &read = {}) {
+// Split the time-dependent meshes by the vertex handles used in the sharp image.
+std::vector<state::Entity> TakeMotionSurfaces(const state::Registry &r, std::vector<state::Entity> &timed) {
+    std::vector<state::Entity> moving;
+    std::erase_if(timed, [&](state::Entity mesh) {
+        const auto *drawn = r.try_get<const EvaluatedMesh>(mesh);
+        if (!drawn || !drawn->Deferred) return false;
+        moving.push_back(mesh);
+        return true;
+    });
+    // An animated height can start at zero, before the mesh has a pose buffer.
+    const bool heights = r.Resources.get<const GpuSceneState>().AnimatedDisplacement;
+    for (const auto [mesh, drawn] : r.view<const EvaluatedMesh>().each())
+        if (drawn.Deferred && (heights || r.all_of<PosedLayout>(SurfaceMesh(r, mesh)))) moving.push_back(mesh);
+    std::ranges::sort(moving);
+    return moving;
+}
+
+// Only direct point samples preserve correspondence without evaluating the graph.
+SurfaceCaches MotionCaches(const state::Registry &r, std::span<const state::Entity> moving) {
+    SurfaceCaches caches;
+    if (!r.Resources.get<const AnimationChanges>().GraphInputs.empty()) return {};
+    for (auto mesh : moving) {
+        if (r.any_of<PosedLayout, MeshDisplacement>(SurfaceMesh(r, mesh))) return {};
+        const auto &plan = r.get<const graph::CookPlan>(mesh);
+        const auto input = graph::SurfaceInput(plan);
+        if (input == graph::NoNode || plan.Nodes[input].InBuiltinSubgraph) return {};
+        const auto node = plan.Nodes[input].Entity;
+        const auto *link = r.try_get<const graph::CacheLink>(node);
+        if (!link || !link->PointsOnly || link->Slot != UINT32_MAX) return {};
+        caches.emplace(mesh, node);
+    }
+    return caches;
+}
+
+void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::span<ViewRequest> group, const std::function<void()> &read = {}, bool use_cache = true) {
     const mtl::AutoreleaseScope native_scope;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     // Shader values and animated placement attributes can change the grouping of poses during a shutter.
@@ -529,11 +570,14 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     const bool sample_material = ((animated_images || patterns.AnimatedNames) && patterns.HasDisplacement) || (!timed.empty() && !r.view<const MeshDisplacement>().empty()) || scene.AnimatedDisplacement || (scene.DisplacementNeeds & (OpNeedsTime | OpNeedsWorld));
     // Fast blur moves the vertices of a mesh, and the fog inside needs the shape of each sample.
     const bool sample_fog = std::ranges::any_of(timed, [&](state::Entity e) { return r.all_of<MeshVolume>(e); });
+    const bool surfaces = std::ranges::any_of(r.view<const EvaluatedMesh>(), [&](state::Entity e) { return bool(r.get<const EvaluatedMesh>(e).Deferred); });
     if (schedule.Fast && (animated_images || patterns.AnimatedNames || sample_material || sample_fog)) {
         schedule.Fast = false;
         schedule.Count = MotionBlurSteps(group.front().View.Display);
     }
     const auto [fast, count, lo, hi, at_open] = schedule;
+    const auto moving = fast && surfaces ? TakeMotionSurfaces(r, timed) : std::vector<state::Entity>{};
+    const auto caches = use_cache && !moving.empty() ? MotionCaches(r, moving) : SurfaceCaches{};
     const auto &range = r.get<const TimelineRange>(state::Document);
     const double settled_pf = r.get<const PlaybackFrame>(state::Document).Value;
 
@@ -547,6 +591,10 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         auto &live = r.edit<Viewport>(request.Viewport);
         auto &targets = live.Targets;
         live.IntegrationWeight = count;
+        if (moving.empty()) live.BlurSurfaces = {};
+        else
+            for (auto &endpoint : live.BlurSurfaces)
+                if (!endpoint) endpoint = std::make_shared<SurfaceFrame>(buffers.Ctx);
         if (!targets.EnsureMotionBlurResources(ctx, fast)) continue;
         const auto sampled = targets.MotionBlurOutputSampler();
         slots.SetSampler({SlotType::Sampler, live.Samplers.MotionBlurOutput}, sampled.Texture, sampled.Sampler);
@@ -567,18 +615,38 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         EvaluateSceneFrame(r, double(current_frame), EventPass::Render);
         r.edit<PlaybackFrame>(state::Document).Value = settled_pf;
     };
+    const auto integrate = [&] {
+        schedule.Fast = false;
+        schedule.Count = MotionBlurSteps(group.front().View.Display);
+        RenderMotionBlurredFrames(r, schedule, group, read);
+    };
     const auto render = [&](RenderPhase phase, uint32_t sample = 0) {
         ReserveFrameScratch(r);
         for (const auto &request : group) {
-            const auto &[viewport, view, weights] = request;
-            WriteViewUniforms(r, viewport, view);
-            if (fast) r.edit<Viewport>(viewport).SceneViewUBO.Update(BytesOf(shutter_of(0)), offsetof(SceneViewUBO, VolumeShutter));
-            auto command = ctx.Begin();
+            const auto &[viewport, view, weights, shutter] = request;
+            const auto *common = shutter ? &*shutter : nullptr;
             if (sample) {
                 auto scene = SampleView(r, request, sample - 1, count, seconds(sample - 1));
                 scene.VolumeShutter = shutter_of(sample - 1);
+                WriteViewUniforms(r, viewport, view, surfaces ? &scene : nullptr, 0, common);
                 r.edit<Viewport>(viewport).SceneViewUBO.Update(BytesOf(scene), GpuBuffers::SceneViewUboOffset(sample));
+            } else WriteViewUniforms(r, viewport, view, nullptr, surfaces && phase != RenderPhase::BlurResolve ? uint32_t(weights.size()) : 0u, common);
+            if (fast) {
+                auto &live = r.edit<Viewport>(viewport);
+                live.SceneViewUBO.Update(BytesOf(shutter_of(0)), offsetof(SceneViewUBO, VolumeShutter));
+                for (auto [i, endpoint] : std::views::enumerate(live.BlurSurfaces)) {
+                    if (!endpoint) continue;
+                    if (!live.Surfaces) return integrate();
+                    if (!caches.empty()) {
+                        if (!SampleCachedMotion(r, *live.Surfaces, *endpoint, caches, sample_time(i), current_frame))
+                            return RenderMotionBlurredFrames(r, schedule, group, read, false);
+                    } else if (!SampleSurfaceMotion(r, *live.Surfaces, *endpoint, moving)) return integrate();
+                }
             }
+        }
+        for (const auto &request : group) {
+            const auto &[viewport, view, weights, shutter] = request;
+            auto command = ctx.Begin();
             if (weights.empty() || fast || phase == RenderPhase::BlurResolve) RecordRenderCommandBuffer(r, viewport, command, phase, sample);
             else RecordBlurStepsCommandBuffer(r, viewport, command, weights, phase != RenderPhase::BlurAccumulateFirst);
             SubmitRecordedFrame(r, viewport, std::move(command), fast ? RenderPhase::BlurFast : RenderPhase::BlurAccumulate);
@@ -595,11 +663,11 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     // Each output coalesces identical views independently. Distinct aperture positions can share a pose.
     const auto append = [&](uint32_t i, const GpuBuffers::RenderPose *pose, bool same_pose, const ShutterGeometry *geometry = nullptr) {
         for (auto &request : group) {
-            auto &[viewport, view, weights] = request;
+            auto &[viewport, view, weights, shutter] = request;
             auto sample = SampleView(r, request, i, count, seconds(i), stationary && !settled && !fast);
             if (pose) pose->ApplyTo(sample);
             if (!fast) sample.VolumeShutter = shutter_of(i);
-            if (geometry) sample.MeshRecordSlot = geometry->Records.Slot;
+            if (geometry) sample.SurfaceMeshes = geometry->Records.Slot();
             auto &ubo = r.edit<Viewport>(viewport).SceneViewUBO;
             const auto previous = GpuBuffers::SceneViewUboOffset(weights.size());
             if (same_pose && !weights.empty()) {
@@ -622,9 +690,43 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         for (uint32_t i = 0; i < count; ++i) append(i, nullptr, true);
         return render(RenderPhase::BlurAccumulate);
     }
+    // Project the sharp view and all samples onto one cut for integrated blur.
+    // Velocity blur only needs the endpoint controls at the sharp view's locations.
+    const bool plan_cut = !fast && surfaces && lo != hi;
+    if (plan_cut || (!moving.empty() && caches.empty())) {
+        if (plan_cut)
+            for (auto &request : group) request.Shutter.emplace();
+        bool repeat;
+        do {
+            project::RenderSnapshot snapshot{project::Session(r)};
+            if (plan_cut) {
+                ReserveFrameScratch(r);
+                for (auto &request : group) {
+                    request.Shutter->Samples = 0;
+                    auto scene = SceneViewOf(r, request.Viewport, request.View);
+                    PrepareSurfaceFrame(r, r.edit<Viewport>(request.Viewport), request.View, scene, {.Collect = &*request.Shutter});
+                }
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                EvaluateSceneFrame(r, sample_time(i), EventPass::SampleGeometry);
+                ReserveFrameScratch(r);
+                for (auto &request : group) {
+                    auto &live = r.edit<Viewport>(request.Viewport);
+                    auto scene = SampleView(r, request, i, count, seconds(i));
+                    const SurfaceView sample = plan_cut ? SurfaceView{.Collect = &*request.Shutter} :
+                        SurfaceView{.Endpoint = live.BlurSurfaces[i].get(), .Moving = moving};
+                    PrepareSurfaceFrame(r, live, request.View, scene, sample);
+                }
+            }
+            if (auto result = snapshot.Restore(); !result) action::Fail(r, result.error());
+            restore_frame();
+            repeat = false;
+            if (plan_cut)
+                for (auto &request : group) repeat |= request.Shutter->Resolve();
+        } while (repeat);
+    }
     // A shutter sample may have its own connectivity, shading streams and placement blocks.
-    // Publish one pose at a time, then restore the settled document before resolving overlays.
-    if (!fast && (sample_fields || !timed.empty())) {
+    if (!fast && (surfaces || sample_fields || !timed.empty())) {
         project::RenderSnapshot snapshot{project::Session(r)};
         if (lo == hi) {
             EvaluateSceneFrame(r, lo, EventPass::SampleGeometry);
@@ -670,9 +772,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         if (!timed.empty() && !geometry.emplace_back(r, timed, time, pose.Transforms->GetMutableSpan<Affine>()).Compatible) {
             geometry.clear();
             restore_frame();
-            schedule.Fast = false;
-            schedule.Count = MotionBlurSteps(group.front().View.Display);
-            return RenderMotionBlurredFrames(r, schedule, group, read);
+            return integrate();
         }
         append(i, &pose, false, geometry.empty() ? nullptr : &geometry.back());
     }
@@ -688,8 +788,20 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
 struct OutputMotion {
     GpuBuffers::RenderPose Pose;
     std::optional<ShutterGeometry> Geometry;
+    std::unique_ptr<SurfaceFrame> Endpoint;
     SceneViewUBO View;
 };
+
+uint32_t SurfaceMotionSlot(const Viewport &viewport) {
+    const auto &endpoint = viewport.Motion->Endpoint;
+    return endpoint ? endpoint->MotionSlot() : InvalidSlot;
+}
+
+void BindSurfaceMotion(state::Registry &r, Viewport &viewport) {
+    auto &motion = *viewport.Motion;
+    if (!motion.Endpoint || !viewport.Surfaces) return;
+    SampleSurfaceMotion(r, *viewport.Surfaces, *motion.Endpoint);
+}
 
 const SceneViewUBO &OutputMotionView(const Viewport &viewport) { return viewport.Motion->View; }
 
@@ -709,13 +821,27 @@ void SampleOutputMotion(state::Registry &r, state::Entity viewport, const Render
     const auto fps = r.get<const TimelineRange>(state::Document).Fps;
     auto timed = MovingSurfaces(r);
     auto future = std::make_shared<OutputMotion>();
+    const auto moving = TakeMotionSurfaces(r, timed);
+    // Polygon shutter geometry cannot address a limit surface. Evaluate its controls in the
+    // next frame's scene, then restore the document before taking the ordinary shutter pose.
+    if (!moving.empty()) {
+        if (live.Motion) future->Endpoint = std::move(live.Motion->Endpoint);
+        if (!future->Endpoint) future->Endpoint = std::make_unique<SurfaceFrame>(r.Resources.get<GpuBuffers>().Ctx);
+        project::RenderSnapshot snapshot{project::Session(r)};
+        EvaluateSceneFrame(r, next, EventPass::SampleGeometry);
+        auto scene = SampleView(r, {viewport, view}, 0, 1, (next - 1) / fps);
+        PrepareSurfaceFrame(r, r.edit<Viewport>(viewport), view, scene, {.Endpoint = future->Endpoint.get(), .Moving = moving});
+        if (auto result = snapshot.Restore(); !result) action::Fail(r, result.error());
+        EvaluateSceneFrame(r, now, EventPass::Render);
+        r.edit<PlaybackFrame>(state::Document).Value = settled;
+    }
     EvaluateSceneFrame(r, next, EventPass::Sample);
     CaptureRenderPose(r, future->Pose, nullptr, !timed.empty());
     future->View = SampleView(r, {viewport, view}, 0, 1, (next - 1) / fps);
     future->Pose.ApplyTo(future->View);
     if (!timed.empty()) {
         auto &geometry = future->Geometry.emplace(r, timed, next, future->Pose.Transforms->GetMutableSpan<Affine>());
-        if (geometry.Compatible) future->View.MeshRecordSlot = geometry.Records.Slot;
+        if (geometry.Compatible) future->View.SurfaceMeshes = geometry.Records.Slot();
     }
     EvaluateSceneFrame(r, now, EventPass::Render);
     r.edit<PlaybackFrame>(state::Document).Value = settled;
@@ -870,6 +996,7 @@ void AddDefaultSceneContent(state::Registry &r) {
 }
 
 void DeinitViewport(state::Registry &r) {
+    WaitForRender(r);
     // Destroy the preview registry first because it borrows this registry's shading resources.
     r.Resources.erase<MaterialPreviewScene>();
     r.Resources.erase<ViewportRenderResources>();

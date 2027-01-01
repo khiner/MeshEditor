@@ -43,13 +43,15 @@ struct CullInstance {
     uint BoundsOffset; // Add a meshlet address to index the pose's bounds.
     uint MaterialOffset;
     bool Deformed, MaterialLodPinned, PointSurface;
+    uint Meshlets;
+    bool Generated;
 };
 
 inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot) {
-    const InstanceRecord record = BindlessBuffer(InstanceRecord, scene.B, pc.InstanceSlot)[instance_slot];
+    const InstanceRecord record = scene.Instance(instance_slot);
     const uint state = uint(scene.InstanceStates(scene.View.InstanceStateSlot)[instance_slot]);
     if (record.Mesh == InvalidOffset || (state & InstancePrimaryHidden) != 0u) return {InvalidOffset, 0u, 0u, InvalidOffset, InvalidOffset, false, false};
-    device const MeshDisplay &display = scene.MeshRecords(scene.View.MeshRecordSlot)[record.Mesh].Display;
+    device const MeshDisplay &display = scene.Mesh(record.Mesh).Display;
     return {
         record.Mesh,
         InstanceFlags(display.Flags, display.PrimaryEditInstanceIndex, instance_slot, state),
@@ -58,7 +60,9 @@ inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPu
         record.MaterialOffset,
         record.FirstPosition != InvalidOffset,
         record.MaterialLodPinned != 0u,
-        scene.MeshRecords(scene.View.MeshRecordSlot)[record.Mesh].PointData.Slot != InvalidSlot,
+        scene.Mesh(record.Mesh).PointData.Slot != InvalidSlot,
+        MeshletBuffer(scene.B, display.Bases, pc.MeshletSlot),
+        display.Bases.SurfaceSlot != InvalidSlot,
     };
 }
 
@@ -165,11 +169,15 @@ inline MeshletBounds ResolveMeshletBounds(
     };
 }
 
-inline bool MeshletBoundsInFrustum(const thread Scene &scene, MeshletBounds bounds) {
+inline bool MeshletBoundsInFrustum(const thread Scene &scene, MeshletBounds bounds, float4 scissor) {
     if (scene.View.ClipPlaneCount && CameraClipped(scene, bounds.Center, bounds.Sphere ? bounds.Radius : length(bounds.Ax) + length(bounds.Ay) + length(bounds.Az))) return false;
+    float4x4 clip = scene.ViewProj();
+    if (scissor.x > 0.f) {
+        for (uint i = 0; i < 4; ++i) clip[i].xy = clip[i].xy * scissor.xy + clip[i].w * scissor.zw;
+    }
     return bounds.Sphere ?
-        sphere_in_frustum(scene.ViewProj(), bounds.Center, bounds.Radius) :
-        in_frustum(scene.ViewProj(), bounds.Center, bounds.Ax, bounds.Ay, bounds.Az);
+        sphere_in_frustum(clip, bounds.Center, bounds.Radius) :
+        in_frustum(clip, bounds.Center, bounds.Ax, bounds.Ay, bounds.Az);
 }
 
 inline float EditEdgeMarginPixels(const thread Scene &scene, MeshletCullPushConstants pc) {
@@ -199,7 +207,7 @@ inline uint ClassifyInstanceRange(
     }
     // Posed meshlet bounds supersede the instance AABB, which may represent another motion-blur step.
     // The aggregate vertex box omits physical radii. Use the span bounds on each meshlet.
-    if (instance.PointSurface || instance.Deformed) return 1u;
+    if (instance.PointSurface || instance.Deformed || instance.Generated) return 1u;
     const OrientedBounds bounds = InstanceBounds(scene, pc, instance_slot);
     if (!bounds.Valid) return 1u;
     if (!in_frustum(scene.ViewProj(), bounds.Center, bounds.Ax, bounds.Ay, bounds.Az)) return 0u;
@@ -214,16 +222,18 @@ inline RoutedMeshlet ClassifyMeshlet(
     uint instance_slot, CullInstance instance
 ) {
     RoutedMeshlet result{0u, false};
-    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, scene.B, pc.MeshletSlot)[candidate.MeshletAddress];
+    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, scene.B, instance.Meshlets)[candidate.MeshletAddress];
     const Affine world = scene.Model(instance_slot);
     if (!LodClusterVisible(scene, pc, meshlet, world, InstanceFinestOnly(scene, pc, instance), group_table)) return result;
     result.Coarse = meshlet.RefinedGroup != InvalidOffset;
     const MeshletBounds bounds = ResolveMeshletBounds(scene, pc, candidate, instance_slot, instance, meshlet, world);
-    if (bounds.Valid && !MeshletBoundsInFrustum(scene, bounds)) return result;
+    const bool triangle_topology = MeshletPrimitiveTopology(meshlet) == uint(MeshPrimitiveTopology::Triangle);
+    // Lines, points and overlays can expand beyond their meshlet during rasterization.
+    const bool surface = triangle_topology && !(instance.Flags & uint(MeshletInstanceFlag::OverlayOnly));
+    if (bounds.Valid && !MeshletBoundsInFrustum(scene, bounds, surface ? float4(pc.Scissor) : float4(0))) return result;
     const float3 world_center = bounds.Valid ? bounds.Center : float3(world.P);
 
     const PrimitiveRecord primitive = BindlessBuffer(PrimitiveRecord, scene.B, pc.PrimitiveSlot)[candidate.PrimitiveAddress];
-    const bool triangle_topology = MeshletPrimitiveTopology(meshlet) == uint(MeshPrimitiveTopology::Triangle);
     // A one-meshlet instance already passed the conservative instance query.
     const bool can_occlude = bounds.Valid && instance.MeshletCount != 1u;
     PBRMaterial material{};
@@ -320,7 +330,7 @@ inline CullCandidate ResolveMeshlet(
     const MeshletWorkRange range = ranges[lo];
     const uint handle = range.First + NthSetBit(range.Live, work_index - range.WorkOffset);
     const uint meshlet = range.Bases.Meshlets + handle;
-    const uint primitive = range.Bases.Primitives + BindlessBuffer(MeshletRecord, bindless, pc.MeshletSlot)[meshlet].Primitive;
+    const uint primitive = range.Bases.Primitives + BindlessBuffer(MeshletRecord, bindless, MeshletBuffer(bindless, range.Bases, pc.MeshletSlot))[meshlet].Primitive;
     return {{range.Instance, meshlet, InvalidOffset, primitive}, range.Bases.Groups};
 }
 
@@ -366,7 +376,7 @@ inline uint SilhouetteRoutes(
         const PrimitiveRecord primitive = BindlessBuffer(PrimitiveRecord, scene.B, pc.PrimitiveSlot)[entry.PrimitiveAddress];
         return HasSurface(scene.Materials(scene.View.MaterialSlot)[MeshletPrimitiveMaterialIndex(scene, primitive, instance.MaterialOffset)]) ? 0u : 1u << route;
     }
-    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, scene.B, pc.MeshletSlot)[entry.MeshletAddress];
+    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, scene.B, instance.Meshlets)[entry.MeshletAddress];
     const MeshletBounds bounds = ResolveMeshletBounds(scene, pc, entry, instance_slot, instance, meshlet, scene.Model(instance_slot));
     const bool hidden = !bounds.Valid ||
         !BoxPastPyramid(scene, pc.PyramidSamplerSlot, bounds.Center, bounds.Ax, bounds.Ay, bounds.Az, 0.0f, true);
@@ -418,7 +428,7 @@ inline LodWork ResolveLodNode(const thread Scene &scene, MeshletCullPushConstant
     const LodFrontierEntry entry = BindlessBuffer(LodFrontierEntry, scene.B, pc.LodFrontierSlot)[index];
     const uint instance_slot = BindlessBuffer(uint, scene.B, pc.InstanceMapSlot)[entry.Instance];
     if (instance_slot == InvalidOffset) return {};
-    const LodNode node = BindlessBuffer(LodNode, scene.B, pc.LodNodeSlot)[entry.Nodes + entry.Node];
+    const LodNode node = BindlessBuffer(LodNode, scene.B, SpatialBuffer(scene.B, entry.Bases, pc.LodNodeSlot))[entry.Nodes + entry.Node];
     if (!LodNodeVisible(scene, node, entry.Cut, scene.Model(instance_slot))) return {};
     const uint children = popcount(node.Live.x) + popcount(node.Live.y);
     if (pc.LodFinalLevel != 0u) return {entry, 1u, children};
@@ -528,7 +538,7 @@ kernel void LodFrontierEmit(
         meshlet_rank += group_prefixes[PrefixStride + simd_group];
         const uint work_offset = block.MeshletCount + meshlet_rank;
         BindlessBufferMutable(MeshletWorkRange, bindless, pc.WorkRangeSlot)[output] = {
-            BindlessBuffer(LodNode, bindless, pc.LodNodeSlot)[work.Entry.Nodes + work.Entry.Node].Live,
+            BindlessBuffer(LodNode, bindless, SpatialBuffer(bindless, work.Entry.Bases, pc.LodNodeSlot))[work.Entry.Nodes + work.Entry.Node].Live,
             work.Entry.Instance, TreeFirstChild(work.Entry.Node) - work.Entry.FirstMeshlet, work_offset, work.Entry.Bases
         };
         device uint *work_blocks = BindlessBufferMutable(uint, bindless, pc.WorkBlockSlot);
@@ -542,7 +552,7 @@ kernel void LodFrontierEmit(
     if (pc.LodSeedLevel != 0u) {
         const uint instance_slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[work.Entry.Instance];
         const CullInstance instance = ResolveCullInstance(scene, pc, instance_slot);
-        device const MeshDisplay &display = scene.MeshRecords(scene.View.MeshRecordSlot)[instance.Mesh].Display;
+        device const MeshDisplay &display = scene.Mesh(instance.Mesh).Display;
         next[output] = {
             work.Entry.Instance,
             0u,
@@ -559,7 +569,7 @@ kernel void LodFrontierEmit(
         next[output] = child;
         return;
     }
-    const uint2 live = BindlessBuffer(LodNode, bindless, pc.LodNodeSlot)[child.Nodes + child.Node].Live;
+    const uint2 live = BindlessBuffer(LodNode, bindless, SpatialBuffer(bindless, child.Bases, pc.LodNodeSlot))[child.Nodes + child.Node].Live;
     const uint first_child = TreeFirstChild(child.Node);
     for (uint w = 0u; w < 2u; ++w) {
         for (uint bits = live[w]; bits != 0u; bits &= bits - 1u) {

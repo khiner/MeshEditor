@@ -38,14 +38,22 @@ inline float4 VisibilityMotion(
         const Affine current = MeshletWorld(scene, draw);
         const Affine prev = MeshletWorld(previous, draw), after = MeshletWorld(next, draw);
         DrawData before_draw = draw, after_draw = draw;
-        const auto sample_draw = [&](const thread Scene &sample, thread DrawData &out) {
-            if (sample.View.MeshRecordSlot == scene.View.MeshRecordSlot) return;
-            const auto mesh = sample.MeshRecords(sample.View.MeshRecordSlot)[resolved.Instance.Mesh];
-            out.VertexSlot = mesh.VertexSlot;
-            out.PointData = mesh.PointData;
+        const auto sample_draw = [&](const thread Scene &sample, uint slot, thread DrawData &out) {
+            if (draw.CornerClassMode == uint(CornerClassMode::Sampled)) {
+                // Sampled vertex handles never index the control mesh.
+                if (slot == InvalidSlot) return;
+                const auto ref = BindlessBuffer(SurfaceMotionRef, scene.B, slot)[draw.FirstInstance];
+                if (ref.Slot == InvalidSlot) return;
+                out.VertexSlot = ref.Slot;
+                out.Connectivity.Bases.Vertices = MeshletPrimitiveTopology(resolved.Meshlet) == uint(MeshPrimitiveTopology::Triangle) ? ref.Vertices : ref.Loose;
+            } else if (sample.View.SurfaceMeshes != InvalidSlot && sample.View.SurfaceMeshes != scene.View.SurfaceMeshes) {
+                const auto mesh = sample.Mesh(resolved.Instance.Mesh);
+                out.VertexSlot = mesh.VertexSlot;
+                out.PointData = mesh.PointData;
+            }
         };
-        sample_draw(previous, before_draw);
-        sample_draw(next, after_draw);
+        sample_draw(previous, pc.SurfaceMotionSlot, before_draw);
+        sample_draw(next, pc.NextSurfaceMotionSlot, after_draw);
         const bool deformed = draw.SkinGroups != 0u || draw.MorphWeightsOffset != InvalidOffset ||
             before_draw.VertexSlot != draw.VertexSlot || after_draw.VertexSlot != draw.VertexSlot ||
             before_draw.PointData.Slot != draw.PointData.Slot || after_draw.PointData.Slot != draw.PointData.Slot;

@@ -2601,21 +2601,11 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
 
 std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, state::Registry &r, SaveOptions options) {
     std::vector<state::Entity> meshes;
-    for (const auto e : r.view<const EvaluatedMesh>())
-        if (RecordOf(r, SurfaceMesh(r, e)).CageDeform) meshes.push_back(e);
-    if (meshes.empty()) return WriteGltf(path, r, options, {});
+    for (const auto &[e, live] : r.view<const EvaluatedMesh>().each())
+        if (live.Deferred.Levels || RecordOf(r, SurfaceMesh(r, e)).CageDeform) meshes.push_back(e);
     std::expected<void, std::string> result;
-    FrameReader{r, meshes}.Read(r.get<const TimelinePlayback>(state::Document).CurrentFrame, [&](std::span<const uint32_t> ids) {
-        SurfaceInputs surfaces;
-        for (const auto &[e, id] : std::views::zip(meshes, ids)) {
-            if (!MatchesSurface(r, e, id)) {
-                result = std::unexpected{"Could not refine the animated control mesh"};
-                return;
-            }
-            surfaces.emplace(e, id);
-        }
-        result = WriteGltf(path, r, options, surfaces);
-    });
+    if (!ReadPolygons(r, meshes, [&](const auto &surfaces) { result = WriteGltf(path, r, options, surfaces); }))
+        return std::unexpected{"Could not refine the animated control mesh"};
     return result;
 }
 } // namespace gltf

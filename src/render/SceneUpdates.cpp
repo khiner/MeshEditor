@@ -610,7 +610,8 @@ void BuildMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::span<const
     for (const auto entity : mesh_entities) {
         // Placement points supply shading attributes, but only their prototypes draw.
         const auto *placed = r.try_get<const graph::GraphPlacements>(entity);
-        if (!placed || placed->SurfacePreview) AppendRecordSources(sources, meshes, *DrawnStoreId(r, entity));
+        const auto *live = r.try_get<const EvaluatedMesh>(entity);
+        if ((!placed || placed->SurfacePreview) && !(live && live->Deferred.Shared())) AppendRecordSources(sources, meshes, *DrawnStoreId(r, entity));
     }
     std::vector<state::Entity> bones;
     for (const auto entity : bone_entities) {
@@ -630,20 +631,38 @@ void BuildMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::span<const
     for (const auto e : mesh_entities) r.emplace_or_replace<ClusterLodDemand>(e);
 }
 
+selection::PrimaryEditObjectMap SurfacePreviews(const state::Registry &r) {
+    selection::PrimaryEditObjectMap previews;
+    if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit) {
+        for (const auto &[mesh, object] : r.get<const EditPrimaries>(state::Document).Drawn) {
+            const auto *placement = r.try_get<const graph::GraphPlacements>(mesh);
+            if (placement && placement->SurfacePreview) previews.emplace(placement->MeshEntity, object);
+        }
+    }
+    return previews;
+}
+
 bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
     if (r.DocumentReadOnly || r.view<const ClusterLodDemand>().empty()) return false;
+    // The identity placement can own a second cage when a polygon reader is active.
+    // Neither its adaptive cut nor its exact fallback traverses simplified cage meshlets.
+    for (const auto &[owner, live, placement] : r.view<const EvaluatedMesh, const graph::GraphPlacements>().each())
+        if (live.Deferred.Levels && placement.SurfacePreview) r.remove<ClusterLodDemand>(placement.MeshEntity);
     auto &meshes = r.Resources.get<MeshStore>();
     auto &render = meshes.Render();
     // Arena offsets follow commit order, which is the demand set's entity order.
     std::vector<state::Entity> demanded;
     for (const auto entity : r.view<const ClusterLodDemand>() | std::ranges::to<std::vector>()) {
         const auto *mb = DrawsMesh(r, entity) ? TryRecordOf(r, entity) : nullptr;
-        if (!mb || mb->GroupData.Count != 0u || !ClusterLodApplies(meshes, *mb)) r.remove<ClusterLodDemand>(entity);
+        const auto *live = r.try_get<const EvaluatedMesh>(entity);
+        if (!mb || (live && live->Deferred.Levels) || mb->GroupData.Count != 0u || !ClusterLodApplies(meshes, *mb)) r.remove<ClusterLodDemand>(entity);
         else demanded.push_back(entity);
     }
     if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit && !demanded.empty()) {
         const auto &primaries = r.get<const EditPrimaries>(state::Document).Drawn;
-        std::erase_if(demanded, [&](state::Entity e) { return primaries.contains(e); });
+        // Both the cage and its shaded placement are pinned to their finest meshlets.
+        const auto previews = SurfacePreviews(r);
+        std::erase_if(demanded, [&](state::Entity e) { return primaries.contains(e) || previews.contains(e); });
     }
     if (demanded.empty()) return false;
     for (const auto entity : demanded) r.remove<ClusterLodDemand>(entity);
@@ -682,6 +701,13 @@ bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
     std::vector<MeshStore::Record *> owners;
     owners.reserve(count);
     for (const auto entity : demanded) owners.push_back(&EditRecordOf(r, entity));
+    if (profile::Enabled) {
+        for (uint32_t i = 0; i < count; ++i) {
+            profile::RecordCounter("LodSourceMeshlets", owners[i]->Level0Count);
+            profile::RecordCounter("LodProxyMeshlets", lods[i].Clusters.size());
+            profile::RecordCounter("LodGroups", lods[i].Groups.size());
+        }
+    }
     CommitClusterLods(r, chain, owners, primitives, lods);
     RepointMeshInstances(r, demanded);
     return true;

@@ -23,6 +23,7 @@ ComputeChain::~ComputeChain() {
         std::fputs("A compute chain was destroyed with unsubmitted passes.\n", stderr);
         std::abort();
     }
+    if (InFlight) (void)Buffers.Ctx.Wait(InFlight);
     EndEncoding();
     Recording.reset();
     // Release scratch immediately for chains with no committed readers.
@@ -126,28 +127,33 @@ void ComputeChain::Drain() {
     while (!Completions.empty() || Recording || !LaneSteps.empty());
 }
 
-void ComputeChain::Submit() {
+void ComputeChain::Commit() {
     RecordLanes();
+    if (!Recording) return;
+    const AutoreleaseScope pool;
+    const profile::CpuScope scope{"ComputeChainSubmit"};
+    EndEncoding();
+    InFlight = Buffers.Ctx.Commit(std::move(*Recording));
+    Recording.reset();
+    Buffers.FenceRetiredBuffers(InFlight);
+    Committed = true;
+}
+
+void ComputeChain::Complete() {
     const AutoreleaseScope pool;
     // A failed submit drops its completions.
     const auto completions = std::exchange(Completions, {});
-    if (Recording) {
-        const profile::CpuScope scope{"ComputeChainSubmit"};
-        EndEncoding();
-        const auto serial = Buffers.Ctx.Commit(std::move(*Recording));
-        Recording.reset();
-        // Fence retirements and replaced workspaces at the last reading command.
-        Buffers.FenceRetiredBuffers(serial);
-        Committed = true;
-        const auto completion = Buffers.Ctx.Wait(serial);
+    if (InFlight) {
+        const auto completion = Buffers.Ctx.Wait(std::exchange(InFlight, 0u));
         if (!completion.Error.empty()) throw std::runtime_error("GPU compute chain failed: " + completion.Error);
         if (profile::Enabled) {
             profile::RecordCounter("ComputeGpuMicroseconds", (completion.GpuEndTime - completion.GpuStartTime) * 1e6);
             profile::RecordCounter("ComputeScratchBytes", double(Scratch.Buffer.UsedSize));
         }
+        const auto first = Buffers.Retired.size();
         Retained.clear();
         Scratch.Buffer.RetirePreviousWorkspaces();
-        Buffers.ReleaseRetiredBuffers();
+        Buffers.ReleaseRetiredBuffers(first);
         Buffers.ReclaimRetiredBuffers();
     }
     SubmissionSerial = NextSubmissionSerial.fetch_add(1u, std::memory_order_relaxed);

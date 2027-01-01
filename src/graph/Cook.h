@@ -80,15 +80,16 @@ struct PlacementTransforms {
 std::vector<Transform> ReadPlacements(const Mesh &);
 // The shaded preview is separate from the editable cage in Edit mode.
 state::Entity SurfaceMesh(const state::Registry &, state::Entity mesh);
-bool MatchesSurface(const state::Registry &, state::Entity mesh, uint32_t record);
 bool MaterializeSurface(state::Registry &, state::Entity mesh);
 // Write the voxels of the drawn volume to a project file and draw its level sets as the file holds them.
 std::expected<void, std::string> StoreDrawnVoxels(state::Registry &, state::Entity mesh);
 bool SurfacePoseOf(const state::Registry &, state::Entity mesh, SurfacePose &, std::span<const uint32_t> *words = nullptr);
 bool SampleSurfacePoints(state::Registry &, std::span<const state::Entity> meshes, double frame, double base, uint32_t slot);
 std::optional<uint32_t> SurfaceLevel(const state::Registry &, state::Entity mesh);
-// Resolve the control meshes of terminal surfaces, then restore in-place storage.
+// Resolve control meshes for all terminal surfaces, then restore in-place storage.
 using SurfaceInputs = std::map<state::Entity, uint32_t>;
+// Polygon IDs are valid only during the callback. A missing result fails the whole read.
+bool ReadPolygons(state::Registry &, std::span<const state::Entity>, const std::function<void(const SurfaceInputs &)> &);
 void ReadSurfaceInputs(state::Registry &, const std::function<void(SurfaceInputs)> &);
 // Record published transforms for the next pass before clearing registry changes.
 void RecordWorldTransformChanges(state::Registry &);

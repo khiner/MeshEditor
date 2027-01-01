@@ -14,7 +14,7 @@ inline uint4 OutputAttribute(const thread Scene &scene, constant RenderVarPushCo
         if (binding.Row != InvalidOffset) row = binding.Row;
         point = binding.Point;
     }
-    const auto a = BindlessBuffer(OpAttributeRef, scene.B, scene.View.AttributeRowSlot)[row * scene.View.AttributeColumns + field.Column];
+    const auto a = scene.Attributes(row)[field.Column];
     if (draw.PointData.Slot != InvalidSlot && (field.Column == ColorColumn || field.Column == OpacityColumn)) {
         // Packed display fields already include the curve basis and any authored indexing.
         device const auto &shape = PointShape(scene, draw);

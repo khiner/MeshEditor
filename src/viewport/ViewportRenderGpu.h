@@ -46,13 +46,15 @@ struct PixelRect {
 struct MeshletCullConfig {
     MeshletRouteMode Mode{MeshletRouteMode::Single};
     uint32_t RequiredInstanceFlags{0};
-    uint32_t RouteMask{AllMeshletRoutes()};
+    // The edit overlay has its own cull and output buffer.
+    uint32_t RouteMask{AllMeshletRoutes() & ~(1u << uint32_t(MeshletRoute::EditOverlay))};
     uint32_t UboOffset{0};
     uint32_t PyramidSamplerSlot{InvalidSlot};
     bool ExactEditGeometry{false}, PickFaces{false};
     float MinEditOverlayDiameterPixels{0.0f};
     bool EditOverlayHasSharpEdges{false};
     bool EditOutput{false};
+    PixelRect Scissor{};
 };
 
 // Culls against the viewport's view uniforms at `config.UboOffset`.
@@ -98,7 +100,8 @@ SceneViewUBO SceneViewOf(state::Registry &, state::Entity viewport, const Render
 // Write view uniforms to instance zero alongside workspace lights.
 // Reuse the last display and feature mask during background pipeline compilation.
 void StepShading(state::Registry &, state::Entity viewport, ViewportDisplay &frame);
-void WriteViewUniforms(state::Registry &, state::Entity viewport, const RenderView &);
+struct SurfaceShutter;
+void WriteViewUniforms(state::Registry &, state::Entity viewport, const RenderView &, SceneViewUBO *sample = nullptr, uint32_t lenses = 0, const SurfaceShutter *common = nullptr);
 
 // Size shared scratch for the largest viewport with an image before recording to prevent growth during flight.
 void ReserveFrameScratch(state::Registry &);

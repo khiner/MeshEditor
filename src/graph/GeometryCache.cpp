@@ -458,7 +458,7 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
     const auto &arena = store.Arenas().Vertices;
     const auto base = baseFrame.transform([&](double f) { return CodeAt(r, node, link, f); });
     if (!cage.empty() && usd::SamplePoints((*reader)->Stage, link.Prim, time, motion, cage, base)) {
-        sample.Refreshed = SourceRefresh{true, false};
+        sample.Refreshed = SourceRefresh{.Moved = true, .PointsOnly = true};
         return sample;
     }
     if (live != InvalidOffset && store.Get(live).Grids.empty()) {
@@ -479,7 +479,7 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
                 return sample;
             }
         } else if (link.PointsOnly && usd::SamplePoints((*reader)->Stage, link.Prim, time, motion, arena.Buffer.GetMutableSpan<Vertex>(arena.Dense(set)), base)) {
-            sample.Refreshed = SourceRefresh{true, false};
+            sample.Refreshed = SourceRefresh{.Moved = true, .PointsOnly = true};
             return sample;
         }
     }

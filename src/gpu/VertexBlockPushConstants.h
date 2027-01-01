@@ -1,6 +1,11 @@
 #pragma once
 
-#include "gpu/SlotOffset.h"
+#include "gpu/MeshRecord.h"
+
+struct SurfaceIndicatorJob {
+    MeshRecord Mesh;
+    uint32_t Handles, Faces, Output, First;
+};
 
 // Each canonical vertex block spans this many threadgroups, one lane per element slot.
 GPU_CONSTANT uint32_t VertexBlockGroups = 4u;
@@ -17,4 +22,7 @@ struct VertexBlockPushConstants {
     uint32_t PyramidSamplerSlot DEFAULT(InvalidSlot);
     // Cull blocks below this projected diameter in pixels.
     float MinDiameterPixels DEFAULT();
+    // Exact viewport surfaces retain indicator segments without keeping uniform connectivity.
+    SlotOffset Indicators DEFAULT();
+    uint32_t IndicatorCount DEFAULT(), FaceIndicators DEFAULT();
 };

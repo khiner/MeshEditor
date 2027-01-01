@@ -277,7 +277,11 @@ void GraphFixture::CheckFreshCooks() {
     }
     std::ranges::sort(drawn);
     if (!drawn.empty()) {
-        FrameReader{R, drawn}.Read(R.get<const TimelinePlayback>(state::Document).CurrentFrame, [&](std::span<const uint32_t> records) {
+        // The published geometry of an adaptive terminal is its input cage.
+        std::vector<state::Entity> cages;
+        for (auto mesh : drawn)
+            if (const auto *live = R.try_get<const EvaluatedMesh>(mesh); live && live->Deferred.Levels) cages.push_back(mesh);
+        FrameReader{R, drawn, cages}.Read(R.get<const TimelinePlayback>(state::Document).CurrentFrame, [&](std::span<const uint32_t> records) {
             for (size_t i = 0; i < drawn.size(); ++i) {
                 const auto fresh = records[i] == InvalidOffset ? Shape{} : Describe(Store(), records[i]);
                 expect(fresh == Shaped(drawn[i])) << "mesh" << state::Index(drawn[i]) << "draws a stale cook";
@@ -2111,7 +2115,7 @@ const std::array<GraphData, 92> DataGraphs{{
          expect(Mesh{f.Store(), f.Output(mesh)}.VertexCount() == 98u);
      }},
     // Disabling boundary interpolation preserves only children of the four interior faces, while creased boundaries retain every face.
-    {"SubdivisionSurfaceHoles", {primitive::Plane{.Subdivisions = {4u, 4u}}, {{KindOf<SubdivisionSurface>, {Set<&SubdivisionSurface::Boundary>(BoundaryInterpolation::None)}}}, {{0, 1, 0}}, 1}, nullptr, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&SubdivisionSurface::Boundary>(f.Node(mesh, 1u), BoundaryInterpolation::EdgeOnly)); }, {}, 16u, 64u},
+    {"SubdivisionSurfaceHoles", {primitive::Plane{.Subdivisions = {4u, 4u}}, {{KindOf<SubdivisionSurface>, {Set<&SubdivisionSurface::Levels>(1u), Set<&SubdivisionSurface::Boundary>(BoundaryInterpolation::None)}}}, {{0, 1, 0}}, 1}, nullptr, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&SubdivisionSurface::Boundary>(f.Node(mesh, 1u), BoundaryInterpolation::EdgeOnly)); }, {}, 16u, 64u},
     // A cylinder seen along its axis projects to its cap polygon, and seen across it to a rectangle.
     {"ProjectCylinder", {primitive::Cylinder{.Slices = 32}, {{KindOf<Project>, {Set<&Project::Normal>(vec3{0.f, 1.f, 0.f})}}}, {{0, 1, 0}}, 1}, [](GraphFixture &f, const BuiltGraph &g) { ExpectOneFaceOfArea(f, g.Mesh, 16.0 * std::sin(std::numbers::pi / 16.0)); }, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&Project::Normal>(f.Node(mesh, 1u), vec3{0.f, 0.f, 1.f}));

@@ -17,7 +17,7 @@ kernel void MeshletBoundsRefit(JOB_TABLE_ARGS(MeshletBoundsJob)) {
         return float3(BindlessBuffer(Vertex, b, job.VertexSlot)[job.FirstVertex + handle].Position);
     });
     else FitClusterBounds(record, local, [&](uint v) {
-        const uint handle = record.Topology == 0u ? BindlessBuffer(uint, b, job.CornerSlot)[job.FirstCorner + vertices[v]] : vertices[v];
+        const uint handle = record.Topology == 0u && job.CornerSlot != InvalidSlot ? BindlessBuffer(uint, b, job.CornerSlot)[job.FirstCorner + vertices[v]] : vertices[v];
         return float3(BindlessBuffer(Vertex, b, job.VertexSlot)[job.FirstVertex + handle].Position);
     });
     records[address] = record;

@@ -35,6 +35,7 @@
 #include "ui/PanelUi.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
+#include "viewport/SurfaceFrame.h"
 #include "viewport/ViewportConsumerFence.h"
 
 #include <imgui_stdlib.h>
@@ -3021,9 +3022,17 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
             const auto *plan = r.try_get<const CookPlan>(page.Mesh);
             if (plan && TerminalSurface(*plan) == active) {
                 edit.template Draw<&K::EditCage>();
-                if (p.Levels == K::Auto)
-                    if (auto n = SurfaceLevel(r, page.Mesh); n && !r.all_of<GraphPlacements>(page.Mesh))
-                        TextDisabled(*n ? "Viewport level %u" : "Cage only (scene budget)", *n);
+                if (p.Levels == K::Auto) {
+                    const auto level = SurfaceLevel(r, page.Mesh);
+                    if (p.UsesAdaptive(false)) {
+                        TextDisabled("%s", SurfaceDisplayStatus(r, page.Mesh).c_str());
+                        // A shaded placement can coexist with a real polygon result for Freeze.
+                        if (level && (*level || !r.all_of<GraphPlacements>(page.Mesh)))
+                            TextDisabled(*level ? "Freeze at level %u" : "Modeling budget allows cage only", *level);
+                    } else if (level && !r.all_of<GraphPlacements>(page.Mesh)) {
+                        TextDisabled(*level ? "Viewport level %u" : "Cage only (scene budget)", *level);
+                    }
+                }
             }
             if (p.CacheRules || (plan && std::ranges::any_of(plan->Nodes, [](const auto &node) { return node.Kind == KindOf<GeometryCache>; }))) edit.template Draw<&K::CacheRules>();
             if (p.Scheme != SubdivisionScheme::Bilinear) {

@@ -3,6 +3,8 @@
 #include "SlottedRange.h"
 #include "metal/Buffer.h"
 
+#include <stdexcept>
+
 // An allocation of `Capacity` values with the first Values.Count in use.
 struct ArenaRange {
     Range Values{};
@@ -34,12 +36,13 @@ struct BufferArena {
         Buffer.SetUsedSize(std::max(Buffer.UsedSize, uint64_t(range.Offset + range.Count) * sizeof(T)));
     }
 
-    Range Allocate(uint32_t count) {
+    Range Allocate(uint32_t count, uint64_t byte_limit = UINT64_MAX) {
         auto transaction = BeginAllocation();
         const auto range = Allocator.Allocate(count);
         if (range.Count == 0) return range;
 
         const uint64_t required_size = (uint64_t(range.Offset) + range.Count) * sizeof(T);
+        if (required_size > byte_limit) throw std::length_error("Arena byte limit exceeded");
         Buffer.SetUsedSize(std::max(Buffer.UsedSize, required_size));
         transaction.Commit();
         return range;

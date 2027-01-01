@@ -29,6 +29,7 @@ enum class OpElement : uint32_t {
     Vertices,
     Placement,
     Constant,
+    SurfaceGrid, // A finite scalar or categorical field at the hit's root coordinates
 };
 struct OpAttributeRef {
     NamedAttributeRef Values DEFAULT();

@@ -8,6 +8,7 @@
 #include "render/ObjectGeometry.h"
 #include "render/Pipelines.h"
 #include "state/Registry.h"
+#include "viewport/SurfaceFrame.h"
 #include <Metal/MTL4AccelerationStructure.hpp>
 
 namespace {
@@ -29,8 +30,8 @@ struct StructurePool {
             auto handle = NS::TransferPtr((*heap)->newAccelerationStructure(bytes));
             return {std::move(heap), std::move(handle), sizes.buildScratchBufferSize, sizes.refitScratchBufferSize};
         };
-        // Try the last successful heap first, without querying size or alignment.
-        if (auto heap = Heaps.empty() ? nullptr : Heaps.back().lock()) {
+        // Metal rejects a request larger than the heap, even for a trial allocation.
+        if (auto heap = Heaps.empty() ? nullptr : Heaps.back().lock(); heap && bytes <= (*heap)->size()) {
             if (auto result = allocate(std::move(heap)); result.Handle) return result;
         }
         std::erase_if(Heaps, [](const auto &h) { return h.expired(); });
@@ -92,6 +93,7 @@ struct RayGeometryCache {
     struct Primitives {
         // One range contains the triangle handles followed by the packed indices.
         Range Data;
+        uint64_t DirectIndices{};
         uint32_t Triangles{};
         uint64_t IndexBytes() const { return size_t(Triangles) * 3u * (IndexType == MTL::IndexTypeUInt16 ? 2 : 4); }
         uint32_t VertexBase{}, VertexCount{};
@@ -163,6 +165,15 @@ struct RayTracingScene::Storage {
     };
     std::unordered_map<RayGeometryCache::Key, GeometryUse> Versions;
     uint64_t Visit{};
+    // A camera-dependent cut can only share acceleration structures within this viewport.
+    struct Direct {
+        RayGeometryCache::Geometry Bounds;
+        RayGeometryCache::Primitives Primitives;
+        uint64_t Visit{}, Version{};
+    };
+    std::unordered_map<uint64_t, Direct> DirectMeshes;
+    std::weak_ptr<SurfaceFrame> Samples;
+    uint64_t SampleVersion{};
     uint64_t Epoch{}, PositionRevision;
     uint64_t Revision{}, GeometryRevision{};
     bool PoseSnapshotValid{}, CapturePose{}, DeformationHistory{};
@@ -246,7 +257,7 @@ void RayTracingScene::Bind(mtl::Command &cmd, uint64_t hit_instances) const {
     cmd.SetBuffer(*Data->Environment, Data->MediumOffset(), 8);
     cmd.SetAddress(Data->Motion ? Data->Motion.Address() : 0u, 10);
 }
-uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, const state::Registry &registry, const MainPipeline &pipelines) {
+uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, const state::Registry &registry, const MainPipeline &pipelines, const std::shared_ptr<SurfaceFrame> &surfaces) {
     const profile::CpuScope scope{"BuildRayTracingScene"};
     // Frame submissions complete before the next frame mutates the shared scene arenas.
     auto &out = *Data;
@@ -262,6 +273,14 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     out.DeformationHistory = out.CapturePose = false;
     const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
     const auto *pose = buffers.RenderPoseFor(view);
+    const auto samples = surfaces && !pose && surfaces->Trace && surfaces->Records.Slot() == view.SurfaceMeshes && !surfaces->Published.empty() ? surfaces : nullptr;
+    const auto version = samples ? samples->Version : 0;
+    if (out.SampleVersion != version || out.Samples.lock() != samples) {
+        if (out.Samples.lock() != samples) out.DirectMeshes.clear();
+        out.Samples = samples;
+        out.SampleVersion = version;
+        geometry_updated = history_invalid = true;
+    }
     const auto transforms = (pose ? *pose->Transforms : buffers.Instances.TransformBuffer).GetSpan<Affine>();
     BuildBatch batch{chain, buffers.Ctx};
     const auto build_top = [&](uint64_t instances, uint64_t bytes, uint64_t count, bool resize) {
@@ -294,7 +313,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     // Only a singular transform can add or remove an instance without a layout change.
     constexpr uint32_t singular = InvalidOffset - 1;
     const auto data = [&] { return *cache.Data.Buffer ? (*cache.Data.Buffer)->gpuAddress() : 0u; };
-    if (!pose && !restored && !positions_changed && out.Top.Handle && out.TriangleData == data() && out.SceneSlot == view.InstanceStateSlot && out.LayoutRevision == buffers.RayLayoutRevision &&
+    if (!geometry_updated && !pose && !restored && !positions_changed && out.Top.Handle && out.TriangleData == data() && out.SceneSlot == view.InstanceStateSlot && out.LayoutRevision == buffers.RayLayoutRevision &&
         !std::ranges::any_of(out.DirtyTransforms, [&](uint32_t slot) { return out.InstanceIndex[slot] == singular || !Invertible(transforms[slot]); })) {
         bool changed = false;
         if (!out.DirtyTransforms.empty() || !out.Moving.empty()) {
@@ -388,7 +407,8 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         if (instance.Mesh == InvalidOffset || (states[slot] & InstanceStateHidden)) continue;
         const auto *record = meshes.TryGet(instance.Mesh);
         if (!record || !Traceable(meshes, *record)) continue;
-        const auto root = instance.FirstPosition;
+        const auto *sampled = samples ? samples->Sampled(samples->DrawId(slot, instance.Mesh)) : nullptr;
+        const auto root = sampled ? InvalidOffset : instance.FirstPosition;
         uint32_t geometry_root = root;
         if (root != InvalidOffset) {
             auto [entry, inserted] = position_roots.try_emplace({instance.Mesh, root}, root);
@@ -407,92 +427,122 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
             }
         }
         const auto points = record->PointData.Count ? record->Vertices.Count : 0u;
-        const auto key = uint64_t(instance.Mesh) << 32 | geometry_root;
-        const auto [entry, added] = cache.Entries.try_emplace(key);
-        auto &cached = entry->second;
-        auto &primitives = cache.Meshes[instance.Mesh];
-        primitives.Users += added;
-        auto &used = out.Versions[key];
-        if (used.Visit != out.Visit) {
-            const bool posed = geometry_root != InvalidOffset;
-            const auto &vertices = posed ? buffers.PosedPositions.Buffer : meshes.Arenas().Vertices.Buffer;
-            const auto first_vertex = posed ? geometry_root : meshes.Arenas().Vertices.Base(record->Vertices);
-            const auto revision = std::tuple{record->MeshletRevision, meshes.GetDerived(instance.Mesh).NormalRevision, record->TriangleData.Revision, record->Vertices.Revision};
-            const bool same_geometry = cached.Acceleration.Handle && cached.Revision == revision;
-            has_pose |= posed;
-            history_invalid |= posed && !out.PoseSnapshotValid;
-            if (primitives.Version && primitives.Revision == revision) {
-                // Another pose or view stored this mesh's primitives.
-            } else if (points) {
-                if (primitives.VertexCount != points || primitives.Triangles) ++primitives.Version;
-                cache.Data.Release(primitives.Data);
-                primitives.Data = {};
-                primitives.Triangles = 0;
-                primitives.VertexCount = points;
-            } else {
-                const TriangleVertexView triangles{meshes.GetTriangleCorners(instance.Mesh), meshes.GetHandleValues(instance.Mesh, MeshStore::ElementDomain::Halfedge, meshes.Arenas().FaceCorners)};
-                const auto count = record->TriangleData.Count;
-                words.clear();
-                words.reserve(std::bit_ceil(4ull * count));
-                words.resize(count);
-                uint32_t next = 0;
-                meshes.Arenas().Triangles.ForEach(record->TriangleData, [&](ElementHandle h, uint32_t) {
-                    words[next++] = h.Value;
-                    for (const auto vertex : triangles.TriangleAtHandle(h.Value)) words.push_back(vertex);
-                });
-                const auto indices = std::span{words}.subspan(count);
-                const auto [first, last] = std::ranges::minmax(indices);
-                const bool compact = last - first <= UINT16_MAX;
-                const uint32_t base = compact ? first : 0u;
-                const auto type = compact ? MTL::IndexTypeUInt16 : MTL::IndexTypeUInt32;
-                if (compact) {
-                    // Pack pairs in place, padding the last word for an odd triangle count.
-                    for (size_t i = 0; i < indices.size(); i += 2) {
-                        const auto high = i + 1 < indices.size() ? indices[i + 1] - base : 0u;
-                        indices[i / 2] = (indices[i] - base) | (high << 16);
+        decltype(placed)::value_type placement;
+        if (sampled) {
+            // Compatible instances share a layout even when the mesh record or the packed offsets change.
+            const auto range = sampled->Triangles;
+            auto &draw = out.DirectMeshes[sampled->Layout];
+            auto &p = draw.Primitives;
+            auto &g = draw.Bounds;
+            if (draw.Visit != out.Visit) {
+                draw.Visit = out.Visit;
+                // A hidden placement may have missed several resamples of this cut.
+                if (!g.Acceleration.Handle || draw.Version != sampled->GeometryVersion) {
+                    const bool refit = bool(g.Acceleration.Handle);
+                    draw.Version = sampled->GeometryVersion;
+                    const auto &s = samples->Output;
+                    p.DirectIndices = (*s.RayIndices)->gpuAddress() + size_t(range.Offset) * sizeof(uvec3);
+                    p.Triangles = range.Count;
+                    p.VertexCount = s.Positions.Count<vec3>();
+                    g.VertexBuffer = (*s.Positions)->gpuAddress();
+                    pending.push_back({&g, &p, 0, refit});
+                    if (refit) ++refits;
+                    else ++builds;
+                    geometry_updated = history_invalid = true;
+                }
+                out.Triangles += p.Triangles;
+                out.IndexBytes += p.IndexBytes();
+            }
+            placement = {&g, &p};
+        } else {
+            const auto key = uint64_t(instance.Mesh) << 32 | geometry_root;
+            const auto [entry, added] = cache.Entries.try_emplace(key);
+            auto &cached = entry->second;
+            auto &primitives = cache.Meshes[instance.Mesh];
+            primitives.Users += added;
+            auto &used = out.Versions[key];
+            if (used.Visit != out.Visit) {
+                const bool posed = geometry_root != InvalidOffset;
+                const auto &vertices = posed ? buffers.PosedPositions.Buffer : meshes.Arenas().Vertices.Buffer;
+                const auto first_vertex = posed ? geometry_root : meshes.Arenas().Vertices.Base(record->Vertices);
+                const auto revision = std::tuple{record->MeshletRevision, meshes.GetDerived(instance.Mesh).NormalRevision, record->TriangleData.Revision, record->Vertices.Revision};
+                const bool same_geometry = cached.Acceleration.Handle && cached.Revision == revision;
+                has_pose |= posed;
+                history_invalid |= posed && !out.PoseSnapshotValid;
+                if (primitives.Version && primitives.Revision == revision) {
+                    // Another pose or view stored this mesh's primitives.
+                } else if (points) {
+                    if (primitives.VertexCount != points || primitives.Triangles) ++primitives.Version;
+                    cache.Data.Release(primitives.Data);
+                    primitives.Data = {};
+                    primitives.Triangles = 0;
+                    primitives.VertexCount = points;
+                } else {
+                    const TriangleVertexView triangles{meshes.GetTriangleCorners(instance.Mesh), meshes.GetHandleValues(instance.Mesh, MeshStore::ElementDomain::Halfedge, meshes.Arenas().FaceCorners)};
+                    const auto count = record->TriangleData.Count;
+                    words.clear();
+                    words.reserve(std::bit_ceil(4ull * count));
+                    words.resize(count);
+                    uint32_t next = 0;
+                    meshes.Arenas().Triangles.ForEach(record->TriangleData, [&](ElementHandle h, uint32_t) {
+                        words[next++] = h.Value;
+                        for (const auto vertex : triangles.TriangleAtHandle(h.Value)) words.push_back(vertex);
+                    });
+                    const auto indices = std::span{words}.subspan(count);
+                    const auto [first, last] = std::ranges::minmax(indices);
+                    const bool compact = last - first <= UINT16_MAX;
+                    const uint32_t base = compact ? first : 0u;
+                    const auto type = compact ? MTL::IndexTypeUInt16 : MTL::IndexTypeUInt32;
+                    if (compact) {
+                        // Pack pairs in place, padding the last word for an odd triangle count.
+                        for (size_t i = 0; i < indices.size(); i += 2) {
+                            const auto high = i + 1 < indices.size() ? indices[i + 1] - base : 0u;
+                            indices[i / 2] = (indices[i] - base) | (high << 16);
+                        }
+                        words.resize(count + (indices.size() + 1) / 2);
                     }
-                    words.resize(count + (indices.size() + 1) / 2);
+                    const bool same_indices = primitives.Triangles == count && primitives.IndexType == type && primitives.VertexBase == base &&
+                        std::ranges::equal(cache.Data.Get(primitives.Data).subspan(count), std::span{words}.subspan(count));
+                    if (same_indices) std::copy_n(words.begin(), count, cache.Data.GetMutable(primitives.Data).begin());
+                    else {
+                        cache.Data.Update(primitives.Data, words);
+                        ++primitives.Version;
+                    }
+                    primitives.IndexType = type;
+                    primitives.VertexBase = base;
+                    primitives.VertexCount = last - base + 1u;
+                    primitives.Triangles = count;
                 }
-                const bool same_indices = primitives.Triangles == count && primitives.IndexType == type && primitives.VertexBase == base &&
-                    std::ranges::equal(cache.Data.Get(primitives.Data).subspan(count), std::span{words}.subspan(count));
-                if (same_indices) std::copy_n(words.begin(), count, cache.Data.GetMutable(primitives.Data).begin());
-                else {
-                    cache.Data.Update(primitives.Data, words);
-                    ++primitives.Version;
+                primitives.Revision = revision;
+                out.Triangles += primitives.Triangles;
+                out.IndexBytes += primitives.IndexBytes();
+                out.Compact += primitives.IndexType == MTL::IndexTypeUInt16;
+                const auto update = instance.Mesh < cache.PositionUpdates.size() ? cache.PositionUpdates[instance.Mesh] : 0u;
+                // The pose prepass rewrites the same positions for each shutter sample.
+                // Its last contents must also be refitted when returning to the live frame.
+                const bool sampled = pose && posed;
+                if (!same_geometry || sampled || cached.PositionRevision != update) {
+                    const bool refit = cached.PrimitiveVersion == primitives.Version && cached.Acceleration.Handle;
+                    pending.push_back({&cached, &primitives, point_count, refit});
+                    if (points) {
+                        point_jobs.push_back({slot, point_count, points});
+                        point_count += points;
+                    }
+                    if (refit) ++refits;
+                    else ++builds;
+                    cached.VertexBuffer = (*vertices)->gpuAddress() + uint64_t(first_vertex) * sizeof(vec3);
+                    cached.Revision = revision;
+                    cached.PrimitiveVersion = primitives.Version;
+                    cached.PositionRevision = sampled ? UINT64_MAX : update;
+                    ++cached.Version;
+                    if (!same_geometry) ++cached.HistoryVersion;
                 }
-                primitives.IndexType = type;
-                primitives.VertexBase = base;
-                primitives.VertexCount = last - base + 1u;
-                primitives.Triangles = count;
+                if (!used.Version) ++cached.Users;
+                geometry_updated |= used.Version != cached.Version;
+                history_invalid |= !used.Version || used.HistoryVersion != cached.HistoryVersion;
+                used = {cached.Version, cached.HistoryVersion, out.Visit};
             }
-            primitives.Revision = revision;
-            out.Triangles += primitives.Triangles;
-            out.IndexBytes += primitives.IndexBytes();
-            out.Compact += primitives.IndexType == MTL::IndexTypeUInt16;
-            const auto update = instance.Mesh < cache.PositionUpdates.size() ? cache.PositionUpdates[instance.Mesh] : 0u;
-            // The pose prepass rewrites the same positions for each shutter sample.
-            // Its last contents must also be refitted when returning to the live frame.
-            const bool sampled = pose && posed;
-            if (!same_geometry || sampled || cached.PositionRevision != update) {
-                const bool refit = cached.PrimitiveVersion == primitives.Version && cached.Acceleration.Handle;
-                pending.push_back({&cached, &primitives, point_count, refit});
-                if (points) {
-                    point_jobs.push_back({slot, point_count, points});
-                    point_count += points;
-                }
-                if (refit) ++refits;
-                else ++builds;
-                cached.VertexBuffer = (*vertices)->gpuAddress() + uint64_t(first_vertex) * sizeof(vec3);
-                cached.Revision = revision;
-                cached.PrimitiveVersion = primitives.Version;
-                cached.PositionRevision = sampled ? UINT64_MAX : update;
-                ++cached.Version;
-                if (!same_geometry) ++cached.HistoryVersion;
-            }
-            if (!used.Version) ++cached.Users;
-            geometry_updated |= used.Version != cached.Version;
-            history_invalid |= !used.Version || used.HistoryVersion != cached.HistoryVersion;
-            used = {cached.Version, cached.HistoryVersion, out.Visit};
+            placement = {&cached, &primitives};
         }
         const auto &transform = transforms[slot];
         if (!Invertible(transform)) {
@@ -524,7 +574,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         descriptor.mask = surface ? 1u | (volume ? 2u : 0u) : 0u;
         descriptor.options = (opaque ? MTL::AccelerationStructureInstanceOptionOpaque : MTL::AccelerationStructureInstanceOptionNonOpaque) |
             (cull ? MTL::AccelerationStructureInstanceOptionNone : MTL::AccelerationStructureInstanceOptionDisableTriangleCulling);
-        placed.emplace_back(&cached, &primitives);
+        placed.push_back(placement);
         mappings.push_back({0u, slot, volume ? out.Volumes++ : InvalidOffset});
     }
     // Other viewports also share the BLAS just refitted to the shutter pose.
@@ -570,7 +620,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                 return points.get();
             }
             geometry->setVertexBuffer({build.Target->VertexBuffer + size_t(g.VertexBase) * sizeof(vec3), size_t(g.VertexCount) * sizeof(vec3)});
-            geometry->setIndexBuffer({out.TriangleData + size_t(g.Data.Offset + g.Triangles) * sizeof(uint32_t), g.IndexBytes()});
+            geometry->setIndexBuffer({g.DirectIndices ? g.DirectIndices : out.TriangleData + size_t(g.Data.Offset + g.Triangles) * sizeof(uint32_t), g.IndexBytes()});
             geometry->setIndexType(g.IndexType);
             geometry->setTriangleCount(g.Triangles);
             return triangles.get();
@@ -597,8 +647,9 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     for (size_t i = 0; i < placed.size(); ++i) {
         const auto [geometry, primitives] = placed[i];
         native[i].accelerationStructureID = geometry->Acceleration.Handle->gpuResourceID();
-        if (primitives->Triangles) mappings[i].Triangles = out.TriangleData + size_t(primitives->Data.Offset) * sizeof(uint32_t);
+        if (primitives->Triangles && !primitives->DirectIndices) mappings[i].Triangles = out.TriangleData + size_t(primitives->Data.Offset) * sizeof(uint32_t);
     }
+    if (!pose) std::erase_if(out.DirectMeshes, [&](const auto &entry) { return entry.second.Visit != out.Visit; });
     // Poses can split or merge deformation groups. Keep their geometry and triangle
     // ranges through the shutter, then release unused groups on the next live frame.
     if (!pose) std::erase_if(out.Versions, [&](const auto &entry) {

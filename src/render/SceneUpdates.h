@@ -37,6 +37,8 @@ void RefreshClusterLodAttributes(state::Registry &, mtl::ComputeChain &, std::sp
 // Build missing hierarchies for face meshes with unpinned instances and return whether any were added.
 // The primitives' refreshed LOD attributes record on the chain.
 bool BuildDemandedClusterLods(state::Registry &, mtl::ComputeChain &);
+// Map shaded cage previews to their primary edit objects. Their picks require original face IDs.
+selection::PrimaryEditObjectMap SurfacePreviews(const state::Registry &);
 // Return whether shown scenes changed and initialize new SceneBuffers with zero states.
 bool SyncShownScenes(state::Registry &);
 struct SceneBuffers;

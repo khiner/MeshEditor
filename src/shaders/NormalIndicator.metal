@@ -54,18 +54,38 @@ inline void FaceNormalSegment(const thread Scene &scene, DrawData draw, uint ele
     end = start + NormalIndicatorLengthScale * sqrt(area) * scene.GetFaceNormal(draw, element);
 }
 
+// Capture the same segments before the transient polygon reader releases its connectivity.
+kernel void SurfaceIndicators(SCENE_ARGS, constant SurfaceIndicatorJob &pc [[buffer(BufferIndex_PushConstants)]], uint i [[thread_position_in_grid]]) {
+    const Scene scene{bindless, view, theme, workspace};
+    InstanceRecord instance{};
+    instance.FirstPosition = instance.FirstNormal = InvalidOffset;
+    const auto draw = ComposeDraw(pc.Mesh, instance, 0);
+    const auto element = BindlessBuffer(uint, bindless, pc.Handles)[i];
+    float3 start, end;
+    if (i < pc.Faces) FaceNormalSegment(scene, draw, element, start, end);
+    else VertexNormalSegment(scene, draw, element, start, end);
+    auto dst = BindlessBufferMutable(packed_float3, bindless, pc.Output) + 2 * (pc.First + i);
+    dst[0] = packed_float3(start);
+    dst[1] = packed_float3(end);
+}
+
 inline void EmitNormalIndicator(
     thread NormalIndicatorOutput output, uint thread_index, uint lane, threadgroup uint *simd_counts,
-    const thread Scene &scene, DrawData draw, uint element, bool faces
+    const thread Scene &scene, DrawData draw, uint element, bool faces, SlotOffset indicators = {InvalidSlot, 0u}
 ) {
-    const uint present = element != InvalidOffset && !EditElementHidden(scene, draw, faces ? Element::Face : Element::Vertex, element) ? 1u : 0u;
+    const bool sampled = indicators.Slot != InvalidSlot;
+    const uint present = element != InvalidOffset && (sampled || !EditElementHidden(scene, draw, faces ? Element::Face : Element::Vertex, element)) ? 1u : 0u;
     const uint2 compact = CompactPresent(present, thread_index, lane, simd_counts, NormalIndicatorSimdGroups);
     if (thread_index == 0u) output.set_primitive_count(compact.y * 2u);
     if (present == 0u) return;
 
     const Affine world = MeshletWorld(scene, draw);
     float3 start, end;
-    if (faces) FaceNormalSegment(scene, draw, element, start, end);
+    if (sampled) {
+        const auto p = BindlessBuffer(packed_float3, scene.B, indicators.Slot) + 2u * (indicators.Offset + element);
+        start = p[0];
+        end = p[1];
+    } else if (faces) FaceNormalSegment(scene, draw, element, start, end);
     else VertexNormalSegment(scene, draw, element, start, end);
 
     constant ViewportThemeColors &colors = scene.Theme.Colors;
@@ -113,6 +133,13 @@ inline void EmitNormalIndicator(
 ) {
     threadgroup uint simd_counts[NormalIndicatorSimdGroups];
     const Scene scene{bindless, view, theme, workspace};
+    if (pc.Indicators.Slot != InvalidSlot) {
+        const auto draw = scene.InstanceDraw(pc.Instance);
+        const uint index = threadgroup_position.x * NormalIndicatorThreads + thread_index;
+        const bool live = (scene.InstanceState(draw) & InstancePrimaryHidden) == 0u && index < pc.IndicatorCount;
+        EmitNormalIndicator(output, thread_index, lane, simd_counts, scene, draw, live ? index : InvalidOffset, pc.FaceIndicators != 0u, pc.Indicators);
+        return;
+    }
     const VertexBlockLane work = ResolveVertexBlockLane(scene, pc, threadgroup_position.x, thread_index, scene.Theme.EdgeWidth + 0.5f);
     EmitNormalIndicator(output, thread_index, lane, simd_counts, scene, work.Draw, work.VertexId, false);
 }

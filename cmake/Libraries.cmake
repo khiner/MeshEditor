@@ -171,6 +171,7 @@ mesheditor_library(MeshEditorScene
 )
 
 mesheditor_library(MeshEditorRender
+    src/render/AdaptiveSurface.cpp
     src/animation/Evaluate.cpp
     src/animation/Fields.cpp
     src/render/ClusterLod.cpp
@@ -199,6 +200,7 @@ mesheditor_library(MeshEditorRender
     src/render/ViewportSubmission.cpp
     src/selection/SelectionGpu.cpp
     src/selection/SelectionState.cpp
+    src/viewport/SurfaceFrame.cpp
     src/viewport/ViewportRenderGpu.cpp
     src/viewport/SplatRender.cpp
     src/viewport/VolumeRender.cpp

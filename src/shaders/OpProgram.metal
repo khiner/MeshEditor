@@ -41,10 +41,38 @@ inline uint OpFirstElement(const thread OpPoint &p, OpElement element) {
     return element == OpElement::Vertex || element == OpElement::Vertices ? p.Vertex : p.Elements[0];
 }
 
+// The first four words locate the draw's parameter coordinates, cell diagonals
+// and values. Displacement evaluates the sites themselves before tessellation.
+inline uint OpGridValue(const thread OpPoint &p, OpAttributeRef a, bool continuous) {
+    device const uint *data = reinterpret_cast<device const uint *>(p.Buffers[a.Values.ValuesSlot]) + a.Values.Offset;
+    device const uint *values = data + 4;
+    if (data[0] == InvalidSlot) return values[p.Elements[0] - data[2]];
+    device const float4 *coords = reinterpret_cast<device const float4 *>(p.Buffers[data[0]]);
+    const auto start = coords[data[3] + p.Elements[0]];
+    const uint first = as_type<uint>(start.z), n = as_type<uint>(start.w);
+    float2 xy = start.xy;
+    for (uint i = 1; i < 3; ++i) xy += p.Weights[i] * (coords[data[3] + p.Elements[i]].xy - start.xy);
+    xy = clamp(xy, 0.f, float(n));
+    const uint2 cell = min(uint2(xy), uint2(n - 1));
+    const float2 t = xy - float2(cell);
+    const uint base = first + 4 * (cell.y * n + cell.x);
+    const uint order = p.Buffers[data[1]][base / 4];
+    const bool flip = order & 1u;
+    const auto q = values + (base - data[2]);
+    if (!continuous) {
+        const bool upper = flip ? t.x + t.y > 1.f : t.x > t.y;
+        return q[(order >> (upper ? 3u : 1u)) & 3u];
+    }
+    const auto v = as_type<float4>(uint4(q[0], q[1], q[2], q[3]));
+    const float w = flip ? max(0.f, t.x + t.y - 1.f) : min(t.x, t.y);
+    return as_type<uint>(v.x + (v.y - v.x) * t.x + (v.w - v.x) * t.y + ((v.x - v.y) + (v.z - v.w)) * w);
+}
+
 // Interpolate corner and vertex values for weighted points and use a single element otherwise.
 template<typename T> inline T OpAttribute(const thread OpPoint &p, uint slot, T fallback) {
     const OpAttributeRef a = p.Attributes[slot];
     if (a.Values.ValuesSlot == InvalidSlot) return fallback;
+    if (a.Element == OpElement::SurfaceGrid) return T(as_type<float>(OpGridValue(p, a, true)));
     if (a.Element != OpElement::Corners && a.Element != OpElement::Vertices) return OpElementAttribute(p, slot, OpFirstElement(p, a.Element), fallback);
     device const uint *words = reinterpret_cast<device const uint *>(p.Buffers[a.Values.ValuesSlot]);
     const thread uint *elements = a.Element == OpElement::Vertices ? p.Vertices : p.Elements;
@@ -52,9 +80,14 @@ template<typename T> inline T OpAttribute(const thread OpPoint &p, uint slot, T 
     for (uint e = 1u; e < 3u; ++e) value += p.Weights[e] * OpLoad(fallback, words, a.Values.Offset + elements[e]);
     return value;
 }
-// An integer or boolean reads one element, the first corner's at a weighted point.
-inline int OpAttribute(const thread OpPoint &p, uint slot, int fallback) { return OpElementAttribute(p, slot, OpFirstElement(p, p.Attributes[slot].Element), fallback); }
-inline bool OpAttribute(const thread OpPoint &p, uint slot, bool fallback) { return OpElementAttribute(p, slot, OpFirstElement(p, p.Attributes[slot].Element), fallback); }
+// Integer and boolean reads select the first corner of the original triangle.
+template<typename T> inline T OpDiscrete(const thread OpPoint &p, uint slot, T fallback) {
+    const auto a = p.Attributes[slot];
+    if (a.Element == OpElement::SurfaceGrid) return T(as_type<int>(OpGridValue(p, a, false)));
+    return OpElementAttribute(p, slot, OpFirstElement(p, a.Element), fallback);
+}
+inline int OpAttribute(const thread OpPoint &p, uint slot, int fallback) { return OpDiscrete(p, slot, fallback); }
+inline bool OpAttribute(const thread OpPoint &p, uint slot, bool fallback) { return OpDiscrete(p, slot, fallback); }
 // The named attribute at a texel's corner of the largest weight, its vertex or its face.
 template<typename T> inline T OpLargestAttribute(const thread OpPoint &p, uint slot, T fallback) {
     const OpElement element = p.Attributes[slot].Element;

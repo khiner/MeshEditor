@@ -147,6 +147,12 @@ inline VisibilityCoverageValues DecodeVisibilityCoverage(
         float2 Point;
         float3 Normal, Position;
     };
+    const bool loose = !triangle_topology && resolved.Draw.CornerClassMode == uint(CornerClassMode::Sampled);
+    const auto shading = [&](uint v) {
+        const auto bases = scene.Mesh(resolved.Instance.Mesh).Display.Bases;
+        device const auto &streams = *BindlessBuffer(SurfaceStreams, scene.B, bases.SurfaceSlot);
+        return BindlessBuffer(SurfaceLooseShading,scene.B,streams.LooseShading)[v-streams.FirstLoose];
+    };
     const auto load = [&](uint corner) {
         const uint q = line_quad_corner((resolved.LocalTriangle & 1u) * 3u + corner);
         const uint handle = triangle_topology ? corner_ids[corner] :
@@ -156,14 +162,15 @@ inline VisibilityCoverageValues DecodeVisibilityCoverage(
         return Corner{
             triangle_topology ? scene.ViewProj() * float4(p, 1.f) : NonTrianglePosition(scene, resolved.Payloads, resolved.Draw, resolved.Meshlet, topology, logical_element, q),
             handle, triangle_topology ? float2(0) : PointQuadCorner(q) * .5f + .5f,
-            triangle_topology ? float3(0) : TransformNormal(world, scene.GetVertexNormal(resolved.Draw, v)), p
+            triangle_topology ? float3(0) : TransformNormal(world, loose ? float3(shading(v).Normal) : scene.GetVertexNormal(resolved.Draw, v)), p
         };
     };
     const auto a = load(0), b = load(1), c = load(2);
     const auto weights = TriangleWeights(pixel, a.Clip, b.Clip, c.Clip, float2(view.ViewportSize));
     return {
         weights,
-        InterpolateColor(scene, resolved.Draw, scene.ColorsOf(resolved.Draw), uint3(a.Handle, b.Handle, c.Handle), weights.Value),
+        loose ? PerspectiveValue(weights.Value, float4(shading(a.Handle).Color), float4(shading(b.Handle).Color), float4(shading(c.Handle).Color)) :
+                InterpolateColor(scene, resolved.Draw, scene.ColorsOf(resolved.Draw), uint3(a.Handle, b.Handle, c.Handle), weights.Value),
         PerspectiveValue(weights.Value, a.Point, b.Point, c.Point),
         PerspectiveValue(weights.Value, a.Normal, b.Normal, c.Normal),
         PerspectiveValue(weights.Value, a.Position, b.Position, c.Position),
@@ -193,12 +200,12 @@ inline ResolvedVisibility ResolveVisibilityPrimitive(
     const uint visible_index = (id >> uint(VisibilityId::TriangleBits)) & VisibilityIndexMask;
     const VisibleMeshlet visible = BindlessBuffer(VisibleMeshlet, bindless, pc.VisibleMeshletSlot)[visible_index];
     const uint instance_slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[visible.Instance];
-    const InstanceRecord instance = BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[instance_slot];
-    const MeshRecord mesh = BindlessBuffer(MeshRecord, bindless, view.MeshRecordSlot)[visible.Mesh];
-    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless, pc.MeshletSlot)[visible.MeshletAddress];
+    const InstanceRecord instance = *SceneRow<InstanceRecord>(bindless, view.InstanceRecordSlot, view.SurfaceInstances, instance_slot);
+    const MeshRecord mesh = *SceneRow<MeshRecord>(bindless, view.MeshRecordSlot, view.SurfaceMeshes, visible.Mesh);
+    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless, MeshletBuffer(bindless, mesh.Display.Bases, pc.MeshletSlot))[visible.MeshletAddress];
     const PrimitiveRecord primitive = BindlessBuffer(PrimitiveRecord, bindless, pc.PrimitiveSlot)[visible.PrimitiveAddress];
     const DrawData draw = ComposeDraw(mesh, instance, instance_slot, meshlet.Topology);
-    return {.Instance = instance, .Meshlet = meshlet, .Primitive = primitive, .Draw = draw, .Payloads = ReadMeshletPayloads(bindless, pc.Payloads, mesh.Display.Payloads), .ElementId = 0u, .LocalTriangle = id & VisibilityTriangleMask, .Valid = true};
+    return {.Instance = instance, .Meshlet = meshlet, .Primitive = primitive, .Draw = draw, .Payloads = ReadMeshletPayloads(bindless, pc.Payloads, mesh.Display, meshlet.Topology), .ElementId = 0u, .LocalTriangle = id & VisibilityTriangleMask, .Valid = true};
 }
 
 inline ResolvedVisibility ResolveVisibilityId(
@@ -297,7 +304,7 @@ inline DecodedSurface DecodeVisibilityResolved(
     result.V.Color = float4(0.8f, 0.8f, 0.8f, 1.f);
     const Affine world = MeshletWorld(scene, draw);
     const MeshletFaceValues face = coarse ? MeshletCoarseFace(scene, primitive, instance, draw, world) :
-                                            MeshletFace(scene, draw, instance, world, triangle, flat_face);
+                                            MeshletFace(scene, draw, primitive, world, triangle, flat_face);
     result.V.FlatWorldNormal = face.FlatWorldNormal;
     result.V.FaceOverlayFlags = face.FaceOverlayFlags;
     result.V.MaterialIndex = face.MaterialIndex;

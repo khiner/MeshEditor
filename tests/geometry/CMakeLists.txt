@@ -14,9 +14,9 @@ foreach(option BUILD_SHARED_LIBS MANIFOLD_TEST MANIFOLD_CBIND MANIFOLD_DOWNLOADS
 endforeach()
 add_subdirectory("${lib}/manifold" manifold EXCLUDE_FROM_ALL)
 
-# Only the topology and primvar refiners are needed.
-foreach(option EXAMPLES TUTORIALS REGRESSION PTEX DOC OMP TBB CUDA OPENCL CLEW OPENGL METAL DX TESTS GLTESTS GLFW MACOS_FRAMEWORK)
-    set(NO_${option} ON)
-endforeach()
-add_subdirectory("${lib}/opensubdiv" opensubdiv EXCLUDE_FROM_ALL)
-add_library(opensubdiv_far STATIC $<TARGET_OBJECTS:sdc_obj> $<TARGET_OBJECTS:vtr_obj> $<TARGET_OBJECTS:far_obj>)
+file(GLOB FAR_SOURCES CONFIGURE_DEPENDS
+    ${lib}/opensubdiv/opensubdiv/sdc/*.cpp
+    ${lib}/opensubdiv/opensubdiv/vtr/*.cpp
+    ${lib}/opensubdiv/opensubdiv/far/*.cpp)
+add_library(opensubdiv_far STATIC ${FAR_SOURCES})
+target_include_directories(opensubdiv_far SYSTEM PUBLIC ${lib}/opensubdiv)

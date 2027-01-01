@@ -438,6 +438,7 @@ std::expected<void, std::string> WriteProducts(state::Registry &r, state::Entity
                 const auto capture = [&] {
                     const auto &live = r.get<const Viewport>(viewport);
                     if (live.Compiling || ViewportOverflowed(live) || !errors.empty() || !live.FrameView.Output.Valid) return;
+                    if (!live.SurfaceError.empty()) throw std::runtime_error(site + " " + live.SurfaceError);
                     if (live.RecordedPhase == RenderPhase::Full && live.Accumulating(live.FrameView.Display.RayTracing)) return;
                     write(group, frame);
                     written = true;

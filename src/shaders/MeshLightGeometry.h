@@ -1,6 +1,7 @@
 #pragma once
 #include "EditSelection.metal"
 #include "MeshLightBinding.h"
+#include "gpu/CornerClassMode.h"
 
 struct LightTriangle {
     float3 P, E, F;
@@ -34,7 +35,8 @@ inline float3 MeshLightBary(uint code, uint depth, float2 point) {
 
 // Test the canonical mask before touching connectivity or posed positions.
 inline bool LightTriangleLive(const thread Scene &scene, DrawData draw, uint live, uint t) {
-    return MaskBit(BindlessBuffer(uint, scene.B, live), draw.Connectivity.Bases.Triangles + t) &&
+    const bool dense = draw.CornerClassMode == uint(CornerClassMode::Sampled);
+    return (dense || MaskBit(BindlessBuffer(uint, scene.B, live), draw.Connectivity.Bases.Triangles + t)) &&
         !EditElementHidden(scene, draw, Element::Face, scene.TriangleFace(draw, t));
 }
 

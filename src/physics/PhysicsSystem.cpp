@@ -311,7 +311,7 @@ rbp::WorldLimits Limits(const state::Registry &r) {
     uint64_t hulls = 0, vertices = 1, triangles = 1;
     for (const auto [e, collider] : r.view<const ColliderShape>().each()) {
         if (std::holds_alternative<physics::TriangleMesh>(collider.Shape)) {
-            if (const auto mesh = TryGetMesh(r, collider.MeshEntity)) {
+            if (const auto mesh = TryGetPolygons(r, collider.MeshEntity)) {
                 vertices += mesh->VertexCount();
                 triangles += uint64_t(mesh->TriangleIndexCount() / 3);
             }
@@ -342,7 +342,7 @@ auto PoolOverflows(const rbp::World &world) {
 
 std::optional<std::pair<uint32_t, bool>> LeafMesh(const state::Registry &r, const ColliderInput &leaf) {
     const auto &shape = leaf.Shape;
-    const auto mesh = IsMeshBackedShape(shape.Shape) ? TryGetMesh(r, shape.MeshEntity) : std::nullopt;
+    const auto mesh = IsMeshBackedShape(shape.Shape) ? TryGetPolygons(r, shape.MeshEntity) : std::nullopt;
     if (!mesh) return {};
     return std::pair{mesh->GetStoreId(), std::holds_alternative<physics::TriangleMesh>(shape.Shape)};
 }

@@ -4,6 +4,7 @@
 struct ViewportRenderResources {
     uint64_t InFlight{};
     bool RenderPending{false};
+    std::vector<std::shared_ptr<mtl::ComputeChain>> SurfaceWork;
 };
 
 // Submit the phase after applying all disocclusions to its cull.

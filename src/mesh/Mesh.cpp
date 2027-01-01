@@ -63,13 +63,21 @@ std::optional<Mesh> TryGetMesh(const state::Registry &r, state::Entity e) {
     return GetMesh(r, e);
 }
 
+std::optional<Mesh> TryGetPolygons(const state::Registry &r, state::Entity e) {
+    const auto *live = r.try_get<const EvaluatedMesh>(e);
+    if (live && live->Deferred.Levels && !live->Deferred.Shared()) return {};
+    return TryGetMesh(r, e);
+}
+
 ElementView<uvec3> Mesh::DerivedTriangles() const { return Store->TriangleView(StoreId); }
 
 std::span<const Vertex> Mesh::VertexValues() const { return Store->GetHandleValues(StoreId, MeshStore::ElementDomain::Vertex, Store->Arenas().Vertices); }
 
+std::span<const uint32_t> Mesh::CornerVertices() const { return Store->GetHandleValues(StoreId, MeshStore::ElementDomain::Halfedge, Store->Arenas().FaceCorners); }
+
 TriangleVertexView Mesh::TriangleVertices() const {
     if (!TriangleIndexCount()) return {};
-    return {Store->GetTriangleCorners(StoreId), Store->GetHandleValues(StoreId, MeshStore::ElementDomain::Halfedge, Store->Arenas().FaceCorners)};
+    return {Store->GetTriangleCorners(StoreId), CornerVertices()};
 }
 
 uint32_t Mesh::TriangleIndexCount() const { return Store->Get(StoreId).TriangleData.Count * 3; }

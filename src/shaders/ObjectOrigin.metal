@@ -23,8 +23,9 @@ vertex ObjectOriginVaryings ObjectOriginVertex(
     const ObjectOriginVaryings culled{float4(2.0f, 2.0f, 2.0f, 1.0f), float2(0.0f), float3(0.0f)};
     const uint state = uint(scene.InstanceStates(view.InstanceStateSlot)[slot]);
     if ((state & (STATE_SELECTED | STATE_ACTIVE)) == 0u || (state & InstancePrimaryHidden) != 0u) return culled;
-    const uint mesh = scene.InstanceRecords(view.InstanceRecordSlot)[slot].Mesh;
-    if (mesh != InvalidOffset && (scene.MeshRecords(view.MeshRecordSlot)[mesh].Display.Flags & uint(MeshletInstanceFlag::OverlayOnly)) != 0u) return culled;
+    const uint mesh = scene.Instance(slot).Mesh;
+    constexpr uint skip = uint(MeshletInstanceFlag::OverlayOnly) | uint(MeshletInstanceFlag::SharedSurface);
+    if (mesh != InvalidOffset && (scene.Mesh(mesh).Display.Flags & skip) != 0u) return culled;
     const float4 clip = scene.ViewProj() * float4(float3(scene.Model(slot).P), 1.0f);
     if (clip.w <= 0.0f) return culled;
     const float2 offset = OriginCorners[vertex_id] * (pc.RadiusPx + 1.0f);

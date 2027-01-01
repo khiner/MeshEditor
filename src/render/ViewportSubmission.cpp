@@ -1,5 +1,6 @@
 #include "render/ViewportSubmission.h"
 #include "metal/AutoreleaseScope.h"
+#include "metal/Dispatch.h"
 
 #include "Profile.h"
 #include "action/Errors.h"
@@ -72,14 +73,34 @@ void WaitForRender(state::Registry &r) {
     const mtl::AutoreleaseScope native_scope;
     if (const auto *preview = r.Resources.find<MaterialPreviewScene>(); preview && preview->R) WaitForRender(*preview->R);
     auto &resources = r.Resources.get<ViewportRenderResources>();
-    if (!resources.RenderPending) return;
-
-    {
+    // A preparation can be abandoned before a render command is committed.
+    // Each producer has its own feedback and validation word.
+    bool failed = false;
+    for (auto &work : resources.SurfaceWork) {
+        try {
+            work->Complete();
+        } catch (const std::exception &e) {
+            action::Fail(r, e.what());
+            failed = true;
+        }
+    }
+    resources.SurfaceWork.clear();
+    if (resources.RenderPending) {
         const profile::CpuScope scope{"WaitGpu"};
         const auto completion = r.Resources.get<const mtl::Context>().Wait(resources.InFlight);
         if (!completion.Error.empty()) action::Fail(r, completion.Error);
         profile::Resolve(completion);
     }
+    if (failed) {
+        for (auto viewport : r.view<const Viewport>()) {
+            auto &live = r.edit<Viewport>(viewport);
+            live.Surfaces.reset();
+            live.Targets.MeshLightInputs.reset();
+            live.Rays.reset();
+            live.RenderRequested = true;
+        }
+    }
+    if (!resources.RenderPending) return;
     resources.InFlight = 0u;
     // Redraw after growing overflowed fragment lists or ray queues.
     for (const auto viewport : r.view<Viewport>()) {

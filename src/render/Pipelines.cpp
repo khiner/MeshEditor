@@ -21,7 +21,7 @@ constexpr DepthState DepthTestNoWriteGreaterEqual{.Write = false, .Compare = MTL
 constexpr mtl::FunctionConstant BoolConstant(auto index, bool value) {
     return {uint32_t(index), MTL::DataTypeBool, value ? 1u : 0u};
 }
-FunctionRef MeshletVisibilityVertex() { return {"MeshletTransform.metal", "MeshletVisibilityMesh"}; }
+FunctionRef MeshletVisibilityVertex(bool scene_only = false) { return {"MeshletTransform.metal", "MeshletVisibilityMesh", {BoolConstant(MeshletVisibilityConstant::CanonicalOpaque, scene_only)}}; }
 
 RenderPipeline CreateMeshPipeline(
     mtl::LibraryCache &libraries, std::optional<FunctionRef> fragment, const PassFormats &formats,
@@ -285,7 +285,8 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       TransparentList{CreateMeshPipeline(libraries, FunctionRef{"Transparency.metal", "TransparentListFragment"}, {{}, SceneFormats().Depth}, {}, DepthTestNoWriteGreaterEqual, MeshletVisibilityVertex())},
       FragmentListArguments{libraries, {"Transparency.metal", "FragmentListArguments"}},
       TransparentComposite{CreateMeshPipeline(libraries, FunctionRef{"Transparency.metal", "TransparentCompositeFragment"}, SceneFormats(), {NoWrite}, DepthTestNoWriteGreaterEqual, MeshletVisibilityVertex())},
-      MeshletVisibilityOpaque{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityOpaqueFragment"}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
+      MeshletVisibilityOpaque{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityOpaqueFragment"}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex(true))},
+      MeshletVisibilitySurface{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityOpaqueFragment"}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
       MeshletVisibilityCoverage{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityPrimitiveFragment"}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
       MeshletVisibilityLayer{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityLayerFragment", {BoolConstant(MeshletVisibilityConstant::MotionLayer, false)}}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
       MeshletVisibilityMotion{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityLayerFragment", {BoolConstant(MeshletVisibilityConstant::MotionLayer, true)}}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},

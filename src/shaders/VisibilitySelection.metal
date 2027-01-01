@@ -8,7 +8,7 @@ inline uint OutlinedObjectId(uint id, device const BindlessSet &bindless, consta
     const uint visible_index = (id >> uint(VisibilityId::TriangleBits)) & VisibilityIndexMask;
     const VisibleMeshlet visible = BindlessBuffer(VisibleMeshlet, bindless, pc.VisibleMeshletSlot)[visible_index];
     const uint slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[visible.Instance];
-    device const MeshDisplay &display = BindlessBuffer(MeshRecord, bindless, view.MeshRecordSlot)[visible.Mesh].Display;
+    device const MeshDisplay &display = SceneRow<MeshRecord>(bindless, view.MeshRecordSlot, view.SurfaceMeshes, visible.Mesh)->Display;
     const uint state = uint(BindlessBuffer(uchar, bindless, view.InstanceStateSlot)[slot]);
     const uint flags = InstanceFlags(display.Flags, display.PrimaryEditInstanceIndex, slot, state);
     return (flags & uint(MeshletInstanceFlag::Silhouette)) != 0u ? BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[slot].ObjectId : 0u;

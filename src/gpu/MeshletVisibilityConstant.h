@@ -4,4 +4,5 @@
 
 enum class MeshletVisibilityConstant : uint32_t {
     MotionLayer = 0,
+    CanonicalOpaque,
 };

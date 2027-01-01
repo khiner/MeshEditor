@@ -1,16 +1,22 @@
 #include "graph/Cook.h"
+#include "Profile.h"
 #include "animation/AnimationChanges.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "animation/Keying.h"
+#include "audio/AudioSamples.h"
+#include "audio/ModalModes.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/MeshVolumes.h"
 #include "graph/OccurrenceImages.h"
 #include "graph/OpNodes.h"
 #include "graph/PointOperations.h"
+#include "physics/PhysicsTypes.h"
+#include "render/AdaptiveSurface.h"
 #include "render/MeshletBoundsRefit.h"
 #include "render/Textures.h"
+#include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "timeline/Timeline.h"
 #include "viewport/InteractionComponents.h"
@@ -72,6 +78,8 @@
 #include "volume/VolumeEdit.h"
 #include "volume/VolumeStore.h"
 
+#include <numeric>
+
 using state::On;
 
 namespace graph {
@@ -120,7 +128,8 @@ struct CookPass {
     bool DependsOnEarlierCooks{};
     bool Capture{};
     uint32_t SurfaceShare{1};
-    std::set<state::Entity> Cages;
+    std::set<state::Entity> Cages, DisplayOnly;
+    std::map<state::Entity, DeferredSurface> Deferred;
     ShapeTarget ShapeCage{};
     std::map<state::Entity, uint32_t> Previews;
     std::unique_ptr<BufferArena<uint32_t>> Weights;
@@ -1277,8 +1286,32 @@ Outcome RunExtrudeSteps(state::Registry &r, const Extrude &p, uint32_t id, const
         return Stage(r, std::move(task), m);
     });
 }
+struct SurfaceResolution {
+    uint32_t Levels{};
+    uint64_t Faces{}, Bytes{};
+};
+
+// Resolve the polygon contract independently of allocation and display tessellation.
+std::expected<SurfaceResolution, NodeFault> ResolveSurface(const MeshStore::Record &record, SubdivisionScheme scheme, uint32_t levels, bool render, uint32_t share, bool keep_layers) {
+    const uint64_t faces = record.FaceData.Count;
+    if (!faces || !levels) return SurfaceResolution{};
+    const uint64_t corners = record.TriangleData.Count + 2 * faces;
+    const bool loop = scheme == SubdivisionScheme::Loop;
+    if (loop && corners != 3 * faces) return std::unexpected(NodeFault::NeedsTriangles);
+    const uint64_t per_face = 1024 + (keep_layers ? 16ull * record.SkinGroups + 32ull * record.MorphTargetCount : 0ull);
+    const auto count = [&](uint32_t level) { return (loop ? 4 * faces : corners) << (2 * (level - 1)); };
+    if (levels == SubdivisionSurface::Auto) {
+        const uint64_t budget = (render ? 2ull : 1ull) * (1ull << 30) / share;
+        levels = SubdivisionSurface::AutoLevel(render);
+        while (levels && count(levels) > budget / per_face) --levels;
+        if (!levels) return SurfaceResolution{};
+    }
+    if (levels > 6 || count(levels) > (4ull << 30) / per_face) return std::unexpected(NodeFault::TooLarge);
+    return SurfaceResolution{levels, count(levels), count(levels) * per_face};
+}
+
 // Remove faces marked as holes after the last level.
-Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const Masks &m, state::Entity terminal) {
+Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const Masks &m, state::Entity terminal, bool publish, bool parents = false) {
     const auto &surfaces = r.Resources.get<const CookPass>();
     const bool displayed = terminal != state::Null;
     const bool editing = displayed && surfaces.Cages.contains(terminal);
@@ -1286,37 +1319,57 @@ Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const 
     const auto requested = render && p.RenderLevels != SubdivisionSurface::Auto ? p.RenderLevels : p.Levels;
     const bool cage = requested && editing && (p.EditCage || surfaces.ShapeCage.Mesh == terminal);
     const auto input = id;
-    if (cage) id = CloneOnRound(r, m.Round, id);
-    return PlanAfterRound(m, input, [&r, p, id, input, m, terminal, displayed, cage, render, levels = requested] mutable -> Outcome {
+    const bool adaptive = publish && displayed && p.UsesAdaptive(render) && (!editing || cage);
+    const bool reader = adaptive && !editing && !surfaces.DisplayOnly.contains(terminal);
+    const auto preview = cage || reader ? CloneOnRound(r, m.Round, id) : InvalidOffset;
+    if (cage) id = preview;
+    return PlanAfterRound(m, input, [&r, p, id, input, m, terminal, displayed, cage, render, requested, parents, adaptive, reader, preview] -> Outcome {
         auto &meshes = r.Resources.get<MeshStore>();
         const Mesh mesh{meshes, id};
         auto &pass = r.Resources.get<CookPass>();
         if (displayed) {
             pass.Forget(terminal);
+            pass.Deferred.erase(terminal);
             meshes.WriteRecord(input).SubdivisionLevel = 0;
         }
         const auto unchanged = [&](Outcome result) {
-            if (cage) meshes.Release(id);
+            if (preview != InvalidOffset) meshes.Release(preview);
             return result;
         };
-        if (!mesh.FaceCount() || !levels) return unchanged(input);
         const auto &record = meshes.Get(id);
-        const uint64_t corners = uint64_t(record.TriangleData.Count) + 2ull * mesh.FaceCount();
-        if (p.Scheme == SubdivisionScheme::Loop && corners != 3ull * mesh.FaceCount()) return unchanged(std::unexpected(NodeFault::NeedsTriangles));
-        // Estimate the materialized mesh and topology scratch before reserving blocks.
         const auto *preview_layer = cage && pass.ShapeCage.Mesh == terminal ? FindLayer(record.Shapes, pass.ShapeCage.Id) : nullptr;
-        const uint64_t face_bytes = displayed && (!cage || preview_layer) ? 1024 : 1024 + 16 * record.SkinGroups + 32 * record.MorphTargetCount;
-        const uint64_t first = p.Scheme == SubdivisionScheme::Loop ? 4ull * mesh.FaceCount() : corners;
-        const auto cost = [&](uint32_t n) { return n ? (first * face_bytes) << (2u * (n - 1)) : 0ull; };
-        if (levels == SubdivisionSurface::Auto) {
-            levels = render ? 2 : 1;
-            const auto budget = (render ? 2ull : 1ull) * (1ull << 30) / (displayed ? pass.SurfaceShare : 1u);
-            while (levels && cost(levels) > budget) --levels;
+        const auto fixed = ResolveSurface(record, p.Scheme, requested, render, displayed ? pass.SurfaceShare : 1u, !displayed || (cage && !preview_layer));
+        if (!fixed) return unchanged(std::unexpected(fixed.error()));
+        const auto levels = fixed->Levels;
+        const bool sample = adaptive && !preview_layer && (reader || pass.DisplayOnly.contains(terminal)) &&
+            AdaptiveGeometry(mesh) && CanCompileSurface(mesh, p.Boundary);
+        const bool shared = reader && sample && levels;
+        if (sample) {
+            using Storage = DeferredSurface::Storage;
+            pass.Deferred.emplace(terminal, DeferredSurface{levels, {p.Scheme, p.Boundary, p.FaceVarying, p.Triangles}, shared ? Storage::Shared : Storage::Cage});
         }
         if (!levels) return unchanged(input);
-        if (levels > 6 || cost(levels) > (4ull << 30)) return unchanged(std::unexpected(NodeFault::TooLarge));
-        if (cage) {
-            pass.Previews[terminal] = id;
+        if (reader) {
+            if (shared) pass.Previews[terminal] = preview;
+            else meshes.Release(preview);
+        }
+        if (sample && !shared) {
+            if (cage) {
+                // The identity placement carries the same sparse face handles as the control mesh.
+                pass.Previews[terminal] = id;
+                const auto attr = meshes.AddAttribute(id, AttributeDomain::Face, AttributeType::Int, CageFaceName, {InvalidOffset}).value();
+                std::vector<int32_t> faces(mesh.GetConnectivity().FaceRangeValues.size());
+                std::iota(faces.begin(), faces.end(), 0);
+                meshes.SetAttribute<int32_t>(attr, 0, faces);
+            }
+            profile::RecordCounter("SubdivisionDeferredFaces", fixed->Faces);
+            return input;
+        }
+        profile::RecordCounter("SubdivisionSplits", levels);
+        profile::RecordCounter("SubdivisionOutputFacesBeforeHoles", fixed->Faces);
+        profile::RecordCounter("SubdivisionEstimatedBytes", fixed->Bytes);
+        if (cage) pass.Previews[terminal] = id;
+        if (cage || shared || parents) {
             // The first split records each parent face. Subsequent levels inherit it like a face set.
             (void)meshes.AddAttribute(id, AttributeDomain::Face, AttributeType::Int, CageFaceName, {InvalidOffset}).value();
         }
@@ -1327,7 +1380,7 @@ Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const 
             const auto input = SurfaceInput(graph);
             const auto source = input == NoNode ? state::Null : graph.Nodes[input].Entity;
             const auto *link = source != state::Null && !graph.Nodes[input].InBuiltinSubgraph ? r.try_get<const CacheLink>(source) : nullptr;
-            const bool moving = !cage && plan.HoleAttribute == InvalidOffset && link && link->PointsOnly && link->Slot == UINT32_MAX;
+            const bool moving = !cage && !shared && plan.HoleAttribute == InvalidOffset && link && link->PointsOnly && link->Slot == UINT32_MAX;
             const bool deform = !cage && (record.SkinGroups || record.MorphTargetCount);
             if (moving || deform || preview_layer || (cage && plan.HoleAttribute == InvalidOffset)) {
                 if (!pass.Weights) pass.Weights = std::make_unique<BufferArena<uint32_t>>(meshes.BufferContext());
@@ -1358,7 +1411,7 @@ Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const 
             }
         }
         auto target = m;
-        if (cage) {
+        if (cage || shared) {
             target.Drawn = nullptr;
             target.Publish = false;
             target.Outputs = {};
@@ -3069,12 +3122,17 @@ Outcome RunKind(state::Registry &r, state::Entity mesh, const CookPlan &plan, st
             edited = path_run ? RunPlacing(r, path, p, id, masks, evaluation.Selection, linked, *path_run) : RunElement(r, p, id, masks, linked);
         } else if constexpr (std::same_as<K, SubdivisionSurface>) {
             ApplyCacheRules(r, plan, node, p);
+            bool parents = false;
             // A cage-only export may end on an earlier subdivision node with its own level.
             if (node == plan.ResultNode && (mode == RunMode::Transient || mode == RunMode::RebuildSurface) && &plan == r.try_get<const CookPlan>(mesh)) {
-                if (const auto *surface = TryRecordOf(r, SurfaceMesh(r, mesh))) p.Levels = surface->SubdivisionLevel;
+                const auto *live = r.try_get<const EvaluatedMesh>(mesh);
+                if (live && live->Deferred.Levels) {
+                    p.Levels = live->Deferred.Levels;
+                    parents = true;
+                } else if (const auto *surface = TryRecordOf(r, SurfaceMesh(r, mesh))) p.Levels = surface->SubdivisionLevel;
                 p.RenderLevels = SubdivisionSurface::Auto;
             }
-            edited = Run(r, p, id, masks, node == plan.ResultNode && (mode == RunMode::Publish || mode == RunMode::RebuildSurface) ? mesh : state::Null);
+            edited = Run(r, p, id, masks, node == plan.ResultNode && (mode == RunMode::Publish || mode == RunMode::RebuildSurface) ? mesh : state::Null, mode == RunMode::Publish, parents);
         } else if constexpr (std::same_as<K, StoreNamedAttribute>) {
             // Remove renamed attributes from the step's temporaries after evaluation.
             edited = PlanAfterRound(masks, id, [&meshes, p, id, value = OperandOf(plan, values, evaluation.Attributes, node, 1u), &temporaries = masks.Step.Temporaries] { return Store(meshes, NameView(p.Name), p.Domain, id, value, temporaries); });
@@ -3598,6 +3656,12 @@ void FinishNode(state::Registry &r, const PathRun &run, size_t i, store::Hash128
     if (!run.Holds) return;
     const auto &plan = *run.Cook->Plan;
     const auto path = PathOf(plan, run.Path[i]);
+    // A deferred terminal still names the displayed operation, but its controls cannot satisfy a downstream mesh link.
+    const auto &surfaces = r.Resources.get<const CookPass>().Deferred;
+    if (run.Displays && run.Path[i] == plan.ResultNode && surfaces.contains(run.Cook->Mesh) && !surfaces.at(run.Cook->Mesh).Shared()) {
+        Drop<NodeResult, NodeTopology>(r, path);
+        return;
+    }
     auto &nodes = HeldOf(r).Nodes;
     if (run.Faulted) {
         if (run.Displays) Drop<NodeResult, NodeTopology, NodeHandle>(r, path);
@@ -3779,10 +3843,13 @@ void SaveInputs(state::Registry &r, CookRound &round, std::span<PathRun *const> 
 }
 
 // Derive selection from the edit domain after topology or domain changes.
-void PublishCooked(state::Registry &r, state::Entity mesh_entity, uint32_t record, const NodePath &tip, bool rendered, bool topology) {
+void PublishCooked(state::Registry &r, state::Entity mesh_entity, uint32_t record, const NodePath &tip, bool rendered, bool topology, DeferredSurface deferred = {}, bool points_only = false) {
     auto &meshes = r.Resources.get<MeshStore>();
     const auto *live = r.try_get<const EvaluatedMesh>(mesh_entity);
-    if (!live || live->StoreId != record || live->Tip != tip) r.emplace_or_replace<EvaluatedMesh>(mesh_entity, record, tip);
+    if (!live || live->StoreId != record || live->Tip != tip || live->Deferred != deferred)
+        r.emplace_or_replace<EvaluatedMesh>(mesh_entity, record, tip, deferred);
+    if (deferred) meshes.PublishSurface(record, points_only);
+    if (deferred.Shared() && meshes.Get(record).RenderTopologies) meshes.ReleaseRender(std::span{&record, 1u});
     RefreshMeshBinding(r, record);
     const auto &cooked = meshes.Get(record);
     const bool ready = rendered && cooked.RenderTopologies != 0u;
@@ -3869,7 +3936,7 @@ void ResumePath(state::Registry &r, PathRun &run, CookRound &round) {
     const bool refit = preview != pass.Motion.end() && preview->second.Preview && held + 2u == path.size() &&
         plan.Nodes[path[held]].Kind == KindOf<TransformElements> && r.all_of<StagedNode>(plan.Nodes[path[held]].Entity) && !cook.Changed.empty() && !cook.Changed[path.back()] &&
         r.all_of<GraphOwnedMesh>(cook.Mesh);
-    const auto holds = [&](size_t count) { return prior != InvalidOffset && count && std::ranges::equal(live.Tip, entity_at(count - 1u)) && RecordOutputs(meshes, prior) == after(count - 1u); };
+    const auto holds = [&](size_t count) { return prior != InvalidOffset && !live.Deferred && count && std::ranges::equal(live.Tip, entity_at(count - 1u)) && RecordOutputs(meshes, prior) == after(count - 1u); };
     // A saved state must leave room for the nodes from `first` onward to add elements without moving the record at every step.
     const auto fits = [&](const auto &saved, size_t first) { return saved.Room || !GrowsFrom(run, first); };
     bool restored = false, restored_store = false, fitted = true;
@@ -5763,7 +5830,8 @@ std::vector<uint32_t> FinishCooks(state::Registry &r, CookRound &round, std::deq
             PublishPlacements(r, cook.Mesh, prototype != state::Null ? prototype : out.MeshEntity, std::move(transforms[i]), out.Subgraph, std::move(cook.SourceIds));
         }
         const bool topology = !run.Holds || out.Record != run.Start || TopologyRevisions(meshes, out.Record) != run.Topology;
-        PublishCooked(r, cook.Mesh, out.Record, run.Holds && !run.Faulted ? KeyOf(*cook.Plan, run.Path.back()) : NodePath{}, run.Rendered, topology);
+        auto deferred = r.Resources.get<CookPass>().Deferred.extract(cook.Mesh);
+        PublishCooked(r, cook.Mesh, out.Record, run.Holds && !run.Faulted ? KeyOf(*cook.Plan, run.Path.back()) : NodePath{}, run.Rendered, topology, deferred ? deferred.mapped() : DeferredSurface{});
     }
     previews.Submit(r);
     return cooks | std::views::transform([](const GraphCook &cook) { return cook.Paths.front().Out.Record; }) | std::ranges::to<std::vector>();
@@ -6430,6 +6498,41 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
         changes.Objects.clear();
         changes.ReferencesEpoch = r.Epoch;
     }
+    // Determine fixed polygon readers before starting the producer. The camera never participates in this decision.
+    if (!nodes.empty() || !surfaces.DisplayOnly.empty()) {
+        std::set<state::Entity> display_only;
+        const auto mode = r.get<const Interaction>(state::Document).Mode;
+        if (mode == InteractionMode::Object || mode == InteractionMode::Edit) {
+            for (const auto [node, p] : nodes.each()) {
+                const auto mesh = p.AdaptiveOwner(r, node, capture);
+                if (mesh == state::Null) continue;
+                if (surfaces.Cages.contains(mesh) && !p.EditCage) continue;
+                display_only.insert(mesh);
+            }
+            if (!display_only.empty()) {
+                for (const auto &[producer, reader] : changes.Readers) display_only.erase(producer);
+                for (const auto [object, shape] : r.view<const ColliderShape>().each())
+                    display_only.erase(shape.MeshEntity == state::Null ? FindMeshEntity(r, object) : shape.MeshEntity);
+                // SoundVertices is derived after graph evaluation. Its source handles
+                // already require the polygon domain on the first cook, including replay.
+                for (const auto [_, geometry, samples] : r.view<const ObjectGeometry, const VertexSamples>().each())
+                    if (!samples.Clips.empty()) display_only.erase(geometry.Entity);
+                for (const auto [_, geometry, modes] : r.view<const ObjectGeometry, const ModalModes>().each())
+                    if (!modes.Vertices.empty()) display_only.erase(geometry.Entity);
+            }
+        }
+        if (cook && display_only != surfaces.DisplayOnly) {
+            const auto invalidate = [&](state::Entity mesh) {
+                if (r.valid(mesh))
+                    if (auto node = TerminalSurface(r, mesh); node != state::Null) changes.Inputs.emplace(node);
+            };
+            for (auto mesh : surfaces.DisplayOnly)
+                if (!display_only.contains(mesh)) invalidate(mesh);
+            for (auto mesh : display_only)
+                if (!surfaces.DisplayOnly.contains(mesh)) invalidate(mesh);
+        }
+        if (cook || pass == EventPass::Restore) surfaces.DisplayOnly = std::move(display_only);
+    }
     if (cook && !changes.Textures.empty()) {
         for (const auto [mesh, plan] : std::as_const(r).view<const CookPlan>().each()) {
             for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
@@ -6701,7 +6804,7 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
     if (!ops.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
     auto &store = r.Resources.get<MeshStore>();
     auto &errors = r.Resources.get<CacheReaders>().Errors;
-    std::vector<std::pair<state::Entity, bool>> refreshed;
+    std::vector<std::tuple<state::Entity, bool, bool>> refreshed;
     std::set<state::Entity> skip;
     std::map<state::Entity, state::Entity> groups;
     const bool selecting = !r.view<const PlacementSelection>().empty();
@@ -6718,7 +6821,7 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
             if (std::ranges::binary_search(dimensions, root) && it != changed.end() && std::ranges::count(it->second, true) == 1 &&
                 batch_points.RepositionPrimitive(r, e, plan, root)) {
                 skip.insert(e);
-                refreshed.emplace_back(e, true);
+                refreshed.emplace_back(e, true, true);
                 continue;
             }
         }
@@ -6731,7 +6834,10 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
             const bool reuse = timed.contains(e) && !std::ranges::binary_search(authored, e) && live && store.TryGet(live->StoreId);
             const auto input = SurfaceInput(plan);
             const bool direct = input != NoNode && plan.Nodes[input].Entity == node;
-            const bool update = reuse && (plan.Nodes.size() == 1 || (direct && SurfaceLevel(r, e) == 0 && !r.all_of<GraphPlacements>(e)));
+            // A deferred terminal still owns the cache's original vertices. Its
+            // resolved polygon level describes a future read, not the live record.
+            const bool update = reuse && (plan.Nodes.size() == 1 || (direct && !r.all_of<GraphPlacements>(e) &&
+                (live->Deferred ? !live->Deferred.Shared() && link->PointsOnly : SurfaceLevel(r, e) == 0)));
             const auto *motion = reuse && direct ? batch_points.Find(surfaces, e, live->StoreId) : nullptr;
             if (motion && motion->Source != node) motion = nullptr;
             const auto cage = motion ? batch_points.Input(*motion) : std::span<Vertex>{};
@@ -6752,7 +6858,7 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
             // In-place playback leaves the saved cage at an older frame.
             if (direct) Drop<NodeResult>(r, PathOf(plan, input));
             skip.insert(e);
-            refreshed.emplace_back(e, !sample->Refreshed->RenderChanged);
+            refreshed.emplace_back(e, !sample->Refreshed->RenderChanged, sample->Refreshed->PointsOnly);
             if (sample->Refreshed->BoundsOnly) batch_points.Bounds.push_back({&store.Get(live->StoreId), nullptr, {}});
             if (sample->Refreshed->Moved) batch_points.Move(e, live->StoreId, motion);
         }
@@ -6761,9 +6867,10 @@ std::vector<state::Entity> SettleChanges(state::Registry &r, EventPass pass, std
     auto refreshed_records = refreshed | std::views::keys | std::views::transform([&](state::Entity e) { return r.get<const EvaluatedMesh>(e).StoreId; }) | std::ranges::to<std::vector>();
     const auto surfaced = DrawLevelSets(r, refreshed_records | std::views::transform([](uint32_t &record) { return &record; }) | std::ranges::to<std::vector>());
     for (size_t i = 0; i < refreshed.size(); ++i) {
-        const auto [e, rendered] = refreshed[i];
+        const auto [e, rendered, points_only] = refreshed[i];
         if (surfaced[i]) ReleaseMeshEditWork(r, e);
-        PublishCooked(r, e, refreshed_records[i], NodePath{r.get<const EvaluatedMesh>(e).Tip}, rendered && !surfaced[i], surfaced[i]);
+        const auto &live = r.get<const EvaluatedMesh>(e);
+        PublishCooked(r, e, refreshed_records[i], NodePath{live.Tip}, rendered && !surfaced[i], surfaced[i], live.Deferred, points_only && !surfaced[i]);
     }
     // Prototype groups can exchange rows. Capture selected source IDs before the
     // first group publishes, then translate them into the new visible ordering.
@@ -6958,6 +7065,12 @@ std::vector<Transform> ReadPlacements(const Mesh &mesh) {
     for (auto v : mesh.vertices()) result.push_back(poses[*v]);
     return result;
 }
+state::Entity graph::SubdivisionSurface::AdaptiveOwner(const state::Registry &r, state::Entity node, bool render) const {
+    if (!UsesAdaptive(render)) return state::Null;
+    const auto mesh = r.get<const GraphNode>(node).Graph;
+    return TerminalSurface(r, mesh) == node ? mesh : state::Null;
+}
+
 state::Entity graph::TerminalSurface(const state::Registry &r, state::Entity mesh) {
     const auto *plan = r.try_get<const CookPlan>(mesh);
     return plan ? TerminalSurface(*plan) : state::Null;
@@ -7022,9 +7135,21 @@ state::Entity SurfaceMesh(const state::Registry &r, state::Entity mesh) {
 bool MatchesSurface(const state::Registry &r, state::Entity mesh, uint32_t id) {
     if (id == InvalidOffset) return false;
     const auto &store = r.Resources.get<const MeshStore>();
-    const auto &before = RecordOf(r, mesh), &after = store.Get(id);
-    return after.StoredTargets() == before.MorphTargetCount && after.StoredSkinGroups() == before.SkinGroups &&
-        Mesh{store, id}.VertexCount() == GetMesh(r, SurfaceMesh(r, mesh)).VertexCount();
+    const auto &before = RecordOf(r, r.get<const EvaluatedMesh>(mesh).Deferred.Shared() ? SurfaceMesh(r, mesh) : mesh), &after = store.Get(id);
+    if (after.StoredTargets() != before.MorphTargetCount || after.StoredSkinGroups() != before.SkinGroups) return false;
+    if (const auto levels = r.get<const EvaluatedMesh>(mesh).Deferred.Levels) {
+        uint64_t corners = before.TriangleData.Count + 2ull * before.FaceData.Count;
+        if (const auto attr = FindSubdivisionAttribute(store, before.StoreId, HoleName); attr != InvalidOffset) {
+            const auto holes = store.AttributeView<bool>(attr);
+            const Mesh cage{store, before.StoreId};
+            for (auto face : cage.faces()) {
+                const auto range = cage.GetConnectivity().FaceRange(*face);
+                if (holes.GetOr(*face)) corners -= range.y - range.x;
+            }
+        }
+        return after.FaceData.Count == (corners << (2 * (levels - 1)));
+    }
+    return Mesh{store, id}.VertexCount() == GetMesh(r, SurfaceMesh(r, mesh)).VertexCount();
 }
 
 // Freezing turns the displayed surface into a polygon source, which needs its own vertex layers.
@@ -7033,17 +7158,20 @@ bool MaterializeSurface(state::Registry &r, state::Entity mesh) {
     auto &store = r.Resources.get<MeshStore>();
     const auto prior = r.get<const EvaluatedMesh>(mesh).StoreId;
     const bool preview = SurfaceMesh(r, mesh) != mesh;
-    if (!preview && !store.Get(prior).CageDeform) return true;
-    auto ops = PassAt(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame);
-    const auto &plan = r.get<const CookPlan>(mesh);
-    PrepareOpPrograms(r, ops, mesh, plan);
-    if (!ops.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
-    const auto id = Evaluate(r, mesh, plan, ops, {}, RunMode::Transient);
-    if (!MatchesSurface(r, mesh, id)) {
-        if (id != InvalidOffset && id != prior) store.Release(id);
-        return false;
+    if (!preview && !store.Get(prior).CageDeform && !r.get<const EvaluatedMesh>(mesh).Deferred.Levels) return true;
+    auto id = prior;
+    if (!r.get<const EvaluatedMesh>(mesh).Deferred.Shared() || !MatchesSurface(r, mesh, id)) {
+        auto ops = PassAt(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame);
+        const auto &plan = r.get<const CookPlan>(mesh);
+        PrepareOpPrograms(r, ops, mesh, plan);
+        if (!ops.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
+        id = Evaluate(r, mesh, plan, ops, {}, RunMode::Transient);
+        if (!MatchesSurface(r, mesh, id)) {
+            if (id != InvalidOffset && id != prior) store.Release(id);
+            return false;
+        }
+        TakeMaterials(store, MaterialsOf(store, prior), id);
     }
-    TakeMaterials(store, MaterialsOf(store, prior), id);
     if (preview) r.remove<GraphPlacements, GraphOwnedMesh>(mesh);
     r.Resources.get<CookPass>().Forget(mesh);
     PublishCooked(r, mesh, id, {}, false, true);
@@ -7112,8 +7240,35 @@ std::optional<uint32_t> SurfaceLevel(const state::Registry &r, state::Entity mes
     const auto *plan = r.try_get<const graph::CookPlan>(mesh);
     const auto *live = r.try_get<const EvaluatedMesh>(mesh);
     if (plan && graph::TerminalSurface(*plan) != state::Null && live)
-        if (const auto *record = r.Resources.get<const MeshStore>().TryGet(live->StoreId)) return record->SubdivisionLevel;
+        if (const auto *record = r.Resources.get<const MeshStore>().TryGet(live->StoreId)) return live->Deferred.Levels ? live->Deferred.Levels : record->SubdivisionLevel;
     return {};
+}
+
+bool ReadPolygons(state::Registry &r, std::span<const state::Entity> meshes, const std::function<void(const SurfaceInputs &)> &read) {
+    SurfaceInputs records;
+    std::vector<state::Entity> missing;
+    for (auto e : meshes) {
+        const auto id = DrawnStoreId(r, e);
+        if (!id) return false;
+        if (!records.emplace(e, *id).second) continue;
+        const auto *live = r.try_get<const EvaluatedMesh>(e);
+        if (!live || (live->Deferred.Shared() && MatchesSurface(r, e, *id))) continue;
+        if (live->Deferred.Levels || RecordOf(r, SurfaceMesh(r, e)).CageDeform) missing.push_back(e);
+    }
+    if (missing.empty()) {
+        read(records);
+        return true;
+    }
+    bool ok = false;
+    FrameReader{r, missing}.Read(r.get<const TimelinePlayback>(state::Document).CurrentFrame, [&](std::span<const uint32_t> ids) {
+        for (const auto &[mesh, id] : std::views::zip(missing, ids)) {
+            if (!MatchesSurface(r, mesh, id)) return;
+            records.at(mesh) = id;
+        }
+        read(records);
+        ok = true;
+    });
+    return ok;
 }
 
 void ReadSurfaceInputs(state::Registry &r, const std::function<void(SurfaceInputs)> &read) {
@@ -7135,7 +7290,7 @@ void ReadSurfaceInputs(state::Registry &r, const std::function<void(SurfaceInput
         const auto cache = r.get<const SubdivisionSurface>(TerminalSurface(plan)).CacheRules ? SurfaceCache(plan, plan.ResultNode) : state::Null;
         if (cache == state::Null || CacheReadsTime(r, cache)) {
             const auto path = PathOf(plan, input);
-            if (SurfaceLevel(r, mesh) == 0) id = r.get<const EvaluatedMesh>(mesh).StoreId;
+            if (const auto *live = r.try_get<const EvaluatedMesh>(mesh); live && (live->Deferred || SurfaceLevel(r, mesh) == 0)) id = live->Deferred.Shared() ? RecordOf(r, SurfaceMesh(r, mesh)).StoreId : live->StoreId;
             else if (const auto *source = Authored(r, plan.Nodes[input]).try_get<const SourceState>(path.back())) id = resolve(*source);
             else if (const auto *result = CookedOf<NodeResult>(r, path)) id = resolve(*result);
         }

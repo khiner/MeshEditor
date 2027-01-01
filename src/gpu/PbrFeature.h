@@ -53,7 +53,8 @@
     X(Volumes, EnableVolumes) /* Volumes shade themselves and cast shadows on surfaces. */                                                     \
     X(Interiors, EnableInteriors) /* Some volumes fill closed meshes. */                                                                       \
     X(Debug, EnableDebug)                                                                                                                      \
-    X(Matte, EnableMatte)
+    X(Matte, EnableMatte)                                                                                                                      \
+    X(SurfaceOverrides, EnableSurfaceOverrides)
 
 enum class PbrFeature : uint32_t {
 #define FEATURE_BIT(bit, symbol) bit,

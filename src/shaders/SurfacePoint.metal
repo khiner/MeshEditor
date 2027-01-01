@@ -5,7 +5,9 @@
 
 // Return the face material index for finest-level triangles and the primitive material index otherwise.
 inline uint SurfaceMaterialIndex(const thread Scene &scene, const thread ResolvedVisibility &resolved) {
-    if (MeshletCoarse(resolved.Meshlet) || MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle)) return MeshletPrimitiveMaterialIndex(scene, resolved.Primitive, resolved.Draw.InstanceMaterialOffset);
+    if (MeshletCoarse(resolved.Meshlet) || resolved.Draw.CornerClassMode == uint(CornerClassMode::Sampled) ||
+        MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle))
+        return MeshletPrimitiveMaterialIndex(scene, resolved.Primitive, resolved.Draw.InstanceMaterialOffset);
     return MeshletFaceMaterialIndex(scene, resolved.Draw, scene.TriangleFace(resolved.Draw, resolved.Triangle));
 }
 
@@ -19,7 +21,7 @@ inline device const OpAttributeRef *PatternAttributes(const thread Scene &scene,
         if (binding.Row != InvalidOffset) row = binding.Row;
         p.Index = int(binding.Point);
     }
-    return BindlessBuffer(OpAttributeRef, scene.B, scene.View.AttributeRowSlot) + row * scene.View.AttributeColumns;
+    return scene.Attributes(row);
 }
 // Supply weighted corners, vertices and face for named attribute reads.
 inline void SurfaceElements(thread OpPoint &p, device const BindlessSet &b, device const OpAttributeRef *attributes, uint3 corners, uint3 vertices, uint face, PerspectiveWeights weights) {

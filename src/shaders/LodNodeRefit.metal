@@ -15,15 +15,14 @@ struct RefitChild {
 };
 
 inline RefitChild ReadRefitChild(device const BindlessSet &b, LodNodeRefitJob job, uint child) {
-    const uint first_meshlet = TreeFirstItem(job.NodeCount);
-    if (child < first_meshlet) {
-        if (child >= job.NodeCount) return {};
+    if (child >= job.ChildEnd) return {};
+    if (child < job.FirstItem) {
         const LodNode node = BindlessBuffer(LodNode, b, job.Nodes.Slot)[job.Nodes.Offset + child];
         const float4 sphere = float4(float3(node.Center), node.Radius);
         return {sphere, sphere, node.Error, node.Finest, any(node.Live != 0u)};
     }
-    const uint handle = child - first_meshlet, address = job.FirstMeshlet + handle;
-    if (handle >= job.MeshletCount || !(BindlessBuffer(uint, b, job.MeshletLiveSlot)[address / RenderBlockSize] >> (address % RenderBlockSize) & 1u)) return {};
+    const uint address = job.FirstMeshlet + child - job.FirstItem;
+    if (job.MeshletLiveSlot != InvalidSlot && !(BindlessBuffer(uint, b, job.MeshletLiveSlot)[address / RenderBlockSize] >> (address % RenderBlockSize) & 1u)) return {};
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, b, job.MeshletSlot)[address];
     const float4 sphere = float4(float3(meshlet.Center), meshlet.Radius);
     const uint finest = meshlet.RefinedGroup == InvalidOffset;

@@ -12,3 +12,13 @@ struct MeshletPayloadBases {
 struct MeshletPayloadSlots {
     uint32_t TriangleIds DEFAULT(InvalidSlot), VertexCorners DEFAULT(InvalidSlot), LocalTriangles DEFAULT(InvalidSlot);
 };
+
+struct SurfaceLooseShading {
+    vec3 Normal;
+    vec4 Color;
+};
+
+struct SurfaceStreams {
+    uint32_t Meshlets, Nodes, Corners, LocalTriangles;
+    uint32_t LooseShading DEFAULT(InvalidSlot), FirstLoose DEFAULT();
+};

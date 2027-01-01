@@ -739,6 +739,7 @@ std::expected<EnvironmentPrefiltered, std::string> MaterializePrefiltered(const 
 } // namespace
 
 static void IndexTextures(TextureStore &textures) {
+    ++textures.UploadRevision;
     textures.Index.clear();
     for (uint32_t i = 0; i < textures.Textures.size(); ++i) textures.Index.emplace(textures.Textures[i].ImageEntity, i);
 }
@@ -1348,6 +1349,7 @@ HdriRefs GetHdriRefs(state::Registry &r, std::string_view selected) {
 }
 
 void Reset(TextureStore &textures, state::Registry &r) {
+    ++textures.UploadRevision;
     textures.Frames.reset();
     textures.Animated.clear();
     textures.Changed.clear();

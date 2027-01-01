@@ -76,6 +76,7 @@
 #include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/SplatRender.h"
+#include "viewport/SurfaceFrame.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportEvents.h"
@@ -377,7 +378,7 @@ void RecordPrelude(mtl::ComputeEncoder compute, const Pipelines &pipelines, cons
     if (source.Has(PreludeSlot::BoundsCombine)) RecordInstanceBounds(compute, pipelines, buffers, source);
 }
 
-PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
+PreludeSource GatherPrelude(state::Registry &r, bool every_posed, std::span<const state::Entity> surfaces_only = {}) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto entries = buffers.BoundsReduceEntries.Buffer.GetMutableSpan<BoundsEntry>();
@@ -398,7 +399,8 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
         InvalidateRayPositions(*buffers.RayGeometry, record.StoreId);
         SurfacePose pose;
         const bool skin = SurfacePoseOf(r, mesh_entity, pose);
-        const bool displaced = r.all_of<MeshDisplacement>(mesh_entity);
+        // The surface sampler evaluates displacement after posing and subdivision.
+        const bool displaced = surfaces_only.empty() && r.all_of<MeshDisplacement>(mesh_entity);
         displaced_deformation |= displaced && (skin || record.SkinGroups || record.MorphTargetCount);
         for (auto [i, entry] : std::views::enumerate(entries.subspan(run.Entries.Offset, run.Entries.Count))) {
             entry.Surface = InvalidOffset;
@@ -433,11 +435,19 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
             }
         }
     };
-    for (const auto [mesh_entity, run] : r.view<const MeshBoundsDirty, const BoundsRun>().each()) gather(mesh_entity, run);
+    if (surfaces_only.empty()) {
+        for (const auto [mesh_entity, run] : r.view<const MeshBoundsDirty, const BoundsRun>().each()) gather(mesh_entity, run);
+        r.clear<MeshBoundsDirty>();
+    } else {
+        for (const auto mesh : surfaces_only) {
+            if (!r.all_of<MeshBoundsDirty, BoundsRun>(mesh)) continue;
+            gather(mesh, r.get<const BoundsRun>(mesh));
+            r.remove<MeshBoundsDirty>(mesh);
+        }
+    }
     if (every_posed) {
         for (const auto [mesh_entity, run, _] : r.view<const BoundsRun, const PosedLayout>(state::Exclude<MeshBoundsDirty>).each()) gather(mesh_entity, run);
     }
-    r.clear<MeshBoundsDirty>();
     // Pack ping-pong positions first so their offsets are final during gather.
     const auto displaced_tiles = uint32_t(displacement.size());
     uint32_t tile_count = (scratch + 1u) / 2u + displaced_tiles;
@@ -596,7 +606,8 @@ void RecordMotionBlurPostFx(state::Registry &r, const Viewport &viewport, mtl::P
     const auto &previous = *reinterpret_cast<const SceneViewUBO *>(view_ubo.data() + GpuBuffers::SceneViewUboOffset(1));
     const auto &next = *reinterpret_cast<const SceneViewUBO *>(view_ubo.data() + GpuBuffers::SceneViewUboOffset(2));
     const uint32_t camera_motion = view.ViewProj != previous.ViewProj || view.ViewProj != next.ViewProj;
-    encode::SetPushConstants(compute, MotionBlurTilesFlattenPushConstants{encode::VisibilityDecodePc(buffers), Inverse(view.ViewProj), camera_motion});
+    const auto motion = [&](uint32_t i) { return viewport.BlurSurfaces[i] ? viewport.BlurSurfaces[i]->MotionSlot() : InvalidSlot; };
+    encode::SetPushConstants(compute, MotionBlurTilesFlattenPushConstants{encode::VisibilityDecodePc(buffers), Inverse(view.ViewProj), camera_motion, motion(0), motion(1)});
     compute.Cmd->SetBuffer(*viewport.SceneViewUBO, GpuBuffers::SceneViewUboOffset(1), 5);
     compute.Cmd->SetBuffer(*viewport.SceneViewUBO, GpuBuffers::SceneViewUboOffset(2), 6);
     compute.Cmd->SetBuffer(*blur.TileIndirection, 0, 7);
@@ -629,13 +640,8 @@ struct DisplayContext {
     DisplayContext(const state::Registry &r)
         : R(r), Buffers(r.Resources.get<const GpuBuffers>()), Meshes(r.Resources.get<const MeshStore>()),
           Displays(r.Resources.get<const GpuSceneState>().Displays), Mode(r.get<const Interaction>(state::Document).Mode),
-          Primaries(r.get<const EditPrimaries>(state::Document).Drawn), SelectedMeshes(r.get<const SelectionFlags>(state::Document).ShownMeshes) {
-        if (Mode == InteractionMode::Edit) {
-            for (const auto &[mesh, object] : Primaries) {
-                const auto *placement = r.try_get<const graph::GraphPlacements>(mesh);
-                if (placement && placement->SurfacePreview) Previews.emplace(placement->MeshEntity, object);
-            }
-        }
+          Primaries(r.get<const EditPrimaries>(state::Document).Drawn), SelectedMeshes(r.get<const SelectionFlags>(state::Document).ShownMeshes),
+          Previews(SurfacePreviews(r)) {
         if (Mode == InteractionMode::Excite) {
             for (const auto [_, geometry, __] : r.view<const ObjectGeometry, const SoundVertices>().each()) SoundMeshes.insert(geometry.Entity);
         }
@@ -649,7 +655,7 @@ struct DisplayContext {
     const selection::PrimaryEditObjectMap &Primaries;
     const std::vector<state::Entity> &SelectedMeshes;
     std::unordered_set<state::Entity> SoundMeshes;
-    std::unordered_map<state::Entity, state::Entity> Previews;
+    selection::PrimaryEditObjectMap Previews;
 
     bool OutlinesArmatureBones(state::Entity armature) const {
         if (Mode == InteractionMode::Edit || Mode == InteractionMode::Pose) return R.all_of<Active>(armature);
@@ -848,6 +854,19 @@ void DisplacementKey(const state::Registry &r, const MeshStore &meshes, uint32_t
     });
 }
 
+// A surface preview is an identity placement of the cage. It inherits the pose of
+// the object drawing the polygon result, including any enclosing instance overrides.
+state::Entity PoseOwner(const state::Registry &r, state::Entity object) {
+    const auto at = PlacedAtOf(r, object);
+    if (!at) return object;
+    const auto &node = at->Placed->Nodes[at->Node];
+    if (node.At == InvalidOffset) return object;
+    const auto *placement = PlacementsOf(r, node.Source);
+    if (!placement || !placement->SurfacePreview) return object;
+    if (node.At == OwnPlacement) return at->Owner;
+    return r.BlockEntity(r.BlockAt(at->Placed->First), node.Parent, at->Placement);
+}
+
 void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &meshes = r.Resources.get<const MeshStore>();
@@ -893,7 +912,8 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
             auto &instance = records[i];
             auto &arm = instance.ArmatureDeformOffset, &weights = instance.MorphWeightsOffset;
             arm = weights = InvalidOffset;
-            const auto *modifier = !edit_mode && record->SkinGroups ? r.try_get<const ArmatureModifier>(owners[i]) : nullptr;
+            const auto owner = PoseOwner(r, owners[i]);
+            const auto *modifier = !edit_mode && record->SkinGroups ? r.try_get<const ArmatureModifier>(owner) : nullptr;
             if (const auto *state = modifier ? r.try_get<const ArmaturePoseState>(modifier->ArmatureObjectEntity) : nullptr) {
                 if (const auto range = state->Palette(*modifier); range.Count) {
                     arm = range.Offset | (modifier->DualQuaternion ? DualQuaternionBit : 0u);
@@ -901,7 +921,7 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
             }
             if (sculpt) weights = 0;
             else if (record->MorphTargetCount) {
-                if (const auto *binding = r.try_get<const MorphWeightRange>(owners[i])) weights = ShapeListOffset(binding->Weights.Offset);
+                if (const auto *binding = r.try_get<const MorphWeightRange>(owner)) weights = ShapeListOffset(binding->Weights.Offset);
             }
             morphed |= weights != InvalidOffset;
             const auto next = uint32_t(first.size());
@@ -1219,14 +1239,17 @@ void PrepareMeshLights(state::Registry &r, Viewport &viewport, mtl::PassChain &c
         const auto &instance = instances[lights[i].Transform];
         if (instance.Mesh == InvalidOffset) continue;
         auto &tree = headers[i];
-        const auto [it, added] = roots.try_emplace({instance.Mesh, instance.FirstPosition}, i);
+        const auto &samples = viewport.Surfaces;
+        const auto draw_id = samples ? samples->DrawId(lights[i].Transform, instance.Mesh) : instance.Mesh;
+        const auto [it, added] = roots.try_emplace({draw_id, instance.FirstPosition}, i);
         if (!added) {
             tree = headers[it->second];
             continue;
         }
         const auto *record = meshes.TryGet(instance.Mesh);
         if (!record || !record->TriangleData.Count) continue;
-        tree.Count = triangles.LiveBound(record->TriangleData);
+        const auto *draw = samples && samples->Records.Slot() == ray_view.SurfaceMeshes ? samples->Sampled(draw_id) : nullptr;
+        tree.Count = draw ? draw->Triangles.Count : triangles.LiveBound(record->TriangleData);
         if (!tree.Count) continue;
         if (tree.Count <= 1024 && MaterialSync(sources[lights[i].Source].Pole) == MaterialSync::TintByMaterialGlow) {
             bool textured = false;
@@ -1314,7 +1337,7 @@ void EncodeRenderVars(state::Registry &r, state::Entity e, mtl::PassChain &chain
     }
     encode::BindCompute(compute, *pipeline, slots, buffers, viewport, ubo_offset);
     encode::SetPushConstants(compute, RenderVarPushConstants{
-                                          {encode::VisibilityDecodePc(buffers), motion ? Inverse(view.ViewProj) : mat4{}, motion && OutputMotionView(viewport).ViewProj != view.ViewProj},
+                                          {encode::VisibilityDecodePc(buffers), motion ? Inverse(view.ViewProj) : mat4{}, motion && OutputMotionView(viewport).ViewProj != view.ViewProj, motion ? SurfaceMotionSlot(viewport) : InvalidSlot},
                                           pixels->Slot,
                                           layout.Words,
                                           uint32_t(fields.size()),
@@ -1335,6 +1358,14 @@ void EncodeRenderVars(state::Registry &r, state::Entity e, mtl::PassChain &chain
     else chain.Cmd.SetBuffer(*viewport.SceneViewUBO, ubo_offset, 9);
     BindTextures(chain.Cmd, 0, {*screen.VisibilityImage, *screen.SceneColorImage, *screen.VisibilityDepth});
     compute->dispatchThreads({width, rows, 1}, ThreadgroupSize::Tile8);
+}
+
+mtl::ComputeDriver &PatternDriver(mtl::Gpu &gpu, mtl::FunctionRef function) {
+    auto &libraries = gpu.get<mtl::LibraryCache>();
+    function.BinaryLinking = true;
+    return mtl::AddDriver(gpu.emplace<mtl::ProgramRegistry>(libraries.Ctx), [&libraries, function = std::move(function)](const NS::Array *functions) {
+        return mtl::ComputePipeline{libraries, function, functions};
+    });
 }
 
 void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassChain &chain, const PreludeSource &prelude, RenderPhase phase, uint32_t ubo_offset, uint32_t sample_weight = 1u, uint32_t sequence = 0, uint32_t max_lights = 0, bool same_scene = false) {
@@ -1429,13 +1460,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool meshlet_fill = buffers.MeshletInstanceCount > 0;
 
     auto &gpu = r.Resources.get<mtl::Gpu>();
-    const auto pattern_driver = [&](mtl::FunctionRef function) -> mtl::ComputeDriver & {
-        auto &libraries = gpu.get<mtl::LibraryCache>();
-        function.BinaryLinking = true;
-        return mtl::AddDriver(gpu.emplace<mtl::ProgramRegistry>(libraries.Ctx), [&libraries, function = std::move(function)](const NS::Array *functions) {
-            return mtl::ComputePipeline{libraries, function, functions};
-        });
-    };
+    const auto pattern_driver = [&](mtl::FunctionRef function) -> mtl::ComputeDriver & { return PatternDriver(gpu, std::move(function)); };
 
     // Update changed poses and bounds before culling and all poses at every blur sample.
     const bool prelude_work = !prelude.Empty();
@@ -1486,7 +1511,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     uint64_t hit_instances{};
     if (traces && (draw_scene || (output_mask & LightingPlanes))) {
         if (!viewport.Rays) viewport.Rays = std::make_unique<RayTracingScene>(chain.Cmd.Ctx, buffers.RayGeometry);
-        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, materials, instance_states, r, pipelines.Main);
+        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, materials, instance_states, r, pipelines.Main, viewport.Surfaces);
         ray_view.RayInstanceCount = viewport.Rays->InstanceCount();
     }
     if (output_mask & LightingPlanes) viewport.OutputInstances = hit_instances;
@@ -1763,7 +1788,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                         normal_meshlets > 0u || element_overlay_meshlets > 0u ?
                     0u :
                     uint32_t(MeshletInstanceFlag::Silhouette),
-                .RouteMask = AllMeshletRoutes() & ~(1u << uint32_t(MeshletRoute::EditOverlay)),
                 .UboOffset = ubo_offset,
                 .PyramidSamplerSlot = pyramid,
             }
@@ -2523,6 +2547,27 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         if (volume_bricks) DrawVolumeBricks(r, encoder, instance_states);
 
         if (normal_meshlets > 0u) draw_meshlet_overlay(main.FaceNormalMesh, MeshletRoute::Overlay, MeshletInstanceFlag::FaceNormal, 64u);
+        const auto &surfaces = viewport.Surfaces;
+        if (show_overlays && surfaces && surfaces->Fixed && surfaces->Indicators.UsedSize) {
+            main.VertexNormalMesh.Bind(encoder);
+            for (const auto &[mesh, draw] : surfaces->Draws) {
+                if (!draw.Meshlets.Count) continue;
+                const auto flags = meshes.Render().MeshRecords.Get({draw.Input->StoreId, 1u})[0].Display.Flags;
+                const auto emit = [&](Range range, bool faces) {
+                    if (!(flags & uint32_t(faces ? MeshletInstanceFlag::FaceNormal : MeshletInstanceFlag::VertexNormal))) return;
+                    constexpr uint32_t lanes = MeshElementBlockSize / VertexBlockGroups;
+                    for (uint32_t i = 0; i < range.Count; i += lanes * GpuBuffers::MeshletDispatchChunkSize) {
+                        const auto count = std::min(lanes * GpuBuffers::MeshletDispatchChunkSize, range.Count - i);
+                        for (const auto slot : draw.Slots) {
+                            encode::SetMeshPushConstants(encoder, VertexBlockPushConstants{.Instance = slot, .Indicators = {surfaces->Indicators.Slot, range.Offset + i}, .IndicatorCount = count, .FaceIndicators = faces});
+                            encoder->drawMeshThreadgroups(MTL::Size(TileCount(count, lanes), 1, 1), MTL::Size(1, 1, 1), MTL::Size(lanes, 1, 1));
+                        }
+                    }
+                };
+                emit(draw.FaceNormals, true);
+                emit(draw.VertexNormals, false);
+            }
+        }
         if (vertex_overlays) {
             const auto &primaries = r.get<const EditPrimaries>(state::Document).Drawn;
             const auto shows = [&](VertexOverlay kind, state::Entity mesh_entity) {
@@ -2545,6 +2590,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 };
                 for (const auto [mesh_entity, overlays] : r.view<const MeshVertexOverlays>().each()) {
                     if (!(overlays.Mask & (1u << uint32_t(kind))) || !shows(kind, mesh_entity)) continue;
+                    if (kind == VertexOverlay::Normals && surfaces && surfaces->Depth &&
+                        surfaces->Records.Find<MeshRecord>(RecordOf(r, mesh_entity).StoreId)) continue;
                     if (kind == VertexOverlay::EditPoints) {
                         const auto primary = primaries.find(mesh_entity);
                         if (primary != primaries.end()) draw(mesh_entity, r.get<const RenderInstance>(primary->second).BufferIndex);
@@ -2632,8 +2679,9 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
 }
 
 // Allow one entry per material path plus one for wire and one per overlay flag.
-uint64_t SceneCullVisibleBound(const GpuBuffers &buffers, uint64_t meshlets, bool transmission) {
-    uint64_t bound = meshlets * (1u + transmission);
+uint64_t SceneCullVisibleBound(const GpuBuffers &buffers, uint64_t meshlets, bool transmission, uint64_t surface_wires) {
+    // The scene flag tallies count the cage. A viewport surface can emit many more wire entries.
+    uint64_t bound = meshlets * (1u + transmission) + surface_wires;
     for (const auto flag : {MeshletInstanceFlag::Wire, MeshletInstanceFlag::Bone, MeshletInstanceFlag::BoneJoint, MeshletInstanceFlag::FaceNormal, MeshletInstanceFlag::EdgeOverlay}) {
         bound += buffers.FlagWork(uint32_t(flag)).Meshlets;
     }
@@ -2703,9 +2751,10 @@ void RecordMeshletVisibilityPass(
     );
     if (scissor) encoder->setScissorRect({scissor->Origin.x, scissor->Origin.y, scissor->Extent.x, scissor->Extent.y});
     if (buffers.MeshletInstanceCount > 0) {
+        const auto &view = *reinterpret_cast<const SceneViewUBO *>(viewport.SceneViewUBO.Contents().data() + ubo_offset);
+        const auto &opaque = view.SurfaceMeshes == InvalidSlot ? main.MeshletVisibilityOpaque : main.MeshletVisibilitySurface;
         for (const auto [route, cull] : VisibilityRoutes) {
-            const bool clip = reinterpret_cast<const SceneViewUBO *>(viewport.SceneViewUBO.Contents().data() + ubo_offset)->ClipPlaneCount != 0;
-            (clip || route == MeshletRoute::Coverage ? main.MeshletVisibilityCoverage : main.MeshletVisibilityOpaque).Bind(encoder);
+            (view.ClipPlaneCount || route == MeshletRoute::Coverage ? main.MeshletVisibilityCoverage : opaque).Bind(encoder);
             SetCullMode(encoder, cull);
             DrawMeshletList(encoder, buffers, uint32_t(route), 0u, transmission, true);
         }
@@ -2728,12 +2777,17 @@ void RecordMeshletCull(
     // Read instance bounds and posed geometry after their compute writes.
     const auto encoder = chain.BeginCompute("MeshletCull", MTL::StageDispatch | MTL::StageMesh | MTL::StageFragment);
     const bool transmission = config.Mode == MeshletRouteMode::Transmission;
-    const auto primary = config.RequiredInstanceFlags == 0u ?
+    auto primary = config.RequiredInstanceFlags == 0u ?
         GpuBuffers::MeshletFlagWork{buffers.LodNodeCount, buffers.MeshletInstanceCount} :
         buffers.FlagWork(config.RequiredInstanceFlags);
+    if (viewport.Surfaces) {
+        primary.Meshlets += viewport.Surfaces->ExtraMeshlets;
+        primary.Nodes += viewport.Surfaces->ExtraNodes;
+    }
     buffers.EnsureMeshletVisibilityCapacity(
         output,
-        config.EditOutput ? primary.Meshlets : SceneCullVisibleBound(buffers, primary.Meshlets, transmission), primary.Nodes, primary.Meshlets
+        config.EditOutput ? primary.Meshlets : SceneCullVisibleBound(buffers, primary.Meshlets, transmission, viewport.Surfaces ? viewport.Surfaces->ExtraWireMeshlets : 0u),
+        primary.Nodes, primary.Meshlets
     );
     const auto pc = [&] {
         auto pc = MakeMeshletCullSlotsPc(buffers, viewport, output);
@@ -2748,6 +2802,13 @@ void RecordMeshletCull(
         pc.PickFaces = config.PickFaces;
         pc.MinEditOverlayDiameterPixels = config.MinEditOverlayDiameterPixels;
         pc.EditOverlayHasSharpEdges = config.EditOverlayHasSharpEdges;
+        if (config.Scissor.Extent.x) {
+            // Map the selection rectangle to clip space with a pixel of slack on each side.
+            const auto [origin, extent] = config.Scissor;
+            const auto [w, h] = viewport.Targets.Screen->ScratchDepth.Extent;
+            const float dx = extent.x + 2.f, dy = extent.y + 2.f;
+            pc.Scissor = {w / dx, h / dy, (w - 2.f * origin.x - extent.x) / dx, (2.f * origin.y + extent.y - h) / dy};
+        }
         if (config.EditOutput) pc.CoarseCountSlot = InvalidSlot;
         return pc;
     }();
@@ -2755,7 +2816,7 @@ void RecordMeshletCull(
     constexpr uint32_t simd_groups = GpuBuffers::MeshletCullBlockSize / 32u;
     constexpr uint32_t prefix_stride = simd_groups + 1u;
     // Seed every root, then expand one level of nodes at a time and list the meshlets below the last one.
-    const uint32_t level_count = buffers.MeshletLodDepth + 1u;
+    const uint32_t level_count = std::max(buffers.MeshletLodDepth, viewport.Surfaces ? viewport.Surfaces->Depth : 0u) + 1u;
     for (uint32_t level = 0; level < level_count; ++level) {
         const uint32_t index = level & 1u;
         auto level_pc = pc;
@@ -2934,8 +2995,9 @@ void RecordBlurStepsCommandBuffer(state::Registry &r, state::Entity viewport, mt
 
 void ReserveFrameScratch(state::Registry &r) {
     auto &buffers = r.Resources.get<GpuBuffers>();
-    uint64_t coverage = 0u;
+    uint64_t coverage = 0u, surface_wires = 0u;
     bool transmission = false;
+    GpuBuffers::MeshletFlagWork extra;
     for (const auto [viewport, live] : r.view<const Viewport>().each()) {
         if (!ViewportImageReady(live)) continue;
         const auto &display = FrameDisplay(r, viewport);
@@ -2943,14 +3005,19 @@ void ReserveFrameScratch(state::Registry &r) {
         const auto extent = live.Targets.Screen->SceneColorImage.Extent;
         if (live.Overlays) coverage = std::max<uint64_t>(coverage, uint64_t(extent.Width) * extent.Height);
         transmission |= RealTransmission(r, viewport, display, live.Shading.Features);
+        if (live.Surfaces) {
+            extra.Meshlets = std::max(extra.Meshlets, live.Surfaces->ExtraMeshlets);
+            surface_wires = std::max(surface_wires, live.Surfaces->ExtraWireMeshlets);
+            extra.Nodes = std::max(extra.Nodes, live.Surfaces->ExtraNodes);
+        }
     }
     buffers.WireCoverageBuffer.Reserve(coverage * sizeof(uint32_t));
-    const GpuBuffers::MeshletFlagWork all{buffers.LodNodeCount, buffers.MeshletInstanceCount};
-    const auto visible = SceneCullVisibleBound(buffers, all.Meshlets, transmission);
+    const GpuBuffers::MeshletFlagWork all{buffers.LodNodeCount + extra.Nodes, buffers.MeshletInstanceCount + extra.Meshlets};
+    const auto visible = SceneCullVisibleBound(buffers, all.Meshlets, transmission, surface_wires);
     buffers.EnsureMeshletVisibilityCapacity(buffers.SceneCull, visible, all.Nodes, all.Meshlets);
     buffers.EnsureMeshletVisibilityCapacity(buffers.SilhouetteCull, visible, all.Nodes, all.Meshlets);
     const auto &edit = buffers.FlagWork(uint32_t(MeshletInstanceFlag::EditOverlay));
-    buffers.EnsureMeshletVisibilityCapacity(buffers.EditCull, edit.Meshlets, edit.Nodes, edit.Meshlets);
+    buffers.EnsureMeshletVisibilityCapacity(buffers.EditCull, edit.Meshlets + extra.Meshlets, edit.Nodes + extra.Nodes, edit.Meshlets + extra.Meshlets);
 }
 
 SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, const RenderView &render_view, uint32_t sample, const CameraOptics *optics, double seconds) {
@@ -3107,6 +3174,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     const auto &usage = scene_buffers.Materials;
     // Enable visible material lobes and read computed inputs from pattern words.
     if (show_rendered) features |= usage.Features;
+    if (r.view<const graph::SubdivisionSurface>().size()) features |= PbrFeature::SurfaceOverrides;
     if (display.DebugChannel != DebugChannel::None) features |= PbrFeature::Debug;
     else if (show_rendered) {
         const auto uses = UsesOfVolumes(r);
@@ -3202,7 +3270,7 @@ void StepShading(state::Registry &r, state::Entity viewport_entity, ViewportDisp
         // Reuse the previous pipeline only while its function table and hit storage still match and it can shade every volume.
         const auto &previous = viewport.Shading;
         if (previous.Display != asked) shading = ShadingOf(r, viewport_entity, previous.Display);
-        constexpr auto storage = FeatureBit(PbrFeature::Matte) | PbrFeature::Patterns | PbrFeature::PackedPatterns | PbrFeature::Transmission | PbrFeature::GraphCoverage;
+        constexpr auto storage = FeatureBit(PbrFeature::SurfaceOverrides) | PbrFeature::Matte | PbrFeature::Patterns | PbrFeature::PackedPatterns | PbrFeature::Transmission | PbrFeature::GraphCoverage;
         constexpr auto volumes = FeatureBit(PbrFeature::Volumes) | PbrFeature::Interiors;
         if (compiler.CanReuse(previous.Features) && !((previous.Features ^ shading.Features) & storage) && !(shading.Features & ~previous.Features & volumes)) {
             shading.Features = previous.Features;
@@ -3215,12 +3283,46 @@ void StepShading(state::Registry &r, state::Entity viewport_entity, ViewportDisp
     viewport.Shading = std::move(shading);
 }
 
-void WriteViewUniforms(state::Registry &r, state::Entity viewport_entity, const RenderView &view) {
-    const auto scene_view = SceneViewOf(r, viewport_entity, view);
+void SampleSurfaceDisplacement(state::Registry &r, Viewport &viewport, const SceneViewUBO &view, mtl::ComputeChain &chain, std::span<const SurfaceDisplace> jobs) {
+    auto &driver = GetPipelines(r).SurfaceDisplacement;
+    if (!driver) driver = &PatternDriver(r.Resources.get<mtl::Gpu>(), {"Displacement.metal", "SurfaceDisplacement"});
+    const auto &buffers = r.Resources.get<const GpuBuffers>();
+    viewport.SceneViewUBO.Update(BytesOf(view));
+    chain.Encode([&](mtl::ComputeEncoder compute) { encode::BindScene(compute, buffers.Ctx.Slots, buffers, viewport); });
+    const auto count = uint32_t(DisplacementRecords(r.Resources.get<const MaterialPatterns>()).size());
+    for (auto job : jobs) {
+        job.Patterns = count;
+        chain.Lane(job.Instance, [&] { mtl::GatherPass(chain, *driver, job, job.Count); });
+    }
+    chain.RecordLanes();
+}
+
+// Consume each dirty pose once, using the canonical scene bindings before the viewport publishes sampled records.
+void PrepareSurfacePoses(state::Registry &r, Viewport &viewport, const SceneViewUBO &view, std::span<const state::Entity> meshes) {
+    if (meshes.empty() || std::ranges::none_of(meshes, [&](auto e) { return r.all_of<MeshBoundsDirty>(e); })) return;
+    auto &buffers = r.Resources.get<GpuBuffers>();
+    const auto prelude = GatherPrelude(r, false, meshes);
+    if (prelude.Empty()) return;
+    viewport.SceneViewUBO.Update(BytesOf(view));
+    mtl::ComputeChain chain{buffers.Ctx};
+    chain.Encode([&](mtl::ComputeEncoder compute) {
+        encode::BindScene(compute, buffers.Ctx.Slots, buffers, viewport);
+        RecordPrelude(compute, GetPipelines(r), GetMeshPipelines(r), buffers, prelude);
+        mtl::ComputeBarrier(compute);
+    });
+    chain.Submit();
+    for (const auto [_, other] : r.view<Viewport>().each()) other.OcclusionStale = true;
+}
+
+void WriteViewUniforms(state::Registry &r, state::Entity viewport_entity, const RenderView &view, SceneViewUBO *sample, uint32_t lenses, const SurfaceShutter *common) {
+    auto scene_view = sample ? *sample : SceneViewOf(r, viewport_entity, view);
     auto &viewport = r.edit<Viewport>(viewport_entity);
-    viewport.SceneViewUBO.Update(BytesOf(scene_view));
     viewport.WorkspaceLightsUBO.Update(BytesOf(r.get<const WorkspaceLights>(viewport_entity)));
+    PrepareSurfaceFrame(r, viewport, view, scene_view, {.LensCount = lenses, .Common = common});
+    if (viewport.Motion && !sample) BindSurfaceMotion(r, viewport);
+    viewport.SceneViewUBO.Update(BytesOf(scene_view));
     viewport.FrameView = view;
+    if (sample) *sample = scene_view;
 }
 
 namespace {
@@ -3272,6 +3374,7 @@ std::vector<state::Entity> ReconcileChanges(state::Registry &r, mtl::ComputeChai
                 if (PositionsOnly(change) && !change.VertexRanges.empty() && !r.all_of<EvaluatedMesh>(entity)) positions.push_back({entity, change.VertexRanges, {}, false});
             }
             RefreshMeshBinding(r, change.StoreId);
+            r.emplace_or_replace<MeshDisplayDirty>(entity);
             r.emplace_or_replace<MeshGeometryDirty>(entity, EditSelectionAfter::Keep, true);
         }
         if (change.Bits & MeshStore::SelectionChanged) scene.EditSelectionDirty = true;
@@ -3320,6 +3423,11 @@ MeshStore::Change ReconcileRestoredStore(state::Registry &r, state::Entity mesh_
     mtl::ComputeChain chain{meshes.BufferContext()};
     (void)ReconcileChanges(r, chain, changes, {}, mesh_entity != state::Null ? std::span{&mesh_entity, 1u} : std::span<const state::Entity>{});
     chain.Submit();
+    // A transient read can restore live records in the middle of drawing, after the display pass.
+    if (mesh_entity == state::Null) {
+        if (!r.view<const MeshDisplayDirty>().empty()) RefreshMeshDisplays(r);
+        return {};
+    }
     MeshStore::Change deferred{};
     for (const auto &change : changes) {
         const auto part = DeferredRestore(r, change, mesh_entity);
@@ -3688,8 +3796,12 @@ void PublishEditedPositions(state::Registry &r, mtl::ComputeChain &chain, std::s
 }
 
 void LayOutMeshes(state::Registry &r) {
+    if (r.view<const MeshLayoutDirty>().empty()) return;
     const profile::CpuScope scope{"LayOutMeshes"};
     const bool edit_mode = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
+    for (const auto &[mesh, placement] : r.view<const graph::GraphPlacements>().each()) {
+        if (placement.SurfacePreview && r.all_of<MeshLayoutDirty>(mesh)) r.emplace_or_replace<MeshLayoutDirty>(placement.MeshEntity);
+    }
     for (const auto mesh_entity : r.view<const MeshLayoutDirty>() | std::ranges::to<std::vector>()) LayOutMesh(r, edit_mode, mesh_entity);
     r.clear<MeshLayoutDirty>();
 }
