@@ -78,10 +78,9 @@ Context::Context() {
     }
 
     auto queue = NS::TransferPtr(device->newMTL4CommandQueue());
-    auto mapping_queue = NS::TransferPtr(device->newMTL4CommandQueue());
     auto mapping_event = NS::TransferPtr(device->newSharedEvent());
     auto completion_event = NS::TransferPtr(device->newSharedEvent());
-    if (!queue || !mapping_queue || !mapping_event || !completion_event) throw std::runtime_error("Failed to create the Metal command queue.");
+    if (!queue || !mapping_event || !completion_event) throw std::runtime_error("Failed to create the Metal command queue.");
 
     const auto descriptor = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
     auto residency = NS::TransferPtr(device->newResidencySet(descriptor.get(), nullptr));
@@ -90,7 +89,6 @@ Context::Context() {
     queue->addResidencySet(residency.get());
     Device = std::move(device);
     Queue = std::move(queue);
-    MappingQueue = std::move(mapping_queue);
     MappingEvent = std::move(mapping_event);
     CompletionEvent = std::move(completion_event);
     Residency = std::move(residency);
@@ -111,7 +109,7 @@ Context::~Context() {
     PagePool.reset();
     if (Queue && Residency) Queue->removeResidencySet(Residency.get());
     AutoreleaseScope::Release(PendingMappings, PendingRetired, UnmappedAddresses, PendingResidentRemovals);
-    AutoreleaseScope::Release(CompletionEvent, MappingEvent, Residency, MappingQueue, Queue, Device);
+    AutoreleaseScope::Release(CompletionEvent, MappingEvent, Residency, Queue, Device);
 }
 
 Command Context::Begin() const {
@@ -252,10 +250,11 @@ void Context::UpdateMappings(const std::vector<MappingCommand> &commands) const 
     if (commands.empty()) return;
     WaitIdle();
     UnmappedAddresses.clear();
+    // Map and consume sparse pages on the same queue with the same committed residency set.
     for (const auto &command : commands) {
-        MappingQueue->updateBufferMappings(command.Destination, command.Heap, command.Operations.data(), command.Operations.size());
+        Queue->updateBufferMappings(command.Destination, command.Heap, command.Operations.data(), command.Operations.size());
     }
-    MappingQueue->signalEvent(MappingEvent.get(), ++MappingSerial);
+    Queue->signalEvent(MappingEvent.get(), ++MappingSerial);
     Await(*MappingEvent.get(), MappingSerial, "A Metal sparse mapping update did not complete.");
 }
 

@@ -158,7 +158,6 @@ private:
     mutable std::shared_ptr<PhysicalPagePool> PagePool;
     mutable bool ResidencyDirty{false};
     mutable std::unordered_map<MTL::Allocation *, NS::SharedPtr<MTL::Allocation>> PendingResidentRemovals;
-    NS::SharedPtr<MTL4::CommandQueue> MappingQueue;
     NS::SharedPtr<MTL::SharedEvent> MappingEvent, CompletionEvent;
     struct Mapping {
         NS::SharedPtr<MTL::Buffer> Destination;
