@@ -867,6 +867,14 @@ state::Entity PoseOwner(const state::Registry &r, state::Entity object) {
     return r.BlockEntity(r.BlockAt(at->Placed->First), node.Parent, at->Placement);
 }
 
+template<typename Dirty> void ForEachDirtyMesh(const state::Registry &r, auto &&update) {
+    for (const auto mesh : r.view<const Dirty>()) update(mesh);
+    // Each cage owns a shaded preview that shares its pose and primary edit object.
+    for (const auto &[_, placement] : r.view<const Dirty, const graph::GraphPlacements>().each()) {
+        if (placement.SurfacePreview && !r.all_of<Dirty>(placement.MeshEntity)) update(placement.MeshEntity);
+    }
+}
+
 void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &meshes = r.Resources.get<const MeshStore>();
@@ -3799,10 +3807,7 @@ void LayOutMeshes(state::Registry &r) {
     if (r.view<const MeshLayoutDirty>().empty()) return;
     const profile::CpuScope scope{"LayOutMeshes"};
     const bool edit_mode = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
-    for (const auto &[mesh, placement] : r.view<const graph::GraphPlacements>().each()) {
-        if (placement.SurfacePreview && r.all_of<MeshLayoutDirty>(mesh)) r.emplace_or_replace<MeshLayoutDirty>(placement.MeshEntity);
-    }
-    for (const auto mesh_entity : r.view<const MeshLayoutDirty>() | std::ranges::to<std::vector>()) LayOutMesh(r, edit_mode, mesh_entity);
+    ForEachDirtyMesh<MeshLayoutDirty>(r, [&](auto mesh) { LayOutMesh(r, edit_mode, mesh); });
     r.clear<MeshLayoutDirty>();
 }
 
@@ -3820,7 +3825,7 @@ void ReleaseMeshLayout(state::Registry &r, state::Entity mesh_entity) {
 
 void RefreshMeshDisplays(state::Registry &r) {
     const DisplayContext context{r};
-    for (const auto mesh_entity : r.view<const MeshDisplayDirty>() | std::ranges::to<std::vector>()) {
-        if (const auto *mb = TryRecordOf(r, mesh_entity)) RefreshMeshDisplay(r, context, mesh_entity, *mb);
-    }
+    ForEachDirtyMesh<MeshDisplayDirty>(r, [&](auto mesh) {
+        if (const auto *mb = TryRecordOf(r, mesh)) RefreshMeshDisplay(r, context, mesh, *mb);
+    });
 }

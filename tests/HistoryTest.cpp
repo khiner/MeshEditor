@@ -1758,7 +1758,21 @@ void TestHistory() {
         const auto edited = f.ImageWhileActing(first);
         expect(primaries.Drawn.at(mesh) == cube && primaries.Transformable.at(mesh) == cube);
         expect(beside == linked);
-        if (Render) expect(beside != edited);
+        if (Render) {
+            expect(beside != edited);
+            // Center both linked objects in their own views. Face picks on the shaded preview must follow the editable cage.
+            f.R.replace<ViewportPanel>(viewport, ViewportPanel{.Extent = {64, 64}});
+            f.Do(action::UpdateOf<&Transform::P>(duplicate, vec3{}));
+            const auto sub = f.AppendShown(mesh, graph::KindOf<graph::SubdivisionSurface>);
+            for (const auto level : {1u, graph::SubdivisionSurface::Auto}) {
+                f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(sub, level));
+                for (const auto vp : {viewport, first}) {
+                    (void)f.ImageWhileActing(vp);
+                    const auto hit = RunEditElementPick(f.R, vp, Element::Face, {32, 32});
+                    expect(hit && hit->MeshEntity == mesh);
+                }
+            }
+        }
         (void)f.ImageWhileActing(viewport);
         f.Do(action::view::SetEditMode{Element::Edge});
     });
