@@ -1,54 +1,89 @@
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
+Warning: in _ReportErrors at line 3326 of lib/openusd/pxr/usd/usd/stage.cpp -- Sublayer hierarchy with root layer @external/usd-museum/composition/errors/cycles/parts/sub_b.usda@ has cycles. Detected when layer @external/usd-museum/composition/errors/cycles/parts/sub_a.usda@ was seen in the layer stack for the second time. (instantiating stage on stage @external/usd-museum/museum.usda@ <address>)
+Warning: in _ReportErrors at line 3326 of lib/openusd/pxr/usd/usd/stage.cpp -- In </museum/wings/composition/errors/cycles/Pieces/inhcycle/Case/Child>: Cycle detected:
+@external/usd-museum/museum.usda@,@anon:<address>:museum-session.usda@</museum/wings/composition/errors/cycles/Pieces/inhcycle/Case/Child>
+references:
+@external/usd-museum/composition/composition.usda@</composition/errors/cycles/Pieces/inhcycle/Case/Child>
+which references:
+@external/usd-museum/composition/errors/cycles/cycles.usda@</cycles/Pieces/inhcycle/Case/Child>
+which gets payload from:
+@external/usd-museum/composition/errors/cycles/payload.usda@</Exhibit/Pieces/inhcycle/Case/Child>
+which CANNOT inherit from:
+@external/usd-museum/composition/errors/cycles/payload.usda@</Exhibit/Pieces/inhcycle/Case>
+ (instantiating stage on stage @external/usd-museum/museum.usda@ <address>)
+Warning: in _ReportErrors at line 3326 of lib/openusd/pxr/usd/usd/stage.cpp -- In </museum/wings/composition/errors/cycles/Pieces/refcycle/Case/Loop>: Cycle detected:
+@external/usd-museum/museum.usda@,@anon:<address>:museum-session.usda@</museum/wings/composition/errors/cycles/Pieces/refcycle/Case/Loop>
+references:
+@external/usd-museum/composition/composition.usda@</composition/errors/cycles/Pieces/refcycle/Case/Loop>
+which references:
+@external/usd-museum/composition/errors/cycles/cycles.usda@</cycles/Pieces/refcycle/Case/Loop>
+which gets payload from:
+@external/usd-museum/composition/errors/cycles/payload.usda@</Exhibit/Pieces/refcycle/Case/Loop>
+which references:
+@external/usd-museum/composition/errors/cycles/parts/cyc_a.usda@</A/Loop>
+which references:
+@external/usd-museum/composition/errors/cycles/parts/cyc_b.usda@</B/Loop>
+which CANNOT reference:
+@external/usd-museum/composition/errors/cycles/parts/cyc_a.usda@</A>
+ (instantiating stage on stage @external/usd-museum/museum.usda@ <address>)
+Warning: in _ReportErrors at line 3326 of lib/openusd/pxr/usd/usd/stage.cpp -- Invalid sublayer offset SdfLayerOffset(40, 0) in sublayer @external/usd-museum/animation/time/offsets/stands/rows/ride.usda@ of layer @external/usd-museum/animation/time/offsets/stands/rows/zero.usda@. Using no offset instead. (instantiating stage on stage @external/usd-museum/museum.usda@ <address>)
+Warning: in BindingsAtPrim at line 671 of lib/openusd/pxr/usd/usdShade/materialBindingAPI.cpp -- Found material bindings on prim at path (/museum/wings/stage/schemas/applied/Pieces/A/Bust/Body) but MaterialBindingAPI is not applied on the prim
+Warning: in BindingsAtPrim at line 671 of lib/openusd/pxr/usd/usdShade/materialBindingAPI.cpp -- Found material bindings on prim at path (/museum/wings/stage/schemas/applied/Pieces/A/Bust/Body) but MaterialBindingAPI is not applied on the prim
+Warning: in BindingsAtPrim at line 671 of lib/openusd/pxr/usd/usdShade/materialBindingAPI.cpp -- Found material bindings on prim at path (/museum/wings/stage/schemas/applied/Pieces/A/Bust/Body) but MaterialBindingAPI is not applied on the prim
+Warning: in _ReportErrors at line 3326 of lib/openusd/pxr/usd/usd/stage.cpp -- Sublayer hierarchy with root layer @external/usd-museum/composition/errors/cycles/parts/sub_b.usda@ has cycles. Detected when layer @external/usd-museum/composition/errors/cycles/parts/sub_a.usda@ was seen in the layer stack for the second time. (instantiating stage on stage @external/usd-museum/museum.usda@ <address>)
+Warning: in _ReportErrors at line 3326 of lib/openusd/pxr/usd/usd/stage.cpp -- In </museum/wings/composition/errors/cycles/Pieces/inhcycle/Case/Child>: Cycle detected:
+@external/usd-museum/museum.usda@,@anon:<address>:museum-session.usda@</museum/wings/composition/errors/cycles/Pieces/inhcycle/Case/Child>
+references:
+@external/usd-museum/composition/composition.usda@</composition/errors/cycles/Pieces/inhcycle/Case/Child>
+which references:
+@external/usd-museum/composition/errors/cycles/cycles.usda@</cycles/Pieces/inhcycle/Case/Child>
+which gets payload from:
+@external/usd-museum/composition/errors/cycles/payload.usda@</Exhibit/Pieces/inhcycle/Case/Child>
+which CANNOT inherit from:
+@external/usd-museum/composition/errors/cycles/payload.usda@</Exhibit/Pieces/inhcycle/Case>
+ (instantiating stage on stage @external/usd-museum/museum.usda@ <address>)
+Warning: in _ReportErrors at line 3326 of lib/openusd/pxr/usd/usd/stage.cpp -- In </museum/wings/composition/errors/cycles/Pieces/refcycle/Case/Loop>: Cycle detected:
+@external/usd-museum/museum.usda@,@anon:<address>:museum-session.usda@</museum/wings/composition/errors/cycles/Pieces/refcycle/Case/Loop>
+references:
+@external/usd-museum/composition/composition.usda@</composition/errors/cycles/Pieces/refcycle/Case/Loop>
+which references:
+@external/usd-museum/composition/errors/cycles/cycles.usda@</cycles/Pieces/refcycle/Case/Loop>
+which gets payload from:
+@external/usd-museum/composition/errors/cycles/payload.usda@</Exhibit/Pieces/refcycle/Case/Loop>
+which references:
+@external/usd-museum/composition/errors/cycles/parts/cyc_a.usda@</A/Loop>
+which references:
+@external/usd-museum/composition/errors/cycles/parts/cyc_b.usda@</B/Loop>
+which CANNOT reference:
+@external/usd-museum/composition/errors/cycles/parts/cyc_a.usda@</A>
+ (instantiating stage on stage @external/usd-museum/museum.usda@ <address>)
+Warning: in _ReportErrors at line 3326 of lib/openusd/pxr/usd/usd/stage.cpp -- Invalid sublayer offset SdfLayerOffset(40, 0) in sublayer @external/usd-museum/animation/time/offsets/stands/rows/ride.usda@ of layer @external/usd-museum/animation/time/offsets/stands/rows/zero.usda@. Using no offset instead. (instantiating stage on stage @external/usd-museum/museum.usda@ <address>)
 Warning: Articulation roots import as joints of their bodies
 Warning: Elliptic cone limits import as a limit about each swing axis
 Warning: Physics scenes after the first are left out
 Warning: AlienPlant prims import as Empties
-Warning: Capsules of two radii draw with their bottom radius
 Warning: Cylinder prims of purpose guide are left out
 Warning: DeptBall prims import as Empties
 Warning: FancyLamp prims import as Empties
+Warning: Ignored varying uniform axis on /museum/wings/foundations/model/specifiers/Pieces/Uniform/Spot/Scroll
 Warning: Model draw mode bounds is left out, so its models draw their geometry
 Warning: Model draw mode cards is left out, so its models draw their geometry (19 prims)
 Warning: Model draw mode origin is left out, so its models draw their geometry
 Warning: NurbsPatch prims import as Empties
 Warning: OldLamp prims import as Empties
-Warning: OpenVDBAsset prims import as Empties (4 prims)
 Warning: Preliminary_Action prims import as Empties
 Warning: Preliminary_Behavior prims import as Empties
 Warning: Preliminary_Text prims import as Empties
 Warning: Preliminary_Trigger prims import as Empties
 Warning: Projective transform retained with affine display on /museum/wings/lights/shaping/shaping/Pieces/Narrow/Light
 Warning: Projective transform retained with affine display on /museum/wings/lights/shaping/shaping/Pieces/Wide/Light
-Warning: RenderPass prims import as Empties
-Warning: Sampled a transform spline at the display rate on /museum/wings/foundations/files/encodings/Pieces/Crates/C0_12_0/Crate/Body/Lift
-Warning: Sampled a transform spline at the display rate on /museum/wings/foundations/files/encodings/Pieces/Crates/C0_13_0/Crate/Body/Lift
-Warning: SpatialAudio prims import as Empties
 Warning: TetMesh prims import as Empties (2 prims)
 Warning: The SkelAnimation /museum/wings/animation/characters/skinning/Hero/Performer/Anim_HoldPose is read by no skeleton or mesh binding, so it is left out
 Warning: The SkelAnimation /museum/wings/animation/characters/skinning/Hero/Performer/Anim_SoliloquyInPlace is read by no skeleton or mesh binding, so it is left out
 Warning: The SkelAnimation /museum/wings/instancing/crowds/crowds/Audience/Anims/ArmsUp is read by no skeleton or mesh binding, so it is left out
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Jumps/Pieces/Dual/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Jumps/Pieces/Held/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Jumps/Pieces/Regress/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Loops/Pieces/Inner/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Loops/Pieces/Oscillate/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Loops/Pieces/Repeat/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Loops/Pieces/Reset/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Tangents/Pieces/Bounce/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Tangents/Pieces/Hermite/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Tangents/Pieces/Tangents/Ride/Piston import at their default values
-Warning: Time-varying shape parameters on /museum/wings/foundations/model/specifiers/Pieces/Uniform/Spot/Scroll import at their default values
-Warning: Volume prims import as Empties (2 prims)
 Warning: Xform prims below point instancers outside their prototypes are left out (31 prims)
 Warning: Xform prims of purpose proxy are left out
 Warning: Shader '/museum/wings/materials/surfaces/networks/Pieces/asset/Looks/Flat/Flat' has no info:id, so the gprims that bind it take their display color
 Warning: Shader '/museum/wings/materials/surfaces/networks/Pieces/code/Looks/Flat/Flat' has no info:id, so the gprims that bind it take their display color
-VideoRecorder: 2304x1296 @ 24fps -> render/external/usd-museum/museum/museum.mp4
+VideoRecorder: 2304x1296 @ 24fps with audio -> render/external/usd-museum/museum/museum.mp4
 VideoRecorder: wrote 72 frames
+VideoRecorder: wrote 144000 audio frames

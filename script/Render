@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import runpy
 import shlex
 import shutil
@@ -57,13 +58,22 @@ def has_output(out: Path) -> bool:
     return Path(f"{out}.webp").is_file() or Path(f"{out}.mp4").is_file()
 
 
-def failure_reason(out: Path, status: str | None) -> str | None:
+def corpus_log(out: Path, render_dir: Path) -> str:
+    """Keep diagnostic text independent of the checkout, output directory and USD stage addresses."""
+    path = Path(f"{out}.log")
+    if not path.is_file(): return ""
+    raw = path.read_text(errors="replace")
+    log = raw.replace(str(out), str(CorpusDir / out.relative_to(render_dir))).replace(f"{ScriptDir.parent}/", "")
+    log = re.sub(r"<0x[0-9a-fA-F]+>|(?<=@anon:)0x[0-9a-fA-F]+(?=:)", "<address>", log)
+    if log != raw: path.write_text(log)
+    return log
+
+
+def failure_reason(out: Path, status: str | None, log: str) -> str | None:
     """Return why a scene failed, or None when the app rendered it whole."""
     if status is None: return "no worker rendered it"
     if status == "started": return "its worker stopped while rendering it"
     if status == "failed": return "the app reported a failure"
-    log_path = Path(f"{out}.log")
-    log = log_path.read_text(errors="replace") if log_path.is_file() else ""
     if "VideoRecorder failed:" in log: return "its log holds a recorder failure"
     if not has_output(out): return "it wrote no image or video"
     return None
@@ -119,7 +129,9 @@ def count_jobs(spool: Path) -> int:
 def run_worker(spool: Path, extra_args: list[str], scenes: list[Scene], results: dict[Path, str], reasons: dict[Path, str]) -> None:
     """Process the spool, restarting the worker after a failed scene, a crash or a timeout, and record each scene's result."""
     while (remaining := count_jobs(spool)) > 0:
-        proc = subprocess.Popen([Exe, "--render-queue", str(spool), *extra_args], stdout=subprocess.PIPE, text=True)
+        # OpenUSD reports spline deprecation and environment overrides once per process, on whichever scene loads first.
+        proc = subprocess.Popen([Exe, "--render-queue", str(spool), *extra_args], stdout=subprocess.PIPE, text=True,
+                                env=dict(os.environ, PXR_DISABLE_INNER_LOOPING_WARNINGS="1", TF_ENV_SETTING_ALERTS_ENABLED="0"))
         lines: queue.Queue[str | None] = queue.Queue()
         threading.Thread(target=lambda: ([lines.put(l.rstrip("\n")) for l in proc.stdout], lines.put(None)), daemon=True).start()
         running: Path | None = None
@@ -203,9 +215,10 @@ def main() -> None:
 
     failures, unsupported = [], []
     for out, _, _ in scenes:
+        log = corpus_log(out, render_dir)
         if out not in reasons and results.get(out) == "unsupported":
             unsupported.append(out)
-        elif reason := reasons.get(out) or failure_reason(out, results.get(out)):
+        elif reason := reasons.get(out) or failure_reason(out, results.get(out), log):
             failures.append(f"{out}: {reason}")
     print(f"\nDone: {len(scenes) - len(unsupported) - len(failures)} rendered, {len(unsupported)} unsupported, "
           f"{len(failures)} failed in {time.monotonic() - started:.1f} s.")
